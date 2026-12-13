@@ -424,7 +424,7 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
       case 'run_started':
         startBtn.disabled = true;
         feedStarted = false;
-        feed.textContent = 'Starting pipeline...\n';
+        feed.textContent = 'Starting pipeline...\\n';
         setBadge('running', 'Running');
         break;
       case 'status':
@@ -457,7 +457,7 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
         } else {
           setBadge('error', 'Failed');
           liveStatus.textContent = 'Error: ' + (ev.error || 'Unknown error');
-          appendFeed('\n\n[Error] ' + (ev.error || 'Unknown error') + '\n');
+          appendFeed('\\n\\n[Error] ' + (ev.error || 'Unknown error') + '\\n');
         }
         break;
     }

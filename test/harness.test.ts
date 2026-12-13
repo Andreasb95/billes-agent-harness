@@ -571,4 +571,11 @@ test('WebUiHostAdapter resolves approval/input gates and getUiHtml renders both 
   const vscodeHtml = getUiHtml('vscode');
   assert.match(httpHtml, /EventSource\('\/api\/events'\)/);
   assert.match(vscodeHtml, /acquireVsCodeApi\(\)/);
+
+  // Verify embedded <script> in both transports has valid JS syntax
+  for (const html of [httpHtml, vscodeHtml]) {
+    const match = html.match(/<script>([\s\S]*?)<\/script>/);
+    assert.ok(match, 'Expected <script> block in UI HTML');
+    assert.doesNotThrow(() => new Function(match[1]));
+  }
 });
