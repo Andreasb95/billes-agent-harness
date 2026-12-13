@@ -248,6 +248,42 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
     color: var(--text);
   }
   .feed .empty-feed { color: var(--muted); font-style: italic; }
+  .file-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .file-chip {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-size: 0.78rem;
+    color: #bae6fd;
+  }
+  .spec-list { display: flex; flex-direction: column; gap: 8px; }
+  .spec-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 14px;
+    flex-wrap: wrap;
+  }
+  .spec-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+  .spec-title { font-weight: 600; font-size: 0.92rem; }
+  .spec-sub { font-size: 0.78rem; color: var(--muted); }
+  .pill {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 0.72rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    margin-right: 6px;
+  }
+  .pill-open { background: rgba(14, 165, 233, 0.2); color: #38bdf8; }
+  .pill-completed { background: rgba(34, 197, 94, 0.2); color: #4ade80; }
+  .pill-aborted, .pill-failed { background: rgba(245, 158, 11, 0.2); color: #fbbf24; }
   .hidden { display: none; }
 </style>
 </head>
@@ -292,9 +328,19 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
         </select>
       </div>
     </div>
+    <div style="margin-top:12px;">
+      <label for="contextFilesInput">Attach Reference Files (optional — e.g. CSV data, JSON, Markdown, TXT)</label>
+      <input id="contextFilesInput" type="file" multiple accept=".csv,.json,.txt,.md,.xml,.tsv" />
+      <div id="attachedFilesList" class="file-chips"></div>
+    </div>
     <div class="actions">
       <button id="startBtn" class="btn-primary">Start SDD Pipeline</button>
     </div>
+  </div>
+
+  <div class="card" id="historyCard">
+    <h2>Spec History (Open &amp; Completed)</h2>
+    <div id="specList" class="spec-list"><span class="empty-feed">No specs recorded yet.</span></div>
   </div>
 
   <div class="card gate-card hidden" id="gateCard">
@@ -325,6 +371,9 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
   const vscodeApi = TRANSPORT === 'vscode' ? acquireVsCodeApi() : null;
 
   const featureInput = document.getElementById('featureInput');
+  const contextFilesInput = document.getElementById('contextFilesInput');
+  const attachedFilesList = document.getElementById('attachedFilesList');
+  const specList = document.getElementById('specList');
   const orgSelect = document.getElementById('orgSelect');
   const branchSelect = document.getElementById('branchSelect');
   const startBtn = document.getElementById('startBtn');
@@ -347,6 +396,85 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
   let currentStep = -1;
   let feedStarted = false;
   let rawFeed = '';
+  let attachedFiles = [];
+
+  contextFilesInput.addEventListener('change', async () => {
+    const files = Array.from(contextFilesInput.files || []);
+    attachedFiles = await Promise.all(
+      files.map(async (f) => ({ name: f.name, content: await f.text() }))
+    );
+    attachedFilesList.innerHTML = '';
+    attachedFiles.forEach((f) => {
+      const chip = document.createElement('span');
+      chip.className = 'file-chip';
+      chip.textContent = f.name + ' (' + f.content.length + ' chars)';
+      attachedFilesList.appendChild(chip);
+    });
+  });
+
+  function renderSpecHistory(specs) {
+    specList.innerHTML = '';
+    if (!specs || specs.length === 0) {
+      specList.innerHTML = '<span class="empty-feed">No specs recorded yet.</span>';
+      return;
+    }
+    specs.forEach((s) => {
+      const item = document.createElement('div');
+      item.className = 'spec-item';
+
+      const meta = document.createElement('div');
+      meta.className = 'spec-meta';
+
+      const titleEl = document.createElement('div');
+      titleEl.className = 'spec-title';
+      const pill = document.createElement('span');
+      pill.className = 'pill pill-' + s.status;
+      pill.textContent = s.status;
+      titleEl.appendChild(pill);
+      titleEl.appendChild(document.createTextNode(s.featureTitle || s.id));
+
+      const sub = document.createElement('div');
+      sub.className = 'spec-sub';
+      sub.textContent = 'Stage: ' + s.currentStage + (s.featureBranch ? ' | Branch: ' + s.featureBranch : '') + ' | Updated: ' + s.updatedAt.slice(0, 16).replace('T', ' ');
+
+      meta.append(titleEl, sub);
+
+      const btns = document.createElement('div');
+      btns.style.display = 'flex';
+      btns.style.gap = '6px';
+
+      const viewBtn = document.createElement('button');
+      viewBtn.className = 'btn-secondary';
+      viewBtn.textContent = 'View';
+      viewBtn.onclick = async () => {
+        if (TRANSPORT === 'vscode') {
+          sendToHost('view_spec', { specId: s.id });
+        } else {
+          const r = await fetch('/api/spec?id=' + encodeURIComponent(s.id));
+          const data = await r.json();
+          if (data.spec) handleEvent({ type: 'spec_loaded', spec: data.spec });
+        }
+      };
+      btns.appendChild(viewBtn);
+
+      if (s.status !== 'completed') {
+        const resumeBtn = document.createElement('button');
+        resumeBtn.className = 'btn-primary';
+        resumeBtn.textContent = 'Resume';
+        resumeBtn.onclick = () => {
+          sendToHost('start', {
+            resumeSpecId: s.id,
+            devOrg: orgSelect.value || undefined,
+            baseBranch: branchSelect.value || undefined,
+          });
+        };
+        btns.appendChild(resumeBtn);
+      }
+
+      item.append(meta, btns);
+      specList.appendChild(item);
+    });
+  }
 
   function escapeHtml(str) {
     return str
@@ -575,6 +703,18 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
           if (b === ev.currentBranch) opt.selected = true;
           branchSelect.appendChild(opt);
         });
+        renderSpecHistory(ev.specs || []);
+        break;
+      case 'specs_updated':
+        renderSpecHistory(ev.specs || []);
+        break;
+      case 'spec_loaded':
+        if (ev.spec) {
+          feedStarted = true;
+          rawFeed = ev.spec.transcript || ('### ' + ev.spec.featureTitle + '\\n\\n' + ev.spec.featureRequest);
+          feed.innerHTML = renderMarkdown(rawFeed);
+          liveStatus.textContent = 'Viewing spec: ' + ev.spec.featureTitle + ' (' + ev.spec.status + ')';
+        }
         break;
       case 'run_started':
         startBtn.disabled = true;
@@ -627,6 +767,7 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
     }
     sendToHost('start', {
       featureRequest,
+      attachedFiles,
       devOrg: orgSelect.value || undefined,
       baseBranch: branchSelect.value || undefined,
     });

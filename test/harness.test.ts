@@ -18,6 +18,7 @@ import { TesterReportSchema } from '../src/config/schemas/testerReport.ts';
 import { routeFailuresToPackages } from '../src/core/gates/errorRouter.ts';
 import { loadRoleReferences } from '../src/core/referenceLoader.ts';
 import { discoverSkills, loadSkillContent } from '../src/core/skillLoader.ts';
+import { createSpecId, listSpecSessions, loadSpecSession, saveSpecSession } from '../src/core/specStore.ts';
 import { createQualityToolsTool, runConfiguredQualityTool } from '../src/tools/qualityTools.ts';
 import { createScopedTools } from '../src/tools/scopedFileTools.ts';
 import { extractJsonString } from '../src/utils/jsonExtractor.ts';
@@ -577,11 +578,43 @@ test('WebUiHostAdapter resolves approval/input gates and getUiHtml renders both 
   const vscodeHtml = getUiHtml('vscode');
   assert.match(httpHtml, /EventSource\('\/api\/events'\)/);
   assert.match(vscodeHtml, /acquireVsCodeApi\(\)/);
+  assert.match(httpHtml, /contextFilesInput/);
+  assert.match(httpHtml, /specList/);
 
   // Verify embedded <script> in both transports has valid JS syntax
   for (const html of [httpHtml, vscodeHtml]) {
     const match = html.match(/<script>([\s\S]*?)<\/script>/);
     assert.ok(match, 'Expected <script> block in UI HTML');
     assert.doesNotThrow(() => new Function(match[1]));
+  }
+});
+
+test('specStore persists open/completed specs with attached files for history and resume', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-specstore-'));
+  try {
+    const id = createSpecId('Account Tier Pricing');
+    const now = new Date().toISOString();
+    await saveSpecSession(tmpDir, {
+      id,
+      featureTitle: 'Account Tier Pricing',
+      featureRequest: 'Calculate tier from CSV rules',
+      attachedFiles: [{ name: 'tiers.csv', content: 'MinRevenue,Tier\n1000000,Gold' }],
+      status: 'open',
+      currentStage: 'architect',
+      transcript: '### 1. Business Specification: Account Tier Pricing\n',
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const loaded = await loadSpecSession(tmpDir, id);
+    assert.equal(loaded.attachedFiles[0].name, 'tiers.csv');
+    assert.equal(loaded.currentStage, 'architect');
+
+    const list = await listSpecSessions(tmpDir);
+    assert.equal(list.length, 1);
+    assert.equal(list[0].id, id);
+    assert.equal(list[0].status, 'open');
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

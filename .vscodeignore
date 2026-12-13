@@ -7,6 +7,7 @@ node_modules/**
 .git/**
 .gitignore
 .mcp.json
+.sf-sdd/**
 .env
 .env.*
 *.log

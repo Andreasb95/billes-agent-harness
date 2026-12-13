@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { ChatMessage, IdeHostAdapter, ToolDefinition } from '../../core/hostAdapter';
 import { runSalesforceSddPipeline } from '../../core/sfSddOrchestrator';
+import { AttachedContextFile, listSpecSessions, loadSpecSession } from '../../core/specStore';
 import { getCurrentBranch, isGitRepo, listGitBranches } from '../../tools/gitTools';
 import { listAuthenticatedOrgs } from '../../tools/sfCliTool';
 import { getUiHtml } from '../ui/uiHtml';
@@ -265,9 +266,10 @@ export function activate(context: vscode.ExtensionContext) {
 
     panel.webview.onDidReceiveMessage(async (msg: Record<string, unknown>) => {
       if (msg.action === 'ready') {
-        const [orgs, gitRepo] = await Promise.all([
+        const [orgs, gitRepo, specs] = await Promise.all([
           listAuthenticatedOrgs(workspaceRoot).catch(() => []),
           isGitRepo(workspaceRoot).catch(() => false),
+          listSpecSessions(workspaceRoot).catch(() => []),
         ]);
         const [branches, currentBranch] = gitRepo
           ? await Promise.all([
@@ -275,7 +277,15 @@ export function activate(context: vscode.ExtensionContext) {
               getCurrentBranch(workspaceRoot).catch(() => undefined),
             ])
           : [[], undefined];
-        void panel.webview.postMessage({ type: 'context', workspaceRoot, orgs, branches, currentBranch });
+        void panel.webview.postMessage({ type: 'context', workspaceRoot, orgs, branches, currentBranch, specs });
+        return;
+      }
+
+      if (msg.action === 'view_spec') {
+        const spec = await loadSpecSession(workspaceRoot, String(msg.specId ?? '')).catch(() => undefined);
+        if (spec) {
+          void panel.webview.postMessage({ type: 'spec_loaded', spec });
+        }
         return;
       }
 
@@ -285,8 +295,20 @@ export function activate(context: vscode.ExtensionContext) {
       }
 
       if (msg.action === 'start' && !isRunning) {
+        const resumeSpecId =
+          typeof msg.resumeSpecId === 'string' && msg.resumeSpecId.trim() ? msg.resumeSpecId.trim() : undefined;
         const featureRequest = String(msg.featureRequest ?? '').trim();
-        if (!featureRequest) return;
+        if (!featureRequest && !resumeSpecId) return;
+
+        const attachedFiles: AttachedContextFile[] = Array.isArray(msg.attachedFiles)
+          ? msg.attachedFiles
+              .filter(
+                (f): f is { name: string; content: string } =>
+                  Boolean(f && typeof f === 'object' && typeof (f as any).name === 'string' && typeof (f as any).content === 'string')
+              )
+              .map((f) => ({ name: f.name, content: f.content }))
+          : [];
+
         const devOrg = typeof msg.devOrg === 'string' && msg.devOrg.trim() ? msg.devOrg.trim() : undefined;
         const baseBranch =
           typeof msg.baseBranch === 'string' && msg.baseBranch.trim() ? msg.baseBranch.trim() : undefined;
@@ -302,8 +324,14 @@ export function activate(context: vscode.ExtensionContext) {
           () => baseVsCodeAdapter.getExternalTools?.() ?? []
         );
 
-        void panel.webview.postMessage({ type: 'run_started', featureRequest });
-        runSalesforceSddPipeline(featureRequest, activeAdapter)
+        void panel.webview.postMessage({
+          type: 'run_started',
+          featureRequest: featureRequest || `Resuming ${resumeSpecId}`,
+        });
+        runSalesforceSddPipeline(featureRequest, activeAdapter, {
+          attachedFiles: attachedFiles.length > 0 ? attachedFiles : undefined,
+          resumeSpecId,
+        })
           .then(() => void panel.webview.postMessage({ type: 'run_finished', success: true }))
           .catch((err: unknown) =>
             void panel.webview.postMessage({
@@ -312,9 +340,11 @@ export function activate(context: vscode.ExtensionContext) {
               error: err instanceof Error ? err.message : String(err),
             })
           )
-          .finally(() => {
+          .finally(async () => {
             isRunning = false;
             activeAdapter = undefined;
+            const specs = await listSpecSessions(workspaceRoot).catch(() => []);
+            void panel.webview.postMessage({ type: 'specs_updated', specs });
           });
       }
     });

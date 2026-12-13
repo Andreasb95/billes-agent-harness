@@ -1,4 +1,7 @@
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
 import { runSalesforceSddPipeline } from '../../core/sfSddOrchestrator';
+import { AttachedContextFile, listSpecSessions } from '../../core/specStore';
 import { createCopilotCliProvider } from '../../providers/copilotCliProvider';
 import { startWebUiServer } from '../ui/webUiServer';
 import { CliHostAdapter } from './cliHostAdapter';
@@ -20,15 +23,32 @@ async function main() {
         '',
         'Options:',
         '  --ui                      Launch the visual Web UI widget in your browser',
+        '  --file <path>             Attach a CSV/JSON/MD/TXT context file for Business Developer (repeatable)',
+        '  --resume <specId>         Resume an existing open/aborted/failed spec by ID',
         '  --dev-org, --org <alias>  Shared development sandbox org alias or username',
         '  --base-branch <branch>    Base Git branch to create the feature branch from',
         '  --model <id>              Override Copilot model ID for all agent tiers',
         '  --yes, -y                 Auto-approve intermediate spec/plan gates',
         '  --help, -h                Show this help message',
         '',
-        'Run `sf-sdd ui` to open the visual UI widget, or `sf-sdd` for interactive terminal mode.',
+        'Commands:',
+        '  sf-sdd ui                 Open the visual browser UI widget',
+        '  sf-sdd specs              List open and completed specs in this project',
+        '  sf-sdd                    Start in interactive terminal mode',
       ].join('\n')
     );
+    return;
+  }
+
+  if (args[0] === 'specs') {
+    const specs = await listSpecSessions(process.cwd());
+    if (specs.length === 0) {
+      console.log('No saved specs found in this workspace.');
+      return;
+    }
+    for (const s of specs) {
+      console.log(`[${s.status.toUpperCase()}] ${s.id} (${s.currentStage}) — ${s.featureTitle}`);
+    }
     return;
   }
 
@@ -52,13 +72,24 @@ async function main() {
   const autoApprove = args.includes('--yes') || args.includes('-y');
   const devOrg = getFlagValue(args, '--dev-org') ?? getFlagValue(args, '--org');
   const baseBranch = getFlagValue(args, '--base-branch');
+  const resumeSpecId = getFlagValue(args, '--resume');
 
+  const attachedFiles: AttachedContextFile[] = [];
   const consumedIndexes = new Set<number>();
-  for (const flag of ['--dev-org', '--org', '--base-branch', '--model']) {
-    const idx = args.indexOf(flag);
-    if (idx !== -1) {
-      consumedIndexes.add(idx);
-      if (idx + 1 < args.length) consumedIndexes.add(idx + 1);
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (['--dev-org', '--org', '--base-branch', '--model', '--resume'].includes(arg)) {
+      consumedIndexes.add(i);
+      if (i + 1 < args.length) consumedIndexes.add(i + 1);
+    } else if (arg === '--file') {
+      consumedIndexes.add(i);
+      if (i + 1 < args.length) {
+        const relOrAbs = args[i + 1];
+        consumedIndexes.add(i + 1);
+        const fullPath = path.resolve(process.cwd(), relOrAbs);
+        const content = await fs.readFile(fullPath, 'utf-8');
+        attachedFiles.push({ name: path.basename(relOrAbs), content });
+      }
     }
   }
 
@@ -76,7 +107,7 @@ async function main() {
     provider
   );
 
-  if (!featureRequest) {
+  if (!featureRequest && !resumeSpecId) {
     featureRequest = await adapter.promptInput(
       'Salesforce SDD Agent Harness',
       'Describe the Salesforce feature or change you want to build:',
@@ -85,7 +116,10 @@ async function main() {
   }
 
   try {
-    await runSalesforceSddPipeline(featureRequest, adapter);
+    await runSalesforceSddPipeline(featureRequest, adapter, {
+      attachedFiles: attachedFiles.length > 0 ? attachedFiles : undefined,
+      resumeSpecId,
+    });
   } finally {
     await provider.dispose();
   }
