@@ -24,11 +24,12 @@ Stakeholder Feature Request
 4. Developer Swarm (.agent/roles/developer.md)
   │  Parallel DAG execution by specialty (Apex, Triggers, Flows, LWC, Metadata)
   │  Uses sf_cli (retrieve, soql_query, describe_sobject, validate) + Skills
-  │  Produces Developer Handover
+  │  Produces Technical Handover (entry points & mockable collaborators only)
   ▼
 5. Tester Swarm (.agent/roles/tester.md) ◄─── loops back to Developer on failure
-  │  Receives Developer Handover, writes best-practice Apex tests using the
-  │  repository's existing mocking framework, runs validate_with_tests / run_apex_tests
+  │  Receives authoritative Acceptance Criteria directly from Business Developer
+  │  plus Technical Handover from Developer; writes Apex tests using codebase mocking
+  │  and Assert.*, runs validate_with_tests / run_apex_tests
   ▼
 6. Critical Code Reviewer (.agent/roles/reviewer.md) ◄─── loops back on major/critical issues
   │  Audits BOTH Developer & Tester code for simplicity, security, bulkification,
@@ -43,10 +44,10 @@ Stakeholder Feature Request
 
 | Role | Purpose | Key Tools & Restrictions |
 | :--- | :--- | :--- |
-| **Business Developer** | Translates raw feature requests into `ArchitectBrief` JSON | Read-only workspace inspection (`list_project_files`, `read_project_file`) |
+| **Business Developer** | Translates raw feature requests into `ArchitectBrief` JSON (single source of truth for acceptance criteria) | Read-only workspace inspection (`list_project_files`, `read_project_file`) |
 | **Solution Architect** | Evaluates complexity, detects mocking framework, plans WorkPackages | Read-only files, `load_skill`, `git_inspect`, `sf_org_list`, read-only `sf_cli` (`soql_query`, `describe_sobject`) |
-| **Developer** | Implements assigned `WorkPackage` (`allowedFiles` scoped) | `load_skill`, `read_project_file`, `write_project_file` (with shared-sandbox retrieve guard), `sf_cli` (`retrieve`, `soql_query`, `describe_sobject`, `validate`) |
-| **Tester** | Receives Developer Handover, writes Apex tests with codebase mocking, validates | `load_skill`, `read_project_file`, `write_project_file` (test files), `sf_cli` (`retrieve`, `soql_query`, `describe_sobject`, `validate_with_tests`, `run_apex_tests`) |
+| **Developer** | Implements assigned `WorkPackage` (`allowedFiles` scoped) and emits Technical Handover | `load_skill`, `read_project_file`, `write_project_file` (with shared-sandbox retrieve guard), `sf_cli` (`retrieve`, `soql_query`, `describe_sobject`, `validate`) |
+| **Tester** | Verifies Business Developer Acceptance Criteria using Technical Handover, codebase mocking, and Apex CLI validation | `load_skill`, `read_project_file`, `write_project_file` (test files), `sf_cli` (`retrieve`, `soql_query`, `describe_sobject`, `validate_with_tests`, `run_apex_tests`) |
 | **Reviewer** | Critically audits Developer + Tester code for simplicity & best practices | Read-only (`load_skill`, `list_project_files`, `read_project_file`, `git_diff`) |
 | **Deploy Manager** | Executes final deployment after human sign-off | Exclusive `sf_deploy` tool locked to the exact human-approved target org |
 

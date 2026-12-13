@@ -307,3 +307,29 @@ test('discoverSkills and loadSkillContent support official sf-skills and bundled
     /Path traversal is forbidden/
   );
 });
+
+test('TesterReportSchema parses acceptanceCriteriaCoverage traceability records', () => {
+  const report = {
+    packageId: 'tp-account-tier',
+    passed: true,
+    mockingPatternUsed: 'fflib_ApexMocks',
+    testClassesCreatedOrUpdated: ['AccountTierServiceTest'],
+    cliValidationExecuted: true,
+    testsSummary: 'All 4 test methods passed.',
+    acceptanceCriteriaCoverage: [
+      {
+        criterion: 'Accounts with AnnualRevenue >= 1M get Gold tier',
+        coveredByTests: ['AccountTierServiceTest.testAssignsGoldTier'],
+        status: 'covered',
+      },
+    ],
+    defectsForDeveloper: [],
+  };
+
+  const parsed = TesterReportSchema.safeParse(report);
+  assert.equal(parsed.success, true);
+  if (parsed.success) {
+    assert.equal(parsed.data.acceptanceCriteriaCoverage.length, 1);
+    assert.equal(parsed.data.acceptanceCriteriaCoverage[0].status, 'covered');
+  }
+});

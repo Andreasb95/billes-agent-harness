@@ -238,12 +238,18 @@ export async function runTesterSwarm(
           {
             role: 'user',
             content: [
+              '=== AUTHORITATIVE SPECIFICATION (FROM BUSINESS DEVELOPER — SOLE SOURCE OF TRUTH) ===',
               `FEATURE: ${brief.featureTitle}`,
               `ACCEPTANCE CRITERIA:\n${brief.acceptanceCriteria.map((c) => `- ${c}`).join('\n')}`,
+              `FUNCTIONAL REQUIREMENTS:\n${brief.functionalRequirements.map((r) => `- ${r}`).join('\n')}`,
+              brief.edgeCases.length > 0
+                ? `EDGE CASES:\n${brief.edgeCases.map((e) => `- ${e}`).join('\n')}`
+                : '',
               `ARCHITECTURE SUMMARY: ${plan.architectureSummary}`,
               `DETECTED CODEBASE MOCKING PATTERN (MUST FOLLOW): ${plan.detectedMockingPattern}`,
               orgContext,
-              `DEVELOPER HANDOVER:\n${handoverSections.join('\n\n')}`,
+              '=== TECHNICAL IMPLEMENTATION HANDOVER (FROM DEVELOPER — ORIENTATION ONLY, NOT REQUIREMENTS) ===',
+              handoverSections.join('\n\n'),
               feedbackSection,
               `\nTEST PACKAGE (${testPkg.id}): ${testPkg.title}`,
               `TEST CLASSES: ${testPkg.testClassNames.join(', ')}`,
