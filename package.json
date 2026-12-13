@@ -16,16 +16,45 @@
     "sf-sdd": "./dist/cli.js"
   },
   "activationEvents": [
-    "onChatParticipant:sf-sdd"
+    "onLanguageModelTool:sf-sdd-agent-harness_runPipeline",
+    "onCommand:sf-sdd-agent-harness.runPipeline"
   ],
   "contributes": {
-    "chatParticipants": [
+    "commands": [
       {
-        "id": "sf-sdd-agent-harness.sf-sdd",
-        "name": "sf-sdd",
-        "fullName": "Salesforce SDD Swarm Orchestrator",
-        "description": "Spec-Driven Development Multi-Agent Harness for Salesforce",
-        "isSticky": true
+        "command": "sf-sdd-agent-harness.runPipeline",
+        "title": "Salesforce SDD: Run Feature Pipeline"
+      }
+    ],
+    "languageModelTools": [
+      {
+        "name": "sf-sdd-agent-harness_runPipeline",
+        "toolReferenceName": "sfSddPipeline",
+        "displayName": "Salesforce SDD Multi-Agent Pipeline",
+        "userDescription": "Run the 6-agent Spec-Driven Development Salesforce pipeline (Business Dev, Architect, Developer Swarm, Tester, Critical Reviewer, Deploy Manager).",
+        "modelDescription": "Executes the deterministic 6-agent Salesforce Spec-Driven Development (SDD) pipeline: Business Developer specification, Solution Architect planning and feature branching, shared-sandbox retrieve-before-coding, parallel Developer Swarm, Tester Swarm with Apex CLI validation, Critical Code Reviewer (with configured quality tools) and branch push, and human-approved Deploy Manager. Provide the stakeholder's featureRequest and optional devOrg / baseBranch.",
+        "canBeReferencedInPrompt": true,
+        "icon": "$(hubot)",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "featureRequest": {
+              "type": "string",
+              "description": "Natural-language description of the Salesforce feature or change to implement."
+            },
+            "devOrg": {
+              "type": "string",
+              "description": "Optional shared development sandbox org alias or username."
+            },
+            "baseBranch": {
+              "type": "string",
+              "description": "Optional base Git branch to create the feature branch from."
+            }
+          },
+          "required": [
+            "featureRequest"
+          ]
+        }
       }
     ]
   },

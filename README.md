@@ -105,6 +105,10 @@ Optional flags:
 - `--base-branch <branch>`: Base Git branch to create the new feature branch from (if omitted, the CLI prompts the human).
 - `--yes` / `-y`: Auto-approve intermediate specification/plan gates (never bypasses human branch choice when unset, human deployment confirmation, or target deployment org selection).
 
-### VS Code Chat Participant
+### VS Code Copilot Chat & Command Palette
 
-Package or run the extension in VS Code and invoke `@sf-sdd <feature request>` in GitHub Copilot Chat.
+The VS Code extension uses the modern **Language Model Tool** (`vscode.lm.registerTool`) and **Custom Agent** APIs (replacing legacy deprecated Chat Participants):
+
+- **Copilot Chat Custom Agent**: Select **Salesforce SDD** from the Copilot Chat Agent Picker (defined in [.github/agents/sf-sdd.agent.md](.github/agents/sf-sdd.agent.md)) and describe your Salesforce feature.
+- **Copilot Chat Tool Reference**: In Agent Mode, reference `#sfSddPipeline` directly in your prompt.
+- **Command Palette**: Run `Salesforce SDD: Run Feature Pipeline` (`Ctrl+Shift+P` / `Cmd+Shift+P`) to execute the pipeline with live progress in the `Salesforce SDD Agent Harness` Output Channel.

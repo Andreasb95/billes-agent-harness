@@ -2,124 +2,216 @@ import * as vscode from 'vscode';
 import { ChatMessage, IdeHostAdapter, ToolDefinition } from '../../core/hostAdapter';
 import { runSalesforceSddPipeline } from '../../core/sfSddOrchestrator';
 
-export function activate(context: vscode.ExtensionContext) {
-  const participant = vscode.chat.createChatParticipant(
-    'sdd-agent-harness.sf-sdd',
-    async (request, _ctx, stream, token) => {
-      const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-      if (!workspaceRoot) {
-        stream.markdown('Please open a Salesforce DX project folder first.');
-        return;
+const PIPELINE_TOOL_NAME = 'sf-sdd-agent-harness_runPipeline';
+const PIPELINE_COMMAND_ID = 'sf-sdd-agent-harness.runPipeline';
+
+export interface RunPipelineToolInput {
+  featureRequest: string;
+  devOrg?: string;
+  baseBranch?: string;
+}
+
+interface VsCodeAdapterOptions {
+  devOrg?: string;
+  baseBranch?: string;
+  toolInvocationToken?: vscode.ChatParticipantToolToken;
+  progressReporter?: vscode.Progress<{ message?: string }>;
+}
+
+function createVsCodeHostAdapter(
+  workspaceRoot: string,
+  outputChannel: vscode.OutputChannel,
+  options: VsCodeAdapterOptions,
+  token: vscode.CancellationToken
+): IdeHostAdapter & { getTranscript(): string } {
+  const transcriptChunks: string[] = [];
+
+  return {
+    workspaceRoot,
+    devOrg: options.devOrg,
+    baseBranch: options.baseBranch,
+    getTranscript: () => transcriptChunks.join(''),
+    streamText: (md: string) => {
+      transcriptChunks.push(md);
+      outputChannel.append(md);
+    },
+    reportProgress: (status: string) => {
+      outputChannel.appendLine(`\n[Status] ${status}`);
+      options.progressReporter?.report({ message: status });
+    },
+    requestApproval: async (title, description) => {
+      const choice = await vscode.window.showInformationMessage(
+        `${title}: ${description}`,
+        { modal: true },
+        'Approve'
+      );
+      return choice === 'Approve';
+    },
+    promptInput: async (title, prompt, promptOptions) => {
+      if (promptOptions?.choices && promptOptions.choices.length > 0) {
+        const customLabel = 'Enter custom value...';
+        const items = promptOptions.allowCustom ? [...promptOptions.choices, customLabel] : promptOptions.choices;
+        const picked = await vscode.window.showQuickPick(items, {
+          title,
+          placeHolder: prompt,
+          ignoreFocusOut: true,
+        });
+        if (!picked) {
+          throw new Error(`Input cancelled for "${title}".`);
+        }
+        if (picked !== customLabel) {
+          return picked;
+        }
       }
 
-      const adapter: IdeHostAdapter = {
+      const value = await vscode.window.showInputBox({
+        title,
+        prompt,
+        value: promptOptions?.defaultValue,
+        ignoreFocusOut: true,
+      });
+      if (!value || !value.trim()) {
+        throw new Error(`No value provided for "${title}".`);
+      }
+      return value.trim();
+    },
+    getExternalTools: () =>
+      vscode.lm.tools
+        .filter((t) => t.name !== PIPELINE_TOOL_NAME)
+        .map((t) => ({
+          name: t.name,
+          description: t.description,
+          inputSchema: (t.inputSchema as Record<string, unknown>) ?? {},
+          execute: async (args) => {
+            const res = await vscode.lm.invokeTool(
+              t.name,
+              { input: args as object, toolInvocationToken: options.toolInvocationToken },
+              token
+            );
+            return res.content;
+          },
+        })),
+    generateCompletion: async (messages: ChatMessage[], tools: ToolDefinition[], tier) => {
+      const family = tier === 'fast' ? 'gpt-4o-mini' : 'claude-sonnet-4';
+      const [model] = await vscode.lm.selectChatModels({ vendor: 'copilot', family });
+      const activeModel = model ?? (await vscode.lm.selectChatModels({ vendor: 'copilot' }))[0];
+      if (!activeModel) {
+        throw new Error('No Copilot language model available.');
+      }
+
+      const lmMessages = messages.map((m) =>
+        m.role === 'assistant'
+          ? vscode.LanguageModelChatMessage.Assistant(m.content)
+          : vscode.LanguageModelChatMessage.User(m.content)
+      );
+
+      const lmTools: vscode.LanguageModelChatTool[] = tools.map((t) => ({
+        name: t.name,
+        description: t.description,
+        inputSchema: t.inputSchema,
+      }));
+
+      while (true) {
+        const response = await activeModel.sendRequest(lmMessages, { tools: lmTools }, token);
+        let text = '';
+        const calls: vscode.LanguageModelToolCallPart[] = [];
+
+        for await (const part of response.stream) {
+          if (part instanceof vscode.LanguageModelTextPart) text += part.value;
+          else if (part instanceof vscode.LanguageModelToolCallPart) calls.push(part);
+        }
+
+        if (calls.length === 0) return text;
+
+        lmMessages.push(vscode.LanguageModelChatMessage.Assistant(calls));
+        const results: vscode.LanguageModelToolResultPart[] = [];
+
+        for (const call of calls) {
+          const tool = tools.find((t) => t.name === call.name);
+          const out = tool ? await tool.execute(call.input) : { error: `Unknown tool: ${call.name}` };
+          results.push(
+            new vscode.LanguageModelToolResultPart(call.callId, [
+              new vscode.LanguageModelTextPart(typeof out === 'string' ? out : JSON.stringify(out)),
+            ])
+          );
+        }
+        lmMessages.push(vscode.LanguageModelChatMessage.User(results));
+      }
+    },
+  };
+}
+
+export function activate(context: vscode.ExtensionContext) {
+  const outputChannel = vscode.window.createOutputChannel('Salesforce SDD Agent Harness');
+
+  const lmTool = vscode.lm.registerTool<RunPipelineToolInput>(PIPELINE_TOOL_NAME, {
+    prepareInvocation: async (options) => ({
+      invocationMessage: `Running Salesforce SDD pipeline: ${options.input.featureRequest.slice(0, 80)}`,
+    }),
+    invoke: async (options, token) => {
+      const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+      if (!workspaceRoot) {
+        throw new Error('Please open a Salesforce DX project folder first.');
+      }
+
+      outputChannel.show(true);
+      outputChannel.appendLine(`\n=== Salesforce SDD Pipeline Started ===`);
+      outputChannel.appendLine(`Feature: ${options.input.featureRequest}`);
+
+      const adapter = createVsCodeHostAdapter(
         workspaceRoot,
-        streamText: (md) => stream.markdown(md),
-        reportProgress: (status) => stream.progress(status),
-        requestApproval: async (title, description) => {
-          const choice = await vscode.window.showInformationMessage(
-            `${title}: ${description}`,
-            { modal: true },
-            'Approve'
-          );
-          return choice === 'Approve';
+        outputChannel,
+        {
+          devOrg: options.input.devOrg,
+          baseBranch: options.input.baseBranch,
+          toolInvocationToken: options.toolInvocationToken,
         },
-        promptInput: async (title, prompt, options) => {
-          if (options?.choices && options.choices.length > 0) {
-            const customLabel = 'Enter custom value...';
-            const items = options.allowCustom ? [...options.choices, customLabel] : options.choices;
-            const picked = await vscode.window.showQuickPick(items, {
-              title,
-              placeHolder: prompt,
-              ignoreFocusOut: true,
-            });
-            if (!picked) {
-              throw new Error(`Input cancelled for "${title}".`);
-            }
-            if (picked !== customLabel) {
-              return picked;
-            }
-          }
+        token
+      );
 
-          const value = await vscode.window.showInputBox({
-            title,
-            prompt,
-            value: options?.defaultValue,
-            ignoreFocusOut: true,
-          });
-          if (!value || !value.trim()) {
-            throw new Error(`No value provided for "${title}".`);
-          }
-          return value.trim();
-        },
-        getExternalTools: () =>
-          vscode.lm.tools.map((t) => ({
-            name: t.name,
-            description: t.description,
-            inputSchema: (t.inputSchema as Record<string, unknown>) ?? {},
-            execute: async (args) => {
-              const res = await vscode.lm.invokeTool(
-                t.name,
-                { input: args as object, toolInvocationToken: undefined },
-                token
-              );
-              return res.content;
-            },
-          })),
-        generateCompletion: async (messages: ChatMessage[], tools: ToolDefinition[], tier) => {
-          const family = tier === 'fast' ? 'gpt-4o-mini' : 'claude-sonnet-4';
-          const [model] = await vscode.lm.selectChatModels({ vendor: 'copilot', family });
-          const activeModel = model ?? (await vscode.lm.selectChatModels({ vendor: 'copilot' }))[0];
-          if (!activeModel) {
-            throw new Error('No Copilot language model available.');
-          }
+      await runSalesforceSddPipeline(options.input.featureRequest, adapter);
+      return new vscode.LanguageModelToolResult([
+        new vscode.LanguageModelTextPart(adapter.getTranscript() || 'Salesforce SDD pipeline completed.'),
+      ]);
+    },
+  });
 
-          const lmMessages = messages.map((m) =>
-            m.role === 'assistant'
-              ? vscode.LanguageModelChatMessage.Assistant(m.content)
-              : vscode.LanguageModelChatMessage.User(m.content)
-          );
-
-          const lmTools: vscode.LanguageModelChatTool[] = tools.map((t) => ({
-            name: t.name,
-            description: t.description,
-            inputSchema: t.inputSchema,
-          }));
-
-          while (true) {
-            const response = await activeModel.sendRequest(lmMessages, { tools: lmTools }, token);
-            let text = '';
-            const calls: vscode.LanguageModelToolCallPart[] = [];
-
-            for await (const part of response.stream) {
-              if (part instanceof vscode.LanguageModelTextPart) text += part.value;
-              else if (part instanceof vscode.LanguageModelToolCallPart) calls.push(part);
-            }
-
-            if (calls.length === 0) return text;
-
-            lmMessages.push(vscode.LanguageModelChatMessage.Assistant(calls));
-            const results: vscode.LanguageModelToolResultPart[] = [];
-
-            for (const call of calls) {
-              const tool = tools.find((t) => t.name === call.name);
-              const out = tool ? await tool.execute(call.input) : { error: `Unknown tool: ${call.name}` };
-              results.push(
-                new vscode.LanguageModelToolResultPart(call.callId, [
-                  new vscode.LanguageModelTextPart(typeof out === 'string' ? out : JSON.stringify(out)),
-                ])
-              );
-            }
-            lmMessages.push(vscode.LanguageModelChatMessage.User(results));
-          }
-        },
-      };
-
-      await runSalesforceSddPipeline(request.prompt, adapter);
+  const runCommand = vscode.commands.registerCommand(PIPELINE_COMMAND_ID, async () => {
+    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    if (!workspaceRoot) {
+      vscode.window.showErrorMessage('Please open a Salesforce DX project folder first.');
+      return;
     }
-  );
 
-  context.subscriptions.push(participant);
+    const featureRequest = await vscode.window.showInputBox({
+      title: 'Salesforce SDD: Run Feature Pipeline',
+      prompt: 'Describe the Salesforce feature or change you want to build:',
+      ignoreFocusOut: true,
+    });
+    if (!featureRequest || !featureRequest.trim()) {
+      return;
+    }
+
+    outputChannel.show(true);
+    await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: 'Salesforce SDD Agent Harness',
+        cancellable: true,
+      },
+      async (progress, token) => {
+        const adapter = createVsCodeHostAdapter(
+          workspaceRoot,
+          outputChannel,
+          { progressReporter: progress },
+          token
+        );
+        await runSalesforceSddPipeline(featureRequest.trim(), adapter);
+      }
+    );
+  });
+
+  context.subscriptions.push(outputChannel, lmTool, runCommand);
 }
 
 export function deactivate() {}
