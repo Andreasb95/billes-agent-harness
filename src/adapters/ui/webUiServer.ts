@@ -1,5 +1,8 @@
 import { execFile } from 'node:child_process';
+import * as fs from 'node:fs/promises';
 import * as http from 'node:http';
+import * as path from 'node:path';
+import { promisify } from 'node:util';
 import { runSalesforceSddPipeline } from '../../core/sfSddOrchestrator';
 import { AttachedContextFile, listSpecSessions, loadSpecSession } from '../../core/specStore';
 import { createCopilotCliProvider } from '../../providers/copilotCliProvider';
@@ -7,6 +10,8 @@ import { getCurrentBranch, isGitRepo, listGitBranches } from '../../tools/gitToo
 import { listAuthenticatedOrgs } from '../../tools/sfCliTool';
 import { getUiHtml } from './uiHtml';
 import { UiEvent, WebUiHostAdapter } from './webUiHostAdapter';
+
+const execFileAsync = promisify(execFile);
 
 function openBrowserUrl(url: string): void {
   if (process.platform === 'win32') {
@@ -16,6 +21,41 @@ function openBrowserUrl(url: string): void {
   } else {
     execFile('xdg-open', [url], () => {});
   }
+}
+
+async function pickFolderNative(initialDir: string): Promise<string | undefined> {
+  if (process.platform === 'win32') {
+    const safeInit = initialDir.replace(/'/g, "''");
+    const psScript = [
+      'Add-Type -AssemblyName System.Windows.Forms',
+      '$d = New-Object System.Windows.Forms.FolderBrowserDialog',
+      "$d.Description = 'Select your Salesforce DX project folder'",
+      `$d.SelectedPath = '${safeInit}'`,
+      'if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }',
+    ].join('; ');
+    const { stdout } = await execFileAsync(
+      'powershell.exe',
+      ['-NoProfile', '-STA', '-Command', psScript],
+      { timeout: 120_000 }
+    );
+    return stdout.trim() || undefined;
+  }
+
+  if (process.platform === 'darwin') {
+    const { stdout } = await execFileAsync(
+      'osascript',
+      ['-e', 'POSIX path of (choose folder with prompt "Select your Salesforce DX project folder")'],
+      { timeout: 120_000 }
+    );
+    return stdout.trim() || undefined;
+  }
+
+  const { stdout } = await execFileAsync(
+    'zenity',
+    ['--file-selection', '--directory', '--title=Select Salesforce DX project folder'],
+    { timeout: 120_000 }
+  );
+  return stdout.trim() || undefined;
 }
 
 async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
@@ -28,15 +68,44 @@ async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, u
   return JSON.parse(raw) as Record<string, unknown>;
 }
 
+async function buildWorkspaceContext(workspaceRoot: string) {
+  const [orgs, gitRepo, specs, hasSfdxProject] = await Promise.all([
+    listAuthenticatedOrgs(workspaceRoot).catch(() => []),
+    isGitRepo(workspaceRoot).catch(() => false),
+    listSpecSessions(workspaceRoot).catch(() => []),
+    fs
+      .access(path.join(workspaceRoot, 'sfdx-project.json'))
+      .then(() => true)
+      .catch(() => false),
+  ]);
+
+  const [branches, currentBranch] = gitRepo
+    ? await Promise.all([
+        listGitBranches(workspaceRoot).catch(() => []),
+        getCurrentBranch(workspaceRoot).catch(() => undefined),
+      ])
+    : [[], undefined];
+
+  return {
+    workspaceRoot,
+    isSalesforceProject: hasSfdxProject,
+    orgs,
+    branches,
+    currentBranch,
+    specs,
+  };
+}
+
 export async function startWebUiServer(
-  workspaceRoot: string,
+  initialWorkspaceRoot: string,
   options?: { modelOverride?: string; openBrowser?: boolean }
 ): Promise<{ url: string; close: () => void }> {
+  let currentWorkspaceRoot = path.resolve(initialWorkspaceRoot);
   const sseClients = new Set<http.ServerResponse>();
   let activeAdapter: WebUiHostAdapter | undefined;
   let isRunning = false;
 
-  const broadcast = (event: UiEvent) => {
+  const broadcast = (event: UiEvent | Record<string, unknown>) => {
     const payload = `data: ${JSON.stringify(event)}\n\n`;
     for (const res of sseClients) {
       res.write(payload);
@@ -55,25 +124,63 @@ export async function startWebUiServer(
       }
 
       if (req.method === 'GET' && urlPath === '/api/context') {
-        const [orgs, gitRepo, specs] = await Promise.all([
-          listAuthenticatedOrgs(workspaceRoot).catch(() => []),
-          isGitRepo(workspaceRoot).catch(() => false),
-          listSpecSessions(workspaceRoot).catch(() => []),
-        ]);
-        const [branches, currentBranch] = gitRepo
-          ? await Promise.all([
-              listGitBranches(workspaceRoot).catch(() => []),
-              getCurrentBranch(workspaceRoot).catch(() => undefined),
-            ])
-          : [[], undefined];
-
+        const ctx = await buildWorkspaceContext(currentWorkspaceRoot);
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ workspaceRoot, orgs, branches, currentBranch, specs }));
+        res.end(JSON.stringify(ctx));
+        return;
+      }
+
+      if (req.method === 'POST' && urlPath === '/api/workspace') {
+        if (isRunning) {
+          res.writeHead(409, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Cannot switch project while a pipeline is running.' }));
+          return;
+        }
+        const body = await readJsonBody(req);
+        const requestedPath = String(body.workspaceRoot ?? '').trim();
+        if (!requestedPath) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'workspaceRoot is required.' }));
+          return;
+        }
+        const resolved = path.resolve(requestedPath);
+        const stat = await fs.stat(resolved).catch(() => undefined);
+        if (!stat || !stat.isDirectory()) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: `Directory not found: "${resolved}"` }));
+          return;
+        }
+
+        currentWorkspaceRoot = resolved;
+        const ctx = await buildWorkspaceContext(currentWorkspaceRoot);
+        broadcast({ type: 'context', ...ctx });
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(ctx));
+        return;
+      }
+
+      if (req.method === 'POST' && urlPath === '/api/browse-folder') {
+        if (isRunning) {
+          res.writeHead(409, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Cannot switch project while a pipeline is running.' }));
+          return;
+        }
+        const picked = await pickFolderNative(currentWorkspaceRoot).catch(() => undefined);
+        if (!picked) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ cancelled: true }));
+          return;
+        }
+        currentWorkspaceRoot = path.resolve(picked);
+        const ctx = await buildWorkspaceContext(currentWorkspaceRoot);
+        broadcast({ type: 'context', ...ctx });
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ cancelled: false, ...ctx }));
         return;
       }
 
       if (req.method === 'GET' && urlPath === '/api/specs') {
-        const specs = await listSpecSessions(workspaceRoot).catch(() => []);
+        const specs = await listSpecSessions(currentWorkspaceRoot).catch(() => []);
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ specs }));
         return;
@@ -81,7 +188,7 @@ export async function startWebUiServer(
 
       if (req.method === 'GET' && urlPath === '/api/spec') {
         const specId = parsedUrl.searchParams.get('id') ?? '';
-        const spec = await loadSpecSession(workspaceRoot, specId);
+        const spec = await loadSpecSession(currentWorkspaceRoot, specId);
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ spec }));
         return;
@@ -134,7 +241,7 @@ export async function startWebUiServer(
         res.end(JSON.stringify({ started: true }));
 
         const provider = createCopilotCliProvider({ modelOverride: options?.modelOverride });
-        activeAdapter = new WebUiHostAdapter(workspaceRoot, devOrg, baseBranch, broadcast, provider);
+        activeAdapter = new WebUiHostAdapter(currentWorkspaceRoot, devOrg, baseBranch, broadcast, provider);
 
         broadcast({ type: 'run_started', featureRequest: featureRequest || `Resuming ${resumeSpecId}` });
         runSalesforceSddPipeline(featureRequest, activeAdapter, {
@@ -153,8 +260,8 @@ export async function startWebUiServer(
             isRunning = false;
             activeAdapter = undefined;
             await provider.dispose();
-            const specs = await listSpecSessions(workspaceRoot).catch(() => []);
-            broadcast({ type: 'specs_updated', specs } as unknown as UiEvent);
+            const specs = await listSpecSessions(currentWorkspaceRoot).catch(() => []);
+            broadcast({ type: 'specs_updated', specs });
           });
         return;
       }

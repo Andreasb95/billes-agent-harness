@@ -23,6 +23,7 @@ async function main() {
         '',
         'Options:',
         '  --ui                      Launch the visual Web UI widget in your browser',
+        '  --project <path>          Path to the target Salesforce DX project folder',
         '  --file <path>             Attach a CSV/JSON/MD/TXT context file for Business Developer (repeatable)',
         '  --resume <specId>         Resume an existing open/aborted/failed spec by ID',
         '  --dev-org, --org <alias>  Shared development sandbox org alias or username',
@@ -41,7 +42,8 @@ async function main() {
   }
 
   if (args[0] === 'specs') {
-    const specs = await listSpecSessions(process.cwd());
+    const targetDir = getFlagValue(args, '--project') ?? getFlagValue(args, '--cwd');
+    const specs = await listSpecSessions(targetDir ? path.resolve(process.cwd(), targetDir) : process.cwd());
     if (specs.length === 0) {
       console.log('No saved specs found in this workspace.');
       return;
@@ -53,9 +55,11 @@ async function main() {
   }
 
   const modelOverride = getFlagValue(args, '--model');
+  const projectDir = getFlagValue(args, '--project') ?? getFlagValue(args, '--cwd');
+  const workspaceRoot = projectDir ? path.resolve(process.cwd(), projectDir) : process.cwd();
   const isUiMode = args[0] === 'ui' || args.includes('--ui');
   if (isUiMode) {
-    const { url, close } = await startWebUiServer(process.cwd(), { modelOverride, openBrowser: true });
+    const { url, close } = await startWebUiServer(workspaceRoot, { modelOverride, openBrowser: true });
     console.log(`\nSalesforce SDD Visual UI running at ${url}`);
     console.log('Press Ctrl+C to stop the server.\n');
     await new Promise<void>((resolve) => {
@@ -78,7 +82,7 @@ async function main() {
   const consumedIndexes = new Set<number>();
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    if (['--dev-org', '--org', '--base-branch', '--model', '--resume'].includes(arg)) {
+    if (['--dev-org', '--org', '--base-branch', '--model', '--resume', '--project', '--cwd'].includes(arg)) {
       consumedIndexes.add(i);
       if (i + 1 < args.length) consumedIndexes.add(i + 1);
     } else if (arg === '--file') {
@@ -86,7 +90,7 @@ async function main() {
       if (i + 1 < args.length) {
         const relOrAbs = args[i + 1];
         consumedIndexes.add(i + 1);
-        const fullPath = path.resolve(process.cwd(), relOrAbs);
+        const fullPath = path.resolve(workspaceRoot, relOrAbs);
         const content = await fs.readFile(fullPath, 'utf-8');
         attachedFiles.push({ name: path.basename(relOrAbs), content });
       }
@@ -100,7 +104,7 @@ async function main() {
 
   const provider = createCopilotCliProvider({ modelOverride });
   const adapter = new CliHostAdapter(
-    process.cwd(),
+    workspaceRoot,
     devOrg,
     baseBranch,
     autoApprove,

@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { ROLE_POLICIES, isToolAllowed } from '../src/config/agentPolicies.ts';
 import { getUiHtml } from '../src/adapters/ui/uiHtml.ts';
 import { UiEvent, WebUiHostAdapter } from '../src/adapters/ui/webUiHostAdapter.ts';
+import { startWebUiServer } from '../src/adapters/ui/webUiServer.ts';
 import { ArchitectBriefSchema } from '../src/config/schemas/architectBrief.ts';
 import {
   HarnessConfigSchema,
@@ -616,5 +617,41 @@ test('specStore persists open/completed specs with attached files for history an
     assert.equal(list[0].status, 'open');
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('startWebUiServer reports isSalesforceProject and allows switching workspaceRoot', async () => {
+  const tmpDir1 = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-ws1-'));
+  const tmpDir2 = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-ws2-'));
+  await fs.writeFile(path.join(tmpDir2, 'sfdx-project.json'), '{"packageDirectories":[]}', 'utf8');
+
+  const server = await startWebUiServer(tmpDir1, { openBrowser: false });
+  try {
+    const res1 = await fetch(`${server.url}/api/context`);
+    assert.equal(res1.status, 200);
+    const ctx1 = (await res1.json()) as { workspaceRoot: string; isSalesforceProject: boolean };
+    assert.equal(ctx1.workspaceRoot, tmpDir1);
+    assert.equal(ctx1.isSalesforceProject, false);
+
+    const res2 = await fetch(`${server.url}/api/workspace`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspaceRoot: tmpDir2 }),
+    });
+    assert.equal(res2.status, 200);
+    const ctx2 = (await res2.json()) as { workspaceRoot: string; isSalesforceProject: boolean };
+    assert.equal(ctx2.workspaceRoot, tmpDir2);
+    assert.equal(ctx2.isSalesforceProject, true);
+
+    const resBad = await fetch(`${server.url}/api/workspace`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspaceRoot: path.join(tmpDir2, 'does-not-exist') }),
+    });
+    assert.equal(resBad.status, 400);
+  } finally {
+    server.close();
+    await fs.rm(tmpDir1, { recursive: true, force: true });
+    await fs.rm(tmpDir2, { recursive: true, force: true });
   }
 });

@@ -52,6 +52,24 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
   }
   .sidebar-header h2 { margin: 0; }
   .btn-sm { padding: 5px 10px; font-size: 0.78rem; }
+  .project-bar {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    flex-wrap: wrap;
+    margin-bottom: 16px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 10px 14px;
+  }
+  .project-bar input { flex: 1; min-width: 240px; padding: 7px 10px; font-size: 0.86rem; }
+  .project-warn {
+    width: 100%;
+    font-size: 0.82rem;
+    color: #fbbf24;
+    margin-top: 2px;
+  }
   .main-panel { min-width: 0; }
   @media (max-width: 960px) {
     .app-shell { grid-template-columns: 1fr; }
@@ -347,6 +365,13 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
     </div>
   </header>
 
+  <div class="project-bar" id="projectBar">
+    <input id="workspacePathInput" type="text" placeholder="Path to your Salesforce DX project folder (containing sfdx-project.json)" />
+    <button id="setWorkspaceBtn" class="btn-secondary btn-sm" type="button">Set Project</button>
+    <button id="browseWorkspaceBtn" class="btn-primary btn-sm" type="button">Browse Folder...</button>
+    <div id="projectWarning" class="project-warn hidden">No sfdx-project.json found in this folder. Select your Salesforce DX project folder above.</div>
+  </div>
+
   <div class="stepper" id="stepper">
     <div class="step" data-idx="0"><div class="num">1</div><div>Business Dev</div></div>
     <div class="step" data-idx="1"><div class="num">2</div><div>Architect</div></div>
@@ -424,6 +449,11 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
   const statusDot = document.getElementById('statusDot');
   const statusBadge = document.getElementById('statusBadge');
   const workspaceLabel = document.getElementById('workspaceLabel');
+  const projectBar = document.getElementById('projectBar');
+  const workspacePathInput = document.getElementById('workspacePathInput');
+  const setWorkspaceBtn = document.getElementById('setWorkspaceBtn');
+  const browseWorkspaceBtn = document.getElementById('browseWorkspaceBtn');
+  const projectWarning = document.getElementById('projectWarning');
   const liveStatus = document.getElementById('liveStatus');
   const feed = document.getElementById('feed');
 
@@ -759,12 +789,20 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
     switch (ev.type) {
       case 'context':
         workspaceLabel.textContent = 'Project: ' + (ev.workspaceRoot || 'No folder');
+        workspacePathInput.value = ev.workspaceRoot || '';
+        if (ev.isSalesforceProject === false) {
+          projectWarning.classList.remove('hidden');
+        } else {
+          projectWarning.classList.add('hidden');
+        }
+        orgSelect.innerHTML = '<option value="">Ask during pipeline / Offline mode</option>';
         (ev.orgs || []).forEach((o) => {
           const opt = document.createElement('option');
           opt.value = o.alias || o.username;
           opt.textContent = o.alias ? o.alias + ' (' + o.type + ')' : o.username;
           orgSelect.appendChild(opt);
         });
+        branchSelect.innerHTML = '<option value="">Ask during pipeline</option>';
         (ev.branches || []).forEach((b) => {
           const opt = document.createElement('option');
           opt.value = b;
@@ -826,6 +864,45 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
         }
         break;
     }
+  }
+
+  if (TRANSPORT === 'vscode') {
+    projectBar.classList.add('hidden');
+  } else {
+    setWorkspaceBtn.onclick = async () => {
+      const target = workspacePathInput.value.trim();
+      if (!target) return;
+      const r = await fetch('/api/workspace', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ workspaceRoot: target }),
+      });
+      const data = await r.json();
+      if (!r.ok) {
+        alert(data.error || 'Failed to switch project folder.');
+        return;
+      }
+      handleEvent({ type: 'context', ...data });
+    };
+
+    browseWorkspaceBtn.onclick = async () => {
+      browseWorkspaceBtn.disabled = true;
+      browseWorkspaceBtn.textContent = 'Opening...';
+      try {
+        const r = await fetch('/api/browse-folder', { method: 'POST' });
+        const data = await r.json();
+        if (!r.ok) {
+          alert(data.error || 'Failed to browse folder.');
+          return;
+        }
+        if (!data.cancelled) {
+          handleEvent({ type: 'context', ...data });
+        }
+      } finally {
+        browseWorkspaceBtn.disabled = false;
+        browseWorkspaceBtn.textContent = 'Browse Folder...';
+      }
+    };
   }
 
   newSpecBtn.onclick = () => {
