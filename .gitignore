@@ -4,3 +4,7 @@ dist/
 .env.*
 *.log
 bootstrap.mjs.txt
+.mcp.json
+.vscode/atlas-cli.cjs
+.vscode/mcp.json
+.vscode/sf-intelligence-index.json
