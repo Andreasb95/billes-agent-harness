@@ -205,13 +205,49 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
     background: var(--bg);
     border: 1px solid var(--border);
     border-radius: 8px;
-    padding: 16px;
-    max-height: 440px;
+    padding: 18px 20px;
+    max-height: 480px;
     overflow-y: auto;
-    white-space: pre-wrap;
-    font-size: 0.9rem;
-    line-height: 1.55;
+    font-size: 0.92rem;
+    line-height: 1.6;
   }
+  .feed h1, .feed h2, .feed h3 {
+    margin: 16px 0 8px;
+    color: #e0f2fe;
+    line-height: 1.3;
+  }
+  .feed h1:first-child, .feed h2:first-child, .feed h3:first-child { margin-top: 0; }
+  .feed h3 {
+    font-size: 1.05rem;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--border);
+  }
+  .feed p { margin: 8px 0; }
+  .feed ul { margin: 8px 0 12px; padding-left: 22px; }
+  .feed li { margin: 4px 0; }
+  .feed strong { color: #ffffff; font-weight: 600; }
+  .feed code {
+    background: var(--surface-2);
+    color: #7dd3fc;
+    padding: 2px 6px;
+    border-radius: 5px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.85em;
+  }
+  .feed pre {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px;
+    overflow-x: auto;
+    margin: 10px 0;
+  }
+  .feed pre code {
+    background: transparent;
+    padding: 0;
+    color: var(--text);
+  }
+  .feed .empty-feed { color: var(--muted); font-style: italic; }
   .hidden { display: none; }
 </style>
 </head>
@@ -275,7 +311,7 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
   <div class="card">
     <h2>Live Progress &amp; Specification Feed</h2>
     <div class="status-bar" id="liveStatus">Waiting to start...</div>
-    <div class="feed" id="feed">No output yet.</div>
+    <div class="feed" id="feed"><span class="empty-feed">No output yet.</span></div>
   </div>
 </div>
 
@@ -304,6 +340,89 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
 
   let currentStep = -1;
   let feedStarted = false;
+  let rawFeed = '';
+
+  function escapeHtml(str) {
+    return str
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function formatInlineMarkdown(escapedLine) {
+    return escapedLine
+      .replace(/\\x60([^\\x60]+)\\x60/g, '<code>$1</code>')
+      .replace(/\\*\\*([^*]+)\\*\\*/g, '<strong>$1</strong>');
+  }
+
+  function renderMarkdown(md) {
+    const safe = escapeHtml(md);
+    const lines = safe.split(/\\r?\\n/);
+    const out = [];
+    let inList = false;
+    let inCode = false;
+    let codeLines = [];
+
+    const closeList = () => {
+      if (inList) {
+        out.push('</ul>');
+        inList = false;
+      }
+    };
+
+    for (const line of lines) {
+      if (line.startsWith('\\x60\\x60\\x60')) {
+        closeList();
+        if (!inCode) {
+          inCode = true;
+          codeLines = [];
+        } else {
+          out.push('<pre><code>' + codeLines.join('\\n') + '</code></pre>');
+          inCode = false;
+        }
+        continue;
+      }
+
+      if (inCode) {
+        codeLines.push(line);
+        continue;
+      }
+
+      const h3 = line.match(/^###\\s+(.*)$/);
+      const h2 = line.match(/^##\\s+(.*)$/);
+      const h1 = line.match(/^#\\s+(.*)$/);
+      const li = line.match(/^\\s*[-*]\\s+(.*)$/);
+
+      if (h3) {
+        closeList();
+        out.push('<h3>' + formatInlineMarkdown(h3[1]) + '</h3>');
+      } else if (h2) {
+        closeList();
+        out.push('<h2>' + formatInlineMarkdown(h2[1]) + '</h2>');
+      } else if (h1) {
+        closeList();
+        out.push('<h1>' + formatInlineMarkdown(h1[1]) + '</h1>');
+      } else if (li) {
+        if (!inList) {
+          out.push('<ul>');
+          inList = true;
+        }
+        out.push('<li>' + formatInlineMarkdown(li[1]) + '</li>');
+      } else if (line.trim() === '') {
+        closeList();
+      } else {
+        closeList();
+        out.push('<p>' + formatInlineMarkdown(line) + '</p>');
+      }
+    }
+
+    closeList();
+    if (inCode) {
+      out.push('<pre><code>' + codeLines.join('\\n') + '</code></pre>');
+    }
+    return out.join('');
+  }
 
   function setBadge(state, text) {
     statusDot.className = 'dot ' + state;
@@ -323,10 +442,11 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
 
   function appendFeed(text) {
     if (!feedStarted) {
-      feed.textContent = '';
+      rawFeed = '';
       feedStarted = true;
     }
-    feed.textContent += text;
+    rawFeed += text;
+    feed.innerHTML = renderMarkdown(rawFeed);
     feed.scrollTop = feed.scrollHeight;
   }
 
@@ -424,7 +544,8 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
       case 'run_started':
         startBtn.disabled = true;
         feedStarted = false;
-        feed.textContent = 'Starting pipeline...\\n';
+        rawFeed = '';
+        feed.innerHTML = '<span class="empty-feed">Starting pipeline...</span>';
         setBadge('running', 'Running');
         break;
       case 'status':
