@@ -581,6 +581,8 @@ test('WebUiHostAdapter resolves approval/input gates and getUiHtml renders both 
   assert.match(vscodeHtml, /acquireVsCodeApi\(\)/);
   assert.match(httpHtml, /contextFilesInput/);
   assert.match(httpHtml, /specList/);
+  assert.match(httpHtml, /gateBackdrop/);
+  assert.match(httpHtml, /gateSpecPreview/);
 
   // Verify embedded <script> in both transports has valid JS syntax
   for (const html of [httpHtml, vscodeHtml]) {

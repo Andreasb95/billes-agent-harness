@@ -220,6 +220,78 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
     border-color: var(--warn);
     background: rgba(245, 158, 11, 0.08);
   }
+  .gate-minimized-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .gate-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(2, 6, 23, 0.78);
+    backdrop-filter: blur(4px);
+    z-index: 1000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+  .gate-modal {
+    width: min(900px, 100%);
+    max-height: 90vh;
+    display: flex;
+    flex-direction: column;
+    background: var(--surface);
+    border: 1px solid var(--warn);
+    border-radius: 12px;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+    overflow: hidden;
+  }
+  .gate-modal-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 14px 20px;
+    background: rgba(245, 158, 11, 0.12);
+    border-bottom: 1px solid var(--border);
+  }
+  .gate-modal-header h2 {
+    margin: 0;
+    color: #fde68a;
+  }
+  .gate-modal-body {
+    padding: 16px 20px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    flex: 1;
+    min-height: 0;
+  }
+  .gate-modal-body > p {
+    margin: 0;
+    color: var(--text);
+    font-size: 0.94rem;
+  }
+  .gate-spec-preview {
+    max-height: 44vh;
+    min-height: 150px;
+    flex-shrink: 0;
+  }
+  .gate-modal-footer {
+    padding: 14px 20px;
+    background: var(--bg);
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .gate-modal-footer .actions {
+    margin-top: 0;
+  }
   .choices {
     display: flex;
     flex-direction: column;
@@ -338,7 +410,7 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
   .pill-open { background: rgba(14, 165, 233, 0.2); color: #38bdf8; }
   .pill-completed { background: rgba(34, 197, 94, 0.2); color: #4ade80; }
   .pill-aborted, .pill-failed { background: rgba(245, 158, 11, 0.2); color: #fbbf24; }
-  .hidden { display: none; }
+  .hidden { display: none !important; }
 </style>
 </head>
 <body>
@@ -410,19 +482,39 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
     </div>
   </div>
 
-  <div class="card gate-card hidden" id="gateCard">
-    <h2 id="gateTitle">Action Required</h2>
-    <p id="gateDescription"></p>
-    <div id="gateChoices" class="choices hidden"></div>
-    <div id="gateCustomWrap" class="hidden" style="margin-top:10px;">
-      <label for="gateCustomInput">Value</label>
-      <input id="gateCustomInput" type="text" />
+  <div class="card gate-card hidden" id="gateMinimizedBar">
+    <div class="gate-minimized-bar">
+      <div>
+        <strong id="gateMinimizedTitle">Action Required</strong>
+        <span style="color:var(--muted);font-size:0.86rem;margin-left:8px;">Waiting for your review</span>
+      </div>
+      <button id="reopenGateBtn" class="btn-primary btn-sm" type="button">Open Review Window</button>
     </div>
-    <div id="gateFeedbackWrap" class="hidden" style="margin-top:10px;">
-      <label for="gateFeedbackInput">Feedback (required only if requesting changes)</label>
-      <textarea id="gateFeedbackInput" placeholder="Describe what should be changed, added, or clarified..."></textarea>
+  </div>
+
+  <div class="gate-backdrop hidden" id="gateBackdrop" role="dialog" aria-modal="true" aria-labelledby="gateTitle">
+    <div class="gate-modal">
+      <div class="gate-modal-header">
+        <h2 id="gateTitle">Action Required</h2>
+        <button id="minimizeGateBtn" class="btn-secondary btn-sm" type="button">Minimize</button>
+      </div>
+      <div class="gate-modal-body">
+        <p id="gateDescription"></p>
+        <div id="gateSpecPreview" class="feed gate-spec-preview hidden"></div>
+        <div id="gateChoices" class="choices hidden"></div>
+        <div id="gateCustomWrap" class="hidden">
+          <label for="gateCustomInput">Value</label>
+          <input id="gateCustomInput" type="text" />
+        </div>
+      </div>
+      <div class="gate-modal-footer">
+        <div id="gateFeedbackWrap" class="hidden">
+          <label for="gateFeedbackInput">Feedback (required only if requesting changes)</label>
+          <textarea id="gateFeedbackInput" placeholder="Describe what should be changed, added, or clarified..."></textarea>
+        </div>
+        <div class="actions" id="gateActions"></div>
+      </div>
     </div>
-    <div class="actions" id="gateActions"></div>
   </div>
 
   <div class="card">
@@ -457,9 +549,14 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
   const liveStatus = document.getElementById('liveStatus');
   const feed = document.getElementById('feed');
 
-  const gateCard = document.getElementById('gateCard');
+  const gateBackdrop = document.getElementById('gateBackdrop');
+  const gateMinimizedBar = document.getElementById('gateMinimizedBar');
+  const gateMinimizedTitle = document.getElementById('gateMinimizedTitle');
+  const minimizeGateBtn = document.getElementById('minimizeGateBtn');
+  const reopenGateBtn = document.getElementById('reopenGateBtn');
   const gateTitle = document.getElementById('gateTitle');
   const gateDescription = document.getElementById('gateDescription');
+  const gateSpecPreview = document.getElementById('gateSpecPreview');
   const gateChoices = document.getElementById('gateChoices');
   const gateCustomWrap = document.getElementById('gateCustomWrap');
   const gateCustomInput = document.getElementById('gateCustomInput');
@@ -698,12 +795,27 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
   function showGate(ev) {
     setBadge('waiting', 'Waiting for your input');
     gateTitle.textContent = ev.title;
+    gateMinimizedTitle.textContent = ev.title;
     gateDescription.textContent = ev.description;
     gateChoices.innerHTML = '';
     gateActions.innerHTML = '';
     gateCustomWrap.classList.add('hidden');
     gateFeedbackWrap.classList.add('hidden');
     gateChoices.classList.add('hidden');
+
+    if ((ev.kind === 'review' || ev.kind === 'approval') && rawFeed.trim().length > 0) {
+      gateSpecPreview.innerHTML = renderMarkdown(rawFeed);
+      gateSpecPreview.classList.remove('hidden');
+      const headings = gateSpecPreview.querySelectorAll('h3');
+      if (headings.length > 0) {
+        headings[headings.length - 1].scrollIntoView({ block: 'start' });
+      } else {
+        gateSpecPreview.scrollTop = gateSpecPreview.scrollHeight;
+      }
+    } else {
+      gateSpecPreview.innerHTML = '';
+      gateSpecPreview.classList.add('hidden');
+    }
 
     if (ev.kind === 'approval') {
       const approveBtn = document.createElement('button');
@@ -781,9 +893,19 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
       gateActions.appendChild(submitBtn);
     }
 
-    gateCard.classList.remove('hidden');
-    gateCard.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    gateMinimizedBar.classList.add('hidden');
+    gateBackdrop.classList.remove('hidden');
   }
+
+  minimizeGateBtn.addEventListener('click', () => {
+    gateBackdrop.classList.add('hidden');
+    gateMinimizedBar.classList.remove('hidden');
+  });
+
+  reopenGateBtn.addEventListener('click', () => {
+    gateMinimizedBar.classList.add('hidden');
+    gateBackdrop.classList.remove('hidden');
+  });
 
   function handleEvent(ev) {
     switch (ev.type) {
@@ -842,11 +964,13 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
         showGate(ev);
         break;
       case 'gate_resolved':
-        gateCard.classList.add('hidden');
+        gateBackdrop.classList.add('hidden');
+        gateMinimizedBar.classList.add('hidden');
         setBadge('running', 'Running');
         break;
       case 'run_finished':
-        gateCard.classList.add('hidden');
+        gateBackdrop.classList.add('hidden');
+        gateMinimizedBar.classList.add('hidden');
         startBtn.disabled = false;
         if (ev.success) {
           setBadge('done', 'Completed');
