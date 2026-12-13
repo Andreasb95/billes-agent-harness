@@ -60,9 +60,20 @@ async function collectFilesRecursively(
     if (results.length >= maxEntries) break;
     if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === 'dist') continue;
     const full = path.join(dirPath, entry.name);
-    if (entry.isDirectory()) {
+    let isDir = entry.isDirectory();
+    let isFile = entry.isFile();
+    if (!isDir && !isFile && entry.isSymbolicLink()) {
+      try {
+        const st = await fs.stat(full);
+        isDir = st.isDirectory();
+        isFile = st.isFile();
+      } catch {
+        continue;
+      }
+    }
+    if (isDir) {
       await collectFilesRecursively(full, workspaceRoot, results, maxEntries);
-    } else if (entry.isFile()) {
+    } else if (isFile) {
       results.push(path.relative(workspaceRoot, full).replace(/\\/g, '/'));
     }
   }

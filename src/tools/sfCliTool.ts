@@ -74,7 +74,13 @@ async function markPathAsRetrieved(
       const entries = await fs.readdir(full, { withFileTypes: true });
       for (const entry of entries) {
         const childRel = `${clean}/${entry.name}`.replace(/\/+/g, '/');
-        if (entry.isDirectory()) {
+        let isDir = entry.isDirectory();
+        if (!isDir && entry.isSymbolicLink()) {
+          try {
+            isDir = (await fs.stat(path.join(full, entry.name))).isDirectory();
+          } catch {}
+        }
+        if (isDir) {
           await markPathAsRetrieved(workspaceRoot, childRel, retrievedFiles);
         } else {
           retrievedFiles.add(childRel);

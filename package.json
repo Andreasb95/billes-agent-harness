@@ -3,6 +3,12 @@
   "displayName": "Salesforce SDD Agent Harness",
   "description": "Deterministic TypeScript Spec-Driven Development Multi-Agent Harness for Salesforce",
   "version": "0.1.0",
+  "publisher": "andreasb95",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Andreasb95/sf-sdd-agent-harness.git"
+  },
   "engines": {
     "vscode": "^1.98.0",
     "node": ">=20.0.0"
@@ -65,6 +71,8 @@
     "typecheck": "tsc --noEmit",
     "test": "esbuild test/harness.test.ts --bundle --platform=node --target=node20 --format=cjs --outfile=dist/harness.test.cjs && node --test dist/harness.test.cjs",
     "sync:skills": "node scripts/sync-sf-skills.mjs",
+    "vscode:prepublish": "npm run build:prod",
+    "package:vsix": "npx @vscode/vsce package --no-dependencies",
     "sf-sdd": "node dist/cli.js"
   },
   "dependencies": {

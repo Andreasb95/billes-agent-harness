@@ -28,9 +28,20 @@ async function collectSubFiles(dirPath: string, skillRoot: string, results: stri
 
   for (const entry of entries) {
     const full = path.join(dirPath, entry.name);
-    if (entry.isDirectory()) {
+    let isDir = entry.isDirectory();
+    let isFile = entry.isFile();
+    if (!isDir && !isFile && entry.isSymbolicLink()) {
+      try {
+        const st = await fs.stat(full);
+        isDir = st.isDirectory();
+        isFile = st.isFile();
+      } catch {
+        continue;
+      }
+    }
+    if (isDir) {
       await collectSubFiles(full, skillRoot, results);
-    } else if (entry.isFile()) {
+    } else if (isFile) {
       const rel = path.relative(skillRoot, full).replace(/\\/g, '/');
       if (rel !== 'SKILL.md') {
         results.push(rel);
@@ -46,7 +57,15 @@ export async function discoverSkills(workspaceRoot: string): Promise<SkillMeta[]
   try {
     const entries = await fs.readdir(skillsDir, { withFileTypes: true });
     for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
+      let isDir = entry.isDirectory();
+      if (!isDir && entry.isSymbolicLink()) {
+        try {
+          isDir = (await fs.stat(path.join(skillsDir, entry.name))).isDirectory();
+        } catch {
+          continue;
+        }
+      }
+      if (!isDir) continue;
       const skillFile = path.join(skillsDir, entry.name, 'SKILL.md');
       try {
         const content = await fs.readFile(skillFile, 'utf-8');

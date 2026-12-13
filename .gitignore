@@ -8,3 +8,4 @@ bootstrap.mjs.txt
 .vscode/atlas-cli.cjs
 .vscode/mcp.json
 .vscode/sf-intelligence-index.json
+*.vsix
