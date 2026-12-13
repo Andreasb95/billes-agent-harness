@@ -1,0 +1,18 @@
+{
+  "servers": {
+    "salesforce-ai-atlas": {
+      "type": "stdio",
+      "command": "C:\\Program Files\\nodejs\\node.exe",
+      "args": [
+        "c:\\Users\\Andreas\\.vscode\\extensions\\andreasb95.billes-salesforce-ai-atlas-0.2.3\\dist\\mcpServer.js",
+        "--mcp-stdio"
+      ],
+      "cwd": "c:\\Users\\Andreas\\OneDrive\\Dokumenter\\SF agent harness",
+      "env": {
+        "SFCI_WORKSPACE_ROOT": "c:\\Users\\Andreas\\OneDrive\\Dokumenter\\SF agent harness",
+        "SFCI_INDEX_PATH": "c:\\Users\\Andreas\\OneDrive\\Dokumenter\\SF agent harness\\.vscode\\sf-intelligence-index.json",
+        "ELECTRON_RUN_AS_NODE": "1"
+      }
+    }
+  }
+}

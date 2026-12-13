@@ -12,6 +12,7 @@ const OFFICIAL_SKILLS = [
   'platform-apex-generate',
   'platform-apex-test-generate',
   'platform-apex-test-run',
+  'automation-flow-generate',
   'experience-lwc-generate',
   'platform-permission-set-generate',
   'platform-custom-object-generate',

@@ -286,6 +286,7 @@ test('discoverSkills and loadSkillContent support official sf-skills and bundled
   for (const expected of [
     'platform-apex-generate',
     'platform-apex-test-generate',
+    'automation-flow-generate',
     'experience-lwc-generate',
     'platform-metadata-deploy',
     'flows',

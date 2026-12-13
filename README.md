@@ -52,6 +52,7 @@ Synced via `npm run sync:skills` ([scripts/sync-sf-skills.mjs](scripts/sync-sf-s
 - `platform-apex-generate`: Official Apex authoring, architecture, and review standards (with bundled `references/`).
 - `platform-apex-test-generate`: Official Apex test generation, TestDataFactory, mocking patterns (`references/mocking-patterns.md`), and bulk testing.
 - `platform-apex-test-run`: Apex test execution, coverage analysis, and test-fix loops.
+- `automation-flow-generate`: Official Flow generation skill (resolves cross-skill references; delegates to Salesforce MCP when connected).
 - `experience-lwc-generate`: Official LWC PICKLES methodology, wire service, SLDS, and Jest testing.
 - `platform-permission-set-generate`: Permission Set XML authoring and FLS/object permissions.
 - `platform-custom-object-generate`: Custom Object metadata XML and sharing models.
