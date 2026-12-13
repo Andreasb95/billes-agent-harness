@@ -395,6 +395,12 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
     padding: 10px 12px;
   }
   .spec-item:hover { border-color: var(--accent); }
+  .spec-item.active {
+    border-color: var(--accent);
+    background: rgba(14, 165, 233, 0.12);
+    box-shadow: inset 3px 0 0 var(--accent);
+  }
+  .pill-active { background: var(--accent); color: #ffffff; }
   .spec-meta { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
   .spec-title { font-weight: 600; font-size: 0.88rem; word-break: break-word; }
   .spec-sub { font-size: 0.75rem; color: var(--muted); }
@@ -568,6 +574,8 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
   let feedStarted = false;
   let rawFeed = '';
   let attachedFiles = [];
+  let activeSpecId = null;
+  let currentSpecs = [];
 
   function renderAttachedFiles() {
     attachedFilesList.innerHTML = '';
@@ -609,14 +617,15 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
   });
 
   function renderSpecHistory(specs) {
+    currentSpecs = specs || [];
     specList.innerHTML = '';
-    if (!specs || specs.length === 0) {
+    if (currentSpecs.length === 0) {
       specList.innerHTML = '<span class="empty-feed">No specs recorded yet.</span>';
       return;
     }
-    specs.forEach((s) => {
+    currentSpecs.forEach((s) => {
       const item = document.createElement('div');
-      item.className = 'spec-item';
+      item.className = 'spec-item' + (s.id === activeSpecId ? ' active' : '');
 
       const meta = document.createElement('div');
       meta.className = 'spec-meta';
@@ -627,6 +636,12 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
       pill.className = 'pill pill-' + s.status;
       pill.textContent = s.status;
       titleEl.appendChild(pill);
+      if (s.id === activeSpecId) {
+        const activePill = document.createElement('span');
+        activePill.className = 'pill pill-active';
+        activePill.textContent = 'Active';
+        titleEl.appendChild(activePill);
+      }
       titleEl.appendChild(document.createTextNode(s.featureTitle || s.id));
 
       const sub = document.createElement('div');
@@ -658,6 +673,8 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
         resumeBtn.className = 'btn-primary';
         resumeBtn.textContent = 'Resume';
         resumeBtn.onclick = () => {
+          activeSpecId = s.id;
+          renderSpecHistory(currentSpecs);
           sendToHost('start', {
             resumeSpecId: s.id,
             devOrg: orgSelect.value || undefined,
@@ -932,6 +949,7 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
           if (b === ev.currentBranch) opt.selected = true;
           branchSelect.appendChild(opt);
         });
+        activeSpecId = null;
         renderSpecHistory(ev.specs || []);
         break;
       case 'specs_updated':
@@ -939,6 +957,8 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
         break;
       case 'spec_loaded':
         if (ev.spec) {
+          activeSpecId = ev.spec.id;
+          renderSpecHistory(currentSpecs);
           feedStarted = true;
           rawFeed = ev.spec.transcript || ('### ' + ev.spec.featureTitle + '\\n\\n' + ev.spec.featureRequest);
           feed.innerHTML = renderMarkdown(rawFeed);
@@ -946,6 +966,10 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
         }
         break;
       case 'run_started':
+        if (ev.resumeSpecId) {
+          activeSpecId = ev.resumeSpecId;
+          renderSpecHistory(currentSpecs);
+        }
         startBtn.disabled = true;
         feedStarted = false;
         rawFeed = '';
@@ -1030,6 +1054,8 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
   }
 
   newSpecBtn.onclick = () => {
+    activeSpecId = null;
+    renderSpecHistory(currentSpecs);
     feedStarted = false;
     rawFeed = '';
     feed.innerHTML = '<span class="empty-feed">No output yet.</span>';

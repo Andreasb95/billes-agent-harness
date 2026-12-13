@@ -285,7 +285,7 @@ export async function startWebUiServer(
         const provider = createCopilotCliProvider({ modelOverride: options?.modelOverride });
         activeAdapter = new WebUiHostAdapter(currentWorkspaceRoot, devOrg, baseBranch, broadcast, provider);
 
-        broadcast({ type: 'run_started', featureRequest: featureRequest || `Resuming ${resumeSpecId}` });
+        broadcast({ type: 'run_started', featureRequest: featureRequest || `Resuming ${resumeSpecId}`, resumeSpecId });
         runSalesforceSddPipeline(featureRequest, activeAdapter, {
           attachedFiles: attachedFiles.length > 0 ? attachedFiles : undefined,
           resumeSpecId,
