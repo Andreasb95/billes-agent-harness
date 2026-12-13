@@ -25,6 +25,13 @@ export const SonarQubeToolConfigSchema = z.object({
     .string()
     .regex(/^[A-Z0-9_]+$/, 'tokenEnvVar must be an uppercase environment variable name')
     .default('SONAR_TOKEN'),
+  onePasswordRef: z
+    .string()
+    .regex(
+      /^op:\/\/[a-zA-Z0-9._ -]+\/[a-zA-Z0-9._ -]+(\/[a-zA-Z0-9._ -]+)+$/,
+      'onePasswordRef must be a valid op://vault/item/field secret reference'
+    )
+    .optional(),
   sources: z.string().min(1).default('force-app'),
 });
 

@@ -87,7 +87,7 @@ Synced via `npm run sync:skills` ([scripts/sync-sf-skills.mjs](scripts/sync-sf-s
 
 Copy [sf-sdd.config.example.json](sf-sdd.config.example.json) to `sf-sdd.config.json` in your Salesforce project root to enable automated quality checks before and during the **Critical Code Reviewer** stage:
 
-- **`sonarqube`**: Queries SonarQube / SonarCloud Quality Gate & open issues via Web API (`mode: "api"`) or runs `sonar-scanner` (`mode: "scanner"`). Reads tokens securely from an environment variable (default `SONAR_TOKEN`).
+- **`sonarqube`**: Queries SonarQube / SonarCloud Quality Gate & open issues via Web API (`mode: "api"`) or runs `sonar-scanner` (`mode: "scanner"`). Reads tokens securely from an environment variable (default `SONAR_TOKEN`) or directly in memory via 1Password CLI (`"onePasswordRef": "op://Vault/Item/field"`, working in both CLI and VS Code). Alternatively, launch the CLI with `op run --env-file=".env.op" -- node dist/cli.js ...`.
 - **`sf-code-analyzer`**: Runs `sf code-analyzer run` against changed files with configurable `ruleSelector` and `severityThreshold`.
 - **`pmd`**: Runs PMD Apex rulesets against modified `.cls`/`.trigger` files.
 - **`eslint`**: Runs ESLint against modified `.js`/`.ts` files (such as LWC controllers and Jest tests).

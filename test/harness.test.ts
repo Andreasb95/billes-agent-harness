@@ -5,7 +5,11 @@ import * as path from 'node:path';
 import { test } from 'node:test';
 import { ROLE_POLICIES, isToolAllowed } from '../src/config/agentPolicies.ts';
 import { ArchitectBriefSchema } from '../src/config/schemas/architectBrief.ts';
-import { HarnessConfigSchema, loadHarnessConfig } from '../src/config/schemas/qualityConfig.ts';
+import {
+  HarnessConfigSchema,
+  SonarQubeToolConfigSchema,
+  loadHarnessConfig,
+} from '../src/config/schemas/qualityConfig.ts';
 import { ReviewVerdictSchema } from '../src/config/schemas/reviewVerdict.ts';
 import { SwarmPlanSchema, TestPackage, WorkPackage } from '../src/config/schemas/swarmPlan.ts';
 import { TesterReportSchema } from '../src/config/schemas/testerReport.ts';
@@ -416,6 +420,37 @@ test('HarnessConfigSchema, loadHarnessConfig, and Reviewer quality tools work en
       branch: 'feature/account-tier',
     });
     assert.equal(sonarRes.status, 'unavailable');
+
+    // onePasswordRef schema accepts valid op:// refs and rejects plaintext tokens
+    const validOpTool = SonarQubeToolConfigSchema.safeParse({
+      id: 'sonar-op',
+      name: 'SonarQube 1Password',
+      preset: 'sonarqube',
+      hostUrl: 'https://sonarcloud.io',
+      projectKey: 'acme_sf',
+      tokenEnvVar: 'NON_EXISTENT_SONAR_TOKEN_TEST',
+      onePasswordRef: 'op://Development/SonarQube/Api Section/token',
+    });
+    assert.equal(validOpTool.success, true);
+
+    assert.equal(
+      SonarQubeToolConfigSchema.safeParse({
+        id: 'sonar-bad',
+        name: 'SonarQube Plaintext',
+        preset: 'sonarqube',
+        hostUrl: 'https://sonarcloud.io',
+        projectKey: 'acme_sf',
+        onePasswordRef: 'squ_plaintext_secret_token',
+      }).success,
+      false
+    );
+
+    if (validOpTool.success) {
+      const opRes = await runConfiguredQualityTool(tmpDir, validOpTool.data, {
+        targetFiles: ['force-app/main/default/classes/AccountService.cls'],
+      });
+      assert.equal(opRes.status, 'unavailable');
+    }
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

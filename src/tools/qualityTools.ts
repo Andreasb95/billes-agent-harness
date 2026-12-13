@@ -54,18 +54,59 @@ function isMissingBinaryOutput(stderr: string): boolean {
   return /ENOENT|not recognized as an internal or external command|command not found|not a sf command/i.test(stderr);
 }
 
-async function runSonarQubeApi(tool: SonarQubeToolConfig, branch?: string): Promise<QualityToolRunResult> {
-  const token = process.env[tool.tokenEnvVar];
-  if (!token) {
+async function resolveSonarToken(
+  workspaceRoot: string,
+  tool: SonarQubeToolConfig
+): Promise<{ token?: string; unavailableReason?: string }> {
+  const envToken = process.env[tool.tokenEnvVar]?.trim();
+  if (envToken) {
+    return { token: envToken };
+  }
+
+  if (tool.onePasswordRef) {
+    const res = await execLocalCommand(
+      'op',
+      ['read', '--no-newline', tool.onePasswordRef],
+      workspaceRoot,
+      30_000
+    );
+    if (res.exitCode === 0 && res.stdout.trim()) {
+      return { token: res.stdout.trim() };
+    }
+
+    if (isMissingBinaryOutput(res.stderr)) {
+      return {
+        unavailableReason: `1Password CLI ("op") is not installed on PATH and environment variable ${tool.tokenEnvVar} is not set.`,
+      };
+    }
+
+    return {
+      unavailableReason: `1Password CLI failed to read "${tool.onePasswordRef}" (sign in with "op signin" or enable 1Password desktop app integration): ${res.stderr.trim().slice(0, 300) || `exit code ${res.exitCode}`}`,
+    };
+  }
+
+  return {
+    unavailableReason: `Environment variable ${tool.tokenEnvVar} is not set and no onePasswordRef is configured.`,
+  };
+}
+
+async function runSonarQubeApi(
+  workspaceRoot: string,
+  tool: SonarQubeToolConfig,
+  branch?: string
+): Promise<QualityToolRunResult> {
+  const resolved = await resolveSonarToken(workspaceRoot, tool);
+  if (!resolved.token) {
     return {
       toolId: tool.id,
       name: tool.name,
       preset: tool.preset,
       status: 'unavailable',
-      summary: `Environment variable ${tool.tokenEnvVar} is not set; skipped SonarQube API check.`,
-      details: `Set ${tool.tokenEnvVar} to query ${tool.hostUrl} for project "${tool.projectKey}".`,
+      summary: resolved.unavailableReason ?? `SonarQube token unavailable; skipped ${tool.name}.`,
+      details: `Configure ${tool.tokenEnvVar} or onePasswordRef ("op://vault/item/field") to query ${tool.hostUrl} for project "${tool.projectKey}".`,
     };
   }
+  const token = resolved.token;
 
   const baseUrl = tool.hostUrl.replace(/\/+$/, '');
   const headers = {
@@ -172,17 +213,18 @@ async function runSonarQubeScanner(
   tool: SonarQubeToolConfig,
   branch?: string
 ): Promise<QualityToolRunResult> {
-  const token = process.env[tool.tokenEnvVar];
-  if (!token) {
+  const resolved = await resolveSonarToken(workspaceRoot, tool);
+  if (!resolved.token) {
     return {
       toolId: tool.id,
       name: tool.name,
       preset: tool.preset,
       status: 'unavailable',
-      summary: `Environment variable ${tool.tokenEnvVar} is not set; skipped sonar-scanner.`,
-      details: `Set ${tool.tokenEnvVar} to run sonar-scanner against ${tool.hostUrl}.`,
+      summary: resolved.unavailableReason ?? `SonarQube token unavailable; skipped sonar-scanner.`,
+      details: `Configure ${tool.tokenEnvVar} or onePasswordRef ("op://vault/item/field") to run sonar-scanner against ${tool.hostUrl}.`,
     };
   }
+  const token = resolved.token;
 
   const args = [
     `-Dsonar.projectKey=${tool.projectKey}`,
@@ -500,7 +542,7 @@ export async function runConfiguredQualityTool(
     case 'sonarqube':
       return tool.mode === 'scanner'
         ? runSonarQubeScanner(workspaceRoot, tool, context.branch)
-        : runSonarQubeApi(tool, context.branch);
+        : runSonarQubeApi(workspaceRoot, tool, context.branch);
     case 'sf-code-analyzer':
       return runSfCodeAnalyzer(workspaceRoot, tool, safeFiles);
     case 'pmd':

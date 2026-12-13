@@ -11,7 +11,8 @@
         "hostUrl": "https://sonarcloud.io",
         "projectKey": "my-org_my-salesforce-repo",
         "organization": "my-org",
-        "tokenEnvVar": "SONAR_TOKEN"
+        "tokenEnvVar": "SONAR_TOKEN",
+        "onePasswordRef": "op://Development/SonarQube/token"
       },
       {
         "id": "sf-code-analyzer",
