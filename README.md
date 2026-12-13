@@ -4,40 +4,28 @@ A deterministic, Spec-Driven Development (SDD) multi-agent harness for Salesforc
 
 ## 6-Agent Workflow
 
-```
-Stakeholder Feature Request
-  │
-  ▼
-1. Business Developer (.agent/roles/business-developer.md)
-  │  Translates feature request into a structured ArchitectBrief
-  │  [Human approves specification]
-  ▼
-2. Solution Architect (.agent/roles/architect.md)
-  │  Assesses complexity, detects existing codebase mocking pattern,
-  │  decomposes conflict-free Developer & Tester WorkPackages
-  │  [Human approves plan & selects base Git branch -> creates feature branch]
-  ▼
-3. Shared Development Sandbox Sync
-  │  [Human selects dev sandbox or offline mode]
-  │  Retrieves existing files from org BEFORE any coding starts
-  ▼
-4. Developer Swarm (.agent/roles/developer.md)
-  │  Parallel DAG execution by specialty (Apex, Triggers, Flows, LWC, Metadata)
-  │  Uses sf_cli (retrieve, soql_query, describe_sobject, validate) + Skills
-  │  Produces Technical Handover (entry points & mockable collaborators only)
-  ▼
-5. Tester Swarm (.agent/roles/tester.md) ◄─── loops back to Developer on failure
-  │  Receives authoritative Acceptance Criteria directly from Business Developer
-  │  plus Technical Handover from Developer; writes Apex tests using codebase mocking
-  │  and Assert.*, runs validate_with_tests / run_apex_tests
-  ▼
-6. Critical Code Reviewer (.agent/roles/reviewer.md) ◄─── loops back on major/critical issues
-  │  Audits BOTH Developer & Tester code for simplicity, security, bulkification,
-  │  and mocking compliance. Pushes approved changes to the Git feature branch
-  ▼
-7. Human Review & Deploy Manager (.agent/roles/deploy-manager.md)
-     [Human reviews & approves deployment + selects target org and test level]
-     Executes sf project deploy start locked to the human-selected org
+```mermaid
+flowchart TD
+    Start(["Stakeholder Feature Request"]) --> BD["1. Business Developer - Translates request into ArchitectBrief and Acceptance Criteria"]
+    BD --> G1{"Human approves spec?"}
+    G1 -- "No" --> Stop1(["Aborted"])
+    G1 -- "Yes" --> Arch["2. Solution Architect - Evaluates complexity, detects mocking pattern, builds SwarmPlan"]
+    Arch --> G2{"Human approves plan & picks base branch"}
+    G2 -- "No" --> Stop2(["Aborted"])
+    G2 -- "Yes" --> Branch["Create Feature Branch & Shared Sandbox Retrieve before coding"]
+    Branch --> Dev["3. Developer Swarm - Parallel DAG: Apex, Triggers, Flows, LWC, Metadata (sf_cli retrieve/query/validate)"]
+    Dev -- "Technical Handover" --> Test["4. Tester Swarm - Codebase mocking, Assert.*, CLI validate_with_tests"]
+    BD -. "Authoritative Acceptance Criteria" .-> Test
+    Test --> TestGate{"Validation & Apex tests pass?"}
+    TestGate -- "No (return failures)" --> Dev
+    TestGate -- "Yes" --> Rev["5. Critical Code Reviewer - Simplicity, security, mocking + SonarQube / Code Analyzer / PMD / ESLint"]
+    BD -. "Authoritative Acceptance Criteria" .-> Rev
+    Rev --> RevGate{"Reviewer approves?"}
+    RevGate -- "No (blocking issues)" --> Dev
+    RevGate -- "Yes" --> Push["Commit & Push Feature Branch to origin"]
+    Push --> G3{"Human reviews & approves deploy + selects target org"}
+    G3 -- "Skip" --> DoneNoDeploy(["Handover Complete"])
+    G3 -- "Approve" --> Deploy["6. Deploy Manager - Exclusive sf project deploy start locked to human-selected org"]
 ```
 
 ## Agents & Permissions
