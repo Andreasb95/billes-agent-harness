@@ -12,6 +12,23 @@ function getFlagValue(args: string[], flag: string): string | undefined {
 
 async function main() {
   const args = process.argv.slice(2);
+  if (args.includes('--help') || args.includes('-h')) {
+    console.log(
+      [
+        'Usage: sf-sdd ["Describe your Salesforce feature request"] [options]',
+        '',
+        'Options:',
+        '  --dev-org, --org <alias>  Shared development sandbox org alias or username',
+        '  --base-branch <branch>    Base Git branch to create the feature branch from',
+        '  --yes, -y                 Auto-approve intermediate spec/plan gates',
+        '  --help, -h                Show this help message',
+        '',
+        'Run without a feature argument inside a Salesforce DX project for interactive mode.',
+      ].join('\n')
+    );
+    return;
+  }
+
   const autoApprove = args.includes('--yes') || args.includes('-y');
   const devOrg = getFlagValue(args, '--dev-org') ?? getFlagValue(args, '--org');
   const baseBranch = getFlagValue(args, '--base-branch');
@@ -25,17 +42,10 @@ async function main() {
     }
   }
 
-  const featureRequest = args
+  let featureRequest = args
     .filter((arg, idx) => !arg.startsWith('-') && !consumedIndexes.has(idx))
     .join(' ')
     .trim();
-
-  if (!featureRequest) {
-    console.error(
-      'Usage: sf-sdd "Describe your Salesforce feature request" [--dev-org my-dev-sandbox] [--base-branch main] [--yes]'
-    );
-    process.exit(1);
-  }
 
   const adapter = new CliHostAdapter(
     process.cwd(),
@@ -44,6 +54,14 @@ async function main() {
     autoApprove,
     createCopilotCliProvider()
   );
+
+  if (!featureRequest) {
+    featureRequest = await adapter.promptInput(
+      'Salesforce SDD Agent Harness',
+      'Describe the Salesforce feature or change you want to build:',
+      { requireHuman: true }
+    );
+  }
 
   await runSalesforceSddPipeline(featureRequest, adapter);
 }

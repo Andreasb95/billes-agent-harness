@@ -95,10 +95,18 @@ npm test
 
 ### CLI Usage
 
-Run from inside a Salesforce DX workspace:
+Link the CLI globally once from this repository:
 
 ```bash
-node dist/cli.js "Add an Account tier calculation service and trigger with validation rule" --dev-org dev-sandbox --base-branch main
+npm link
+```
+
+Then run `sf-sdd` from inside any Salesforce DX project (either interactively without arguments, or with a feature prompt):
+
+```bash
+sf-sdd
+# or pass the feature request and flags directly:
+sf-sdd "Add an Account tier calculation service and trigger with validation rule" --dev-org dev-sandbox --base-branch main
 ```
 
 Optional flags:
