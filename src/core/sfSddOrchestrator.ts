@@ -24,7 +24,7 @@ import { routeFailuresToPackages } from './gates/errorRouter';
 import { runSalesforceValidationGate, ValidationGateResult } from './gates/salesforceValidationGate';
 import { retrieveExistingFilesFromSharedSandbox } from './gates/sharedSandboxRetrieveGate';
 import { resolveAgentFile } from './agentAssets';
-import { ChatMessage, IdeHostAdapter, ToolDefinition } from './hostAdapter';
+import { ChatMessage, IdeHostAdapter, ReviewGateResult, ToolDefinition } from './hostAdapter';
 import { loadRoleReferences } from './referenceLoader';
 import { discoverSkills } from './skillLoader';
 import { runDeveloperSwarm, runTesterSwarm } from './swarmScheduler';
@@ -34,6 +34,18 @@ const SKIP_ORG_CHOICE = 'Skip org validation (offline workspace mode)';
 async function readRoleMd(workspaceRoot: string, role: SddRole): Promise<string> {
   const rolePath = await resolveAgentFile(workspaceRoot, 'roles', `${role}.md`);
   return fs.readFile(rolePath, 'utf-8');
+}
+
+async function askReviewGate(
+  adapter: IdeHostAdapter,
+  title: string,
+  description: string
+): Promise<ReviewGateResult> {
+  if (adapter.requestReviewGate) {
+    return adapter.requestReviewGate(title, description);
+  }
+  const approved = await adapter.requestApproval(title, description);
+  return { action: approved ? 'approve' : 'cancel' };
 }
 
 async function generateValidatedJson<T>(
@@ -97,42 +109,63 @@ export async function runSalesforceSddPipeline(
   );
   const briefJsonSchema = JSON.stringify(toSchemaJson(ArchitectBriefSchema), null, 2);
 
-  const brief = await generateValidatedJson(
-    adapter,
-    [
-      { role: 'system', content: businessDevMd },
-      {
-        role: 'user',
-        content: [
-          'Convert the following stakeholder feature request into a structured ArchitectBrief.',
-          `Respond EXCLUSIVELY with valid JSON matching this schema:\n${briefJsonSchema}`,
-          `FEATURE REQUEST:\n${userFeatureRequest}`,
-        ].join('\n\n'),
-      },
-    ],
-    bdTools,
-    ArchitectBriefSchema,
-    bdPolicy.tier,
-    'Business Developer translating feature into ArchitectBrief'
-  );
+  const bdMessages: ChatMessage[] = [
+    { role: 'system', content: businessDevMd },
+    {
+      role: 'user',
+      content: [
+        'Convert the following stakeholder feature request into a structured ArchitectBrief.',
+        `Respond EXCLUSIVELY with valid JSON matching this schema:\n${briefJsonSchema}`,
+        `FEATURE REQUEST:\n${userFeatureRequest}`,
+      ].join('\n\n'),
+    },
+  ];
 
-  adapter.streamText(
-    [
-      `\n### 1. Business Specification: ${brief.featureTitle}\n`,
-      `${brief.businessSummary}\n\n`,
-      `**User Story:** ${brief.userStory}\n\n`,
-      `**Acceptance Criteria:**\n${brief.acceptanceCriteria.map((c) => `- ${c}`).join('\n')}\n\n`,
-      `**Affected Domains:** ${brief.affectedDomains.join(', ')}\n\n`,
-    ].join('')
-  );
+  let brief: ArchitectBrief;
+  while (true) {
+    brief = await generateValidatedJson(
+      adapter,
+      bdMessages,
+      bdTools,
+      ArchitectBriefSchema,
+      bdPolicy.tier,
+      'Business Developer translating feature into ArchitectBrief'
+    );
 
-  const briefApproved = await adapter.requestApproval(
-    'Approve Business Specification',
-    'Send this specification to the Solution Architect?'
-  );
-  if (!briefApproved) {
-    adapter.streamText('Aborted by user after Business Developer stage.\n');
-    return;
+    adapter.streamText(
+      [
+        `\n### 1. Business Specification: ${brief.featureTitle}\n`,
+        `${brief.businessSummary}\n\n`,
+        `**User Story:** ${brief.userStory}\n\n`,
+        `**Acceptance Criteria:**\n${brief.acceptanceCriteria.map((c) => `- ${c}`).join('\n')}\n\n`,
+        `**Affected Domains:** ${brief.affectedDomains.join(', ')}\n\n`,
+      ].join('')
+    );
+
+    const decision = await askReviewGate(
+      adapter,
+      'Approve Business Specification',
+      'Approve this specification to send to the Solution Architect, or provide feedback to revise it:'
+    );
+
+    if (decision.action === 'approve') {
+      break;
+    }
+    if (decision.action === 'cancel') {
+      adapter.streamText('Aborted by user after Business Developer stage.\n');
+      return;
+    }
+
+    const feedback = decision.feedback?.trim() ?? '';
+    adapter.streamText(`\n**Human Feedback for Business Developer:** ${feedback}\n`);
+    bdMessages.push({
+      role: 'user',
+      content: [
+        'Revise the ArchitectBrief based on the stakeholder feedback below.',
+        `Respond EXCLUSIVELY with valid JSON matching this schema:\n${briefJsonSchema}`,
+        `STAKEHOLDER FEEDBACK:\n${feedback}`,
+      ].join('\n\n'),
+    });
   }
 
   // =========================================================================
@@ -154,51 +187,72 @@ export async function runSalesforceSddPipeline(
   const archSystemPrompt = [architectMd, archReferences, `Available skills:\n${skillIndex}`]
     .filter(Boolean)
     .join('\n\n');
-  const plan = await generateValidatedJson(
-    adapter,
-    [
-      { role: 'system', content: archSystemPrompt },
-      {
-        role: 'user',
-        content: [
-          'Decompose this ArchitectBrief into conflict-free developerPackages and testPackages.',
-          `Respond EXCLUSIVELY with valid JSON matching this schema:\n${swarmPlanJsonSchema}`,
-          `ARCHITECT BRIEF:\n${JSON.stringify(brief, null, 2)}`,
-        ].join('\n\n'),
-      },
-    ],
-    archTools,
-    SwarmPlanSchema,
-    archPolicy.tier,
-    'Solution Architect designing SwarmPlan'
-  );
+  const archMessages: ChatMessage[] = [
+    { role: 'system', content: archSystemPrompt },
+    {
+      role: 'user',
+      content: [
+        'Decompose this ArchitectBrief into conflict-free developerPackages and testPackages.',
+        `Respond EXCLUSIVELY with valid JSON matching this schema:\n${swarmPlanJsonSchema}`,
+        `ARCHITECT BRIEF:\n${JSON.stringify(brief, null, 2)}`,
+      ].join('\n\n'),
+    },
+  ];
 
-  const devPreview = plan.developerPackages
-    .map((p) => `- **${p.title}** (\`${p.id}\`, \`${p.specialty}\`) -> ${p.allowedFiles.join(', ')}`)
-    .join('\n');
-  const testPreview = plan.testPackages
-    .map((p) => `- **${p.title}** (\`${p.id}\`, classes: ${p.testClassNames.join(', ')}) -> ${p.allowedFiles.join(', ')}`)
-    .join('\n');
+  let plan: SwarmPlan;
+  while (true) {
+    plan = await generateValidatedJson(
+      adapter,
+      archMessages,
+      archTools,
+      SwarmPlanSchema,
+      archPolicy.tier,
+      'Solution Architect designing SwarmPlan'
+    );
 
-  adapter.streamText(
-    [
-      `\n### 2. Solution Architecture (Complexity: ${plan.complexity.toUpperCase()})\n`,
-      `${plan.architectureSummary}\n\n`,
-      `**Complexity Rationale:** ${plan.complexityRationale}\n`,
-      `**Detected Codebase Mocking Pattern:** \`${plan.detectedMockingPattern}\`\n`,
-      `**Suggested Feature Branch:** \`${plan.suggestedBranchName}\`\n\n`,
-      `**Developer WorkPackages:**\n${devPreview}\n\n`,
-      `**Tester WorkPackages:**\n${testPreview}\n\n`,
-    ].join('')
-  );
+    const devPreview = plan.developerPackages
+      .map((p) => `- **${p.title}** (\`${p.id}\`, \`${p.specialty}\`) -> ${p.allowedFiles.join(', ')}`)
+      .join('\n');
+    const testPreview = plan.testPackages
+      .map((p) => `- **${p.title}** (\`${p.id}\`, classes: ${p.testClassNames.join(', ')}) -> ${p.allowedFiles.join(', ')}`)
+      .join('\n');
 
-  const planApproved = await adapter.requestApproval(
-    'Approve Architecture & SwarmPlan',
-    'Proceed to Git branch creation and agent execution?'
-  );
-  if (!planApproved) {
-    adapter.streamText('Aborted by user after Architect stage.\n');
-    return;
+    adapter.streamText(
+      [
+        `\n### 2. Solution Architecture (Complexity: ${plan.complexity.toUpperCase()})\n`,
+        `${plan.architectureSummary}\n\n`,
+        `**Complexity Rationale:** ${plan.complexityRationale}\n`,
+        `**Detected Codebase Mocking Pattern:** \`${plan.detectedMockingPattern}\`\n`,
+        `**Suggested Feature Branch:** \`${plan.suggestedBranchName}\`\n\n`,
+        `**Developer WorkPackages:**\n${devPreview}\n\n`,
+        `**Tester WorkPackages:**\n${testPreview}\n\n`,
+      ].join('')
+    );
+
+    const decision = await askReviewGate(
+      adapter,
+      'Approve Architecture & SwarmPlan',
+      'Approve this architecture plan to proceed, or provide feedback for the Architect to revise it:'
+    );
+
+    if (decision.action === 'approve') {
+      break;
+    }
+    if (decision.action === 'cancel') {
+      adapter.streamText('Aborted by user after Architect stage.\n');
+      return;
+    }
+
+    const feedback = decision.feedback?.trim() ?? '';
+    adapter.streamText(`\n**Human Feedback for Solution Architect:** ${feedback}\n`);
+    archMessages.push({
+      role: 'user',
+      content: [
+        'Revise the SwarmPlan based on the human feedback below.',
+        `Respond EXCLUSIVELY with valid JSON matching this schema:\n${swarmPlanJsonSchema}`,
+        `HUMAN FEEDBACK:\n${feedback}`,
+      ].join('\n\n'),
+    });
   }
 
   // Ask human which base branch to branch from (when in a Git repo)

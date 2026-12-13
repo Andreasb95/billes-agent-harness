@@ -23,6 +23,11 @@ export interface PromptInputOptions {
   requireHuman?: boolean;
 }
 
+export interface ReviewGateResult {
+  action: 'approve' | 'revise' | 'cancel';
+  feedback?: string;
+}
+
 export interface IdeHostAdapter {
   workspaceRoot: string;
   devOrg?: string;
@@ -30,6 +35,7 @@ export interface IdeHostAdapter {
   streamText(markdown: string): void;
   reportProgress(status: string): void;
   requestApproval(title: string, description: string, options?: ApprovalOptions): Promise<boolean>;
+  requestReviewGate?(title: string, description: string, options?: ApprovalOptions): Promise<ReviewGateResult>;
   promptInput(title: string, prompt: string, options?: PromptInputOptions): Promise<string>;
   generateCompletion(
     messages: ChatMessage[],

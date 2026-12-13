@@ -3,6 +3,7 @@ import {
   ChatMessage,
   IdeHostAdapter,
   PromptInputOptions,
+  ReviewGateResult,
   ToolDefinition,
 } from '../../core/hostAdapter';
 
@@ -13,7 +14,7 @@ export type UiEvent =
   | {
       type: 'gate_request';
       gateId: string;
-      kind: 'approval' | 'input';
+      kind: 'approval' | 'review' | 'input';
       title: string;
       description: string;
       choices?: string[];
@@ -72,6 +73,29 @@ export class WebUiHostAdapter implements IdeHostAdapter {
         type: 'gate_request',
         gateId,
         kind: 'approval',
+        title,
+        description,
+      });
+    });
+  }
+
+  requestReviewGate(title: string, description: string, _options?: ApprovalOptions): Promise<ReviewGateResult> {
+    const gateId = `gate-${++this.gateCounter}`;
+    return new Promise<ReviewGateResult>((resolve) => {
+      this.pendingGates.set(gateId, (val) => {
+        if (val && typeof val === 'object' && 'action' in val) {
+          const obj = val as { action?: string; feedback?: string };
+          if (obj.action === 'approve') return resolve({ action: 'approve' });
+          if (obj.action === 'revise' && typeof obj.feedback === 'string' && obj.feedback.trim()) {
+            return resolve({ action: 'revise', feedback: obj.feedback.trim() });
+          }
+        }
+        resolve({ action: 'cancel' });
+      });
+      this.emitEvent({
+        type: 'gate_request',
+        gateId,
+        kind: 'review',
         title,
         description,
       });

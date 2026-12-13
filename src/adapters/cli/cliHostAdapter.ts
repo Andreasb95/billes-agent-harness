@@ -5,6 +5,7 @@ import {
   ChatMessage,
   IdeHostAdapter,
   PromptInputOptions,
+  ReviewGateResult,
   ToolDefinition,
 } from '../../core/hostAdapter';
 
@@ -40,6 +41,39 @@ export class CliHostAdapter implements IdeHostAdapter {
       console.log(`\n\x1b[33m[Approval Required] ${title}: ${description}\x1b[0m`);
       const ans = await rl.question('Proceed? (y/N): ');
       return ['y', 'yes'].includes(ans.trim().toLowerCase());
+    } finally {
+      rl.close();
+    }
+  }
+
+  async requestReviewGate(
+    title: string,
+    description: string,
+    options?: ApprovalOptions
+  ): Promise<ReviewGateResult> {
+    if (this.autoApprove && !options?.requireHuman) {
+      console.log(`\n\x1b[33m[Auto-Approved] ${title}\x1b[0m`);
+      return { action: 'approve' };
+    }
+
+    const rl = readline.createInterface({ input, output });
+    try {
+      console.log(`\n\x1b[33m[Review Gate] ${title}: ${description}\x1b[0m`);
+      const ans = (await rl.question('Approve (y), Revise with feedback (r), or Cancel (n)? [y/r/N]: '))
+        .trim()
+        .toLowerCase();
+
+      if (ans === 'y' || ans === 'yes') {
+        return { action: 'approve' };
+      }
+      if (ans === 'r' || ans === 'revise') {
+        const feedback = (await rl.question('Enter feedback for revision: ')).trim();
+        if (!feedback) {
+          return { action: 'cancel' };
+        }
+        return { action: 'revise', feedback };
+      }
+      return { action: 'cancel' };
     } finally {
       rl.close();
     }

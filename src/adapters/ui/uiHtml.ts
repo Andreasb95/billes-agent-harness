@@ -305,6 +305,10 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
       <label for="gateCustomInput">Value</label>
       <input id="gateCustomInput" type="text" />
     </div>
+    <div id="gateFeedbackWrap" class="hidden" style="margin-top:10px;">
+      <label for="gateFeedbackInput">Feedback (required only if requesting changes)</label>
+      <textarea id="gateFeedbackInput" placeholder="Describe what should be changed, added, or clarified..."></textarea>
+    </div>
     <div class="actions" id="gateActions"></div>
   </div>
 
@@ -336,6 +340,8 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
   const gateChoices = document.getElementById('gateChoices');
   const gateCustomWrap = document.getElementById('gateCustomWrap');
   const gateCustomInput = document.getElementById('gateCustomInput');
+  const gateFeedbackWrap = document.getElementById('gateFeedbackWrap');
+  const gateFeedbackInput = document.getElementById('gateFeedbackInput');
   const gateActions = document.getElementById('gateActions');
 
   let currentStep = -1;
@@ -469,6 +475,7 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
     gateChoices.innerHTML = '';
     gateActions.innerHTML = '';
     gateCustomWrap.classList.add('hidden');
+    gateFeedbackWrap.classList.add('hidden');
     gateChoices.classList.add('hidden');
 
     if (ev.kind === 'approval') {
@@ -483,6 +490,34 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
       rejectBtn.onclick = () => sendToHost('gate', { gateId: ev.gateId, value: false });
 
       gateActions.append(approveBtn, rejectBtn);
+    } else if (ev.kind === 'review') {
+      gateFeedbackWrap.classList.remove('hidden');
+      gateFeedbackInput.value = '';
+
+      const approveBtn = document.createElement('button');
+      approveBtn.className = 'btn-success';
+      approveBtn.textContent = 'Approve & Continue';
+      approveBtn.onclick = () => sendToHost('gate', { gateId: ev.gateId, value: { action: 'approve' } });
+
+      const reviseBtn = document.createElement('button');
+      reviseBtn.className = 'btn-primary';
+      reviseBtn.textContent = 'Request Changes (Send Feedback)';
+      reviseBtn.onclick = () => {
+        const feedback = gateFeedbackInput.value.trim();
+        if (!feedback) {
+          gateFeedbackInput.focus();
+          alert('Please enter feedback describing what should be revised.');
+          return;
+        }
+        sendToHost('gate', { gateId: ev.gateId, value: { action: 'revise', feedback } });
+      };
+
+      const cancelBtn = document.createElement('button');
+      cancelBtn.className = 'btn-danger';
+      cancelBtn.textContent = 'Cancel';
+      cancelBtn.onclick = () => sendToHost('gate', { gateId: ev.gateId, value: { action: 'cancel' } });
+
+      gateActions.append(approveBtn, reviseBtn, cancelBtn);
     } else {
       let selected = ev.defaultValue || '';
       const choices = ev.choices || [];

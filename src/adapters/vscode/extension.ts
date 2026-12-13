@@ -52,6 +52,28 @@ function createVsCodeHostAdapter(
       );
       return choice === 'Approve';
     },
+    requestReviewGate: async (title, description) => {
+      const choice = await vscode.window.showInformationMessage(
+        `${title}: ${description}`,
+        { modal: true },
+        'Approve',
+        'Request Changes'
+      );
+      if (choice === 'Approve') {
+        return { action: 'approve' };
+      }
+      if (choice === 'Request Changes') {
+        const feedback = await vscode.window.showInputBox({
+          title: `${title} — Feedback`,
+          prompt: 'Describe what should be revised or added:',
+          ignoreFocusOut: true,
+        });
+        if (feedback && feedback.trim()) {
+          return { action: 'revise', feedback: feedback.trim() };
+        }
+      }
+      return { action: 'cancel' };
+    },
     promptInput: async (title, prompt, promptOptions) => {
       if (promptOptions?.choices && promptOptions.choices.length > 0) {
         const customLabel = 'Enter custom value...';

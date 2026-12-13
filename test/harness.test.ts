@@ -567,6 +567,12 @@ test('WebUiHostAdapter resolves approval/input gates and getUiHtml renders both 
   assert.equal(adapter.resolveGate(inputEvent.gateId, 'develop'), true);
   assert.equal(await inputPromise, 'develop');
 
+  const revisePromise = adapter.requestReviewGate('Approve Spec', 'Review spec');
+  const reviseEvent = events.find((e) => e.type === 'gate_request' && e.kind === 'review');
+  assert.ok(reviseEvent && reviseEvent.type === 'gate_request');
+  assert.equal(adapter.resolveGate(reviseEvent.gateId, { action: 'revise', feedback: 'Add bulk test criterion' }), true);
+  assert.deepEqual(await revisePromise, { action: 'revise', feedback: 'Add bulk test criterion' });
+
   const httpHtml = getUiHtml('http');
   const vscodeHtml = getUiHtml('vscode');
   assert.match(httpHtml, /EventSource\('\/api\/events'\)/);
