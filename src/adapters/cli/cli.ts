@@ -1,0 +1,54 @@
+import { runSalesforceSddPipeline } from '../../core/sfSddOrchestrator';
+import { createCopilotCliProvider } from '../../providers/copilotCliProvider';
+import { CliHostAdapter } from './cliHostAdapter';
+
+function getFlagValue(args: string[], flag: string): string | undefined {
+  const idx = args.indexOf(flag);
+  if (idx !== -1 && idx + 1 < args.length && !args[idx + 1].startsWith('-')) {
+    return args[idx + 1];
+  }
+  return undefined;
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  const autoApprove = args.includes('--yes') || args.includes('-y');
+  const devOrg = getFlagValue(args, '--dev-org') ?? getFlagValue(args, '--org');
+  const baseBranch = getFlagValue(args, '--base-branch');
+
+  const consumedIndexes = new Set<number>();
+  for (const flag of ['--dev-org', '--org', '--base-branch']) {
+    const idx = args.indexOf(flag);
+    if (idx !== -1) {
+      consumedIndexes.add(idx);
+      if (idx + 1 < args.length) consumedIndexes.add(idx + 1);
+    }
+  }
+
+  const featureRequest = args
+    .filter((arg, idx) => !arg.startsWith('-') && !consumedIndexes.has(idx))
+    .join(' ')
+    .trim();
+
+  if (!featureRequest) {
+    console.error(
+      'Usage: sf-sdd "Describe your Salesforce feature request" [--dev-org my-dev-sandbox] [--base-branch main] [--yes]'
+    );
+    process.exit(1);
+  }
+
+  const adapter = new CliHostAdapter(
+    process.cwd(),
+    devOrg,
+    baseBranch,
+    autoApprove,
+    createCopilotCliProvider()
+  );
+
+  await runSalesforceSddPipeline(featureRequest, adapter);
+}
+
+main().catch((err) => {
+  console.error('\x1b[31mError:\x1b[0m', err instanceof Error ? err.message : err);
+  process.exit(1);
+});

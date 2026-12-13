@@ -1,0 +1,98 @@
+import { stdin as input, stdout as output } from 'node:process';
+import * as readline from 'node:readline/promises';
+import {
+  ApprovalOptions,
+  ChatMessage,
+  IdeHostAdapter,
+  PromptInputOptions,
+  ToolDefinition,
+} from '../../core/hostAdapter';
+
+export class CliHostAdapter implements IdeHostAdapter {
+  constructor(
+    public readonly workspaceRoot: string,
+    public readonly devOrg: string | undefined,
+    public readonly baseBranch: string | undefined,
+    private readonly autoApprove: boolean,
+    private readonly llmClient: (
+      messages: ChatMessage[],
+      tools: ToolDefinition[],
+      tier: 'fast' | 'standard' | 'reasoning'
+    ) => Promise<string>
+  ) {}
+
+  streamText(markdown: string): void {
+    process.stdout.write(markdown);
+  }
+
+  reportProgress(status: string): void {
+    console.log(`\n\x1b[36m${status}\x1b[0m`);
+  }
+
+  async requestApproval(title: string, description: string, options?: ApprovalOptions): Promise<boolean> {
+    if (this.autoApprove && !options?.requireHuman) {
+      console.log(`\n\x1b[33m[Auto-Approved] ${title}\x1b[0m`);
+      return true;
+    }
+
+    const rl = readline.createInterface({ input, output });
+    try {
+      console.log(`\n\x1b[33m[Approval Required] ${title}: ${description}\x1b[0m`);
+      const ans = await rl.question('Proceed? (y/N): ');
+      return ['y', 'yes'].includes(ans.trim().toLowerCase());
+    } finally {
+      rl.close();
+    }
+  }
+
+  async promptInput(title: string, prompt: string, options?: PromptInputOptions): Promise<string> {
+    if (this.autoApprove && !options?.requireHuman && options?.defaultValue) {
+      console.log(`\n\x1b[33m[Auto-Selected] ${title}: ${options.defaultValue}\x1b[0m`);
+      return options.defaultValue;
+    }
+
+    const rl = readline.createInterface({ input, output });
+    try {
+      console.log(`\n\x1b[33m[Input Required] ${title}\x1b[0m`);
+      console.log(prompt);
+
+      const choices = options?.choices ?? [];
+      if (choices.length > 0) {
+        choices.forEach((choice, idx) => {
+          const defaultTag = choice === options?.defaultValue ? ' (default)' : '';
+          console.log(`  [${idx + 1}] ${choice}${defaultTag}`);
+        });
+      }
+
+      const defaultHint = options?.defaultValue ? ` [default: ${options.defaultValue}]` : '';
+      const raw = (await rl.question(`Enter choice number or value${defaultHint}: `)).trim();
+
+      if (!raw && options?.defaultValue) {
+        return options.defaultValue;
+      }
+
+      if (choices.length > 0 && /^\d+$/.test(raw)) {
+        const index = Number(raw) - 1;
+        if (index >= 0 && index < choices.length) {
+          return choices[index];
+        }
+      }
+
+      if (raw) {
+        return raw;
+      }
+
+      throw new Error(`No input provided for "${title}".`);
+    } finally {
+      rl.close();
+    }
+  }
+
+  generateCompletion(
+    messages: ChatMessage[],
+    tools: ToolDefinition[],
+    tier: 'fast' | 'standard' | 'reasoning'
+  ): Promise<string> {
+    return this.llmClient(messages, tools, tier);
+  }
+}

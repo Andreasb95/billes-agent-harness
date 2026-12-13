@@ -1,0 +1,183 @@
+import { z } from 'zod';
+import { ToolDefinition } from '../core/hostAdapter';
+import { execGit, toSchemaJson } from '../utils/processRunner';
+
+const BRANCH_NAME_REGEX = /^[a-zA-Z0-9._/-]+$/;
+
+export interface GitPushResult {
+  committed: boolean;
+  pushed: boolean;
+  branch: string;
+  message: string;
+}
+
+export async function isGitRepo(workspaceRoot: string): Promise<boolean> {
+  const res = await execGit(['rev-parse', '--is-inside-work-tree'], workspaceRoot);
+  return res.exitCode === 0 && res.stdout.trim() === 'true';
+}
+
+export async function getCurrentBranch(workspaceRoot: string): Promise<string | undefined> {
+  const res = await execGit(['rev-parse', '--abbrev-ref', 'HEAD'], workspaceRoot);
+  if (res.exitCode !== 0) return undefined;
+  const branch = res.stdout.trim();
+  return branch || undefined;
+}
+
+export async function listGitBranches(workspaceRoot: string): Promise<string[]> {
+  const res = await execGit(['branch', '--format=%(refname:short)'], workspaceRoot);
+  if (res.exitCode !== 0) return [];
+  return res.stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+export async function createFeatureBranch(
+  workspaceRoot: string,
+  baseBranch: string,
+  newBranch: string
+): Promise<void> {
+  if (!BRANCH_NAME_REGEX.test(baseBranch) || baseBranch.includes('..')) {
+    throw new Error(`Invalid base branch name: "${baseBranch}".`);
+  }
+  if (!BRANCH_NAME_REGEX.test(newBranch) || newBranch.includes('..')) {
+    throw new Error(`Invalid new branch name: "${newBranch}".`);
+  }
+
+  const checkoutBase = await execGit(['checkout', baseBranch], workspaceRoot);
+  if (checkoutBase.exitCode !== 0) {
+    throw new Error(`Failed to check out base branch "${baseBranch}": ${checkoutBase.stderr || checkoutBase.stdout}`);
+  }
+
+  const existing = await execGit(['rev-parse', '--verify', `refs/heads/${newBranch}`], workspaceRoot);
+  if (existing.exitCode === 0) {
+    const checkoutExisting = await execGit(['checkout', newBranch], workspaceRoot);
+    if (checkoutExisting.exitCode !== 0) {
+      throw new Error(`Failed to switch to existing branch "${newBranch}": ${checkoutExisting.stderr}`);
+    }
+    return;
+  }
+
+  const createRes = await execGit(['checkout', '-b', newBranch], workspaceRoot);
+  if (createRes.exitCode !== 0) {
+    throw new Error(`Failed to create feature branch "${newBranch}": ${createRes.stderr || createRes.stdout}`);
+  }
+}
+
+export async function getGitDiff(workspaceRoot: string, baseBranch?: string): Promise<string> {
+  const status = await execGit(['status', '--short'], workspaceRoot);
+  const diffArgs = baseBranch ? ['diff', `${baseBranch}...HEAD`] : ['diff'];
+  const unstaged = await execGit(['diff'], workspaceRoot);
+  const staged = await execGit(['diff', '--cached'], workspaceRoot);
+  const branchDiff = baseBranch ? await execGit(diffArgs, workspaceRoot) : { stdout: '' };
+
+  return [
+    '=== GIT STATUS ===',
+    status.stdout.trim() || '(clean)',
+    '',
+    '=== WORKING TREE DIFF ===',
+    unstaged.stdout.trim() || '(none)',
+    '',
+    '=== STAGED DIFF ===',
+    staged.stdout.trim() || '(none)',
+    baseBranch ? `\n=== COMMITTED DIFF vs ${baseBranch} ===\n${branchDiff.stdout.trim() || '(none)'}` : '',
+  ]
+    .join('\n')
+    .slice(0, 30_000);
+}
+
+export async function commitAndPushBranch(
+  workspaceRoot: string,
+  branchName: string,
+  commitMessage: string,
+  filesToStage: string[]
+): Promise<GitPushResult> {
+  const stageTargets = filesToStage.length > 0 ? filesToStage : ['force-app'];
+  const addRes = await execGit(['add', '--', ...stageTargets], workspaceRoot);
+  if (addRes.exitCode !== 0) {
+    throw new Error(`git add failed: ${addRes.stderr || addRes.stdout}`);
+  }
+
+  const diffCheck = await execGit(['diff', '--cached', '--quiet'], workspaceRoot);
+  let committed = false;
+  if (diffCheck.exitCode !== 0) {
+    const commitRes = await execGit(['commit', '-m', commitMessage], workspaceRoot);
+    if (commitRes.exitCode !== 0) {
+      throw new Error(`git commit failed: ${commitRes.stderr || commitRes.stdout}`);
+    }
+    committed = true;
+  }
+
+  const remoteRes = await execGit(['remote'], workspaceRoot);
+  const remotes = remoteRes.stdout
+    .split(/\r?\n/)
+    .map((r) => r.trim())
+    .filter(Boolean);
+
+  if (!remotes.includes('origin')) {
+    return {
+      committed,
+      pushed: false,
+      branch: branchName,
+      message: 'Changes committed locally; skipped push because no "origin" remote is configured.',
+    };
+  }
+
+  const pushRes = await execGit(['push', '-u', 'origin', branchName], workspaceRoot, 120_000);
+  if (pushRes.exitCode !== 0) {
+    return {
+      committed,
+      pushed: false,
+      branch: branchName,
+      message: `Committed locally on "${branchName}", but git push failed: ${pushRes.stderr || pushRes.stdout}`,
+    };
+  }
+
+  return {
+    committed,
+    pushed: true,
+    branch: branchName,
+    message: `Committed and pushed branch "${branchName}" to origin.`,
+  };
+}
+
+export function createGitInspectTool(workspaceRoot: string): ToolDefinition {
+  return {
+    name: 'git_inspect',
+    description: 'Inspect current Git branch, available local branches, and working tree status.',
+    inputSchema: { type: 'object', properties: {} },
+    execute: async () => {
+      const repo = await isGitRepo(workspaceRoot);
+      if (!repo) return { isGitRepo: false };
+      const [currentBranch, branches, statusRes] = await Promise.all([
+        getCurrentBranch(workspaceRoot),
+        listGitBranches(workspaceRoot),
+        execGit(['status', '--short'], workspaceRoot),
+      ]);
+      return {
+        isGitRepo: true,
+        currentBranch,
+        branches,
+        status: statusRes.stdout.trim(),
+      };
+    },
+  };
+}
+
+const GitDiffInputSchema = z.object({
+  baseBranch: z.string().optional(),
+});
+
+export function createGitDiffTool(workspaceRoot: string, defaultBaseBranch?: string): ToolDefinition {
+  return {
+    name: 'git_diff',
+    description: 'Inspect Git status and diffs for all modified/added files during code review.',
+    inputSchema: toSchemaJson(GitDiffInputSchema),
+    execute: async (rawArgs) => {
+      const { baseBranch } = GitDiffInputSchema.parse(rawArgs ?? {});
+      const repo = await isGitRepo(workspaceRoot);
+      if (!repo) return 'Workspace is not a Git repository; inspect files directly with read_project_file.';
+      return await getGitDiff(workspaceRoot, baseBranch ?? defaultBaseBranch);
+    },
+  };
+}

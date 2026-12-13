@@ -1,0 +1,116 @@
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
+
+export interface SkillMeta {
+  name: string;
+  description: string;
+  dirPath: string;
+}
+
+function stripYamlQuotes(value: string): string {
+  const trimmed = value.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+async function collectSubFiles(dirPath: string, skillRoot: string, results: string[]): Promise<void> {
+  let entries;
+  try {
+    entries = await fs.readdir(dirPath, { withFileTypes: true });
+  } catch {
+    return;
+  }
+
+  for (const entry of entries) {
+    const full = path.join(dirPath, entry.name);
+    if (entry.isDirectory()) {
+      await collectSubFiles(full, skillRoot, results);
+    } else if (entry.isFile()) {
+      const rel = path.relative(skillRoot, full).replace(/\\/g, '/');
+      if (rel !== 'SKILL.md') {
+        results.push(rel);
+      }
+    }
+  }
+}
+
+export async function discoverSkills(workspaceRoot: string): Promise<SkillMeta[]> {
+  const skillsDir = path.join(workspaceRoot, '.agent', 'skills');
+  const results: SkillMeta[] = [];
+
+  try {
+    const entries = await fs.readdir(skillsDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const skillFile = path.join(skillsDir, entry.name, 'SKILL.md');
+      try {
+        const content = await fs.readFile(skillFile, 'utf-8');
+        const descMatch = content.match(/description:\s*(.+)/);
+        results.push({
+          name: entry.name,
+          description: descMatch ? stripYamlQuotes(descMatch[1]) : 'Salesforce skill documentation',
+          dirPath: path.join(skillsDir, entry.name),
+        });
+      } catch {
+        // Ignore folders without a readable SKILL.md
+      }
+    }
+  } catch {
+    // .agent/skills directory does not exist yet
+  }
+
+  return results;
+}
+
+export async function listSkillResources(workspaceRoot: string, skillName: string): Promise<string[]> {
+  if (!/^[a-z0-9-]+$/.test(skillName)) {
+    throw new Error(`Invalid skill name: "${skillName}". Expected lowercase alphanumeric with hyphens.`);
+  }
+  const skillRoot = path.resolve(workspaceRoot, '.agent', 'skills', skillName);
+  const files: string[] = [];
+  await collectSubFiles(skillRoot, skillRoot, files);
+  return files.sort();
+}
+
+export async function loadSkillContent(
+  workspaceRoot: string,
+  skillName: string,
+  subPath?: string
+): Promise<string> {
+  if (!/^[a-z0-9-]+$/.test(skillName)) {
+    throw new Error(`Invalid skill name: "${skillName}". Expected lowercase alphanumeric with hyphens.`);
+  }
+
+  const skillRoot = path.resolve(workspaceRoot, '.agent', 'skills', skillName);
+
+  if (subPath) {
+    const cleanSub = subPath.replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!cleanSub || cleanSub.includes('..') || path.isAbsolute(subPath)) {
+      throw new Error(`Invalid skill subPath: "${subPath}". Path traversal is forbidden.`);
+    }
+    const targetPath = path.resolve(skillRoot, cleanSub);
+    if (targetPath !== skillRoot && !targetPath.startsWith(skillRoot + path.sep)) {
+      throw new Error(`Skill subPath "${subPath}" escapes skill directory.`);
+    }
+    return fs.readFile(targetPath, 'utf-8');
+  }
+
+  const skillContent = await fs.readFile(path.join(skillRoot, 'SKILL.md'), 'utf-8');
+  const resources = await listSkillResources(workspaceRoot, skillName);
+
+  if (resources.length === 0) {
+    return skillContent;
+  }
+
+  return [
+    skillContent.trimEnd(),
+    '',
+    '## Bundled Skill Files (load via load_skill with subPath)',
+    ...resources.map((r) => `- ${r}`),
+  ].join('\n');
+}

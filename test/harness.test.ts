@@ -1,0 +1,309 @@
+import * as assert from 'node:assert/strict';
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { test } from 'node:test';
+import { ROLE_POLICIES, isToolAllowed } from '../src/config/agentPolicies.ts';
+import { ArchitectBriefSchema } from '../src/config/schemas/architectBrief.ts';
+import { ReviewVerdictSchema } from '../src/config/schemas/reviewVerdict.ts';
+import { SwarmPlanSchema, TestPackage, WorkPackage } from '../src/config/schemas/swarmPlan.ts';
+import { TesterReportSchema } from '../src/config/schemas/testerReport.ts';
+import { routeFailuresToPackages } from '../src/core/gates/errorRouter.ts';
+import { loadRoleReferences } from '../src/core/referenceLoader.ts';
+import { discoverSkills, loadSkillContent } from '../src/core/skillLoader.ts';
+import { createScopedTools } from '../src/tools/scopedFileTools.ts';
+import { extractJsonString } from '../src/utils/jsonExtractor.ts';
+import { toSchemaJson } from '../src/utils/processRunner.ts';
+
+test('extractJsonString handles fenced JSON and embedded JSON prose', () => {
+  const fenced = 'Here is the plan:\n```json\n{"ok": true}\n```\nDone.';
+  assert.equal(extractJsonString(fenced), '{"ok": true}');
+
+  const raw = 'Intro text {"a": 1, "b": {"c": 2}} trailing text';
+  assert.equal(extractJsonString(raw), '{"a": 1, "b": {"c": 2}}');
+});
+
+test('toSchemaJson generates JSON schemas for refined Zod v4 schemas without throwing', () => {
+  const briefJson = toSchemaJson(ArchitectBriefSchema);
+  const swarmJson = toSchemaJson(SwarmPlanSchema);
+  const testerJson = toSchemaJson(TesterReportSchema);
+  const reviewJson = toSchemaJson(ReviewVerdictSchema);
+
+  assert.equal(briefJson.type, 'object');
+  assert.equal(swarmJson.type, 'object');
+  assert.equal(testerJson.type, 'object');
+  assert.equal(reviewJson.type, 'object');
+});
+
+test('SwarmPlanSchema validates clean DAG and rejects file conflicts and cycles', () => {
+  const validPlan = {
+    architectureSummary: 'Account tier service and trigger handler with unit tests.',
+    complexity: 'medium',
+    complexityRationale: 'Touches service, trigger, and test classes.',
+    suggestedBranchName: 'feature/account-tier',
+    detectedMockingPattern: 'fflib_ApexMocks',
+    existingFilesToRetrieve: ['force-app/main/default/classes/AccountTriggerHandler.cls'],
+    developerPackages: [
+      {
+        id: 'wp-apex-service',
+        specialty: 'apex-backend',
+        title: 'Implement AccountTierService',
+        instructions: 'Create bulkified AccountTierService with sharing.',
+        allowedFiles: [
+          'force-app/main/default/classes/AccountTierService.cls',
+          'force-app/main/default/classes/AccountTierService.cls-meta.xml',
+        ],
+        dependsOn: [],
+      },
+      {
+        id: 'wp-apex-trigger',
+        specialty: 'apex-trigger',
+        title: 'Wire AccountTriggerHandler',
+        instructions: 'Invoke AccountTierService in before update.',
+        allowedFiles: [
+          'force-app/main/default/classes/AccountTriggerHandler.cls',
+          'force-app/main/default/classes/AccountTriggerHandler.cls-meta.xml',
+        ],
+        dependsOn: ['wp-apex-service'],
+      },
+    ],
+    testPackages: [
+      {
+        id: 'tp-account-tier',
+        title: 'Unit test AccountTierService and trigger',
+        instructions: 'Use fflib_ApexMocks to test positive, negative, and 200-record bulk paths.',
+        targetDeveloperPackages: ['wp-apex-service', 'wp-apex-trigger'],
+        testClassNames: ['AccountTierServiceTest'],
+        allowedFiles: [
+          'force-app/main/default/classes/AccountTierServiceTest.cls',
+          'force-app/main/default/classes/AccountTierServiceTest.cls-meta.xml',
+        ],
+      },
+    ],
+  };
+
+  assert.equal(SwarmPlanSchema.safeParse(validPlan).success, true);
+
+  // Conflict between developer and test package
+  const conflictPlan = structuredClone(validPlan);
+  conflictPlan.testPackages[0].allowedFiles.push('force-app/main/default/classes/AccountTierService.cls');
+  assert.equal(SwarmPlanSchema.safeParse(conflictPlan).success, false);
+
+  // Circular dependency
+  const cyclicPlan = structuredClone(validPlan);
+  cyclicPlan.developerPackages[0].dependsOn = ['wp-apex-trigger'];
+  assert.equal(SwarmPlanSchema.safeParse(cyclicPlan).success, false);
+
+  // Path traversal rejected
+  const traversalPlan = structuredClone(validPlan);
+  traversalPlan.developerPackages[0].allowedFiles = ['force-app/../secret.txt'];
+  assert.equal(SwarmPlanSchema.safeParse(traversalPlan).success, false);
+});
+
+test('ReviewVerdictSchema rejects approved=true when critical or major issues exist', () => {
+  const invalidVerdict = {
+    approved: true,
+    simplicityAssessment: 'Too complex.',
+    securityAndBulkificationAssessment: 'SOQL inside loop.',
+    testAndMockingAssessment: 'Uses real mocking.',
+    summary: 'Cannot approve with critical SOQL in loop.',
+    issues: [
+      {
+        severity: 'critical',
+        ownerRole: 'developer',
+        filePath: 'force-app/main/default/classes/AccountTierService.cls',
+        description: 'SOQL query inside for loop.',
+        recommendation: 'Move SOQL query outside the loop and map by AccountId.',
+      },
+    ],
+  };
+
+  assert.equal(ReviewVerdictSchema.safeParse(invalidVerdict).success, false);
+
+  const validApproved = {
+    ...invalidVerdict,
+    issues: [
+      {
+        severity: 'minor',
+        ownerRole: 'tester',
+        filePath: 'force-app/main/default/classes/AccountTierServiceTest.cls',
+        description: 'Consider adding clearer assertion message.',
+        recommendation: 'Add message argument to Assert.areEqual.',
+      },
+    ],
+  };
+  assert.equal(ReviewVerdictSchema.safeParse(validApproved).success, true);
+});
+
+test('ROLE_POLICIES enforces strict separation of duties', () => {
+  // Only deploy-manager can use sf_deploy
+  assert.equal(isToolAllowed('sf_deploy', ROLE_POLICIES['deploy-manager'].allowedTools), true);
+  assert.equal(isToolAllowed('sf_deploy', ROLE_POLICIES.developer.allowedTools), false);
+  assert.equal(isToolAllowed('sf_deploy', ROLE_POLICIES.tester.allowedTools), false);
+  assert.equal(isToolAllowed('sf_deploy', ROLE_POLICIES.architect.allowedTools), false);
+  assert.equal(isToolAllowed('sf_deploy', ROLE_POLICIES.reviewer.allowedTools), false);
+
+  // Reviewer cannot write files
+  assert.equal(isToolAllowed('write_project_file', ROLE_POLICIES.reviewer.allowedTools), false);
+
+  // Developer vs Tester SF CLI operation segregation
+  assert.ok(ROLE_POLICIES.developer.allowedSfOperations.includes('retrieve'));
+  assert.ok(ROLE_POLICIES.developer.allowedSfOperations.includes('validate'));
+  assert.ok(!ROLE_POLICIES.developer.allowedSfOperations.includes('run_apex_tests'));
+
+  assert.ok(ROLE_POLICIES.tester.allowedSfOperations.includes('retrieve'));
+  assert.ok(ROLE_POLICIES.tester.allowedSfOperations.includes('validate_with_tests'));
+  assert.ok(ROLE_POLICIES.tester.allowedSfOperations.includes('run_apex_tests'));
+});
+
+test('shared-sandbox is configured as an agent reference rather than a skill', async () => {
+  for (const role of ['architect', 'developer', 'tester'] as const) {
+    assert.ok(ROLE_POLICIES[role].references.includes('shared-sandbox'));
+    assert.ok(!ROLE_POLICIES[role].requiredSkills.includes('shared-sandbox'));
+    assert.ok(!ROLE_POLICIES[role].allowedOptionalSkills.includes('shared-sandbox'));
+  }
+
+  const refBlock = await loadRoleReferences(process.cwd(), ['shared-sandbox']);
+  assert.match(refBlock, /## Reference Knowledge/);
+  assert.match(refBlock, /Shared Development Sandbox Reference/);
+});
+
+test('scopedFileTools enforces allowedFiles and shared sandbox retrieve-before-edit guard', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-test-'));
+  try {
+    const existingRel = 'force-app/main/default/classes/ExistingService.cls';
+    const newRel = 'force-app/main/default/classes/NewService.cls';
+    const forbiddenRel = 'force-app/main/default/classes/Other.cls';
+
+    await fs.mkdir(path.dirname(path.join(tmpDir, existingRel)), { recursive: true });
+    await fs.writeFile(path.join(tmpDir, existingRel), 'public class ExistingService {}', 'utf-8');
+
+    const retrievedFiles = new Set<string>();
+    const tools = createScopedTools(tmpDir, [existingRel, newRel], {
+      requireRetrieveBeforeModify: true,
+      retrievedFiles,
+    });
+
+    const writeTool = tools.find((t) => t.name === 'write_project_file')!;
+
+    // Forbidden file outside allowedFiles is blocked
+    await assert.rejects(
+      () => writeTool.execute({ filePath: forbiddenRel, content: 'x' }),
+      /ACCESS DENIED/
+    );
+
+    // Pre-existing file cannot be overwritten before retrieval
+    await assert.rejects(
+      () => writeTool.execute({ filePath: existingRel, content: 'updated' }),
+      /SHARED SANDBOX GUARD/
+    );
+
+    // Once marked retrieved, existing file can be updated
+    retrievedFiles.add(existingRel);
+    const resExisting = await writeTool.execute({ filePath: existingRel, content: 'updated' });
+    assert.deepEqual(resExisting, { status: 'written', filePath: existingRel });
+
+    // Brand-new file can be created without prior retrieval
+    const resNew = await writeTool.execute({ filePath: newRel, content: 'public class NewService {}' });
+    assert.deepEqual(resNew, { status: 'written', filePath: newRel });
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('routeFailuresToPackages routes compiler errors, Apex test failures, and transitive dependents', () => {
+  const devPackages: WorkPackage[] = [
+    {
+      id: 'wp-service',
+      specialty: 'apex-backend',
+      title: 'Service',
+      instructions: 'Implement service logic.',
+      requiredSkills: [],
+      allowedFiles: ['force-app/main/default/classes/TierService.cls'],
+      dependsOn: [],
+    },
+    {
+      id: 'wp-permset',
+      specialty: 'metadata-config',
+      title: 'Permission Set',
+      instructions: 'Create permset.',
+      requiredSkills: [],
+      allowedFiles: ['force-app/main/default/permissionsets/TierUser.permissionset-meta.xml'],
+      dependsOn: ['wp-service'],
+    },
+  ];
+
+  const testPackages: TestPackage[] = [
+    {
+      id: 'tp-service',
+      title: 'Service Test',
+      instructions: 'Test TierService.',
+      targetDeveloperPackages: ['wp-service'],
+      testClassNames: ['TierServiceTest'],
+      allowedFiles: ['force-app/main/default/classes/TierServiceTest.cls'],
+    },
+  ];
+
+  const repair = routeFailuresToPackages(
+    devPackages,
+    testPackages,
+    {
+      success: false,
+      componentFailures: [],
+      testFailures: [
+        {
+          className: 'TierServiceTest',
+          methodName: 'testBulkTier',
+          message: 'AssertException: Expected Gold',
+          stackTrace: 'Class.TierService.assignTier: line 22',
+        },
+      ],
+      coverageWarnings: [],
+    },
+    []
+  );
+
+  assert.deepEqual(
+    repair.developerPackagesToRerun.map((p) => p.id),
+    ['wp-service', 'wp-permset']
+  );
+  assert.deepEqual(
+    repair.testPackagesToRerun.map((p) => p.id),
+    ['tp-service']
+  );
+});
+
+test('discoverSkills and loadSkillContent support official sf-skills and bundled sub-files', async () => {
+  const skills = await discoverSkills(process.cwd());
+  const names = new Set(skills.map((s) => s.name));
+
+  for (const expected of [
+    'platform-apex-generate',
+    'platform-apex-test-generate',
+    'experience-lwc-generate',
+    'platform-metadata-deploy',
+    'flows',
+    'triggers',
+  ]) {
+    assert.ok(names.has(expected), `Expected skill "${expected}" to be discovered`);
+  }
+
+  const apexSkill = skills.find((s) => s.name === 'platform-apex-generate')!;
+  assert.ok(!apexSkill.description.startsWith('"') && !apexSkill.description.endsWith('"'));
+
+  const testSkillMain = await loadSkillContent(process.cwd(), 'platform-apex-test-generate');
+  assert.match(testSkillMain, /## Bundled Skill Files \(load via load_skill with subPath\)/);
+  assert.match(testSkillMain, /references\/mocking-patterns\.md/);
+
+  const mockingRef = await loadSkillContent(
+    process.cwd(),
+    'platform-apex-test-generate',
+    'references/mocking-patterns.md'
+  );
+  assert.ok(mockingRef.length > 50);
+
+  await assert.rejects(
+    () => loadSkillContent(process.cwd(), 'platform-apex-test-generate', '../../package.json'),
+    /Path traversal is forbidden/
+  );
+});

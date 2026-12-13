@@ -1,0 +1,51 @@
+{
+  "name": "sf-sdd-agent-harness",
+  "displayName": "Salesforce SDD Agent Harness",
+  "description": "Deterministic TypeScript Spec-Driven Development Multi-Agent Harness for Salesforce",
+  "version": "0.1.0",
+  "engines": {
+    "vscode": "^1.98.0",
+    "node": ">=20.0.0"
+  },
+  "categories": [
+    "AI",
+    "Other"
+  ],
+  "main": "./dist/extension.js",
+  "bin": {
+    "sf-sdd": "./dist/cli.js"
+  },
+  "activationEvents": [
+    "onChatParticipant:sf-sdd"
+  ],
+  "contributes": {
+    "chatParticipants": [
+      {
+        "id": "sf-sdd-agent-harness.sf-sdd",
+        "name": "sf-sdd",
+        "fullName": "Salesforce SDD Swarm Orchestrator",
+        "description": "Spec-Driven Development Multi-Agent Harness for Salesforce",
+        "isSticky": true
+      }
+    ]
+  },
+  "scripts": {
+    "build": "node esbuild.config.mjs",
+    "build:prod": "node esbuild.config.mjs --production",
+    "watch": "node esbuild.config.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "esbuild test/harness.test.ts --bundle --platform=node --target=node20 --format=cjs --outfile=dist/harness.test.cjs && node --test dist/harness.test.cjs",
+    "sync:skills": "node scripts/sync-sf-skills.mjs",
+    "sf-sdd": "node dist/cli.js"
+  },
+  "dependencies": {
+    "@github/copilot-sdk": "^1.0.0",
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.98.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}

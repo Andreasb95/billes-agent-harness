@@ -1,0 +1,109 @@
+# Salesforce SDD Agent Harness (`sf-sdd-agent-harness`)
+
+A deterministic, Spec-Driven Development (SDD) multi-agent harness for Salesforce delivery. It orchestrates a full 6-agent lifecycle from business requirement intake through architecture, shared-sandbox synchronization, parallel development, Apex unit testing with codebase-native mocking, critical code review, Git branch push, human approval, and Salesforce CLI deployment.
+
+## 6-Agent Workflow
+
+```
+Stakeholder Feature Request
+  │
+  ▼
+1. Business Developer (.agent/roles/business-developer.md)
+  │  Translates feature request into a structured ArchitectBrief
+  │  [Human approves specification]
+  ▼
+2. Solution Architect (.agent/roles/architect.md)
+  │  Assesses complexity, detects existing codebase mocking pattern,
+  │  decomposes conflict-free Developer & Tester WorkPackages
+  │  [Human approves plan & selects base Git branch -> creates feature branch]
+  ▼
+3. Shared Development Sandbox Sync
+  │  [Human selects dev sandbox or offline mode]
+  │  Retrieves existing files from org BEFORE any coding starts
+  ▼
+4. Developer Swarm (.agent/roles/developer.md)
+  │  Parallel DAG execution by specialty (Apex, Triggers, Flows, LWC, Metadata)
+  │  Uses sf_cli (retrieve, soql_query, describe_sobject, validate) + Skills
+  │  Produces Developer Handover
+  ▼
+5. Tester Swarm (.agent/roles/tester.md) ◄─── loops back to Developer on failure
+  │  Receives Developer Handover, writes best-practice Apex tests using the
+  │  repository's existing mocking framework, runs validate_with_tests / run_apex_tests
+  ▼
+6. Critical Code Reviewer (.agent/roles/reviewer.md) ◄─── loops back on major/critical issues
+  │  Audits BOTH Developer & Tester code for simplicity, security, bulkification,
+  │  and mocking compliance. Pushes approved changes to the Git feature branch
+  ▼
+7. Human Review & Deploy Manager (.agent/roles/deploy-manager.md)
+     [Human reviews & approves deployment + selects target org and test level]
+     Executes sf project deploy start locked to the human-selected org
+```
+
+## Agents & Permissions
+
+| Role | Purpose | Key Tools & Restrictions |
+| :--- | :--- | :--- |
+| **Business Developer** | Translates raw feature requests into `ArchitectBrief` JSON | Read-only workspace inspection (`list_project_files`, `read_project_file`) |
+| **Solution Architect** | Evaluates complexity, detects mocking framework, plans WorkPackages | Read-only files, `load_skill`, `git_inspect`, `sf_org_list`, read-only `sf_cli` (`soql_query`, `describe_sobject`) |
+| **Developer** | Implements assigned `WorkPackage` (`allowedFiles` scoped) | `load_skill`, `read_project_file`, `write_project_file` (with shared-sandbox retrieve guard), `sf_cli` (`retrieve`, `soql_query`, `describe_sobject`, `validate`) |
+| **Tester** | Receives Developer Handover, writes Apex tests with codebase mocking, validates | `load_skill`, `read_project_file`, `write_project_file` (test files), `sf_cli` (`retrieve`, `soql_query`, `describe_sobject`, `validate_with_tests`, `run_apex_tests`) |
+| **Reviewer** | Critically audits Developer + Tester code for simplicity & best practices | Read-only (`load_skill`, `list_project_files`, `read_project_file`, `git_diff`) |
+| **Deploy Manager** | Executes final deployment after human sign-off | Exclusive `sf_deploy` tool locked to the exact human-approved target org |
+
+## Shared Development Sandbox Safeguard
+
+When a shared development sandbox is active:
+1. Before any Developer runs, the orchestrator deterministically retrieves pre-existing planned files from the target sandbox (`sf project retrieve start`).
+2. `write_project_file` enforces a **Shared Sandbox Write Guard**: attempting to overwrite an existing file that has not been retrieved in the current session is rejected with an explicit error requiring `sf_cli` `retrieve` first.
+
+## Included Salesforce Skills (`.agent/skills/`)
+
+### Official `forcedotcom/sf-skills` (Apache-2.0)
+Synced via `npm run sync:skills` ([scripts/sync-sf-skills.mjs](scripts/sync-sf-skills.mjs)):
+- `platform-apex-generate`: Official Apex authoring, architecture, and review standards (with bundled `references/`).
+- `platform-apex-test-generate`: Official Apex test generation, TestDataFactory, mocking patterns (`references/mocking-patterns.md`), and bulk testing.
+- `platform-apex-test-run`: Apex test execution, coverage analysis, and test-fix loops.
+- `experience-lwc-generate`: Official LWC PICKLES methodology, wire service, SLDS, and Jest testing.
+- `platform-permission-set-generate`: Permission Set XML authoring and FLS/object permissions.
+- `platform-custom-object-generate`: Custom Object metadata XML and sharing models.
+- `platform-custom-field-generate`: Custom Field metadata XML authoring.
+- `platform-custom-metadata-type-generate`: Custom Metadata Type (`__mdt`) definitions and records.
+- `platform-validation-rule-generate`: Validation Rule metadata XML authoring.
+- `platform-soql-query`: SOQL/SOSL authoring, relationships, aggregates, and selectivity optimization.
+- `platform-metadata-retrieve`: `sf project retrieve start` patterns.
+- `platform-metadata-deploy`: `sf project deploy` validation, quick-deploy, and troubleshooting.
+- `dx-code-analyzer-run`: Salesforce Code Analyzer static analysis guidance.
+
+### Harness-Specific Complementary Skills
+- `triggers`: Logic-less triggers, handler delegation, recursion guards, `.trigger-meta.xml`.
+- `flows`: Direct `.flow-meta.xml` authoring for Record-Triggered, Autolaunched, and Screen Flows without external MCP dependencies.
+
+## Agent References (`.agent/references/`)
+
+- `shared-sandbox.md`: Reference knowledge automatically injected for the Architect, Developer, and Tester describing org drift risks, retrieve-before-edit expectations, and dry-run validation rules in shared development sandboxes.
+
+## Setup & Usage
+
+```bash
+npm install
+npm run typecheck
+npm run build
+npm test
+```
+
+### CLI Usage
+
+Run from inside a Salesforce DX workspace:
+
+```bash
+node dist/cli.js "Add an Account tier calculation service and trigger with validation rule" --dev-org dev-sandbox --base-branch main
+```
+
+Optional flags:
+- `--dev-org <alias>` (or `--org <alias>`): Shared development sandbox alias/username.
+- `--base-branch <branch>`: Base Git branch to create the new feature branch from (if omitted, the CLI prompts the human).
+- `--yes` / `-y`: Auto-approve intermediate specification/plan gates (never bypasses human branch choice when unset, human deployment confirmation, or target deployment org selection).
+
+### VS Code Chat Participant
+
+Package or run the extension in VS Code and invoke `@sf-sdd <feature request>` in GitHub Copilot Chat.
