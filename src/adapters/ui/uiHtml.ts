@@ -250,6 +250,9 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
   .feed .empty-feed { color: var(--muted); font-style: italic; }
   .file-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
   .file-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     background: var(--surface-2);
     border: 1px solid var(--border);
     border-radius: 999px;
@@ -257,6 +260,15 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
     font-size: 0.78rem;
     color: #bae6fd;
   }
+  .chip-remove {
+    background: transparent;
+    color: var(--muted);
+    padding: 0 3px;
+    font-size: 0.95rem;
+    line-height: 1;
+    border-radius: 50%;
+  }
+  .chip-remove:hover { color: #fca5a5; background: rgba(239, 68, 68, 0.2); }
   .spec-list { display: flex; flex-direction: column; gap: 8px; }
   .spec-item {
     display: flex;
@@ -398,18 +410,43 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
   let rawFeed = '';
   let attachedFiles = [];
 
-  contextFilesInput.addEventListener('change', async () => {
-    const files = Array.from(contextFilesInput.files || []);
-    attachedFiles = await Promise.all(
-      files.map(async (f) => ({ name: f.name, content: await f.text() }))
-    );
+  function renderAttachedFiles() {
     attachedFilesList.innerHTML = '';
-    attachedFiles.forEach((f) => {
+    attachedFiles.forEach((f, idx) => {
       const chip = document.createElement('span');
       chip.className = 'file-chip';
-      chip.textContent = f.name + ' (' + f.content.length + ' chars)';
+
+      const label = document.createElement('span');
+      label.textContent = f.name + ' (' + f.content.length + ' chars)';
+
+      const removeBtn = document.createElement('button');
+      removeBtn.type = 'button';
+      removeBtn.className = 'chip-remove';
+      removeBtn.title = 'Remove ' + f.name;
+      removeBtn.textContent = '×';
+      removeBtn.onclick = () => {
+        attachedFiles.splice(idx, 1);
+        renderAttachedFiles();
+      };
+
+      chip.append(label, removeBtn);
       attachedFilesList.appendChild(chip);
     });
+  }
+
+  contextFilesInput.addEventListener('change', async () => {
+    const files = Array.from(contextFilesInput.files || []);
+    for (const f of files) {
+      const content = await f.text();
+      const existingIdx = attachedFiles.findIndex((item) => item.name === f.name);
+      if (existingIdx !== -1) {
+        attachedFiles[existingIdx] = { name: f.name, content };
+      } else {
+        attachedFiles.push({ name: f.name, content });
+      }
+    }
+    contextFilesInput.value = '';
+    renderAttachedFiles();
   });
 
   function renderSpecHistory(specs) {
