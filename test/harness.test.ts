@@ -7,6 +7,8 @@ import { ROLE_POLICIES, isToolAllowed } from '../src/config/agentPolicies.ts';
 import { getUiHtml } from '../src/adapters/ui/uiHtml.ts';
 import { UiEvent, WebUiHostAdapter } from '../src/adapters/ui/webUiHostAdapter.ts';
 import { startWebUiServer } from '../src/adapters/ui/webUiServer.ts';
+import { createFeatureBranch, getCurrentBranch } from '../src/tools/gitTools.ts';
+import { execGit } from '../src/utils/processRunner.ts';
 import { ArchitectBriefSchema } from '../src/config/schemas/architectBrief.ts';
 import {
   HarnessConfigSchema,
@@ -655,5 +657,19 @@ test('startWebUiServer reports isSalesforceProject and allows switching workspac
     server.close();
     await fs.rm(tmpDir1, { recursive: true, force: true });
     await fs.rm(tmpDir2, { recursive: true, force: true });
+  }
+});
+
+test('createFeatureBranch handles unborn git repositories with no commits yet', async () => {
+  const tmpRepo = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-unborn-git-'));
+  try {
+    const init = await execGit(['init'], tmpRepo);
+    assert.equal(init.exitCode, 0);
+
+    await createFeatureBranch(tmpRepo, 'main', 'feature/test-branch');
+    const branch = await getCurrentBranch(tmpRepo);
+    assert.equal(branch, 'feature/test-branch');
+  } finally {
+    await fs.rm(tmpRepo, { recursive: true, force: true });
   }
 });

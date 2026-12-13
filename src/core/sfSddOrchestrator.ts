@@ -381,20 +381,27 @@ export async function runSalesforceSddPipeline(
 
   if (inGitRepo) {
     const branches = await listGitBranches(adapter.workspaceRoot);
-    const current = (await getCurrentBranch(adapter.workspaceRoot)) ?? 'main';
+    const current = await getCurrentBranch(adapter.workspaceRoot);
 
     baseBranch = adapter.baseBranch;
+    if (baseBranch && branches.length > 0 && !branches.includes(baseBranch)) {
+      baseBranch = undefined;
+    }
     if (!baseBranch) {
-      baseBranch = await adapter.promptInput(
-        'Select Base Git Branch',
-        'Which existing branch should the Architect create the feature branch from?',
-        {
-          choices: branches.length > 0 ? branches : [current],
-          defaultValue: current,
-          allowCustom: true,
-          requireHuman: true,
-        }
-      );
+      if (branches.length === 0) {
+        baseBranch = current ?? 'main';
+      } else {
+        baseBranch = await adapter.promptInput(
+          'Select Base Git Branch',
+          'Which existing branch should the Architect create the feature branch from?',
+          {
+            choices: branches,
+            defaultValue: current && branches.includes(current) ? current : branches[0],
+            allowCustom: true,
+            requireHuman: true,
+          }
+        );
+      }
     }
 
     featureBranch = await adapter.promptInput(
@@ -408,6 +415,7 @@ export async function runSalesforceSddPipeline(
 
     adapter.reportProgress(`Creating branch "${featureBranch}" from "${baseBranch}"...`);
     await createFeatureBranch(adapter.workspaceRoot, baseBranch, featureBranch);
+    session.baseBranch = baseBranch;
     adapter.streamText(`\nCreated and checked out branch \`${featureBranch}\` from \`${baseBranch}\`.\n`);
   } else {
     adapter.streamText('\nWorkspace is not a Git repository — skipping branch creation.\n');

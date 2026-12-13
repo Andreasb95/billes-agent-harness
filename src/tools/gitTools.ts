@@ -18,9 +18,16 @@ export async function isGitRepo(workspaceRoot: string): Promise<boolean> {
 
 export async function getCurrentBranch(workspaceRoot: string): Promise<string | undefined> {
   const res = await execGit(['rev-parse', '--abbrev-ref', 'HEAD'], workspaceRoot);
-  if (res.exitCode !== 0) return undefined;
-  const branch = res.stdout.trim();
-  return branch || undefined;
+  if (res.exitCode === 0) {
+    const branch = res.stdout.trim();
+    if (branch) return branch;
+  }
+  const sym = await execGit(['symbolic-ref', '--short', 'HEAD'], workspaceRoot);
+  if (sym.exitCode === 0) {
+    const branch = sym.stdout.trim();
+    if (branch) return branch;
+  }
+  return undefined;
 }
 
 export async function listGitBranches(workspaceRoot: string): Promise<string[]> {
@@ -44,9 +51,38 @@ export async function createFeatureBranch(
     throw new Error(`Invalid new branch name: "${newBranch}".`);
   }
 
-  const checkoutBase = await execGit(['checkout', baseBranch], workspaceRoot);
-  if (checkoutBase.exitCode !== 0) {
-    throw new Error(`Failed to check out base branch "${baseBranch}": ${checkoutBase.stderr || checkoutBase.stdout}`);
+  const hasHead = (await execGit(['rev-parse', '--verify', 'HEAD'], workspaceRoot)).exitCode === 0;
+  if (!hasHead) {
+    const current = await getCurrentBranch(workspaceRoot);
+    if (current === newBranch) return;
+    const orphanCreate = await execGit(['checkout', '-b', newBranch], workspaceRoot);
+    if (orphanCreate.exitCode !== 0) {
+      throw new Error(
+        `Failed to create initial branch "${newBranch}": ${orphanCreate.stderr || orphanCreate.stdout}`
+      );
+    }
+    return;
+  }
+
+  const localBase = await execGit(['rev-parse', '--verify', `refs/heads/${baseBranch}`], workspaceRoot);
+  if (localBase.exitCode === 0) {
+    const checkoutBase = await execGit(['checkout', baseBranch], workspaceRoot);
+    if (checkoutBase.exitCode !== 0) {
+      throw new Error(`Failed to check out base branch "${baseBranch}": ${checkoutBase.stderr || checkoutBase.stdout}`);
+    }
+  } else {
+    const remoteBase = await execGit(['rev-parse', '--verify', `refs/remotes/origin/${baseBranch}`], workspaceRoot);
+    if (remoteBase.exitCode !== 0) {
+      throw new Error(
+        `Base branch "${baseBranch}" does not exist locally or on origin.`
+      );
+    }
+    const checkoutRemoteBase = await execGit(['checkout', '-b', baseBranch, `origin/${baseBranch}`], workspaceRoot);
+    if (checkoutRemoteBase.exitCode !== 0) {
+      throw new Error(
+        `Failed to check out remote base branch "origin/${baseBranch}": ${checkoutRemoteBase.stderr || checkoutRemoteBase.stdout}`
+      );
+    }
   }
 
   const existing = await execGit(['rev-parse', '--verify', `refs/heads/${newBranch}`], workspaceRoot);
