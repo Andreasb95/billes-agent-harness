@@ -101,7 +101,7 @@ export const ROLE_POLICIES: Record<SddRole, RolePolicy> = {
       'platform-validation-rule-generate',
     ],
     references: [],
-    allowedTools: ['load_skill', 'list_project_files', 'read_project_file', 'git_diff'],
+    allowedTools: ['load_skill', 'list_project_files', 'read_project_file', 'git_diff', 'run_quality_tool'],
     allowedSfOperations: [],
     tier: 'reasoning',
   },

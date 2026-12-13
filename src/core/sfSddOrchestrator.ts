@@ -3,6 +3,7 @@ import * as path from 'node:path';
 import { z } from 'zod';
 import { ROLE_POLICIES, SddRole, isToolAllowed } from '../config/agentPolicies';
 import { ArchitectBrief, ArchitectBriefSchema } from '../config/schemas/architectBrief';
+import { loadHarnessConfig } from '../config/schemas/qualityConfig';
 import { ReviewVerdict, ReviewVerdictSchema } from '../config/schemas/reviewVerdict';
 import { SwarmPlan, SwarmPlanSchema, TestPackage, WorkPackage } from '../config/schemas/swarmPlan';
 import { TesterDefect, TesterReport } from '../config/schemas/testerReport';
@@ -16,6 +17,7 @@ import {
   listGitBranches,
 } from '../tools/gitTools';
 import { createScopedTools } from '../tools/scopedFileTools';
+import { createQualityToolsTool, runConfiguredQualityTool } from '../tools/qualityTools';
 import { createSfCliTool, createSfDeployTool, createSfOrgListTool, listAuthenticatedOrgs } from '../tools/sfCliTool';
 import { extractJsonString } from '../utils/jsonExtractor';
 import { toSchemaJson } from '../utils/processRunner';
@@ -429,11 +431,8 @@ export async function runSalesforceSddPipeline(
   // STAGE 6: CRITICAL CODE REVIEWER LOOP + GIT PUSH
   // =========================================================================
   const revPolicy = ROLE_POLICIES.reviewer;
-  const revTools = [
-    ...createScopedTools(adapter.workspaceRoot, []),
-    createGitDiffTool(adapter.workspaceRoot, baseBranch),
-    ...(adapter.getExternalTools?.() ?? []),
-  ].filter((t) => isToolAllowed(t.name, revPolicy.allowedTools));
+  const harnessConfig = await loadHarnessConfig(adapter.workspaceRoot);
+  const enabledQualityTools = harnessConfig.reviewer.qualityTools.filter((t) => t.enabled);
 
   const reviewJsonSchema = JSON.stringify(toSchemaJson(ReviewVerdictSchema), null, 2);
   const allModifiedFiles = Array.from(
@@ -443,9 +442,46 @@ export async function runSalesforceSddPipeline(
     ])
   );
 
+  const revTools = [
+    ...createScopedTools(adapter.workspaceRoot, []),
+    createGitDiffTool(adapter.workspaceRoot, baseBranch),
+    ...(enabledQualityTools.length > 0
+      ? [
+          createQualityToolsTool(adapter.workspaceRoot, enabledQualityTools, {
+            targetFiles: allModifiedFiles,
+            branch: featureBranch,
+          }),
+        ]
+      : []),
+    ...(adapter.getExternalTools?.() ?? []),
+  ].filter((t) => isToolAllowed(t.name, revPolicy.allowedTools));
+
   let finalVerdict: ReviewVerdict | undefined;
 
   for (let reviewCycle = 1; reviewCycle <= 2; reviewCycle++) {
+    const autoQualityReports: string[] = [];
+    const autoTools = enabledQualityTools.filter((t) => t.autoRunBeforeReview);
+    if (autoTools.length > 0) {
+      adapter.reportProgress(`Running ${autoTools.length} configured code quality tool(s)...`);
+      for (const qTool of autoTools) {
+        const result = await runConfiguredQualityTool(adapter.workspaceRoot, qTool, {
+          targetFiles: allModifiedFiles,
+          branch: featureBranch,
+        });
+        adapter.streamText(`- Quality Tool **${result.name}** (\`${result.preset}\`): ${result.status.toUpperCase()} — ${result.summary}\n`);
+        autoQualityReports.push(
+          `### ${result.name} (${result.toolId} / ${result.preset}) -> ${result.status.toUpperCase()}\nSummary: ${result.summary}\nDetails:\n${result.details}`
+        );
+      }
+    }
+
+    const qualitySection =
+      autoQualityReports.length > 0
+        ? `AUTOMATED CODE QUALITY TOOL REPORTS:\n${autoQualityReports.join('\n\n')}`
+        : enabledQualityTools.length > 0
+          ? `ENABLED QUALITY TOOLS (run via run_quality_tool): ${enabledQualityTools.map((t) => `${t.id} (${t.preset})`).join(', ')}`
+          : '';
+
     finalVerdict = await generateValidatedJson(
       adapter,
       [
@@ -457,9 +493,12 @@ export async function runSalesforceSddPipeline(
             `ACCEPTANCE CRITERIA:\n${brief.acceptanceCriteria.map((c) => `- ${c}`).join('\n')}`,
             `DETECTED CODEBASE MOCKING PATTERN: ${plan.detectedMockingPattern}`,
             `MODIFIED / CREATED FILES:\n${allModifiedFiles.map((f) => `- ${f}`).join('\n')}`,
-            'Use read_project_file and git_diff to inspect every file thoroughly.',
+            qualitySection,
+            'Use read_project_file, git_diff, and run_quality_tool (if configured) to inspect every file thoroughly.',
             `Respond EXCLUSIVELY with valid JSON matching ReviewVerdict:\n${reviewJsonSchema}`,
-          ].join('\n\n'),
+          ]
+            .filter(Boolean)
+            .join('\n\n'),
         },
       ],
       revTools,

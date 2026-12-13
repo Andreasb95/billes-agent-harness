@@ -1,0 +1,53 @@
+{
+  "reviewer": {
+    "qualityTools": [
+      {
+        "id": "sonarqube-cloud",
+        "name": "SonarQube Quality Gate",
+        "preset": "sonarqube",
+        "enabled": false,
+        "autoRunBeforeReview": true,
+        "mode": "api",
+        "hostUrl": "https://sonarcloud.io",
+        "projectKey": "my-org_my-salesforce-repo",
+        "organization": "my-org",
+        "tokenEnvVar": "SONAR_TOKEN"
+      },
+      {
+        "id": "sf-code-analyzer",
+        "name": "Salesforce Code Analyzer",
+        "preset": "sf-code-analyzer",
+        "enabled": true,
+        "autoRunBeforeReview": true,
+        "ruleSelector": "Recommended",
+        "severityThreshold": 3
+      },
+      {
+        "id": "pmd-apex",
+        "name": "PMD Apex Ruleset",
+        "preset": "pmd",
+        "enabled": false,
+        "autoRunBeforeReview": true,
+        "ruleset": "category/apex/bestpractices.xml",
+        "command": "pmd"
+      },
+      {
+        "id": "lwc-eslint",
+        "name": "LWC ESLint",
+        "preset": "eslint",
+        "enabled": false,
+        "autoRunBeforeReview": true,
+        "command": "npx"
+      },
+      {
+        "id": "custom-scanner",
+        "name": "Custom Project Quality Script",
+        "preset": "custom",
+        "enabled": false,
+        "autoRunBeforeReview": false,
+        "command": "node",
+        "args": ["scripts/quality-check.mjs", "--branch", "{branch}", "{files}"]
+      }
+    ]
+  }
+}

@@ -5,12 +5,14 @@ import * as path from 'node:path';
 import { test } from 'node:test';
 import { ROLE_POLICIES, isToolAllowed } from '../src/config/agentPolicies.ts';
 import { ArchitectBriefSchema } from '../src/config/schemas/architectBrief.ts';
+import { HarnessConfigSchema, loadHarnessConfig } from '../src/config/schemas/qualityConfig.ts';
 import { ReviewVerdictSchema } from '../src/config/schemas/reviewVerdict.ts';
 import { SwarmPlanSchema, TestPackage, WorkPackage } from '../src/config/schemas/swarmPlan.ts';
 import { TesterReportSchema } from '../src/config/schemas/testerReport.ts';
 import { routeFailuresToPackages } from '../src/core/gates/errorRouter.ts';
 import { loadRoleReferences } from '../src/core/referenceLoader.ts';
 import { discoverSkills, loadSkillContent } from '../src/core/skillLoader.ts';
+import { createQualityToolsTool, runConfiguredQualityTool } from '../src/tools/qualityTools.ts';
 import { createScopedTools } from '../src/tools/scopedFileTools.ts';
 import { extractJsonString } from '../src/utils/jsonExtractor.ts';
 import { toSchemaJson } from '../src/utils/processRunner.ts';
@@ -331,5 +333,90 @@ test('TesterReportSchema parses acceptanceCriteriaCoverage traceability records'
   if (parsed.success) {
     assert.equal(parsed.data.acceptanceCriteriaCoverage.length, 1);
     assert.equal(parsed.data.acceptanceCriteriaCoverage[0].status, 'covered');
+  }
+});
+
+test('HarnessConfigSchema, loadHarnessConfig, and Reviewer quality tools work end-to-end', async () => {
+  // Reviewer policy grants run_quality_tool while staying read-only
+  assert.equal(isToolAllowed('run_quality_tool', ROLE_POLICIES.reviewer.allowedTools), true);
+  assert.equal(isToolAllowed('write_project_file', ROLE_POLICIES.reviewer.allowedTools), false);
+  assert.equal(isToolAllowed('sf_deploy', ROLE_POLICIES.reviewer.allowedTools), false);
+
+  // Duplicate tool IDs are rejected
+  const dupConfig = {
+    reviewer: {
+      qualityTools: [
+        { id: 'dup', name: 'Tool A', preset: 'sf-code-analyzer' },
+        { id: 'dup', name: 'Tool B', preset: 'pmd', ruleset: 'category/apex/bestpractices.xml' },
+      ],
+    },
+  };
+  assert.equal(HarnessConfigSchema.safeParse(dupConfig).success, false);
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-quality-'));
+  try {
+    // Missing config returns empty qualityTools cleanly
+    const defaultCfg = await loadHarnessConfig(tmpDir);
+    assert.deepEqual(defaultCfg.reviewer.qualityTools, []);
+
+    // Custom quality tool executes with {files} and {branch} expansion
+    const cfg = HarnessConfigSchema.parse({
+      reviewer: {
+        qualityTools: [
+          {
+            id: 'node-echo',
+            name: 'Node Quality Check',
+            preset: 'custom',
+            command: process.execPath,
+            args: ['-e', 'console.log(JSON.stringify(process.argv.slice(1)))', '--', '--branch', '{branch}', '{files}'],
+          },
+          {
+            id: 'sonar-api',
+            name: 'SonarQube API',
+            preset: 'sonarqube',
+            mode: 'api',
+            hostUrl: 'https://sonarcloud.io',
+            projectKey: 'acme_sf',
+            tokenEnvVar: 'NON_EXISTENT_SONAR_TOKEN_TEST',
+          },
+        ],
+      },
+    });
+
+    await fs.writeFile(path.join(tmpDir, 'sf-sdd.config.json'), JSON.stringify(cfg), 'utf-8');
+    const loaded = await loadHarnessConfig(tmpDir);
+    assert.equal(loaded.reviewer.qualityTools.length, 2);
+
+    const qTool = createQualityToolsTool(tmpDir, loaded.reviewer.qualityTools, {
+      targetFiles: ['force-app/main/default/classes/AccountService.cls'],
+      branch: 'feature/account-tier',
+    });
+
+    const listRes = (await qTool.execute({ action: 'list' })) as { tools: Array<{ id: string }> };
+    assert.deepEqual(
+      listRes.tools.map((t) => t.id),
+      ['node-echo', 'sonar-api']
+    );
+
+    const customRes = (await qTool.execute({ action: 'run', toolId: 'node-echo' })) as {
+      status: string;
+      details: string;
+    };
+    assert.equal(customRes.status, 'passed');
+    const echoedArgs = JSON.parse(customRes.details.trim()) as string[];
+    assert.deepEqual(echoedArgs, [
+      '--branch',
+      'feature/account-tier',
+      'force-app/main/default/classes/AccountService.cls',
+    ]);
+
+    // Missing SonarQube token env var degrades gracefully to unavailable
+    const sonarRes = await runConfiguredQualityTool(tmpDir, loaded.reviewer.qualityTools[1], {
+      targetFiles: ['force-app/main/default/classes/AccountService.cls'],
+      branch: 'feature/account-tier',
+    });
+    assert.equal(sonarRes.status, 'unavailable');
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

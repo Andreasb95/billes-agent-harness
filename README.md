@@ -48,7 +48,7 @@ Stakeholder Feature Request
 | **Solution Architect** | Evaluates complexity, detects mocking framework, plans WorkPackages | Read-only files, `load_skill`, `git_inspect`, `sf_org_list`, read-only `sf_cli` (`soql_query`, `describe_sobject`) |
 | **Developer** | Implements assigned `WorkPackage` (`allowedFiles` scoped) and emits Technical Handover | `load_skill`, `read_project_file`, `write_project_file` (with shared-sandbox retrieve guard), `sf_cli` (`retrieve`, `soql_query`, `describe_sobject`, `validate`) |
 | **Tester** | Verifies Business Developer Acceptance Criteria using Technical Handover, codebase mocking, and Apex CLI validation | `load_skill`, `read_project_file`, `write_project_file` (test files), `sf_cli` (`retrieve`, `soql_query`, `describe_sobject`, `validate_with_tests`, `run_apex_tests`) |
-| **Reviewer** | Critically audits Developer + Tester code for simplicity & best practices | Read-only (`load_skill`, `list_project_files`, `read_project_file`, `git_diff`) |
+| **Reviewer** | Critically audits Developer + Tester code for simplicity, best practices & quality gates | Read-only (`load_skill`, `list_project_files`, `read_project_file`, `git_diff`, `run_quality_tool`) |
 | **Deploy Manager** | Executes final deployment after human sign-off | Exclusive `sf_deploy` tool locked to the exact human-approved target org |
 
 ## Shared Development Sandbox Safeguard
@@ -82,6 +82,18 @@ Synced via `npm run sync:skills` ([scripts/sync-sf-skills.mjs](scripts/sync-sf-s
 ## Agent References (`.agent/references/`)
 
 - `shared-sandbox.md`: Reference knowledge automatically injected for the Architect, Developer, and Tester describing org drift risks, retrieve-before-edit expectations, and dry-run validation rules in shared development sandboxes.
+
+## Configurable Code Quality Tools (Reviewer)
+
+Copy [sf-sdd.config.example.json](sf-sdd.config.example.json) to `sf-sdd.config.json` in your Salesforce project root to enable automated quality checks before and during the **Critical Code Reviewer** stage:
+
+- **`sonarqube`**: Queries SonarQube / SonarCloud Quality Gate & open issues via Web API (`mode: "api"`) or runs `sonar-scanner` (`mode: "scanner"`). Reads tokens securely from an environment variable (default `SONAR_TOKEN`).
+- **`sf-code-analyzer`**: Runs `sf code-analyzer run` against changed files with configurable `ruleSelector` and `severityThreshold`.
+- **`pmd`**: Runs PMD Apex rulesets against modified `.cls`/`.trigger` files.
+- **`eslint`**: Runs ESLint against modified `.js`/`.ts` files (such as LWC controllers and Jest tests).
+- **`custom`**: Runs any project-specific CLI linter/scanner with `{files}`, `{filesCsv}`, `{branch}`, and `{workspaceRoot}` placeholders.
+
+Tools with `autoRunBeforeReview: true` execute automatically before each review round, and the Reviewer can also invoke any enabled tool on demand via `run_quality_tool`.
 
 ## Setup & Usage
 

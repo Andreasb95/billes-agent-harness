@@ -1,0 +1,132 @@
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
+import { z } from 'zod';
+
+const ToolIdSchema = z
+  .string()
+  .regex(/^[a-z0-9-]+$/, 'Tool ID must contain only lowercase letters, digits, and hyphens');
+
+const BaseToolFields = {
+  id: ToolIdSchema,
+  name: z.string().min(2),
+  enabled: z.boolean().default(true),
+  autoRunBeforeReview: z.boolean().default(true),
+  timeoutMs: z.number().int().min(5000).max(600_000).default(120_000),
+};
+
+export const SonarQubeToolConfigSchema = z.object({
+  ...BaseToolFields,
+  preset: z.literal('sonarqube'),
+  mode: z.enum(['api', 'scanner']).default('api'),
+  hostUrl: z.string().url(),
+  projectKey: z.string().min(1),
+  organization: z.string().min(1).optional(),
+  tokenEnvVar: z
+    .string()
+    .regex(/^[A-Z0-9_]+$/, 'tokenEnvVar must be an uppercase environment variable name')
+    .default('SONAR_TOKEN'),
+  sources: z.string().min(1).default('force-app'),
+});
+
+export const SfCodeAnalyzerToolConfigSchema = z.object({
+  ...BaseToolFields,
+  preset: z.literal('sf-code-analyzer'),
+  ruleSelector: z.string().min(1).default('Recommended'),
+  severityThreshold: z.number().int().min(1).max(5).default(3),
+  timeoutMs: z.number().int().min(5000).max(600_000).default(180_000),
+});
+
+export const PmdToolConfigSchema = z.object({
+  ...BaseToolFields,
+  preset: z.literal('pmd'),
+  ruleset: z.string().min(1),
+  command: z.string().min(1).default('pmd'),
+});
+
+export const EslintToolConfigSchema = z.object({
+  ...BaseToolFields,
+  preset: z.literal('eslint'),
+  command: z.string().min(1).default('npx'),
+  extraArgs: z.array(z.string()).default([]),
+});
+
+export const CustomQualityToolConfigSchema = z.object({
+  ...BaseToolFields,
+  preset: z.literal('custom'),
+  command: z.string().min(1),
+  args: z.array(z.string()).default([]),
+  workingDir: z
+    .string()
+    .refine((d) => !d.includes('..') && !path.isAbsolute(d), 'workingDir must be workspace-relative without ".."')
+    .optional(),
+});
+
+export const QualityToolConfigSchema = z.discriminatedUnion('preset', [
+  SonarQubeToolConfigSchema,
+  SfCodeAnalyzerToolConfigSchema,
+  PmdToolConfigSchema,
+  EslintToolConfigSchema,
+  CustomQualityToolConfigSchema,
+]);
+
+export const HarnessConfigSchema = z
+  .object({
+    reviewer: z
+      .object({
+        qualityTools: z.array(QualityToolConfigSchema).default([]),
+      })
+      .default({ qualityTools: [] }),
+  })
+  .superRefine((config, ctx) => {
+    const seenIds = new Set<string>();
+    for (const tool of config.reviewer.qualityTools) {
+      if (seenIds.has(tool.id)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Duplicate quality tool ID "${tool.id}" in reviewer.qualityTools.`,
+          path: ['reviewer', 'qualityTools'],
+        });
+      }
+      seenIds.add(tool.id);
+    }
+  });
+
+export type SonarQubeToolConfig = z.infer<typeof SonarQubeToolConfigSchema>;
+export type SfCodeAnalyzerToolConfig = z.infer<typeof SfCodeAnalyzerToolConfigSchema>;
+export type PmdToolConfig = z.infer<typeof PmdToolConfigSchema>;
+export type EslintToolConfig = z.infer<typeof EslintToolConfigSchema>;
+export type CustomQualityToolConfig = z.infer<typeof CustomQualityToolConfigSchema>;
+export type QualityToolConfig = z.infer<typeof QualityToolConfigSchema>;
+export type HarnessConfig = z.infer<typeof HarnessConfigSchema>;
+
+export const CONFIG_FILE_NAME = 'sf-sdd.config.json';
+
+export async function loadHarnessConfig(workspaceRoot: string): Promise<HarnessConfig> {
+  const configPath = path.join(workspaceRoot, CONFIG_FILE_NAME);
+  let raw: string;
+  try {
+    raw = await fs.readFile(configPath, 'utf-8');
+  } catch (err: unknown) {
+    const nodeErr = err as { code?: string };
+    if (nodeErr.code === 'ENOENT') {
+      return { reviewer: { qualityTools: [] } };
+    }
+    throw err;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : 'Invalid JSON';
+    throw new Error(`Failed to parse ${CONFIG_FILE_NAME}: ${msg}`);
+  }
+
+  const validated = HarnessConfigSchema.safeParse(parsed);
+  if (!validated.success) {
+    const details = validated.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ');
+    throw new Error(`Invalid ${CONFIG_FILE_NAME}: ${details}`);
+  }
+
+  return validated.data;
+}
