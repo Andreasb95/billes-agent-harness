@@ -15,16 +15,27 @@ export function createCopilotCliProvider() {
       reasoning: 'claude-opus-4.6',
     };
 
-    const session = await client.createSession({
-      model: modelMap[tier],
-      onPermissionRequest: approveAll,
-      tools: tools.map((t) => ({
-        name: t.name,
-        description: t.description,
-        parameters: t.inputSchema,
-        handler: async (args: unknown) => t.execute(args),
-      })),
-    });
+    let session;
+    try {
+      session = await client.createSession({
+        model: modelMap[tier],
+        onPermissionRequest: approveAll,
+        tools: tools.map((t) => ({
+          name: t.name,
+          description: t.description,
+          parameters: t.inputSchema,
+          handler: async (args: unknown) => t.execute(args),
+        })),
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('Could not resolve @github/copilot-sdk-')) {
+        throw new Error(
+          `${msg}\n\nNote: If you ran dist/cli.js from inside an installed VS Code .vsix directory (which omits node_modules), run the CLI from your Salesforce DX project using the repo's dist/cli.js (where node_modules/@github/copilot-sdk-* is installed), or run "npm install" in the harness directory.`
+        );
+      }
+      throw err;
+    }
 
     try {
       const prompt = messages.map((m) => `[${m.role.toUpperCase()}]\n${m.content}`).join('\n\n');

@@ -1,5 +1,4 @@
 import * as fs from 'node:fs/promises';
-import * as path from 'node:path';
 import { z } from 'zod';
 import { ROLE_POLICIES, SddRole, isToolAllowed } from '../config/agentPolicies';
 import { ArchitectBrief, ArchitectBriefSchema } from '../config/schemas/architectBrief';
@@ -24,6 +23,7 @@ import { toSchemaJson } from '../utils/processRunner';
 import { routeFailuresToPackages } from './gates/errorRouter';
 import { runSalesforceValidationGate, ValidationGateResult } from './gates/salesforceValidationGate';
 import { retrieveExistingFilesFromSharedSandbox } from './gates/sharedSandboxRetrieveGate';
+import { resolveAgentFile } from './agentAssets';
 import { ChatMessage, IdeHostAdapter, ToolDefinition } from './hostAdapter';
 import { loadRoleReferences } from './referenceLoader';
 import { discoverSkills } from './skillLoader';
@@ -32,7 +32,8 @@ import { runDeveloperSwarm, runTesterSwarm } from './swarmScheduler';
 const SKIP_ORG_CHOICE = 'Skip org validation (offline workspace mode)';
 
 async function readRoleMd(workspaceRoot: string, role: SddRole): Promise<string> {
-  return fs.readFile(path.join(workspaceRoot, '.agent', 'roles', `${role}.md`), 'utf-8');
+  const rolePath = await resolveAgentFile(workspaceRoot, 'roles', `${role}.md`);
+  return fs.readFile(rolePath, 'utf-8');
 }
 
 async function generateValidatedJson<T>(

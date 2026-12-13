@@ -1,5 +1,6 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { getAgentSearchDirs } from './agentAssets';
 
 export interface SkillMeta {
   name: string;
@@ -50,37 +51,53 @@ async function collectSubFiles(dirPath: string, skillRoot: string, results: stri
   }
 }
 
+async function resolveSkillRoot(workspaceRoot: string, skillName: string): Promise<string> {
+  const searchDirs = getAgentSearchDirs(workspaceRoot, 'skills');
+  for (const dir of searchDirs) {
+    const candidate = path.join(dir, skillName);
+    try {
+      await fs.access(path.join(candidate, 'SKILL.md'));
+      return candidate;
+    } catch {}
+  }
+  return path.join(searchDirs[0], skillName);
+}
+
 export async function discoverSkills(workspaceRoot: string): Promise<SkillMeta[]> {
-  const skillsDir = path.join(workspaceRoot, '.agent', 'skills');
+  const seen = new Set<string>();
   const results: SkillMeta[] = [];
 
-  try {
-    const entries = await fs.readdir(skillsDir, { withFileTypes: true });
-    for (const entry of entries) {
-      let isDir = entry.isDirectory();
-      if (!isDir && entry.isSymbolicLink()) {
+  for (const skillsDir of getAgentSearchDirs(workspaceRoot, 'skills')) {
+    try {
+      const entries = await fs.readdir(skillsDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (seen.has(entry.name)) continue;
+        let isDir = entry.isDirectory();
+        if (!isDir && entry.isSymbolicLink()) {
+          try {
+            isDir = (await fs.stat(path.join(skillsDir, entry.name))).isDirectory();
+          } catch {
+            continue;
+          }
+        }
+        if (!isDir) continue;
+        const skillFile = path.join(skillsDir, entry.name, 'SKILL.md');
         try {
-          isDir = (await fs.stat(path.join(skillsDir, entry.name))).isDirectory();
+          const content = await fs.readFile(skillFile, 'utf-8');
+          const descMatch = content.match(/description:\s*(.+)/);
+          seen.add(entry.name);
+          results.push({
+            name: entry.name,
+            description: descMatch ? stripYamlQuotes(descMatch[1]) : 'Salesforce skill documentation',
+            dirPath: path.join(skillsDir, entry.name),
+          });
         } catch {
-          continue;
+          // Ignore folders without a readable SKILL.md
         }
       }
-      if (!isDir) continue;
-      const skillFile = path.join(skillsDir, entry.name, 'SKILL.md');
-      try {
-        const content = await fs.readFile(skillFile, 'utf-8');
-        const descMatch = content.match(/description:\s*(.+)/);
-        results.push({
-          name: entry.name,
-          description: descMatch ? stripYamlQuotes(descMatch[1]) : 'Salesforce skill documentation',
-          dirPath: path.join(skillsDir, entry.name),
-        });
-      } catch {
-        // Ignore folders without a readable SKILL.md
-      }
+    } catch {
+      // Directory does not exist
     }
-  } catch {
-    // .agent/skills directory does not exist yet
   }
 
   return results;
@@ -90,7 +107,7 @@ export async function listSkillResources(workspaceRoot: string, skillName: strin
   if (!/^[a-z0-9-]+$/.test(skillName)) {
     throw new Error(`Invalid skill name: "${skillName}". Expected lowercase alphanumeric with hyphens.`);
   }
-  const skillRoot = path.resolve(workspaceRoot, '.agent', 'skills', skillName);
+  const skillRoot = await resolveSkillRoot(workspaceRoot, skillName);
   const files: string[] = [];
   await collectSubFiles(skillRoot, skillRoot, files);
   return files.sort();
@@ -105,7 +122,7 @@ export async function loadSkillContent(
     throw new Error(`Invalid skill name: "${skillName}". Expected lowercase alphanumeric with hyphens.`);
   }
 
-  const skillRoot = path.resolve(workspaceRoot, '.agent', 'skills', skillName);
+  const skillRoot = await resolveSkillRoot(workspaceRoot, skillName);
 
   if (subPath) {
     const cleanSub = subPath.replace(/\\/g, '/').replace(/^\/+/, '');

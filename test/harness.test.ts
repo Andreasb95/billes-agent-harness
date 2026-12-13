@@ -522,3 +522,19 @@ test('VS Code extension manifest uses modern Language Model Tool and Custom Agen
   const agentMd = await fs.readFile(path.join(process.cwd(), '.github', 'agents', 'sf-sdd.agent.md'), 'utf-8');
   assert.match(agentMd, /sfSddPipeline/);
 });
+
+test('agentAssets resolves bundled .agent/ skills and references when run from an external Salesforce project', async () => {
+  const externalSfProject = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-external-proj-'));
+  try {
+    const skills = await discoverSkills(externalSfProject);
+    assert.ok(skills.some((s) => s.name === 'platform-apex-generate'));
+
+    const apexSkill = await loadSkillContent(externalSfProject, 'platform-apex-generate');
+    assert.match(apexSkill, /platform-apex-generate/);
+
+    const ref = await loadRoleReferences(externalSfProject, ['shared-sandbox']);
+    assert.match(ref, /Shared Development Sandbox Reference/);
+  } finally {
+    await fs.rm(externalSfProject, { recursive: true, force: true });
+  }
+});
