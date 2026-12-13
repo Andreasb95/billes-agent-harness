@@ -28,10 +28,34 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
     color: var(--text);
     line-height: 1.5;
   }
-  .container {
-    max-width: 980px;
+  .app-shell {
+    max-width: 1360px;
     margin: 0 auto;
-    padding: 24px 20px 60px;
+    padding: 20px 20px 60px;
+    display: grid;
+    grid-template-columns: 310px minmax(0, 1fr);
+    gap: 20px;
+    align-items: start;
+  }
+  .sidebar {
+    position: sticky;
+    top: 20px;
+    max-height: calc(100vh - 40px);
+    overflow-y: auto;
+  }
+  .sidebar-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .sidebar-header h2 { margin: 0; }
+  .btn-sm { padding: 5px 10px; font-size: 0.78rem; }
+  .main-panel { min-width: 0; }
+  @media (max-width: 960px) {
+    .app-shell { grid-template-columns: 1fr; }
+    .sidebar { position: static; max-height: none; }
   }
   header {
     display: flex;
@@ -269,21 +293,21 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
     border-radius: 50%;
   }
   .chip-remove:hover { color: #fca5a5; background: rgba(239, 68, 68, 0.2); }
-  .spec-list { display: flex; flex-direction: column; gap: 8px; }
+  .spec-list { display: flex; flex-direction: column; gap: 10px; }
   .spec-item {
     display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
     background: var(--bg);
     border: 1px solid var(--border);
     border-radius: 8px;
-    padding: 10px 14px;
-    flex-wrap: wrap;
+    padding: 10px 12px;
   }
-  .spec-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
-  .spec-title { font-weight: 600; font-size: 0.92rem; }
-  .spec-sub { font-size: 0.78rem; color: var(--muted); }
+  .spec-item:hover { border-color: var(--accent); }
+  .spec-meta { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+  .spec-title { font-weight: 600; font-size: 0.88rem; word-break: break-word; }
+  .spec-sub { font-size: 0.75rem; color: var(--muted); }
   .pill {
     display: inline-block;
     padding: 2px 8px;
@@ -300,7 +324,18 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
 </style>
 </head>
 <body>
-<div class="container">
+<div class="app-shell">
+  <aside class="sidebar">
+    <div class="card" id="historyCard">
+      <div class="sidebar-header">
+        <h2>Spec History</h2>
+        <button id="newSpecBtn" class="btn-secondary btn-sm" type="button">+ New Spec</button>
+      </div>
+      <div id="specList" class="spec-list"><span class="empty-feed">No specs recorded yet.</span></div>
+    </div>
+  </aside>
+
+  <main class="main-panel">
   <header>
     <div class="brand">
       <h1>Salesforce SDD Agent Harness</h1>
@@ -350,11 +385,6 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
     </div>
   </div>
 
-  <div class="card" id="historyCard">
-    <h2>Spec History (Open &amp; Completed)</h2>
-    <div id="specList" class="spec-list"><span class="empty-feed">No specs recorded yet.</span></div>
-  </div>
-
   <div class="card gate-card hidden" id="gateCard">
     <h2 id="gateTitle">Action Required</h2>
     <p id="gateDescription"></p>
@@ -375,6 +405,7 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
     <div class="status-bar" id="liveStatus">Waiting to start...</div>
     <div class="feed" id="feed"><span class="empty-feed">No output yet.</span></div>
   </div>
+  </main>
 </div>
 
 <script>
@@ -389,6 +420,7 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
   const orgSelect = document.getElementById('orgSelect');
   const branchSelect = document.getElementById('branchSelect');
   const startBtn = document.getElementById('startBtn');
+  const newSpecBtn = document.getElementById('newSpecBtn');
   const statusDot = document.getElementById('statusDot');
   const statusBadge = document.getElementById('statusBadge');
   const workspaceLabel = document.getElementById('workspaceLabel');
@@ -795,6 +827,16 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
         break;
     }
   }
+
+  newSpecBtn.onclick = () => {
+    feedStarted = false;
+    rawFeed = '';
+    feed.innerHTML = '<span class="empty-feed">No output yet.</span>';
+    liveStatus.textContent = 'Ready for a new spec.';
+    setBadge('', 'Ready');
+    document.querySelectorAll('.step').forEach((el) => el.classList.remove('active', 'done'));
+    featureInput.focus();
+  };
 
   startBtn.onclick = () => {
     const featureRequest = featureInput.value.trim();
