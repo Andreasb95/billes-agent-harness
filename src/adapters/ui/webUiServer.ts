@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import * as fs from 'node:fs/promises';
 import * as http from 'node:http';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
 import { runSalesforceSddPipeline } from '../../core/sfSddOrchestrator';
@@ -12,6 +13,34 @@ import { getUiHtml } from './uiHtml';
 import { UiEvent, WebUiHostAdapter } from './webUiHostAdapter';
 
 const execFileAsync = promisify(execFile);
+
+export function getDefaultUiStatePath(): string {
+  return path.join(os.homedir(), '.sf-sdd-harness', 'ui-state.json');
+}
+
+export async function loadLastWorkspaceRoot(stateFilePath = getDefaultUiStatePath()): Promise<string | undefined> {
+  try {
+    const raw = await fs.readFile(stateFilePath, 'utf-8');
+    const parsed = JSON.parse(raw) as { lastWorkspaceRoot?: unknown };
+    if (typeof parsed.lastWorkspaceRoot !== 'string' || !parsed.lastWorkspaceRoot.trim()) {
+      return undefined;
+    }
+    const resolved = path.resolve(parsed.lastWorkspaceRoot);
+    const stat = await fs.stat(resolved).catch(() => undefined);
+    return stat?.isDirectory() ? resolved : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function saveLastWorkspaceRoot(
+  workspaceRoot: string,
+  stateFilePath = getDefaultUiStatePath()
+): Promise<void> {
+  const resolved = path.resolve(workspaceRoot);
+  await fs.mkdir(path.dirname(stateFilePath), { recursive: true });
+  await fs.writeFile(stateFilePath, JSON.stringify({ lastWorkspaceRoot: resolved }, null, 2), 'utf-8');
+}
 
 function openBrowserUrl(url: string): void {
   if (process.platform === 'win32') {
@@ -98,9 +127,16 @@ async function buildWorkspaceContext(workspaceRoot: string) {
 
 export async function startWebUiServer(
   initialWorkspaceRoot: string,
-  options?: { modelOverride?: string; openBrowser?: boolean }
+  options?: {
+    modelOverride?: string;
+    openBrowser?: boolean;
+    persistWorkspace?: boolean;
+    stateFilePath?: string;
+  }
 ): Promise<{ url: string; close: () => void }> {
   let currentWorkspaceRoot = path.resolve(initialWorkspaceRoot);
+  const persistWorkspace = options?.persistWorkspace !== false;
+  const stateFilePath = options?.stateFilePath ?? getDefaultUiStatePath();
   const sseClients = new Set<http.ServerResponse>();
   let activeAdapter: WebUiHostAdapter | undefined;
   let isRunning = false;
@@ -152,6 +188,9 @@ export async function startWebUiServer(
         }
 
         currentWorkspaceRoot = resolved;
+        if (persistWorkspace) {
+          await saveLastWorkspaceRoot(currentWorkspaceRoot, stateFilePath).catch(() => {});
+        }
         const ctx = await buildWorkspaceContext(currentWorkspaceRoot);
         broadcast({ type: 'context', ...ctx });
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -172,6 +211,9 @@ export async function startWebUiServer(
           return;
         }
         currentWorkspaceRoot = path.resolve(picked);
+        if (persistWorkspace) {
+          await saveLastWorkspaceRoot(currentWorkspaceRoot, stateFilePath).catch(() => {});
+        }
         const ctx = await buildWorkspaceContext(currentWorkspaceRoot);
         broadcast({ type: 'context', ...ctx });
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });

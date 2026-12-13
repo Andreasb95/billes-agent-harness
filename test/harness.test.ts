@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { ROLE_POLICIES, isToolAllowed } from '../src/config/agentPolicies.ts';
 import { getUiHtml } from '../src/adapters/ui/uiHtml.ts';
 import { UiEvent, WebUiHostAdapter } from '../src/adapters/ui/webUiHostAdapter.ts';
-import { startWebUiServer } from '../src/adapters/ui/webUiServer.ts';
+import { loadLastWorkspaceRoot, startWebUiServer } from '../src/adapters/ui/webUiServer.ts';
 import { createFeatureBranch, getCurrentBranch } from '../src/tools/gitTools.ts';
 import { execGit } from '../src/utils/processRunner.ts';
 import { ArchitectBriefSchema } from '../src/config/schemas/architectBrief.ts';
@@ -627,9 +627,10 @@ test('specStore persists open/completed specs with attached files for history an
 test('startWebUiServer reports isSalesforceProject and allows switching workspaceRoot', async () => {
   const tmpDir1 = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-ws1-'));
   const tmpDir2 = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-ws2-'));
+  const stateFilePath = path.join(tmpDir1, 'ui-state.json');
   await fs.writeFile(path.join(tmpDir2, 'sfdx-project.json'), '{"packageDirectories":[]}', 'utf8');
 
-  const server = await startWebUiServer(tmpDir1, { openBrowser: false });
+  const server = await startWebUiServer(tmpDir1, { openBrowser: false, stateFilePath });
   try {
     const res1 = await fetch(`${server.url}/api/context`);
     assert.equal(res1.status, 200);
@@ -646,6 +647,7 @@ test('startWebUiServer reports isSalesforceProject and allows switching workspac
     const ctx2 = (await res2.json()) as { workspaceRoot: string; isSalesforceProject: boolean };
     assert.equal(ctx2.workspaceRoot, tmpDir2);
     assert.equal(ctx2.isSalesforceProject, true);
+    assert.equal(await loadLastWorkspaceRoot(stateFilePath), tmpDir2);
 
     const resBad = await fetch(`${server.url}/api/workspace`, {
       method: 'POST',

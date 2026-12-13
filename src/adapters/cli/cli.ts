@@ -3,7 +3,7 @@ import * as path from 'node:path';
 import { runSalesforceSddPipeline } from '../../core/sfSddOrchestrator';
 import { AttachedContextFile, listSpecSessions } from '../../core/specStore';
 import { createCopilotCliProvider } from '../../providers/copilotCliProvider';
-import { startWebUiServer } from '../ui/webUiServer';
+import { loadLastWorkspaceRoot, saveLastWorkspaceRoot, startWebUiServer } from '../ui/webUiServer';
 import { CliHostAdapter } from './cliHostAdapter';
 
 function getFlagValue(args: string[], flag: string): string | undefined {
@@ -59,7 +59,25 @@ async function main() {
   const workspaceRoot = projectDir ? path.resolve(process.cwd(), projectDir) : process.cwd();
   const isUiMode = args[0] === 'ui' || args.includes('--ui');
   if (isUiMode) {
-    const { url, close } = await startWebUiServer(workspaceRoot, { modelOverride, openBrowser: true });
+    let uiWorkspaceRoot = workspaceRoot;
+    if (projectDir) {
+      await saveLastWorkspaceRoot(uiWorkspaceRoot).catch(() => {});
+    } else {
+      const hasSfdxProject = await fs
+        .access(path.join(workspaceRoot, 'sfdx-project.json'))
+        .then(() => true)
+        .catch(() => false);
+      if (hasSfdxProject) {
+        await saveLastWorkspaceRoot(uiWorkspaceRoot).catch(() => {});
+      } else {
+        const lastSaved = await loadLastWorkspaceRoot();
+        if (lastSaved) {
+          uiWorkspaceRoot = lastSaved;
+        }
+      }
+    }
+
+    const { url, close } = await startWebUiServer(uiWorkspaceRoot, { modelOverride, openBrowser: true });
     console.log(`\nSalesforce SDD Visual UI running at ${url}`);
     console.log('Press Ctrl+C to stop the server.\n');
     await new Promise<void>((resolve) => {
