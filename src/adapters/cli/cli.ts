@@ -49,12 +49,13 @@ async function main() {
     .join(' ')
     .trim();
 
+  const provider = createCopilotCliProvider({ modelOverride });
   const adapter = new CliHostAdapter(
     process.cwd(),
     devOrg,
     baseBranch,
     autoApprove,
-    createCopilotCliProvider({ modelOverride })
+    provider
   );
 
   if (!featureRequest) {
@@ -65,7 +66,11 @@ async function main() {
     );
   }
 
-  await runSalesforceSddPipeline(featureRequest, adapter);
+  try {
+    await runSalesforceSddPipeline(featureRequest, adapter);
+  } finally {
+    await provider.dispose();
+  }
 }
 
 main().catch((err) => {

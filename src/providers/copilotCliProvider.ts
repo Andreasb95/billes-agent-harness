@@ -37,7 +37,16 @@ function pickModelFromList(
   return pool[0].id;
 }
 
-export function createCopilotCliProvider(options?: CopilotCliProviderOptions) {
+export interface CopilotCliCompletionFn {
+  (
+    messages: ChatMessage[],
+    tools: ToolDefinition[],
+    tier: 'fast' | 'standard' | 'reasoning'
+  ): Promise<string>;
+  dispose: () => Promise<void>;
+}
+
+export function createCopilotCliProvider(options?: CopilotCliProviderOptions): CopilotCliCompletionFn {
   const client = new CopilotClient();
   let startPromise: Promise<void> | undefined;
   let cachedModels: ModelInfo[] | undefined;
@@ -72,7 +81,7 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions) {
     return pickModelFromList(models, tier);
   }
 
-  return async function generateCompletion(
+  const generateCompletion: CopilotCliCompletionFn = async function generateCompletion(
     messages: ChatMessage[],
     tools: ToolDefinition[],
     tier: 'fast' | 'standard' | 'reasoning'
@@ -122,4 +131,21 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions) {
       throw err;
     }
   };
+
+  generateCompletion.dispose = async () => {
+    if (!startPromise) return;
+    try {
+      const result = await Promise.race([
+        client.stop().then(() => 'stopped' as const),
+        new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 3000).unref()),
+      ]);
+      if (result === 'timeout') {
+        await client.forceStop().catch(() => {});
+      }
+    } catch {
+      await client.forceStop().catch(() => {});
+    }
+  };
+
+  return generateCompletion;
 }
