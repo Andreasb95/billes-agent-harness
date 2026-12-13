@@ -12,6 +12,7 @@ import { loadRoleReferences } from './referenceLoader';
 export interface DeveloperSwarmOptions {
   devOrg?: string;
   retrievedFiles: Set<string>;
+  createdFiles?: Set<string>;
   priorSummaries?: Map<string, string>;
   feedbackByPackage?: Map<string, string[]>;
   maxConcurrency?: number;
@@ -20,6 +21,7 @@ export interface DeveloperSwarmOptions {
 export interface TesterSwarmOptions {
   devOrg?: string;
   retrievedFiles: Set<string>;
+  createdFiles?: Set<string>;
   developerSummaries: Map<string, string>;
   feedbackByPackage?: Map<string, string[]>;
   maxConcurrency?: number;
@@ -100,8 +102,17 @@ export async function runDeveloperSwarm(
           ? `Shared Development Sandbox Org: ${options.devOrg} (MANDATORY: retrieve existing files via sf_cli before modifying them; use validate for dry-run checks).`
           : 'Offline Workspace Mode (no org connected; skip sf_cli org calls).';
 
+        const otherPackageFiles = [
+          ...plan.developerPackages.filter((p) => p.id !== pkg.id).flatMap((p) => p.allowedFiles),
+          ...plan.testPackages.flatMap((tp) => tp.allowedFiles),
+        ];
+
         const allTools = [
-          ...createScopedTools(adapter.workspaceRoot, pkg.allowedFiles, sandboxGuard),
+          ...createScopedTools(adapter.workspaceRoot, pkg.allowedFiles, sandboxGuard, {
+            allowCreateUnderPrefixes: ['force-app/'],
+            reservedFiles: otherPackageFiles,
+            createdFiles: options.createdFiles,
+          }),
           ...(options.devOrg
             ? [
                 createSfCliTool(adapter.workspaceRoot, policy.allowedSfOperations, {
@@ -209,8 +220,17 @@ export async function runTesterSwarm(
           ? `Connected Sandbox Org: ${options.devOrg} (Use sf_cli validate_with_tests / run_apex_tests to verify implementation & tests).`
           : 'Offline Workspace Mode (no org connected; set cliValidationExecuted=false and write complete Apex tests).';
 
+        const otherPackageFiles = [
+          ...plan.developerPackages.flatMap((p) => p.allowedFiles),
+          ...plan.testPackages.filter((tp) => tp.id !== testPkg.id).flatMap((tp) => tp.allowedFiles),
+        ];
+
         const allTools = [
-          ...createScopedTools(adapter.workspaceRoot, testPkg.allowedFiles, sandboxGuard),
+          ...createScopedTools(adapter.workspaceRoot, testPkg.allowedFiles, sandboxGuard, {
+            allowCreateUnderPrefixes: ['force-app/'],
+            reservedFiles: otherPackageFiles,
+            createdFiles: options.createdFiles,
+          }),
           ...(options.devOrg
             ? [
                 createSfCliTool(adapter.workspaceRoot, policy.allowedSfOperations, {

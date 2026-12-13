@@ -297,6 +297,7 @@ export async function runSalesforceSddPipeline(
   // STAGE 4 & 5: DEVELOPER SWARM <-> TESTER HANDOVER & VALIDATION LOOP
   // =========================================================================
   const developerSummaries = new Map<string, string>();
+  const createdFiles = new Set<string>();
   let activeDevPackages: WorkPackage[] = plan.developerPackages;
   let activeTestPackages: TestPackage[] = plan.testPackages;
   let devFeedbackByPackage = new Map<string, string[]>();
@@ -312,6 +313,7 @@ export async function runSalesforceSddPipeline(
         const roundSummaries = await runDeveloperSwarm(activeDevPackages, brief, plan, developerMd, adapter, {
           devOrg,
           retrievedFiles,
+          createdFiles,
           priorSummaries: developerSummaries,
           feedbackByPackage: devFeedbackByPackage,
         });
@@ -323,7 +325,9 @@ export async function runSalesforceSddPipeline(
       // Quick compile gate for developer files before Tester handover
       if (devOrg && activeDevPackages.length > 0) {
         adapter.reportProgress(`Compiling developer metadata against "${devOrg}"...`);
-        const devSourceDirs = plan.developerPackages.flatMap((p) => p.allowedFiles);
+        const devSourceDirs = Array.from(
+          new Set([...plan.developerPackages.flatMap((p) => p.allowedFiles), ...createdFiles])
+        );
         const compileGate = await runSalesforceValidationGate(adapter.workspaceRoot, devOrg, {
           sourceDirs: devSourceDirs,
         });
@@ -348,6 +352,7 @@ export async function runSalesforceSddPipeline(
         latestTesterReports = await runTesterSwarm(activeTestPackages, brief, plan, testerMd, adapter, {
           devOrg,
           retrievedFiles,
+          createdFiles,
           developerSummaries,
           feedbackByPackage: testFeedbackByPackage,
         });
@@ -369,7 +374,7 @@ export async function runSalesforceSddPipeline(
           `Running deterministic Salesforce validation & Apex tests (${allTestClasses.join(', ')}) on "${devOrg}"...`
         );
         latestValidationResult = await runSalesforceValidationGate(adapter.workspaceRoot, devOrg, {
-          sourceDirs: allPlannedFiles,
+          sourceDirs: Array.from(new Set([...allPlannedFiles, ...createdFiles])),
           testClasses: allTestClasses,
         });
       } else {
@@ -439,6 +444,7 @@ export async function runSalesforceSddPipeline(
     new Set([
       ...plan.developerPackages.flatMap((p) => p.allowedFiles),
       ...plan.testPackages.flatMap((p) => p.allowedFiles),
+      ...createdFiles,
     ])
   );
 

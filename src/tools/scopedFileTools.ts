@@ -10,6 +10,12 @@ export interface SharedSandboxWriteGuard {
   retrievedFiles: Set<string>;
 }
 
+export interface ScopedFileToolOptions {
+  allowCreateUnderPrefixes?: string[];
+  reservedFiles?: string[];
+  createdFiles?: Set<string>;
+}
+
 const LoadSkillSchema = z.object({
   skillName: z.string().min(1),
   subPath: z.string().min(1).optional(),
@@ -82,9 +88,13 @@ async function collectFilesRecursively(
 export function createScopedTools(
   workspaceRoot: string,
   allowedWriteFiles: string[],
-  sharedSandboxGuard?: SharedSandboxWriteGuard
+  sharedSandboxGuard?: SharedSandboxWriteGuard,
+  options?: ScopedFileToolOptions
 ): ToolDefinition[] {
   const normalizedAllowed = new Set(allowedWriteFiles.map((f) => f.replace(/\\/g, '/')));
+  const allowCreatePrefixes = (options?.allowCreateUnderPrefixes ?? []).map((p) => p.replace(/\\/g, '/'));
+  const reservedSet = new Set((options?.reservedFiles ?? []).map((f) => f.replace(/\\/g, '/')));
+  const createdFiles = options?.createdFiles ?? new Set<string>();
 
   return [
     {
@@ -121,40 +131,56 @@ export function createScopedTools(
     },
     {
       name: 'write_project_file',
-      description: 'Create or update a file strictly within your assigned allowedFiles.',
+      description:
+        allowCreatePrefixes.length > 0
+          ? `Create new files under ${allowCreatePrefixes.join(', ')} or update files within your assigned allowedFiles.`
+          : 'Create or update a file strictly within your assigned allowedFiles.',
       inputSchema: toSchemaJson(WriteInputSchema),
       execute: async (rawArgs) => {
         const { filePath, content } = WriteInputSchema.parse(rawArgs);
         const { cleanRel, fullPath } = resolveSafeWorkspacePath(workspaceRoot, filePath);
 
-        if (!normalizedAllowed.has(cleanRel)) {
-          throw new Error(
-            `ACCESS DENIED: You are not allowed to write "${cleanRel}". Allowed files: ${Array.from(normalizedAllowed).join(', ')}`
-          );
+        let fileExists = false;
+        try {
+          await fs.access(fullPath);
+          fileExists = true;
+        } catch {
+          fileExists = false;
         }
 
-        if (sharedSandboxGuard?.requireRetrieveBeforeModify) {
-          let fileExists = false;
-          try {
-            await fs.access(fullPath);
-            fileExists = true;
-          } catch {
-            fileExists = false;
-          }
-
-          if (fileExists && !sharedSandboxGuard.retrievedFiles.has(cleanRel)) {
+        const isExplicitlyAllowed = normalizedAllowed.has(cleanRel);
+        if (isExplicitlyAllowed) {
+          if (sharedSandboxGuard?.requireRetrieveBeforeModify && fileExists && !sharedSandboxGuard.retrievedFiles.has(cleanRel)) {
             throw new Error(
               `SHARED SANDBOX GUARD: "${cleanRel}" already exists and has not been retrieved from the shared sandbox in this session. Call sf_cli with operation="retrieve" for "${cleanRel}" and read it before modifying.`
+            );
+          }
+        } else {
+          const canCreateByPrefix = allowCreatePrefixes.some((prefix) => cleanRel.startsWith(prefix));
+          if (!canCreateByPrefix) {
+            throw new Error(
+              `ACCESS DENIED: You are not allowed to write "${cleanRel}". Allowed files: ${Array.from(normalizedAllowed).join(', ')}`
+            );
+          }
+          if (reservedSet.has(cleanRel)) {
+            throw new Error(`FILE CONFLICT: "${cleanRel}" is assigned to another package.`);
+          }
+          if (fileExists && !createdFiles.has(cleanRel)) {
+            throw new Error(
+              `ACCESS DENIED: "${cleanRel}" already exists and is outside your assigned allowedFiles. You may create NEW files under ${allowCreatePrefixes.join(', ')} or modify your assigned allowedFiles.`
             );
           }
         }
 
         await fs.mkdir(path.dirname(fullPath), { recursive: true });
         await fs.writeFile(fullPath, content, 'utf-8');
+        if (!fileExists) {
+          createdFiles.add(cleanRel);
+        }
         // Record newly created/written file so iterative edits in the same session do not self-block
         sharedSandboxGuard?.retrievedFiles.add(cleanRel);
 
-        return { status: 'written', filePath: cleanRel };
+        return { status: fileExists ? 'written' : 'created', filePath: cleanRel };
       },
     },
   ];

@@ -211,7 +211,53 @@ test('scopedFileTools enforces allowedFiles and shared sandbox retrieve-before-e
 
     // Brand-new file can be created without prior retrieval
     const resNew = await writeTool.execute({ filePath: newRel, content: 'public class NewService {}' });
-    assert.deepEqual(resNew, { status: 'written', filePath: newRel });
+    assert.deepEqual(resNew, { status: 'created', filePath: newRel });
+
+    // With allowCreateUnderPrefixes, Developer/Tester can create NEW files under force-app/
+    // while pre-existing files outside allowedFiles, reserved files, and non-force-app paths remain blocked
+    const createdFiles = new Set<string>();
+    const reservedFile = 'force-app/main/default/classes/OtherPackageFile.cls';
+    const preExistingOther = 'force-app/main/default/classes/PreExistingOther.cls';
+    await fs.writeFile(path.join(tmpDir, preExistingOther), 'public class PreExistingOther {}', 'utf-8');
+
+    const devCreateTools = createScopedTools(
+      tmpDir,
+      [existingRel],
+      { requireRetrieveBeforeModify: true, retrievedFiles },
+      {
+        allowCreateUnderPrefixes: ['force-app/'],
+        reservedFiles: [reservedFile],
+        createdFiles,
+      }
+    );
+    const createWriteTool = devCreateTools.find((t) => t.name === 'write_project_file')!;
+
+    const helperRel = 'force-app/main/default/classes/TestDataFactory.cls';
+    const resHelper = await createWriteTool.execute({ filePath: helperRel, content: '@IsTest public class TestDataFactory {}' });
+    assert.deepEqual(resHelper, { status: 'created', filePath: helperRel });
+    assert.ok(createdFiles.has(helperRel));
+
+    // Iterative update to newly created file succeeds
+    const resHelperUpdate = await createWriteTool.execute({ filePath: helperRel, content: '@IsTest public class TestDataFactory { /* v2 */ }' });
+    assert.deepEqual(resHelperUpdate, { status: 'written', filePath: helperRel });
+
+    // Pre-existing file outside allowedFiles cannot be overwritten
+    await assert.rejects(
+      () => createWriteTool.execute({ filePath: preExistingOther, content: 'overwrite' }),
+      /ACCESS DENIED/
+    );
+
+    // Reserved file owned by another package is blocked
+    await assert.rejects(
+      () => createWriteTool.execute({ filePath: reservedFile, content: 'conflict' }),
+      /FILE CONFLICT/
+    );
+
+    // New file outside force-app/ is blocked
+    await assert.rejects(
+      () => createWriteTool.execute({ filePath: 'package.json', content: '{}' }),
+      /ACCESS DENIED/
+    );
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
