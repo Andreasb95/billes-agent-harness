@@ -23,13 +23,18 @@
   },
   "activationEvents": [
     "onLanguageModelTool:sf-sdd-agent-harness_runPipeline",
-    "onCommand:sf-sdd-agent-harness.runPipeline"
+    "onCommand:sf-sdd-agent-harness.runPipeline",
+    "onCommand:sf-sdd-agent-harness.openUi"
   ],
   "contributes": {
     "commands": [
       {
         "command": "sf-sdd-agent-harness.runPipeline",
         "title": "Salesforce SDD: Run Feature Pipeline"
+      },
+      {
+        "command": "sf-sdd-agent-harness.openUi",
+        "title": "Salesforce SDD: Open Visual UI"
       }
     ],
     "languageModelTools": [
@@ -73,6 +78,7 @@
     "sync:skills": "node scripts/sync-sf-skills.mjs",
     "vscode:prepublish": "npm run build:prod",
     "package:vsix": "npx @vscode/vsce package --no-dependencies",
+    "ui": "node dist/cli.js ui",
     "sf-sdd": "node dist/cli.js"
   },
   "dependencies": {

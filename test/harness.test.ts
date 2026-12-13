@@ -4,6 +4,8 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { test } from 'node:test';
 import { ROLE_POLICIES, isToolAllowed } from '../src/config/agentPolicies.ts';
+import { getUiHtml } from '../src/adapters/ui/uiHtml.ts';
+import { UiEvent, WebUiHostAdapter } from '../src/adapters/ui/webUiHostAdapter.ts';
 import { ArchitectBriefSchema } from '../src/config/schemas/architectBrief.ts';
 import {
   HarnessConfigSchema,
@@ -517,6 +519,7 @@ test('VS Code extension manifest uses modern Language Model Tool and Custom Agen
   assert.equal(pkg.contributes?.chatParticipants, undefined);
   assert.ok(pkg.contributes?.languageModelTools?.some((t) => t.name === 'sf-sdd-agent-harness_runPipeline'));
   assert.ok(pkg.contributes?.commands?.some((c) => c.command === 'sf-sdd-agent-harness.runPipeline'));
+  assert.ok(pkg.contributes?.commands?.some((c) => c.command === 'sf-sdd-agent-harness.openUi'));
   assert.ok(!pkg.activationEvents?.some((e) => e.startsWith('onChatParticipant:')));
 
   const agentMd = await fs.readFile(path.join(process.cwd(), '.github', 'agents', 'sf-sdd.agent.md'), 'utf-8');
@@ -537,4 +540,35 @@ test('agentAssets resolves bundled .agent/ skills and references when run from a
   } finally {
     await fs.rm(externalSfProject, { recursive: true, force: true });
   }
+});
+
+test('WebUiHostAdapter resolves approval/input gates and getUiHtml renders both transports', async () => {
+  const events: UiEvent[] = [];
+  const adapter = new WebUiHostAdapter(
+    process.cwd(),
+    undefined,
+    undefined,
+    (ev) => events.push(ev),
+    async () => 'ok'
+  );
+
+  const approvalPromise = adapter.requestApproval('Approve Spec', 'Proceed?');
+  const approvalEvent = events.find((e) => e.type === 'gate_request' && e.kind === 'approval');
+  assert.ok(approvalEvent && approvalEvent.type === 'gate_request');
+  assert.equal(adapter.resolveGate(approvalEvent.gateId, true), true);
+  assert.equal(await approvalPromise, true);
+
+  const inputPromise = adapter.promptInput('Select Branch', 'Pick base branch:', {
+    choices: ['main', 'develop'],
+    defaultValue: 'main',
+  });
+  const inputEvent = events.find((e) => e.type === 'gate_request' && e.kind === 'input');
+  assert.ok(inputEvent && inputEvent.type === 'gate_request');
+  assert.equal(adapter.resolveGate(inputEvent.gateId, 'develop'), true);
+  assert.equal(await inputPromise, 'develop');
+
+  const httpHtml = getUiHtml('http');
+  const vscodeHtml = getUiHtml('vscode');
+  assert.match(httpHtml, /EventSource\('\/api\/events'\)/);
+  assert.match(vscodeHtml, /acquireVsCodeApi\(\)/);
 });

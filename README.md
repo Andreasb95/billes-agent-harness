@@ -101,11 +101,16 @@ Link the CLI globally once from this repository:
 npm link
 ```
 
-Then run `sf-sdd` from inside any Salesforce DX project (either interactively without arguments, or with a feature prompt):
+Then run `sf-sdd` from inside any Salesforce DX project (either interactively, via the Visual Browser UI, or with a feature prompt):
 
 ```bash
+# Visual Browser UI widget (non-technical friendly)
+sf-sdd ui
+
+# Interactive terminal mode
 sf-sdd
-# or pass the feature request and flags directly:
+
+# Direct prompt and flags
 sf-sdd "Add an Account tier calculation service and trigger with validation rule" --dev-org dev-sandbox --base-branch main
 ```
 
@@ -120,4 +125,5 @@ The VS Code extension uses the modern **Language Model Tool** (`vscode.lm.regist
 
 - **Copilot Chat Custom Agent**: Select **Salesforce SDD** from the Copilot Chat Agent Picker (defined in [.github/agents/sf-sdd.agent.md](.github/agents/sf-sdd.agent.md)) and describe your Salesforce feature.
 - **Copilot Chat Tool Reference**: In Agent Mode, reference `#sfSddPipeline` directly in your prompt.
-- **Command Palette**: Run `Salesforce SDD: Run Feature Pipeline` (`Ctrl+Shift+P` / `Cmd+Shift+P`) to execute the pipeline with live progress in the `Salesforce SDD Agent Harness` Output Channel.
+- **Command Palette (Visual UI)**: Run `Salesforce SDD: Open Visual UI` (`Ctrl+Shift+P` / `Cmd+Shift+P`) to open the interactive Webview widget with a 7-step visual progress bar and inline approval/selection cards.
+- **Command Palette (Quick Input)**: Run `Salesforce SDD: Run Feature Pipeline` to execute the pipeline with live progress in the `Salesforce SDD Agent Harness` Output Channel.

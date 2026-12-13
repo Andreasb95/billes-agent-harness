@@ -1,9 +1,14 @@
 import * as vscode from 'vscode';
 import { ChatMessage, IdeHostAdapter, ToolDefinition } from '../../core/hostAdapter';
 import { runSalesforceSddPipeline } from '../../core/sfSddOrchestrator';
+import { getCurrentBranch, isGitRepo, listGitBranches } from '../../tools/gitTools';
+import { listAuthenticatedOrgs } from '../../tools/sfCliTool';
+import { getUiHtml } from '../ui/uiHtml';
+import { WebUiHostAdapter } from '../ui/webUiHostAdapter';
 
 const PIPELINE_TOOL_NAME = 'sf-sdd-agent-harness_runPipeline';
 const PIPELINE_COMMAND_ID = 'sf-sdd-agent-harness.runPipeline';
+const OPEN_UI_COMMAND_ID = 'sf-sdd-agent-harness.openUi';
 
 export interface RunPipelineToolInput {
   featureRequest: string;
@@ -211,7 +216,89 @@ export function activate(context: vscode.ExtensionContext) {
     );
   });
 
-  context.subscriptions.push(outputChannel, lmTool, runCommand);
+  const openUiCommand = vscode.commands.registerCommand(OPEN_UI_COMMAND_ID, () => {
+    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    if (!workspaceRoot) {
+      vscode.window.showErrorMessage('Please open a Salesforce DX project folder first.');
+      return;
+    }
+
+    const panel = vscode.window.createWebviewPanel(
+      'sfSddVisualUi',
+      'Salesforce SDD Agent Harness',
+      vscode.ViewColumn.One,
+      { enableScripts: true, retainContextWhenHidden: true }
+    );
+    panel.webview.html = getUiHtml('vscode');
+
+    let activeAdapter: WebUiHostAdapter | undefined;
+    let isRunning = false;
+    const cts = new vscode.CancellationTokenSource();
+
+    panel.onDidDispose(() => {
+      activeAdapter?.cancelAllGates();
+      cts.cancel();
+      cts.dispose();
+    });
+
+    panel.webview.onDidReceiveMessage(async (msg: Record<string, unknown>) => {
+      if (msg.action === 'ready') {
+        const [orgs, gitRepo] = await Promise.all([
+          listAuthenticatedOrgs(workspaceRoot).catch(() => []),
+          isGitRepo(workspaceRoot).catch(() => false),
+        ]);
+        const [branches, currentBranch] = gitRepo
+          ? await Promise.all([
+              listGitBranches(workspaceRoot).catch(() => []),
+              getCurrentBranch(workspaceRoot).catch(() => undefined),
+            ])
+          : [[], undefined];
+        void panel.webview.postMessage({ type: 'context', workspaceRoot, orgs, branches, currentBranch });
+        return;
+      }
+
+      if (msg.action === 'gate') {
+        activeAdapter?.resolveGate(String(msg.gateId ?? ''), msg.value);
+        return;
+      }
+
+      if (msg.action === 'start' && !isRunning) {
+        const featureRequest = String(msg.featureRequest ?? '').trim();
+        if (!featureRequest) return;
+        const devOrg = typeof msg.devOrg === 'string' && msg.devOrg.trim() ? msg.devOrg.trim() : undefined;
+        const baseBranch =
+          typeof msg.baseBranch === 'string' && msg.baseBranch.trim() ? msg.baseBranch.trim() : undefined;
+
+        isRunning = true;
+        const baseVsCodeAdapter = createVsCodeHostAdapter(workspaceRoot, outputChannel, {}, cts.token);
+        activeAdapter = new WebUiHostAdapter(
+          workspaceRoot,
+          devOrg,
+          baseBranch,
+          (ev) => void panel.webview.postMessage(ev),
+          (messages, tools, tier) => baseVsCodeAdapter.generateCompletion(messages, tools, tier),
+          () => baseVsCodeAdapter.getExternalTools?.() ?? []
+        );
+
+        void panel.webview.postMessage({ type: 'run_started', featureRequest });
+        runSalesforceSddPipeline(featureRequest, activeAdapter)
+          .then(() => void panel.webview.postMessage({ type: 'run_finished', success: true }))
+          .catch((err: unknown) =>
+            void panel.webview.postMessage({
+              type: 'run_finished',
+              success: false,
+              error: err instanceof Error ? err.message : String(err),
+            })
+          )
+          .finally(() => {
+            isRunning = false;
+            activeAdapter = undefined;
+          });
+      }
+    });
+  });
+
+  context.subscriptions.push(outputChannel, lmTool, runCommand, openUiCommand);
 }
 
 export function deactivate() {}
