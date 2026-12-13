@@ -20,6 +20,7 @@ async function main() {
         'Options:',
         '  --dev-org, --org <alias>  Shared development sandbox org alias or username',
         '  --base-branch <branch>    Base Git branch to create the feature branch from',
+        '  --model <id>              Override Copilot model ID for all agent tiers',
         '  --yes, -y                 Auto-approve intermediate spec/plan gates',
         '  --help, -h                Show this help message',
         '',
@@ -32,9 +33,10 @@ async function main() {
   const autoApprove = args.includes('--yes') || args.includes('-y');
   const devOrg = getFlagValue(args, '--dev-org') ?? getFlagValue(args, '--org');
   const baseBranch = getFlagValue(args, '--base-branch');
+  const modelOverride = getFlagValue(args, '--model');
 
   const consumedIndexes = new Set<number>();
-  for (const flag of ['--dev-org', '--org', '--base-branch']) {
+  for (const flag of ['--dev-org', '--org', '--base-branch', '--model']) {
     const idx = args.indexOf(flag);
     if (idx !== -1) {
       consumedIndexes.add(idx);
@@ -52,7 +54,7 @@ async function main() {
     devOrg,
     baseBranch,
     autoApprove,
-    createCopilotCliProvider()
+    createCopilotCliProvider({ modelOverride })
   );
 
   if (!featureRequest) {
