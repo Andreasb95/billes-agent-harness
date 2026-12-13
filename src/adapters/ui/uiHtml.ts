@@ -699,6 +699,7 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
 
   function formatInlineMarkdown(escapedLine) {
     return escapedLine
+      .replace(/\\[([^\\]]+)\\]\\((https?:\\/\\/[^\\s)]+)\\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer" style="color:var(--accent);text-decoration:underline;">$1</a>')
       .replace(/\\x60([^\\x60]+)\\x60/g, '<code>$1</code>')
       .replace(/\\*\\*([^*]+)\\*\\*/g, '<strong>$1</strong>');
   }

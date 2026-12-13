@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { ToolDefinition } from '../core/hostAdapter';
-import { execGit, toSchemaJson } from '../utils/processRunner';
+import { execGh, execGit, toSchemaJson } from '../utils/processRunner';
 
 const BRANCH_NAME_REGEX = /^[a-zA-Z0-9._/-]+$/;
 
@@ -8,6 +8,13 @@ export interface GitPushResult {
   committed: boolean;
   pushed: boolean;
   branch: string;
+  message: string;
+}
+
+export interface PullRequestResult {
+  created: boolean;
+  url?: string;
+  compareUrl?: string;
   message: string;
 }
 
@@ -174,6 +181,98 @@ export async function commitAndPushBranch(
     pushed: true,
     branch: branchName,
     message: `Committed and pushed branch "${branchName}" to origin.`,
+  };
+}
+
+export function buildComparePrUrl(
+  remoteUrl: string,
+  baseBranch: string | undefined,
+  headBranch: string
+): string | undefined {
+  const trimmed = remoteUrl.trim().replace(/\.git$/, '');
+  if (!trimmed) return undefined;
+
+  let webUrl: string | undefined;
+  const sshMatch = trimmed.match(/^git@([^:]+):(.+)$/);
+  if (sshMatch) {
+    webUrl = `https://${sshMatch[1]}/${sshMatch[2]}`;
+  } else if (trimmed.startsWith('https://') || trimmed.startsWith('http://')) {
+    webUrl = trimmed;
+  }
+  if (!webUrl) return undefined;
+
+  if (webUrl.includes('github.com')) {
+    if (baseBranch && baseBranch !== headBranch) {
+      return `${webUrl}/compare/${encodeURIComponent(baseBranch)}...${encodeURIComponent(headBranch)}?expand=1`;
+    }
+    return `${webUrl}/pull/new/${encodeURIComponent(headBranch)}`;
+  }
+
+  if (webUrl.includes('gitlab')) {
+    return `${webUrl}/-/merge_requests/new?merge_request[source_branch]=${encodeURIComponent(headBranch)}`;
+  }
+
+  return undefined;
+}
+
+export async function createOrGetPullRequest(
+  workspaceRoot: string,
+  options: {
+    headBranch: string;
+    baseBranch?: string;
+    title: string;
+    body: string;
+  }
+): Promise<PullRequestResult> {
+  const remoteRes = await execGit(['remote', 'get-url', 'origin'], workspaceRoot);
+  const compareUrl =
+    remoteRes.exitCode === 0
+      ? buildComparePrUrl(remoteRes.stdout, options.baseBranch, options.headBranch)
+      : undefined;
+
+  const existing = await execGh(
+    ['pr', 'view', options.headBranch, '--json', 'url', '--jq', '.url'],
+    workspaceRoot
+  );
+  if (existing.exitCode === 0) {
+    const url = existing.stdout.trim();
+    if (url.startsWith('http')) {
+      return {
+        created: false,
+        url,
+        compareUrl,
+        message: `Existing Pull Request: ${url}`,
+      };
+    }
+  }
+
+  const args = ['pr', 'create', '--head', options.headBranch, '--title', options.title, '--body', options.body];
+  if (options.baseBranch && options.baseBranch !== options.headBranch) {
+    args.push('--base', options.baseBranch);
+  }
+
+  const createRes = await execGh(args, workspaceRoot);
+  if (createRes.exitCode === 0) {
+    const lines = createRes.stdout
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const url = [...lines].reverse().find((l) => /^https?:\/\//.test(l));
+    return {
+      created: true,
+      url,
+      compareUrl,
+      message: url ? `Created Pull Request: ${url}` : 'Created Pull Request.',
+    };
+  }
+
+  const errMsg = (createRes.stderr || createRes.stdout || 'gh pr create failed').trim();
+  return {
+    created: false,
+    compareUrl,
+    message: compareUrl
+      ? `Could not auto-create PR via gh (${errMsg}). Open PR manually: ${compareUrl}`
+      : `Could not auto-create PR via gh (${errMsg}).`,
   };
 }
 

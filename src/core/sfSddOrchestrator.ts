@@ -11,6 +11,7 @@ import {
   createFeatureBranch,
   createGitDiffTool,
   createGitInspectTool,
+  createOrGetPullRequest,
   getCurrentBranch,
   isGitRepo,
   listGitBranches,
@@ -763,7 +764,9 @@ export async function runSalesforceSddPipeline(
     await runDevTestValidationCycle(2);
   }
 
-  // Push to feature branch once Reviewer approves
+  // Push to feature branch and open Pull Request once Reviewer approves
+  let prUrl: string | undefined;
+  let prCompareUrl: string | undefined;
   if (inGitRepo && featureBranch) {
     adapter.reportProgress(`Committing and pushing approved changes to branch "${featureBranch}"...`);
     const pushRes = await commitAndPushBranch(
@@ -772,15 +775,44 @@ export async function runSalesforceSddPipeline(
       `feat: ${brief.featureTitle}`,
       allModifiedFiles
     );
-    adapter.streamText(`\n### 6. Git Branch Push\n${pushRes.message}\n`);
+    emitText(`\n### 6. Git Branch Push & Pull Request\n${pushRes.message}\n`);
+
+    if (pushRes.pushed) {
+      adapter.reportProgress(`Creating Pull Request for branch "${featureBranch}"...`);
+      const prBody = [
+        `## ${brief.featureTitle}`,
+        '',
+        brief.businessSummary,
+        '',
+        '### Review Summary',
+        `- **Reviewer:** Approved`,
+        `- **Files:** ${allModifiedFiles.length > 0 ? allModifiedFiles.join(', ') : 'See branch diff'}`,
+      ].join('\n');
+      const prRes = await createOrGetPullRequest(adapter.workspaceRoot, {
+        headBranch: featureBranch,
+        baseBranch,
+        title: `feat: ${brief.featureTitle}`,
+        body: prBody,
+      });
+      prUrl = prRes.url;
+      prCompareUrl = prRes.compareUrl;
+      if (prRes.url) {
+        emitText(`**Pull Request:** [${prRes.url}](${prRes.url})\n`);
+      } else if (prRes.compareUrl) {
+        emitText(`${prRes.message}\n**Open PR:** [${prRes.compareUrl}](${prRes.compareUrl})\n`);
+      } else {
+        emitText(`${prRes.message}\n`);
+      }
+    }
   }
 
   // =========================================================================
   // STAGE 7: HUMAN REVIEW HANDOVER -> DEPLOY MANAGER
   // =========================================================================
+  const prSummary = prUrl ? `\nPull Request: ${prUrl}` : prCompareUrl ? `\nCreate PR: ${prCompareUrl}` : '';
   const deployApproved = await adapter.requestApproval(
     'Human Review & Deployment Authorization',
-    `Reviewer approved the implementation${featureBranch ? ` on branch "${featureBranch}"` : ''}. Approve deployment to a Salesforce org?`,
+    `Reviewer approved the implementation${featureBranch ? ` on branch "${featureBranch}"` : ''}.${prSummary}\n\nApprove deployment to a Salesforce org?`,
     { requireHuman: true }
   );
 

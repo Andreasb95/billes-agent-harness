@@ -127,3 +127,7 @@ export async function execGit(args: string[], cwd: string, timeoutMs = 60_000): 
 export async function execSf(args: string[], cwd: string, timeoutMs = 180_000): Promise<CommandResult> {
   return execLocalCommand('sf', args, cwd, timeoutMs);
 }
+
+export async function execGh(args: string[], cwd: string, timeoutMs = 60_000): Promise<CommandResult> {
+  return execLocalCommand('gh', args, cwd, timeoutMs);
+}

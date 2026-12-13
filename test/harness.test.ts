@@ -7,7 +7,7 @@ import { ROLE_POLICIES, isToolAllowed } from '../src/config/agentPolicies.ts';
 import { getUiHtml } from '../src/adapters/ui/uiHtml.ts';
 import { UiEvent, WebUiHostAdapter } from '../src/adapters/ui/webUiHostAdapter.ts';
 import { loadLastWorkspaceRoot, startWebUiServer } from '../src/adapters/ui/webUiServer.ts';
-import { createFeatureBranch, getCurrentBranch } from '../src/tools/gitTools.ts';
+import { buildComparePrUrl, createFeatureBranch, getCurrentBranch } from '../src/tools/gitTools.ts';
 import { execGit } from '../src/utils/processRunner.ts';
 import { ArchitectBriefSchema } from '../src/config/schemas/architectBrief.ts';
 import {
@@ -675,4 +675,19 @@ test('createFeatureBranch handles unborn git repositories with no commits yet', 
   } finally {
     await fs.rm(tmpRepo, { recursive: true, force: true });
   }
+});
+
+test('buildComparePrUrl builds GitHub and GitLab PR creation URLs from SSH and HTTPS remotes', () => {
+  assert.equal(
+    buildComparePrUrl('git@github.com:Andreasb95/sf-sdd-agent-harness.git', 'main', 'feature/my-pr'),
+    'https://github.com/Andreasb95/sf-sdd-agent-harness/compare/main...feature%2Fmy-pr?expand=1'
+  );
+  assert.equal(
+    buildComparePrUrl('https://github.com/Andreasb95/sf-sdd-agent-harness.git', undefined, 'feature/my-pr'),
+    'https://github.com/Andreasb95/sf-sdd-agent-harness/pull/new/feature%2Fmy-pr'
+  );
+  assert.equal(
+    buildComparePrUrl('https://gitlab.com/org/repo.git', 'main', 'feature/my-pr'),
+    'https://gitlab.com/org/repo/-/merge_requests/new?merge_request[source_branch]=feature%2Fmy-pr'
+  );
 });
