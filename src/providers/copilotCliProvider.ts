@@ -67,14 +67,16 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
   }
 
   async function resolveModel(tier: 'fast' | 'standard' | 'reasoning'): Promise<string | undefined> {
-    const explicit =
-      options?.modelOverride ||
-      process.env[`SF_SDD_MODEL_${tier.toUpperCase()}`] ||
-      process.env.SF_SDD_MODEL ||
-      process.env.COPILOT_MODEL;
+    const perTier = process.env[`SF_SDD_MODEL_${tier.toUpperCase()}`];
+    if (perTier?.trim()) {
+      return perTier.trim();
+    }
 
-    if (explicit?.trim()) {
-      return explicit.trim();
+    if (tier !== 'fast') {
+      const explicit = options?.modelOverride || process.env.SF_SDD_MODEL || process.env.COPILOT_MODEL;
+      if (explicit?.trim()) {
+        return explicit.trim();
+      }
     }
 
     const models = await ensureStartedAndListModels();

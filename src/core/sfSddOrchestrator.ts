@@ -1,6 +1,6 @@
 import * as fs from 'node:fs/promises';
 import { z } from 'zod';
-import { ROLE_POLICIES, SddRole, isToolAllowed } from '../config/agentPolicies';
+import { ROLE_POLICIES, SddRole, isToolAllowed, resolveEffectiveTier } from '../config/agentPolicies';
 import { ArchitectBrief, ArchitectBriefSchema } from '../config/schemas/architectBrief';
 import { loadHarnessConfig } from '../config/schemas/qualityConfig';
 import { ReviewVerdict, ReviewVerdictSchema } from '../config/schemas/reviewVerdict';
@@ -12,6 +12,7 @@ import {
   createGitDiffTool,
   createGitInspectTool,
   createOrGetPullRequest,
+  fetchPullRequestFeedback,
   getCurrentBranch,
   isGitRepo,
   listGitBranches,
@@ -25,17 +26,19 @@ import { routeFailuresToPackages } from './gates/errorRouter';
 import { runSalesforceValidationGate, ValidationGateResult } from './gates/salesforceValidationGate';
 import { retrieveExistingFilesFromSharedSandbox } from './gates/sharedSandboxRetrieveGate';
 import { resolveAgentFile } from './agentAssets';
-import { ChatMessage, IdeHostAdapter, ReviewGateResult, ToolDefinition } from './hostAdapter';
+import { ChatMessage, GateMeta, IdeHostAdapter, ReviewGateResult, ToolDefinition } from './hostAdapter';
 import { loadRoleReferences } from './referenceLoader';
 import { discoverSkills } from './skillLoader';
 import {
   AttachedContextFile,
   SpecSession,
+  SpecStage,
   createSpecId,
   loadSpecSession,
   saveSpecSession,
 } from './specStore';
 import { runDeveloperSwarm, runTesterSwarm } from './swarmScheduler';
+import { assertNotAborted, PipelineAbortedError, wrapToolsWithTelemetry } from './telemetry';
 
 export interface RunPipelineOptions {
   attachedFiles?: AttachedContextFile[];
@@ -62,15 +65,31 @@ async function readRoleMd(workspaceRoot: string, role: SddRole): Promise<string>
   return fs.readFile(rolePath, 'utf-8');
 }
 
+const STAGE_ORDER: Record<SpecStage, number> = {
+  'business-developer': 0,
+  architect: 1,
+  'branch-and-sync': 2,
+  'development-and-test': 3,
+  review: 4,
+  deploy: 5,
+  completed: 6,
+};
+
+async function persistSession(adapter: IdeHostAdapter, session: SpecSession): Promise<void> {
+  await saveSpecSession(adapter.workspaceRoot, session);
+  adapter.onSpecUpdated?.(session);
+}
+
 async function askReviewGate(
   adapter: IdeHostAdapter,
   title: string,
-  description: string
+  description: string,
+  gateMeta?: GateMeta
 ): Promise<ReviewGateResult> {
   if (adapter.requestReviewGate) {
-    return adapter.requestReviewGate(title, description);
+    return adapter.requestReviewGate(title, description, { gateMeta });
   }
-  const approved = await adapter.requestApproval(title, description);
+  const approved = await adapter.requestApproval(title, description, { gateMeta });
   return { action: approved ? 'approve' : 'cancel' };
 }
 
@@ -80,10 +99,13 @@ async function generateValidatedJson<T>(
   tools: ToolDefinition[],
   schema: z.ZodType<T>,
   tier: 'fast' | 'standard' | 'reasoning',
-  label: string
+  label: string,
+  maxAttempts = 3
 ): Promise<T> {
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    adapter.reportProgress(`${label} (attempt ${attempt}/3)...`);
+  const limit = Math.max(1, maxAttempts);
+  for (let attempt = 1; attempt <= limit; attempt++) {
+    assertNotAborted(adapter);
+    adapter.reportProgress(`${label} (attempt ${attempt}/${limit})...`);
     const raw = await adapter.generateCompletion(messages, tools, tier);
     messages.push({ role: 'assistant', content: raw });
 
@@ -107,7 +129,7 @@ async function generateValidatedJson<T>(
     }
   }
 
-  throw new Error(`${label} failed to produce valid JSON after 3 attempts.`);
+  throw new Error(`${label} failed to produce valid JSON after ${limit} attempts.`);
 }
 
 export async function runSalesforceSddPipeline(
@@ -161,7 +183,7 @@ export async function runSalesforceSddPipeline(
     adapter.streamText(`${existingSession.transcript}\n---\n**Resuming spec \`${session.id}\` from stage \`${session.currentStage}\`...**\n\n`);
   }
 
-  await saveSpecSession(adapter.workspaceRoot, session);
+  await persistSession(adapter, session);
 
   try {
     const [businessDevMd, architectMd, developerMd, testerMd, reviewerMd, deployManagerMd] = await Promise.all([
@@ -173,6 +195,9 @@ export async function runSalesforceSddPipeline(
       readRoleMd(adapter.workspaceRoot, 'deploy-manager'),
     ]);
 
+    const harnessConfig = await loadHarnessConfig(adapter.workspaceRoot);
+    const retryLimits = harnessConfig.retries;
+
     const skills = await discoverSkills(adapter.workspaceRoot);
     const skillIndex = skills.map((s) => `- ${s.name}: ${s.description}`).join('\n');
     const attachedSection = formatAttachedFilesSection(attachedFiles);
@@ -181,8 +206,10 @@ export async function runSalesforceSddPipeline(
     // STAGE 1: BUSINESS DEVELOPER -> ArchitectBrief
     // =========================================================================
     const bdPolicy = ROLE_POLICIES['business-developer'];
-    const bdTools = createScopedTools(adapter.workspaceRoot, []).filter((t) =>
-      isToolAllowed(t.name, bdPolicy.allowedTools)
+    const bdTools = wrapToolsWithTelemetry(
+      adapter,
+      'business-developer',
+      createScopedTools(adapter.workspaceRoot, []).filter((t) => isToolAllowed(t.name, bdPolicy.allowedTools))
     );
     const briefJsonSchema = JSON.stringify(toSchemaJson(ArchitectBriefSchema), null, 2);
 
@@ -216,11 +243,12 @@ export async function runSalesforceSddPipeline(
             bdTools,
             ArchitectBriefSchema,
             bdPolicy.tier,
-            'Business Developer translating feature into ArchitectBrief'
+            'Business Developer translating feature into ArchitectBrief',
+            retryLimits.jsonSchemaAttempts
           );
           session.brief = brief;
           session.featureTitle = brief.featureTitle;
-          await saveSpecSession(adapter.workspaceRoot, session);
+          await persistSession(adapter, session);
 
           emitText(
             [
@@ -244,12 +272,12 @@ export async function runSalesforceSddPipeline(
         if (decision.action === 'approve') {
           session.briefApproved = true;
           session.currentStage = 'architect';
-          await saveSpecSession(adapter.workspaceRoot, session);
+          await persistSession(adapter, session);
           break;
         }
         if (decision.action === 'cancel') {
           session.status = 'aborted';
-          await saveSpecSession(adapter.workspaceRoot, session);
+          await persistSession(adapter, session);
           emitText('Aborted by user after Business Developer stage.\n');
           return;
         }
@@ -272,15 +300,19 @@ export async function runSalesforceSddPipeline(
     // =========================================================================
     const archPolicy = ROLE_POLICIES.architect;
     const archReferences = await loadRoleReferences(adapter.workspaceRoot, archPolicy.references);
-    const archTools = [
-      ...createScopedTools(adapter.workspaceRoot, []),
-      ...(adapter.devOrg
-        ? [createSfCliTool(adapter.workspaceRoot, archPolicy.allowedSfOperations, { defaultOrg: adapter.devOrg })]
-        : []),
-      createSfOrgListTool(adapter.workspaceRoot),
-      createGitInspectTool(adapter.workspaceRoot),
-      ...(adapter.getExternalTools?.() ?? []),
-    ].filter((t) => isToolAllowed(t.name, archPolicy.allowedTools));
+    const archTools = wrapToolsWithTelemetry(
+      adapter,
+      'architect',
+      [
+        ...createScopedTools(adapter.workspaceRoot, []),
+        ...(adapter.devOrg
+          ? [createSfCliTool(adapter.workspaceRoot, archPolicy.allowedSfOperations, { defaultOrg: adapter.devOrg })]
+          : []),
+        createSfOrgListTool(adapter.workspaceRoot),
+        createGitInspectTool(adapter.workspaceRoot),
+        ...(adapter.getExternalTools?.() ?? []),
+      ].filter((t) => isToolAllowed(t.name, archPolicy.allowedTools))
+    );
 
     const swarmPlanJsonSchema = JSON.stringify(toSchemaJson(SwarmPlanSchema), null, 2);
     const archSystemPrompt = [architectMd, archReferences, `Available skills:\n${skillIndex}`]
@@ -316,10 +348,11 @@ export async function runSalesforceSddPipeline(
             archTools,
             SwarmPlanSchema,
             archPolicy.tier,
-            'Solution Architect designing SwarmPlan'
+            'Solution Architect designing SwarmPlan',
+            retryLimits.jsonSchemaAttempts
           );
           session.plan = plan;
-          await saveSpecSession(adapter.workspaceRoot, session);
+          await persistSession(adapter, session);
 
           const devPreview = plan.developerPackages
             .map((p) => `- **${p.title}** (\`${p.id}\`, \`${p.specialty}\`) -> ${p.allowedFiles.join(', ')}`)
@@ -352,12 +385,12 @@ export async function runSalesforceSddPipeline(
         if (decision.action === 'approve') {
           session.planApproved = true;
           session.currentStage = 'branch-and-sync';
-          await saveSpecSession(adapter.workspaceRoot, session);
+          await persistSession(adapter, session);
           break;
         }
         if (decision.action === 'cancel') {
           session.status = 'aborted';
-          await saveSpecSession(adapter.workspaceRoot, session);
+          await persistSession(adapter, session);
           emitText('Aborted by user after Architect stage.\n');
           return;
         }
@@ -376,15 +409,19 @@ export async function runSalesforceSddPipeline(
     }
 
   // Ask human which base branch to branch from (when in a Git repo)
-  let baseBranch: string | undefined;
-  let featureBranch: string | undefined;
+  const resumedPastBranchSync = STAGE_ORDER[session.currentStage] > STAGE_ORDER['branch-and-sync'];
+  let baseBranch: string | undefined = session.baseBranch ?? adapter.baseBranch;
+  let featureBranch: string | undefined = session.featureBranch;
   const inGitRepo = await isGitRepo(adapter.workspaceRoot);
 
-  if (inGitRepo) {
+  if (resumedPastBranchSync && (!inGitRepo || featureBranch)) {
+    adapter.streamText(
+      `\nResuming past branch & sandbox sync (${featureBranch ? `branch \`${featureBranch}\`` : 'no git'}${session.devOrg ? `, org \`${session.devOrg}\`` : ''}).\n`
+    );
+  } else if (inGitRepo) {
     const branches = await listGitBranches(adapter.workspaceRoot);
     const current = await getCurrentBranch(adapter.workspaceRoot);
 
-    baseBranch = adapter.baseBranch;
     if (baseBranch && branches.length > 0 && !branches.includes(baseBranch)) {
       baseBranch = undefined;
     }
@@ -417,6 +454,7 @@ export async function runSalesforceSddPipeline(
     adapter.reportProgress(`Creating branch "${featureBranch}" from "${baseBranch}"...`);
     await createFeatureBranch(adapter.workspaceRoot, baseBranch, featureBranch);
     session.baseBranch = baseBranch;
+    session.featureBranch = featureBranch;
     adapter.streamText(`\nCreated and checked out branch \`${featureBranch}\` from \`${baseBranch}\`.\n`);
   } else {
     adapter.streamText('\nWorkspace is not a Git repository — skipping branch creation.\n');
@@ -425,8 +463,8 @@ export async function runSalesforceSddPipeline(
   // =========================================================================
   // STAGE 3: SHARED DEVELOPMENT SANDBOX ORG SELECTION & RETRIEVE-BEFORE-CODE
   // =========================================================================
-  let devOrg = adapter.devOrg;
-  if (!devOrg) {
+  let devOrg = session.devOrg ?? adapter.devOrg;
+  if (!resumedPastBranchSync && !devOrg) {
     const orgs = await listAuthenticatedOrgs(adapter.workspaceRoot);
     if (orgs.length > 0) {
       const orgLabels = orgs.map((o) => (o.alias ? `${o.alias} (${o.type}: ${o.username})` : o.username));
@@ -448,6 +486,7 @@ export async function runSalesforceSddPipeline(
       }
     }
   }
+  session.devOrg = devOrg;
 
   const retrievedFiles = new Set<string>();
   const allPlannedFiles = Array.from(
@@ -458,7 +497,9 @@ export async function runSalesforceSddPipeline(
     ])
   );
 
-  if (devOrg) {
+  if (resumedPastBranchSync) {
+    for (const f of allPlannedFiles) retrievedFiles.add(f);
+  } else if (devOrg) {
     adapter.reportProgress(`Shared Sandbox Sync: retrieving existing files from "${devOrg}" before coding...`);
     const retrieveRes = await retrieveExistingFilesFromSharedSandbox(
       adapter.workspaceRoot,
@@ -476,6 +517,11 @@ export async function runSalesforceSddPipeline(
     adapter.streamText('\n### 3. Offline Mode\nNo Salesforce org selected; skipping shared sandbox retrieve and CLI validation.\n');
   }
 
+  if (!resumedPastBranchSync) {
+    session.currentStage = 'development-and-test';
+    await persistSession(adapter, session);
+  }
+
   // =========================================================================
   // STAGE 4 & 5: DEVELOPER SWARM <-> TESTER HANDOVER & VALIDATION LOOP
   // =========================================================================
@@ -490,6 +536,8 @@ export async function runSalesforceSddPipeline(
 
   const runDevTestValidationCycle = async (maxCycles: number): Promise<void> => {
     for (let cycle = 1; cycle <= maxCycles; cycle++) {
+      assertNotAborted(adapter);
+      adapter.onCycleUpdate?.(cycle, maxCycles);
       adapter.streamText(`\n### 4. Development & Testing Cycle (${cycle}/${maxCycles})\n`);
 
       if (activeDevPackages.length > 0) {
@@ -499,6 +547,7 @@ export async function runSalesforceSddPipeline(
           createdFiles,
           priorSummaries: developerSummaries,
           feedbackByPackage: devFeedbackByPackage,
+          cycle,
         });
         for (const [id, summary] of roundSummaries) {
           developerSummaries.set(id, summary);
@@ -538,7 +587,11 @@ export async function runSalesforceSddPipeline(
           createdFiles,
           developerSummaries,
           feedbackByPackage: testFeedbackByPackage,
+          cycle,
+          maxJsonAttempts: retryLimits.jsonSchemaAttempts,
         });
+        session.testerReports = latestTesterReports;
+        await persistSession(adapter, session);
       }
 
       // Collect Tester-reported defects for Developers
@@ -613,13 +666,18 @@ export async function runSalesforceSddPipeline(
     }
   };
 
-  await runDevTestValidationCycle(3);
+  if (STAGE_ORDER[session.currentStage] < STAGE_ORDER['review']) {
+    await runDevTestValidationCycle(retryLimits.devTestCycles);
+    session.currentStage = 'review';
+    await persistSession(adapter, session);
+  } else {
+    adapter.streamText('\nResuming directly at Critical Code Review stage (Development & Testing already completed).\n');
+  }
 
   // =========================================================================
   // STAGE 6: CRITICAL CODE REVIEWER LOOP + GIT PUSH
   // =========================================================================
   const revPolicy = ROLE_POLICIES.reviewer;
-  const harnessConfig = await loadHarnessConfig(adapter.workspaceRoot);
   const enabledQualityTools = harnessConfig.reviewer.qualityTools.filter((t) => t.enabled);
 
   const reviewJsonSchema = JSON.stringify(toSchemaJson(ReviewVerdictSchema), null, 2);
@@ -631,37 +689,62 @@ export async function runSalesforceSddPipeline(
     ])
   );
 
-  const revTools = [
-    ...createScopedTools(adapter.workspaceRoot, []),
-    createGitDiffTool(adapter.workspaceRoot, baseBranch),
-    ...(enabledQualityTools.length > 0
-      ? [
-          createQualityToolsTool(adapter.workspaceRoot, enabledQualityTools, {
-            targetFiles: allModifiedFiles,
-            branch: featureBranch,
-          }),
-        ]
-      : []),
-    ...(adapter.getExternalTools?.() ?? []),
-  ].filter((t) => isToolAllowed(t.name, revPolicy.allowedTools));
+  const revTools = wrapToolsWithTelemetry(
+    adapter,
+    'reviewer',
+    [
+      ...createScopedTools(adapter.workspaceRoot, []),
+      createGitDiffTool(adapter.workspaceRoot, baseBranch),
+      ...(enabledQualityTools.length > 0
+        ? [
+            createQualityToolsTool(adapter.workspaceRoot, enabledQualityTools, {
+              targetFiles: allModifiedFiles,
+              branch: featureBranch,
+            }),
+          ]
+        : []),
+      ...(adapter.getExternalTools?.() ?? []),
+    ].filter((t) => isToolAllowed(t.name, revPolicy.allowedTools))
+  );
 
   let finalVerdict: ReviewVerdict | undefined;
+  let prUrl: string | undefined;
+  let prCompareUrl: string | undefined;
 
-  for (let reviewCycle = 1; reviewCycle <= 2; reviewCycle++) {
+  while (true) {
+    if (session.currentStage === 'deploy' && session.reviewVerdict?.approved) {
+      finalVerdict = session.reviewVerdict;
+      adapter.streamText('\nResuming at Human Review & Deployment stage (Code Review already approved).\n');
+    } else {
+      finalVerdict = undefined;
+      for (let reviewCycle = 1; reviewCycle <= retryLimits.reviewRounds; reviewCycle++) {
+    assertNotAborted(adapter);
     const autoQualityReports: string[] = [];
+    const qualitySummaries: NonNullable<SpecSession['qualityResults']> = [];
     const autoTools = enabledQualityTools.filter((t) => t.autoRunBeforeReview);
     if (autoTools.length > 0) {
       adapter.reportProgress(`Running ${autoTools.length} configured code quality tool(s)...`);
       for (const qTool of autoTools) {
+        assertNotAborted(adapter);
         const result = await runConfiguredQualityTool(adapter.workspaceRoot, qTool, {
           targetFiles: allModifiedFiles,
           branch: featureBranch,
+        });
+        qualitySummaries.push({
+          id: result.toolId,
+          name: result.name,
+          preset: result.preset,
+          status: result.status,
+          summary: result.summary,
+          details: result.details,
         });
         adapter.streamText(`- Quality Tool **${result.name}** (\`${result.preset}\`): ${result.status.toUpperCase()} — ${result.summary}\n`);
         autoQualityReports.push(
           `### ${result.name} (${result.toolId} / ${result.preset}) -> ${result.status.toUpperCase()}\nSummary: ${result.summary}\nDetails:\n${result.details}`
         );
       }
+      session.qualityResults = qualitySummaries;
+      await persistSession(adapter, session);
     }
 
     const qualitySection =
@@ -692,9 +775,13 @@ export async function runSalesforceSddPipeline(
       ],
       revTools,
       ReviewVerdictSchema,
-      revPolicy.tier,
-      `Critical Code Reviewer auditing implementation & tests (round ${reviewCycle}/2)`
+      resolveEffectiveTier('reviewer', { complexity: plan.complexity, cycle: reviewCycle }),
+      `Critical Code Reviewer auditing implementation & tests (round ${reviewCycle}/${retryLimits.reviewRounds})`,
+      retryLimits.jsonSchemaAttempts
     );
+
+    session.reviewVerdict = finalVerdict;
+    await persistSession(adapter, session);
 
     adapter.streamText(
       [
@@ -718,8 +805,8 @@ export async function runSalesforceSddPipeline(
       break;
     }
 
-    if (reviewCycle === 2) {
-      throw new Error('Critical Code Reviewer did not approve changes after 2 review rounds.');
+    if (reviewCycle === retryLimits.reviewRounds) {
+      throw new Error(`Critical Code Reviewer did not approve changes after ${retryLimits.reviewRounds} review rounds.`);
     }
 
     // Route blocking review issues back to Developer / Tester
@@ -761,67 +848,147 @@ export async function runSalesforceSddPipeline(
       activeTestPackages = plan.testPackages;
     }
 
-    await runDevTestValidationCycle(2);
-  }
+    await runDevTestValidationCycle(retryLimits.reviewRepairCycles);
+      }
+      session.currentStage = 'deploy';
+      await persistSession(adapter, session);
+    }
 
-  // Push to feature branch and open Pull Request once Reviewer approves
-  let prUrl: string | undefined;
-  let prCompareUrl: string | undefined;
-  if (inGitRepo && featureBranch) {
-    adapter.reportProgress(`Committing and pushing approved changes to branch "${featureBranch}"...`);
-    const pushRes = await commitAndPushBranch(
-      adapter.workspaceRoot,
-      featureBranch,
-      `feat: ${brief.featureTitle}`,
-      allModifiedFiles
-    );
-    emitText(`\n### 6. Git Branch Push & Pull Request\n${pushRes.message}\n`);
+    // Push to feature branch and open Pull Request once Reviewer approves
+    if (inGitRepo && featureBranch) {
+      adapter.reportProgress(`Committing and pushing approved changes to branch "${featureBranch}"...`);
+      const pushRes = await commitAndPushBranch(
+        adapter.workspaceRoot,
+        featureBranch,
+        `feat: ${brief.featureTitle}`,
+        allModifiedFiles
+      );
+      emitText(`\n### 6. Git Branch Push & Pull Request\n${pushRes.message}\n`);
 
-    if (pushRes.pushed) {
-      adapter.reportProgress(`Creating Pull Request for branch "${featureBranch}"...`);
-      const prBody = [
-        `## ${brief.featureTitle}`,
-        '',
-        brief.businessSummary,
-        '',
-        '### Review Summary',
-        `- **Reviewer:** Approved`,
-        `- **Files:** ${allModifiedFiles.length > 0 ? allModifiedFiles.join(', ') : 'See branch diff'}`,
-      ].join('\n');
-      const prRes = await createOrGetPullRequest(adapter.workspaceRoot, {
-        headBranch: featureBranch,
-        baseBranch,
-        title: `feat: ${brief.featureTitle}`,
-        body: prBody,
-      });
-      prUrl = prRes.url;
-      prCompareUrl = prRes.compareUrl;
-      if (prRes.url) {
-        emitText(`**Pull Request:** [${prRes.url}](${prRes.url})\n`);
-      } else if (prRes.compareUrl) {
-        emitText(`${prRes.message}\n**Open PR:** [${prRes.compareUrl}](${prRes.compareUrl})\n`);
-      } else {
-        emitText(`${prRes.message}\n`);
+      if (pushRes.pushed) {
+        adapter.reportProgress(`Creating Pull Request for branch "${featureBranch}"...`);
+        const prBody = [
+          `## ${brief.featureTitle}`,
+          '',
+          brief.businessSummary,
+          '',
+          '### Review Summary',
+          `- **Reviewer:** Approved`,
+          `- **Files:** ${allModifiedFiles.length > 0 ? allModifiedFiles.join(', ') : 'See branch diff'}`,
+        ].join('\n');
+        const prRes = await createOrGetPullRequest(adapter.workspaceRoot, {
+          headBranch: featureBranch,
+          baseBranch,
+          title: `feat: ${brief.featureTitle}`,
+          body: prBody,
+        });
+        prUrl = prRes.url;
+        prCompareUrl = prRes.compareUrl;
+        if (prRes.url) {
+          emitText(`**Pull Request:** [${prRes.url}](${prRes.url})\n`);
+        } else if (prRes.compareUrl) {
+          emitText(`${prRes.message}\n**Open PR:** [${prRes.compareUrl}](${prRes.compareUrl})\n`);
+        } else {
+          emitText(`${prRes.message}\n`);
+        }
       }
     }
-  }
 
-  // =========================================================================
-  // STAGE 7: HUMAN REVIEW HANDOVER -> DEPLOY MANAGER
-  // =========================================================================
-  const prSummary = prUrl ? `\nPull Request: ${prUrl}` : prCompareUrl ? `\nCreate PR: ${prCompareUrl}` : '';
-  const deployApproved = await adapter.requestApproval(
-    'Human Review & Deployment Authorization',
-    `Reviewer approved the implementation${featureBranch ? ` on branch "${featureBranch}"` : ''}.${prSummary}\n\nApprove deployment to a Salesforce org?`,
-    { requireHuman: true }
-  );
+    // =========================================================================
+    // STAGE 7: HUMAN REVIEW HANDOVER -> PR COMMENT REVISION OR DEPLOY MANAGER
+    // =========================================================================
+    const prSummary = prUrl ? `\n\nPull Request: ${prUrl}` : prCompareUrl ? `\n\nCreate PR: ${prCompareUrl}` : '';
+    let deployDecision: ReviewGateResult;
+    while (true) {
+      deployDecision = await askReviewGate(
+        adapter,
+        'Human Review & Deployment Authorization',
+        `Reviewer approved the implementation${featureBranch ? ` on branch "${featureBranch}"` : ''}.${prSummary}\n\nReview the PR on GitHub, then **Approve** to deploy or **Request Changes** to pull your PR comments and revise the code.`,
+        { isDeployGate: true, prUrl }
+      );
 
-  if (!deployApproved) {
-    session.status = 'completed';
-    session.currentStage = 'completed';
-    await saveSpecSession(adapter.workspaceRoot, session);
-    emitText('\nHandover complete. Deployment was skipped by human reviewer.\n');
-    return;
+      if (deployDecision.action !== 'revise') {
+        break;
+      }
+
+      const prFeedbackItems: string[] = [];
+      const feedbackByPkg = new Map<string, string[]>();
+
+      if (inGitRepo && featureBranch) {
+        adapter.reportProgress(`Fetching Pull Request comments for branch "${featureBranch}"...`);
+        const prCommentsRes = await fetchPullRequestFeedback(adapter.workspaceRoot, featureBranch);
+        if (prCommentsRes.error) {
+          emitText(`\nWarning fetching PR comments: ${prCommentsRes.error}\n`);
+        }
+        for (const c of prCommentsRes.comments) {
+          if (c.createdAt && session.lastPrFeedbackAt && c.createdAt <= session.lastPrFeedbackAt) {
+            continue;
+          }
+          const loc = c.path ? `${c.path}${c.line ? `:${c.line}` : ''}` : 'PR';
+          const formatted = `[PR comment by @${c.author} on ${loc}]: ${c.body}`;
+          prFeedbackItems.push(formatted);
+
+          if (c.path) {
+            const matchedPkg = plan.developerPackages.find((p) =>
+              p.allowedFiles.some((f) => f === c.path || f.endsWith(c.path!) || c.path!.endsWith(f))
+            );
+            if (matchedPkg) {
+              const existing = feedbackByPkg.get(matchedPkg.id) ?? [];
+              existing.push(formatted);
+              feedbackByPkg.set(matchedPkg.id, existing);
+            }
+          }
+        }
+      }
+
+      if (deployDecision.feedback?.trim()) {
+        prFeedbackItems.push(`[Human Reviewer Feedback]: ${deployDecision.feedback.trim()}`);
+      }
+
+      if (prFeedbackItems.length === 0) {
+        emitText('\nNo PR comments or feedback found. Add comments on the GitHub PR or type feedback in the modal.\n');
+        continue;
+      }
+
+      emitText(`\n### Human PR Feedback Received (${prFeedbackItems.length} item(s))\n${prFeedbackItems.map((f) => `- ${f}`).join('\n')}\n`);
+
+      // Route general/unmatched comments to all developer packages
+      const generalFeedback = prFeedbackItems.filter(
+        (item) => !Array.from(feedbackByPkg.values()).some((list) => list.includes(item))
+      );
+      if (generalFeedback.length > 0) {
+        for (const pkg of plan.developerPackages) {
+          const existing = feedbackByPkg.get(pkg.id) ?? [];
+          feedbackByPkg.set(pkg.id, [...existing, ...generalFeedback]);
+        }
+      }
+
+      activeDevPackages = plan.developerPackages.filter((p) => feedbackByPkg.has(p.id));
+      if (activeDevPackages.length === 0) {
+        activeDevPackages = plan.developerPackages;
+      }
+      activeTestPackages = plan.testPackages;
+      devFeedbackByPackage = feedbackByPkg;
+      testFeedbackByPackage = new Map();
+
+      session.lastPrFeedbackAt = new Date().toISOString();
+      session.currentStage = 'review';
+      await persistSession(adapter, session);
+      await runDevTestValidationCycle(retryLimits.reviewRepairCycles);
+      break;
+    }
+
+    if (deployDecision.action === 'approve') {
+      break;
+    }
+
+    if (deployDecision.action === 'cancel') {
+      session.status = 'completed';
+      session.currentStage = 'completed';
+      await persistSession(adapter, session);
+      emitText('\nHandover complete. Deployment was skipped by human reviewer.\n');
+      return;
+    }
   }
 
   const orgs = await listAuthenticatedOrgs(adapter.workspaceRoot);
@@ -835,6 +1002,7 @@ export async function runSalesforceSddPipeline(
       defaultValue: devOrg,
       allowCustom: true,
       requireHuman: true,
+      gateMeta: { isOrgSelectionGate: true },
     }
   );
 
@@ -858,10 +1026,14 @@ export async function runSalesforceSddPipeline(
   );
 
   const deployPolicy = ROLE_POLICIES['deploy-manager'];
-  const deployTools = [
-    ...createScopedTools(adapter.workspaceRoot, []),
-    createSfDeployTool(adapter.workspaceRoot, targetDeployOrg),
-  ].filter((t) => isToolAllowed(t.name, deployPolicy.allowedTools));
+  const deployTools = wrapToolsWithTelemetry(
+    adapter,
+    'deploy-manager',
+    [
+      ...createScopedTools(adapter.workspaceRoot, []),
+      createSfDeployTool(adapter.workspaceRoot, targetDeployOrg),
+    ].filter((t) => isToolAllowed(t.name, deployPolicy.allowedTools))
+  );
 
   const allTestClasses = Array.from(new Set(plan.testPackages.flatMap((tp) => tp.testClassNames)));
 
@@ -892,11 +1064,12 @@ export async function runSalesforceSddPipeline(
   emitText(`\n### 7. Deployment Report (${targetDeployOrg})\n${deployReport}\n`);
   session.status = 'completed';
   session.currentStage = 'completed';
-  await saveSpecSession(adapter.workspaceRoot, session);
+  await persistSession(adapter, session);
   } catch (err: unknown) {
-    session.status = 'failed';
+    const isAborted = adapter.signal?.aborted || err instanceof PipelineAbortedError;
+    session.status = isAborted ? 'aborted' : 'failed';
     session.lastError = err instanceof Error ? err.message : String(err);
-    await saveSpecSession(adapter.workspaceRoot, session);
+    await persistSession(adapter, session);
     throw err;
   }
 }

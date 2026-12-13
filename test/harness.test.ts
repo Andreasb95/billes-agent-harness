@@ -3,9 +3,11 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { test } from 'node:test';
-import { ROLE_POLICIES, isToolAllowed } from '../src/config/agentPolicies.ts';
+import { ROLE_POLICIES, isToolAllowed, resolveEffectiveTier } from '../src/config/agentPolicies.ts';
 import { getUiHtml } from '../src/adapters/ui/uiHtml.ts';
 import { UiEvent, WebUiHostAdapter } from '../src/adapters/ui/webUiHostAdapter.ts';
+import { runSalesforceSddPipeline } from '../src/core/sfSddOrchestrator.ts';
+import { saveSpecSession } from '../src/core/specStore.ts';
 import { loadLastWorkspaceRoot, startWebUiServer } from '../src/adapters/ui/webUiServer.ts';
 import { buildComparePrUrl, createFeatureBranch, getCurrentBranch } from '../src/tools/gitTools.ts';
 import { execGit } from '../src/utils/processRunner.ts';
@@ -690,4 +692,249 @@ test('buildComparePrUrl builds GitHub and GitLab PR creation URLs from SSH and H
     buildComparePrUrl('https://gitlab.com/org/repo.git', 'main', 'feature/my-pr'),
     'https://gitlab.com/org/repo/-/merge_requests/new?merge_request[source_branch]=feature%2Fmy-pr'
   );
+});
+
+test('getUiHtml renders upgraded tabs, settings modal, and stop button', () => {
+  const html = getUiHtml('http');
+  assert.match(html, /Live Feed/);
+  assert.match(html, /Tools &amp; Skills/);
+  assert.match(html, /Swarm &amp; DAG/);
+  assert.match(html, /Tests &amp; Coverage/);
+  assert.match(html, /Review &amp; Quality/);
+  assert.match(html, /id="settingsBackdrop"/);
+  assert.match(html, /id="stopBtn"/);
+});
+
+test('startWebUiServer serves /api/config, /api/cancel, and DELETE /api/spec', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-ui-api-'));
+  const server = await startWebUiServer(tmpDir, { openBrowser: false, persistWorkspace: false });
+  try {
+    const cfgRes = await fetch(`${server.url}/api/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        config: {
+          retries: {
+            jsonSchemaAttempts: 4,
+            devTestCycles: 5,
+            reviewRounds: 3,
+            reviewRepairCycles: 1,
+          },
+          reviewer: {
+            qualityTools: [
+              {
+                id: 'sf-code-analyzer',
+                name: 'Salesforce Code Analyzer',
+                preset: 'sf-code-analyzer',
+                enabled: true,
+                autoRunBeforeReview: true,
+                ruleSelector: 'Recommended',
+                severityThreshold: 3,
+              },
+            ],
+          },
+        },
+        modelOverride: 'claude-sonnet-4',
+      }),
+    });
+    assert.equal(cfgRes.status, 200);
+    const cfgJson = (await cfgRes.json()) as {
+      config: {
+        retries: { jsonSchemaAttempts: number; devTestCycles: number; reviewRounds: number; reviewRepairCycles: number };
+        reviewer: { qualityTools: Array<{ id: string }> };
+      };
+      modelOverride?: string;
+    };
+    assert.equal(cfgJson.config.retries.jsonSchemaAttempts, 4);
+    assert.equal(cfgJson.config.retries.devTestCycles, 5);
+    assert.equal(cfgJson.config.retries.reviewRounds, 3);
+    assert.equal(cfgJson.config.retries.reviewRepairCycles, 1);
+    assert.equal(cfgJson.config.reviewer.qualityTools[0].id, 'sf-code-analyzer');
+    assert.equal(cfgJson.modelOverride, 'claude-sonnet-4');
+
+    const cancelRes = await fetch(`${server.url}/api/cancel`, { method: 'POST' });
+    assert.equal(cancelRes.status, 200);
+
+    const delMissing = await fetch(`${server.url}/api/spec?id=nonexistent-spec`, { method: 'DELETE' });
+    assert.equal(delMissing.status, 404);
+  } finally {
+    server.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('resolveEffectiveTier routes cheap models for low complexity and escalates on high or retry', () => {
+  assert.equal(resolveEffectiveTier('deploy-manager'), 'fast');
+  assert.equal(resolveEffectiveTier('business-developer'), 'standard');
+  assert.equal(resolveEffectiveTier('architect'), 'reasoning');
+
+  assert.equal(resolveEffectiveTier('developer', { complexity: 'low', specialty: 'apex-backend' }), 'fast');
+  assert.equal(resolveEffectiveTier('developer', { complexity: 'medium', specialty: 'metadata-config' }), 'fast');
+  assert.equal(resolveEffectiveTier('developer', { complexity: 'medium', specialty: 'apex-backend' }), 'standard');
+  assert.equal(resolveEffectiveTier('developer', { complexity: 'high', specialty: 'apex-backend' }), 'reasoning');
+  assert.equal(resolveEffectiveTier('developer', { complexity: 'low', hasRetryFeedback: true }), 'standard');
+  assert.equal(resolveEffectiveTier('developer', { complexity: 'medium', cycle: 2 }), 'reasoning');
+
+  assert.equal(resolveEffectiveTier('tester', { complexity: 'low' }), 'fast');
+  assert.equal(resolveEffectiveTier('tester', { complexity: 'medium' }), 'standard');
+  assert.equal(resolveEffectiveTier('tester', { complexity: 'high' }), 'reasoning');
+
+  assert.equal(resolveEffectiveTier('reviewer', { complexity: 'low' }), 'standard');
+  assert.equal(resolveEffectiveTier('reviewer', { complexity: 'high' }), 'reasoning');
+});
+
+test('WebUiHostAdapter allows revise with empty feedback on PR deploy gate', async () => {
+  const events: UiEvent[] = [];
+  const adapter = new WebUiHostAdapter(
+    process.cwd(),
+    undefined,
+    undefined,
+    (ev) => events.push(ev),
+    async () => ''
+  );
+
+  const gatePromise = adapter.requestReviewGate(
+    'Human Review & Deployment Authorization',
+    'Review PR',
+    { gateMeta: { isDeployGate: true, prUrl: 'https://github.com/org/repo/pull/1' } }
+  );
+
+  const req = events.find((e) => e.type === 'gate_request');
+  assert.ok(req && req.type === 'gate_request');
+  assert.equal(req.kind, 'review');
+  assert.equal(req.isDeployGate, true);
+  assert.equal(req.prUrl, 'https://github.com/org/repo/pull/1');
+
+  adapter.resolveGate(req.gateId, { action: 'revise', feedback: '' });
+  const result = await gatePromise;
+  assert.equal(result.action, 'revise');
+  assert.equal(result.feedback, '');
+});
+
+test('runSalesforceSddPipeline persists spec and emits spec_updated without stack overflow', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-orch-'));
+  let updatedCount = 0;
+  try {
+    await runSalesforceSddPipeline('Add a simple Account field', {
+      workspaceRoot: tmpDir,
+      streamText: () => {},
+      reportProgress: () => {},
+      onSpecUpdated: () => {
+        updatedCount++;
+      },
+      requestApproval: async () => false,
+      requestReviewGate: async () => ({ action: 'cancel' }),
+      promptInput: async () => '',
+      generateCompletion: async () =>
+        JSON.stringify({
+          featureTitle: 'Account Field',
+          businessSummary: 'Add a simple field on Account.',
+          userStory: 'As a user I want a field on Account.',
+          functionalRequirements: ['Add field'],
+          acceptanceCriteria: ['Field exists on Account'],
+          edgeCases: [],
+          affectedDomains: ['data-model'],
+          architectPrompt: 'Design a custom field on Account with appropriate field-level security.',
+        }),
+    });
+    assert.ok(updatedCount >= 2);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('runSalesforceSddPipeline skips branch, sandbox, and dev/test when resuming from review stage', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-resume-rev-'));
+  let promptInputCalled = false;
+  let completionCalls = 0;
+  try {
+    await saveSpecSession(tmpDir, {
+      id: 'spec-resume-review',
+      featureTitle: 'Account Tier',
+      featureRequest: 'Add Account tier',
+      attachedFiles: [],
+      status: 'failed',
+      currentStage: 'review',
+      baseBranch: 'main',
+      featureBranch: 'feature/account-tier',
+      briefApproved: true,
+      brief: {
+        featureTitle: 'Account Tier',
+        businessSummary: 'Add Account tier classification logic.',
+        userStory: 'As a sales rep I want Account tier classification.',
+        functionalRequirements: ['Classify Account tier'],
+        acceptanceCriteria: ['Tier is set on Account'],
+        nonFunctionalRequirements: [],
+        affectedDomains: ['apex'],
+        edgeCases: [],
+        assumptions: [],
+        architectPrompt: 'Implement AccountTierService and tests.',
+      },
+      planApproved: true,
+      plan: {
+        architectureSummary: 'Simple Apex service and test.',
+        complexity: 'low',
+        complexityRationale: 'Single service class.',
+        suggestedBranchName: 'feature/account-tier',
+        detectedMockingPattern: 'StubProvider',
+        existingFilesToRetrieve: [],
+        developerPackages: [
+          {
+            id: 'wp-tier',
+            specialty: 'apex-backend',
+            title: 'AccountTierService',
+            instructions: 'Create AccountTierService.',
+            requiredSkills: [],
+            allowedFiles: ['force-app/main/default/classes/AccountTierService.cls'],
+            dependsOn: [],
+          },
+        ],
+        testPackages: [
+          {
+            id: 'tp-tier',
+            title: 'AccountTierServiceTest',
+            instructions: 'Test AccountTierService.',
+            targetDeveloperPackages: ['wp-tier'],
+            testClassNames: ['AccountTierServiceTest'],
+            allowedFiles: ['force-app/main/default/classes/AccountTierServiceTest.cls'],
+          },
+        ],
+      },
+      transcript: '',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+
+    await runSalesforceSddPipeline(
+      '',
+      {
+        workspaceRoot: tmpDir,
+        streamText: () => {},
+        reportProgress: () => {},
+        requestApproval: async () => false,
+        requestReviewGate: async () => ({ action: 'cancel' }),
+        promptInput: async () => {
+          promptInputCalled = true;
+          return '';
+        },
+        generateCompletion: async () => {
+          completionCalls++;
+          return JSON.stringify({
+            approved: true,
+            simplicityAssessment: 'Clean and simple implementation.',
+            securityAndBulkificationAssessment: 'Bulkified and enforces sharing.',
+            testAndMockingAssessment: 'Uses StubProvider cleanly.',
+            summary: 'All checks passed.',
+            issues: [],
+          });
+        },
+      },
+      { resumeSpecId: 'spec-resume-review' }
+    );
+
+    assert.equal(promptInputCalled, false);
+    assert.equal(completionCalls, 1);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });

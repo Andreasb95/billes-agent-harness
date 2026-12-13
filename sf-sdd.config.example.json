@@ -1,4 +1,10 @@
 {
+  "retries": {
+    "jsonSchemaAttempts": 3,
+    "devTestCycles": 3,
+    "reviewRounds": 2,
+    "reviewRepairCycles": 2
+  },
   "reviewer": {
     "qualityTools": [
       {

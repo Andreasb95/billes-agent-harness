@@ -76,8 +76,23 @@ export const QualityToolConfigSchema = z.discriminatedUnion('preset', [
   CustomQualityToolConfigSchema,
 ]);
 
+export const RetryLimitsSchema = z.object({
+  jsonSchemaAttempts: z.number().int().min(1).max(10).default(3),
+  devTestCycles: z.number().int().min(1).max(10).default(3),
+  reviewRounds: z.number().int().min(1).max(5).default(2),
+  reviewRepairCycles: z.number().int().min(1).max(10).default(2),
+});
+
+export const DEFAULT_RETRY_LIMITS = {
+  jsonSchemaAttempts: 3,
+  devTestCycles: 3,
+  reviewRounds: 2,
+  reviewRepairCycles: 2,
+} as const;
+
 export const HarnessConfigSchema = z
   .object({
+    retries: RetryLimitsSchema.default({ ...DEFAULT_RETRY_LIMITS }),
     reviewer: z
       .object({
         qualityTools: z.array(QualityToolConfigSchema).default([]),
@@ -104,6 +119,7 @@ export type PmdToolConfig = z.infer<typeof PmdToolConfigSchema>;
 export type EslintToolConfig = z.infer<typeof EslintToolConfigSchema>;
 export type CustomQualityToolConfig = z.infer<typeof CustomQualityToolConfigSchema>;
 export type QualityToolConfig = z.infer<typeof QualityToolConfigSchema>;
+export type RetryLimits = z.infer<typeof RetryLimitsSchema>;
 export type HarnessConfig = z.infer<typeof HarnessConfigSchema>;
 
 export const CONFIG_FILE_NAME = 'sf-sdd.config.json';
@@ -116,7 +132,7 @@ export async function loadHarnessConfig(workspaceRoot: string): Promise<HarnessC
   } catch (err: unknown) {
     const nodeErr = err as { code?: string };
     if (nodeErr.code === 'ENOENT') {
-      return { reviewer: { qualityTools: [] } };
+      return { retries: { ...DEFAULT_RETRY_LIMITS }, reviewer: { qualityTools: [] } };
     }
     throw err;
   }
@@ -135,5 +151,36 @@ export async function loadHarnessConfig(workspaceRoot: string): Promise<HarnessC
     throw new Error(`Invalid ${CONFIG_FILE_NAME}: ${details}`);
   }
 
+  return validated.data;
+}
+
+export function getDefaultHarnessConfig(): HarnessConfig {
+  return {
+    retries: { ...DEFAULT_RETRY_LIMITS },
+    reviewer: {
+      qualityTools: [
+        {
+          id: 'sf-code-analyzer',
+          name: 'Salesforce Code Analyzer',
+          preset: 'sf-code-analyzer',
+          enabled: true,
+          autoRunBeforeReview: true,
+          timeoutMs: 180_000,
+          ruleSelector: 'Recommended',
+          severityThreshold: 3,
+        },
+      ],
+    },
+  };
+}
+
+export async function saveHarnessConfig(workspaceRoot: string, rawConfig: unknown): Promise<HarnessConfig> {
+  const validated = HarnessConfigSchema.safeParse(rawConfig);
+  if (!validated.success) {
+    const details = validated.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ');
+    throw new Error(`Invalid ${CONFIG_FILE_NAME}: ${details}`);
+  }
+  const configPath = path.join(workspaceRoot, CONFIG_FILE_NAME);
+  await fs.writeFile(configPath, JSON.stringify(validated.data, null, 2) + '\n', 'utf-8');
   return validated.data;
 }

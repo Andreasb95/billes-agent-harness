@@ -4,13 +4,22 @@ import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
+import { loadHarnessConfig, saveHarnessConfig } from '../../config/schemas/qualityConfig';
 import { runSalesforceSddPipeline } from '../../core/sfSddOrchestrator';
-import { AttachedContextFile, listSpecSessions, loadSpecSession } from '../../core/specStore';
+import {
+  AttachedContextFile,
+  SpecSession,
+  deleteSpecSession,
+  listSpecSessions,
+  loadSpecSession,
+} from '../../core/specStore';
+import { PipelineAbortedError } from '../../core/telemetry';
 import { createCopilotCliProvider } from '../../providers/copilotCliProvider';
 import { getCurrentBranch, isGitRepo, listGitBranches } from '../../tools/gitTools';
 import { listAuthenticatedOrgs } from '../../tools/sfCliTool';
+import { GateRequestEvent, PackageStatusInfo, ToolActivityInfo, UiEvent } from './uiEvents';
 import { getUiHtml } from './uiHtml';
-import { UiEvent, WebUiHostAdapter } from './webUiHostAdapter';
+import { WebUiHostAdapter } from './webUiHostAdapter';
 
 const execFileAsync = promisify(execFile);
 
@@ -97,8 +106,8 @@ async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, u
   return JSON.parse(raw) as Record<string, unknown>;
 }
 
-async function buildWorkspaceContext(workspaceRoot: string) {
-  const [orgs, gitRepo, specs, hasSfdxProject] = await Promise.all([
+async function buildWorkspaceContext(workspaceRoot: string, modelOverride?: string) {
+  const [orgs, gitRepo, specs, hasSfdxProject, qualityConfig] = await Promise.all([
     listAuthenticatedOrgs(workspaceRoot).catch(() => []),
     isGitRepo(workspaceRoot).catch(() => false),
     listSpecSessions(workspaceRoot).catch(() => []),
@@ -106,6 +115,7 @@ async function buildWorkspaceContext(workspaceRoot: string) {
       .access(path.join(workspaceRoot, 'sfdx-project.json'))
       .then(() => true)
       .catch(() => false),
+    loadHarnessConfig(workspaceRoot).catch(() => ({ reviewer: { qualityTools: [] } })),
   ]);
 
   const [branches, currentBranch] = gitRepo
@@ -122,6 +132,8 @@ async function buildWorkspaceContext(workspaceRoot: string) {
     branches,
     currentBranch,
     specs,
+    qualityConfig,
+    modelOverride,
   };
 }
 
@@ -135,13 +147,57 @@ export async function startWebUiServer(
   }
 ): Promise<{ url: string; close: () => void }> {
   let currentWorkspaceRoot = path.resolve(initialWorkspaceRoot);
+  let activeModelOverride = options?.modelOverride;
   const persistWorkspace = options?.persistWorkspace !== false;
   const stateFilePath = options?.stateFilePath ?? getDefaultUiStatePath();
   const sseClients = new Set<http.ServerResponse>();
   let activeAdapter: WebUiHostAdapter | undefined;
+  let activeAbortController: AbortController | undefined;
   let isRunning = false;
 
+  // Live snapshot state for SSE reconnects / browser refresh
+  let snapRawFeed = '';
+  let snapStageIndex = -1;
+  let snapLiveStatus = 'Waiting to start...';
+  let snapActiveSpec: SpecSession | undefined;
+  let snapActiveGate: GateRequestEvent | undefined;
+  const snapPackageStatuses = new Map<string, PackageStatusInfo>();
+  const snapToolActivities: ToolActivityInfo[] = [];
+  let snapCycle: { cycle: number; maxCycles: number } | undefined;
+
   const broadcast = (event: UiEvent | Record<string, unknown>) => {
+    const ev = event as UiEvent;
+    if (ev.type === 'run_started') {
+      snapRawFeed = '';
+      snapStageIndex = -1;
+      snapLiveStatus = 'Starting workflow...';
+      snapActiveGate = undefined;
+      snapPackageStatuses.clear();
+      snapToolActivities.length = 0;
+      snapCycle = undefined;
+    } else if (ev.type === 'markdown') {
+      snapRawFeed += ev.chunk;
+    } else if (ev.type === 'status') {
+      snapLiveStatus = ev.message;
+      if (ev.stageIndex >= 0) snapStageIndex = ev.stageIndex;
+    } else if (ev.type === 'spec_updated' || ev.type === 'spec_loaded') {
+      snapActiveSpec = ev.spec;
+    } else if (ev.type === 'gate_request') {
+      snapActiveGate = ev;
+    } else if (ev.type === 'gate_resolved') {
+      snapActiveGate = undefined;
+    } else if (ev.type === 'package_status') {
+      snapPackageStatuses.set(ev.packageId, ev);
+    } else if (ev.type === 'tool_activity') {
+      const idx = snapToolActivities.findIndex((t) => t.id === ev.id);
+      if (idx !== -1) snapToolActivities[idx] = ev;
+      else snapToolActivities.push(ev);
+    } else if (ev.type === 'cycle_update') {
+      snapCycle = { cycle: ev.cycle, maxCycles: ev.maxCycles };
+    } else if (ev.type === 'run_finished') {
+      snapActiveGate = undefined;
+    }
+
     const payload = `data: ${JSON.stringify(event)}\n\n`;
     for (const res of sseClients) {
       res.write(payload);
@@ -160,7 +216,7 @@ export async function startWebUiServer(
       }
 
       if (req.method === 'GET' && urlPath === '/api/context') {
-        const ctx = await buildWorkspaceContext(currentWorkspaceRoot);
+        const ctx = await buildWorkspaceContext(currentWorkspaceRoot, activeModelOverride);
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify(ctx));
         return;
@@ -169,7 +225,7 @@ export async function startWebUiServer(
       if (req.method === 'POST' && urlPath === '/api/workspace') {
         if (isRunning) {
           res.writeHead(409, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Cannot switch project while a pipeline is running.' }));
+          res.end(JSON.stringify({ error: 'Cannot switch project while a workflow is running.' }));
           return;
         }
         const body = await readJsonBody(req);
@@ -191,7 +247,7 @@ export async function startWebUiServer(
         if (persistWorkspace) {
           await saveLastWorkspaceRoot(currentWorkspaceRoot, stateFilePath).catch(() => {});
         }
-        const ctx = await buildWorkspaceContext(currentWorkspaceRoot);
+        const ctx = await buildWorkspaceContext(currentWorkspaceRoot, activeModelOverride);
         broadcast({ type: 'context', ...ctx });
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify(ctx));
@@ -201,7 +257,7 @@ export async function startWebUiServer(
       if (req.method === 'POST' && urlPath === '/api/browse-folder') {
         if (isRunning) {
           res.writeHead(409, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Cannot switch project while a pipeline is running.' }));
+          res.end(JSON.stringify({ error: 'Cannot switch project while a workflow is running.' }));
           return;
         }
         const picked = await pickFolderNative(currentWorkspaceRoot).catch(() => undefined);
@@ -214,7 +270,7 @@ export async function startWebUiServer(
         if (persistWorkspace) {
           await saveLastWorkspaceRoot(currentWorkspaceRoot, stateFilePath).catch(() => {});
         }
-        const ctx = await buildWorkspaceContext(currentWorkspaceRoot);
+        const ctx = await buildWorkspaceContext(currentWorkspaceRoot, activeModelOverride);
         broadcast({ type: 'context', ...ctx });
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ cancelled: false, ...ctx }));
@@ -236,6 +292,35 @@ export async function startWebUiServer(
         return;
       }
 
+      if (req.method === 'DELETE' && urlPath === '/api/spec') {
+        const specId = parsedUrl.searchParams.get('id') ?? '';
+        const deleted = await deleteSpecSession(currentWorkspaceRoot, specId);
+        const specs = await listSpecSessions(currentWorkspaceRoot).catch(() => []);
+        broadcast({ type: 'specs_updated', specs });
+        res.writeHead(deleted ? 200 : 404, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ deleted, specs }));
+        return;
+      }
+
+      if (req.method === 'GET' && urlPath === '/api/config') {
+        const config = await loadHarnessConfig(currentWorkspaceRoot).catch(() => ({ reviewer: { qualityTools: [] } }));
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ config, modelOverride: activeModelOverride }));
+        return;
+      }
+
+      if (req.method === 'POST' && urlPath === '/api/config') {
+        const body = await readJsonBody(req);
+        const saved = await saveHarnessConfig(currentWorkspaceRoot, body.config);
+        activeModelOverride =
+          typeof body.modelOverride === 'string' && body.modelOverride.trim()
+            ? body.modelOverride.trim()
+            : undefined;
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ config: saved, modelOverride: activeModelOverride }));
+        return;
+      }
+
       if (req.method === 'GET' && urlPath === '/api/events') {
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
@@ -244,6 +329,21 @@ export async function startWebUiServer(
         });
         res.write('\n');
         sseClients.add(res);
+        if (isRunning || snapRawFeed || snapActiveSpec || snapActiveGate) {
+          const snapshotEvent: UiEvent = {
+            type: 'snapshot',
+            isRunning,
+            rawFeed: snapRawFeed,
+            stageIndex: snapStageIndex,
+            liveStatus: snapLiveStatus,
+            activeSpec: snapActiveSpec,
+            activeGate: snapActiveGate,
+            packageStatuses: Array.from(snapPackageStatuses.values()),
+            toolActivities: snapToolActivities.slice(-30),
+            cycle: snapCycle,
+          };
+          res.write(`data: ${JSON.stringify(snapshotEvent)}\n\n`);
+        }
         req.on('close', () => sseClients.delete(res));
         return;
       }
@@ -251,7 +351,7 @@ export async function startWebUiServer(
       if (req.method === 'POST' && urlPath === '/api/start') {
         if (isRunning) {
           res.writeHead(409, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Pipeline is already running.' }));
+          res.end(JSON.stringify({ error: 'Workflow is already running.' }));
           return;
         }
 
@@ -279,11 +379,20 @@ export async function startWebUiServer(
           typeof body.baseBranch === 'string' && body.baseBranch.trim() ? body.baseBranch.trim() : undefined;
 
         isRunning = true;
+        activeAbortController = new AbortController();
         res.writeHead(202, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ started: true }));
 
-        const provider = createCopilotCliProvider({ modelOverride: options?.modelOverride });
-        activeAdapter = new WebUiHostAdapter(currentWorkspaceRoot, devOrg, baseBranch, broadcast, provider);
+        const provider = createCopilotCliProvider({ modelOverride: activeModelOverride });
+        activeAdapter = new WebUiHostAdapter(
+          currentWorkspaceRoot,
+          devOrg,
+          baseBranch,
+          broadcast,
+          provider,
+          undefined,
+          activeAbortController.signal
+        );
 
         broadcast({ type: 'run_started', featureRequest: featureRequest || `Resuming ${resumeSpecId}`, resumeSpecId });
         runSalesforceSddPipeline(featureRequest, activeAdapter, {
@@ -291,20 +400,36 @@ export async function startWebUiServer(
           resumeSpecId,
         })
           .then(() => broadcast({ type: 'run_finished', success: true }))
-          .catch((err: unknown) =>
+          .catch((err: unknown) => {
+            const aborted = activeAbortController?.signal.aborted || err instanceof PipelineAbortedError;
             broadcast({
               type: 'run_finished',
               success: false,
+              aborted,
               error: err instanceof Error ? err.message : String(err),
-            })
-          )
+            });
+          })
           .finally(async () => {
             isRunning = false;
             activeAdapter = undefined;
+            activeAbortController = undefined;
             await provider.dispose();
             const specs = await listSpecSessions(currentWorkspaceRoot).catch(() => []);
             broadcast({ type: 'specs_updated', specs });
           });
+        return;
+      }
+
+      if (req.method === 'POST' && urlPath === '/api/cancel') {
+        if (isRunning && activeAbortController) {
+          activeAbortController.abort();
+          activeAdapter?.cancelAllGates();
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ cancelling: true }));
+        } else {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ cancelling: false }));
+        }
         return;
       }
 

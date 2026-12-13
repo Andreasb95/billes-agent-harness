@@ -1,0 +1,75 @@
+import { SpecSession, SpecSummary } from '../../core/specStore';
+import { SfOrgInfo } from '../../tools/sfCliTool';
+import { HarnessConfig } from '../../config/schemas/qualityConfig';
+
+export interface PackageStatusInfo {
+  packageId: string;
+  kind: 'developer' | 'tester';
+  title: string;
+  specialty?: string;
+  status: 'pending' | 'running' | 'passed' | 'failed';
+  cycle: number;
+  errorSummary?: string;
+}
+
+export interface ToolActivityInfo {
+  id: string;
+  role: string;
+  packageId?: string;
+  toolName: string;
+  summary: string;
+  status: 'running' | 'done' | 'error';
+  durationMs?: number;
+  timestamp: string;
+}
+
+export type GateRequestEvent = {
+  type: 'gate_request';
+  gateId: string;
+  kind: 'approval' | 'review' | 'input';
+  title: string;
+  description: string;
+  choices?: string[];
+  defaultValue?: string;
+  allowCustom?: boolean;
+  isDeployGate?: boolean;
+  isOrgSelectionGate?: boolean;
+  prUrl?: string;
+};
+
+export type UiEvent =
+  | {
+      type: 'context';
+      workspaceRoot: string;
+      isSalesforceProject?: boolean;
+      orgs: SfOrgInfo[];
+      branches: string[];
+      currentBranch?: string;
+      specs: SpecSummary[];
+      qualityConfig?: HarnessConfig;
+      modelOverride?: string;
+    }
+  | { type: 'specs_updated'; specs: SpecSummary[] }
+  | { type: 'spec_loaded'; spec: SpecSession }
+  | { type: 'spec_updated'; spec: SpecSession }
+  | { type: 'run_started'; featureRequest: string; resumeSpecId?: string }
+  | { type: 'status'; message: string; stageIndex: number }
+  | { type: 'markdown'; chunk: string }
+  | { type: 'cycle_update'; cycle: number; maxCycles: number }
+  | ({ type: 'package_status' } & PackageStatusInfo)
+  | ({ type: 'tool_activity' } & ToolActivityInfo)
+  | GateRequestEvent
+  | { type: 'gate_resolved'; gateId: string }
+  | { type: 'run_finished'; success: boolean; error?: string; aborted?: boolean }
+  | {
+      type: 'snapshot';
+      isRunning: boolean;
+      rawFeed: string;
+      stageIndex: number;
+      liveStatus: string;
+      activeSpec?: SpecSession;
+      activeGate?: GateRequestEvent;
+      packageStatuses: PackageStatusInfo[];
+      toolActivities: ToolActivityInfo[];
+      cycle?: { cycle: number; maxCycles: number };
+    };

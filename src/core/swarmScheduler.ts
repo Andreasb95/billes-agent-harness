@@ -1,4 +1,4 @@
-import { ROLE_POLICIES, isToolAllowed } from '../config/agentPolicies';
+import { ROLE_POLICIES, isToolAllowed, resolveEffectiveTier } from '../config/agentPolicies';
 import { ArchitectBrief } from '../config/schemas/architectBrief';
 import { SwarmPlan, TestPackage, WorkPackage } from '../config/schemas/swarmPlan';
 import { TesterReport, TesterReportSchema } from '../config/schemas/testerReport';
@@ -8,6 +8,7 @@ import { extractJsonString } from '../utils/jsonExtractor';
 import { toSchemaJson } from '../utils/processRunner';
 import { ChatMessage, IdeHostAdapter } from './hostAdapter';
 import { loadRoleReferences } from './referenceLoader';
+import { assertNotAborted, wrapToolsWithTelemetry } from './telemetry';
 
 export interface DeveloperSwarmOptions {
   devOrg?: string;
@@ -16,6 +17,8 @@ export interface DeveloperSwarmOptions {
   priorSummaries?: Map<string, string>;
   feedbackByPackage?: Map<string, string[]>;
   maxConcurrency?: number;
+  cycle?: number;
+  maxJsonAttempts?: number;
 }
 
 export interface TesterSwarmOptions {
@@ -25,6 +28,8 @@ export interface TesterSwarmOptions {
   developerSummaries: Map<string, string>;
   feedbackByPackage?: Map<string, string[]>;
   maxConcurrency?: number;
+  cycle?: number;
+  maxJsonAttempts?: number;
 }
 
 const SPECIALTY_DEFAULT_SKILLS: Record<WorkPackage['specialty'], string[]> = {
@@ -59,7 +64,20 @@ export async function runDeveloperSwarm(
     retrievedFiles: options.retrievedFiles,
   };
 
+  const cycle = options.cycle ?? 1;
+  for (const pkg of activePackages) {
+    adapter.onPackageStatus?.({
+      packageId: pkg.id,
+      kind: 'developer',
+      title: pkg.title,
+      specialty: pkg.specialty,
+      status: 'pending',
+      cycle,
+    });
+  }
+
   while (remaining.size > 0 || running.size > 0) {
+    assertNotAborted(adapter);
     const ready = Array.from(remaining.values()).filter((pkg) =>
       pkg.dependsOn.every((depId) => completedSummaries.has(depId) || !remaining.has(depId))
     );
@@ -74,7 +92,16 @@ export async function runDeveloperSwarm(
       remaining.delete(pkg.id);
 
       const task = (async () => {
+        assertNotAborted(adapter);
         adapter.reportProgress(`[${pkg.specialty}] Developer starting: ${pkg.title} (${pkg.id})...`);
+        adapter.onPackageStatus?.({
+          packageId: pkg.id,
+          kind: 'developer',
+          title: pkg.title,
+          specialty: pkg.specialty,
+          status: 'running',
+          cycle,
+        });
 
         const upstream =
           pkg.dependsOn.length > 0
@@ -159,9 +186,37 @@ export async function runDeveloperSwarm(
           },
         ];
 
-        const summary = await adapter.generateCompletion(messages, allTools, policy.tier);
-        completedSummaries.set(pkg.id, summary);
-        adapter.streamText(`- **Developer** finished **${pkg.title}** (\`${pkg.id}\`)\n`);
+        const trackedTools = wrapToolsWithTelemetry(adapter, 'developer', allTools, pkg.id);
+        const effectiveTier = resolveEffectiveTier('developer', {
+          complexity: plan.complexity,
+          specialty: pkg.specialty,
+          hasRetryFeedback: Boolean(feedbackList && feedbackList.length > 0),
+          cycle,
+        });
+        try {
+          const summary = await adapter.generateCompletion(messages, trackedTools, effectiveTier);
+          completedSummaries.set(pkg.id, summary);
+          adapter.onPackageStatus?.({
+            packageId: pkg.id,
+            kind: 'developer',
+            title: pkg.title,
+            specialty: pkg.specialty,
+            status: 'passed',
+            cycle,
+          });
+          adapter.streamText(`- **Developer** finished **${pkg.title}** (\`${pkg.id}\`)\n`);
+        } catch (err: unknown) {
+          adapter.onPackageStatus?.({
+            packageId: pkg.id,
+            kind: 'developer',
+            title: pkg.title,
+            specialty: pkg.specialty,
+            status: 'failed',
+            cycle,
+            errorSummary: err instanceof Error ? err.message : String(err),
+          });
+          throw err;
+        }
       })().finally(() => running.delete(task));
 
       running.add(task);
@@ -196,12 +251,34 @@ export async function runTesterSwarm(
     retrievedFiles: options.retrievedFiles,
   };
 
+  const cycle = options.cycle ?? 1;
+  for (const testPkg of testPackages) {
+    adapter.onPackageStatus?.({
+      packageId: testPkg.id,
+      kind: 'tester',
+      title: testPkg.title,
+      specialty: 'apex-test',
+      status: 'pending',
+      cycle,
+    });
+  }
+
   while (queue.length > 0 || running.size > 0) {
+    assertNotAborted(adapter);
     while (queue.length > 0 && running.size < maxConcurrency) {
       const testPkg = queue.shift()!;
 
       const task = (async () => {
+        assertNotAborted(adapter);
         adapter.reportProgress(`[apex-test] Tester starting: ${testPkg.title} (${testPkg.id})...`);
+        adapter.onPackageStatus?.({
+          packageId: testPkg.id,
+          kind: 'tester',
+          title: testPkg.title,
+          specialty: 'apex-test',
+          status: 'running',
+          cycle,
+        });
 
         const handoverSections = testPkg.targetDeveloperPackages.map((devId) => {
           const devPkg = plan.developerPackages.find((p) => p.id === devId);
@@ -282,9 +359,17 @@ export async function runTesterSwarm(
           },
         ];
 
+        const trackedTools = wrapToolsWithTelemetry(adapter, 'tester', allTools, testPkg.id);
+        const effectiveTier = resolveEffectiveTier('tester', {
+          complexity: plan.complexity,
+          hasRetryFeedback: Boolean(feedbackList && feedbackList.length > 0),
+          cycle,
+        });
+        const maxJsonAttempts = Math.max(1, options.maxJsonAttempts ?? 3);
         let parsedReport: TesterReport | null = null;
-        for (let attempt = 1; attempt <= 3; attempt++) {
-          const raw = await adapter.generateCompletion(messages, allTools, policy.tier);
+        for (let attempt = 1; attempt <= maxJsonAttempts; attempt++) {
+          assertNotAborted(adapter);
+          const raw = await adapter.generateCompletion(messages, trackedTools, effectiveTier);
           messages.push({ role: 'assistant', content: raw });
           try {
             const candidate = JSON.parse(extractJsonString(raw));
@@ -308,10 +393,28 @@ export async function runTesterSwarm(
         }
 
         if (!parsedReport) {
+          adapter.onPackageStatus?.({
+            packageId: testPkg.id,
+            kind: 'tester',
+            title: testPkg.title,
+            specialty: 'apex-test',
+            status: 'failed',
+            cycle,
+            errorSummary: `Tester failed to produce valid TesterReport for "${testPkg.id}".`,
+          });
           throw new Error(`Tester failed to produce a valid TesterReport for package "${testPkg.id}".`);
         }
 
         reports.push(parsedReport);
+        adapter.onPackageStatus?.({
+          packageId: testPkg.id,
+          kind: 'tester',
+          title: testPkg.title,
+          specialty: 'apex-test',
+          status: parsedReport.passed ? 'passed' : 'failed',
+          cycle,
+          errorSummary: parsedReport.passed ? undefined : parsedReport.testsSummary,
+        });
         const icon = parsedReport.passed ? 'PASSED' : 'FAILED';
         adapter.streamText(
           `- **Tester** [${icon}] **${testPkg.title}** (\`${testPkg.id}\`) — mocking: ${parsedReport.mockingPatternUsed}\n`

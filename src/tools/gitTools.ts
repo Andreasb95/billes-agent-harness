@@ -18,6 +18,14 @@ export interface PullRequestResult {
   message: string;
 }
 
+export interface PullRequestComment {
+  author: string;
+  body: string;
+  path?: string;
+  line?: number;
+  createdAt?: string;
+}
+
 export async function isGitRepo(workspaceRoot: string): Promise<boolean> {
   const res = await execGit(['rev-parse', '--is-inside-work-tree'], workspaceRoot);
   return res.exitCode === 0 && res.stdout.trim() === 'true';
@@ -274,6 +282,90 @@ export async function createOrGetPullRequest(
       ? `Could not auto-create PR via gh (${errMsg}). Open PR manually: ${compareUrl}`
       : `Could not auto-create PR via gh (${errMsg}).`,
   };
+}
+
+export async function fetchPullRequestFeedback(
+  workspaceRoot: string,
+  headBranch: string
+): Promise<{ prNumber?: number; comments: PullRequestComment[]; error?: string }> {
+  const viewRes = await execGh(
+    ['pr', 'view', headBranch, '--json', 'number,comments,reviews'],
+    workspaceRoot
+  );
+  if (viewRes.exitCode !== 0) {
+    return {
+      comments: [],
+      error: (viewRes.stderr || viewRes.stdout || 'Failed to query PR via gh CLI').trim(),
+    };
+  }
+
+  const comments: PullRequestComment[] = [];
+  let prNumber: number | undefined;
+
+  try {
+    const parsed = JSON.parse(viewRes.stdout) as {
+      number?: number;
+      comments?: Array<{ author?: { login?: string }; body?: string; createdAt?: string }>;
+      reviews?: Array<{ author?: { login?: string }; body?: string; state?: string; submittedAt?: string }>;
+    };
+    prNumber = typeof parsed.number === 'number' ? parsed.number : undefined;
+
+    for (const c of parsed.comments ?? []) {
+      const body = (c.body ?? '').trim();
+      if (!body) continue;
+      comments.push({
+        author: c.author?.login ?? 'reviewer',
+        body,
+        createdAt: c.createdAt,
+      });
+    }
+
+    for (const r of parsed.reviews ?? []) {
+      const body = (r.body ?? '').trim();
+      if (!body) continue;
+      comments.push({
+        author: r.author?.login ?? 'reviewer',
+        body: r.state ? `[${r.state}] ${body}` : body,
+        createdAt: r.submittedAt,
+      });
+    }
+  } catch {
+    return { comments: [], error: 'Failed to parse gh pr view JSON output.' };
+  }
+
+  if (prNumber) {
+    const inlineRes = await execGh(
+      ['api', `repos/{owner}/{repo}/pulls/${prNumber}/comments`],
+      workspaceRoot
+    );
+    if (inlineRes.exitCode === 0 && inlineRes.stdout.trim()) {
+      try {
+        const inlineItems = JSON.parse(inlineRes.stdout) as Array<{
+          user?: { login?: string };
+          body?: string;
+          path?: string;
+          line?: number;
+          original_line?: number;
+          created_at?: string;
+        }>;
+        for (const item of inlineItems) {
+          const body = (item.body ?? '').trim();
+          if (!body) continue;
+          comments.push({
+            author: item.user?.login ?? 'reviewer',
+            body,
+            path: item.path,
+            line: item.line ?? item.original_line,
+            createdAt: item.created_at,
+          });
+        }
+      } catch {
+        // Ignore malformed inline comment JSON
+      }
+    }
+  }
+
+  return { prNumber, comments };
 }
 
 export function createGitInspectTool(workspaceRoot: string): ToolDefinition {

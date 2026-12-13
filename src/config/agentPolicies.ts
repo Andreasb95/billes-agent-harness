@@ -14,13 +14,15 @@ export type SfCliOperation =
   | 'validate_with_tests'
   | 'run_apex_tests';
 
+export type ModelTier = 'fast' | 'standard' | 'reasoning';
+
 export interface RolePolicy {
   requiredSkills: string[];
   allowedOptionalSkills: string[];
   references: string[];
   allowedTools: string[];
   allowedSfOperations: SfCliOperation[];
-  tier: 'fast' | 'standard' | 'reasoning';
+  tier: ModelTier;
 }
 
 export const ROLE_POLICIES: Record<SddRole, RolePolicy> = {
@@ -30,7 +32,7 @@ export const ROLE_POLICIES: Record<SddRole, RolePolicy> = {
     references: [],
     allowedTools: ['list_project_files', 'read_project_file'],
     allowedSfOperations: [],
-    tier: 'reasoning',
+    tier: 'standard',
   },
   architect: {
     requiredSkills: [],
@@ -106,7 +108,7 @@ export const ROLE_POLICIES: Record<SddRole, RolePolicy> = {
     references: [],
     allowedTools: ['load_skill', 'list_project_files', 'read_project_file', 'git_diff', 'run_quality_tool'],
     allowedSfOperations: [],
-    tier: 'reasoning',
+    tier: 'standard',
   },
   'deploy-manager': {
     requiredSkills: ['platform-metadata-deploy'],
@@ -120,4 +122,50 @@ export const ROLE_POLICIES: Record<SddRole, RolePolicy> = {
 
 export function isToolAllowed(toolName: string, patterns: string[]): boolean {
   return patterns.some((p) => (p.endsWith('*') ? toolName.startsWith(p.slice(0, -1)) : toolName === p));
+}
+
+export interface TierResolutionOptions {
+  complexity?: 'low' | 'medium' | 'high';
+  specialty?: 'apex-backend' | 'apex-trigger' | 'salesforce-flow' | 'lwc-frontend' | 'metadata-config';
+  hasRetryFeedback?: boolean;
+  cycle?: number;
+}
+
+export function resolveEffectiveTier(role: SddRole, options?: TierResolutionOptions): ModelTier {
+  const baseTier = ROLE_POLICIES[role].tier;
+  if (role === 'deploy-manager') return 'fast';
+  if (role === 'business-developer') return 'standard';
+  if (role === 'architect') return 'reasoning';
+
+  const complexity = options?.complexity ?? 'medium';
+  const isRetry = Boolean(options?.hasRetryFeedback) || (options?.cycle !== undefined && options.cycle > 1);
+
+  if (role === 'reviewer') {
+    if (complexity === 'low' && !isRetry) return 'standard';
+    return 'reasoning';
+  }
+
+  if (role === 'developer') {
+    if (isRetry) {
+      return complexity === 'low' ? 'standard' : 'reasoning';
+    }
+    if (complexity === 'low') return 'fast';
+    if (complexity === 'medium') {
+      return options?.specialty === 'metadata-config' ? 'fast' : 'standard';
+    }
+    return options?.specialty === 'metadata-config' || options?.specialty === 'salesforce-flow'
+      ? 'standard'
+      : 'reasoning';
+  }
+
+  if (role === 'tester') {
+    if (isRetry) {
+      return complexity === 'low' ? 'standard' : 'reasoning';
+    }
+    if (complexity === 'low') return 'fast';
+    if (complexity === 'high') return 'reasoning';
+    return 'standard';
+  }
+
+  return baseTier;
 }

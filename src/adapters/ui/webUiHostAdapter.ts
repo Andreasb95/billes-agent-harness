@@ -2,27 +2,16 @@ import {
   ApprovalOptions,
   ChatMessage,
   IdeHostAdapter,
+  PackageStatusUpdate,
   PromptInputOptions,
   ReviewGateResult,
+  ToolActivityUpdate,
   ToolDefinition,
 } from '../../core/hostAdapter';
+import { SpecSession } from '../../core/specStore';
+import { GateRequestEvent, UiEvent } from './uiEvents';
 
-export type UiEvent =
-  | { type: 'run_started'; featureRequest: string }
-  | { type: 'status'; message: string; stageIndex: number }
-  | { type: 'markdown'; chunk: string }
-  | {
-      type: 'gate_request';
-      gateId: string;
-      kind: 'approval' | 'review' | 'input';
-      title: string;
-      description: string;
-      choices?: string[];
-      defaultValue?: string;
-      allowCustom?: boolean;
-    }
-  | { type: 'gate_resolved'; gateId: string }
-  | { type: 'run_finished'; success: boolean; error?: string };
+export type { UiEvent } from './uiEvents';
 
 function inferStageIndex(status: string): number {
   const s = status.toLowerCase();
@@ -50,7 +39,8 @@ export class WebUiHostAdapter implements IdeHostAdapter {
       tools: ToolDefinition[],
       tier: 'fast' | 'standard' | 'reasoning'
     ) => Promise<string>,
-    private readonly externalToolsProvider?: () => ToolDefinition[]
+    private readonly externalToolsProvider?: () => ToolDefinition[],
+    public readonly signal?: AbortSignal
   ) {}
 
   streamText(markdown: string): void {
@@ -65,29 +55,55 @@ export class WebUiHostAdapter implements IdeHostAdapter {
     });
   }
 
-  requestApproval(title: string, description: string, _options?: ApprovalOptions): Promise<boolean> {
+  onSpecUpdated(spec: unknown): void {
+    if (spec && typeof spec === 'object') {
+      this.emitEvent({ type: 'spec_updated', spec: spec as SpecSession });
+    }
+  }
+
+  onPackageStatus(update: PackageStatusUpdate): void {
+    this.emitEvent({ type: 'package_status', ...update });
+  }
+
+  onToolActivity(activity: ToolActivityUpdate): void {
+    this.emitEvent({ type: 'tool_activity', ...activity });
+  }
+
+  onCycleUpdate(cycle: number, maxCycles: number): void {
+    this.emitEvent({ type: 'cycle_update', cycle, maxCycles });
+  }
+
+  requestApproval(title: string, description: string, options?: ApprovalOptions): Promise<boolean> {
     const gateId = `gate-${++this.gateCounter}`;
     return new Promise<boolean>((resolve) => {
       this.pendingGates.set(gateId, (val) => resolve(Boolean(val)));
-      this.emitEvent({
+      const ev: GateRequestEvent = {
         type: 'gate_request',
         gateId,
         kind: 'approval',
         title,
         description,
-      });
+        isDeployGate: options?.gateMeta?.isDeployGate,
+      };
+      this.emitEvent(ev);
     });
   }
 
-  requestReviewGate(title: string, description: string, _options?: ApprovalOptions): Promise<ReviewGateResult> {
+  requestReviewGate(title: string, description: string, options?: ApprovalOptions): Promise<ReviewGateResult> {
     const gateId = `gate-${++this.gateCounter}`;
+    const isDeployGate = options?.gateMeta?.isDeployGate;
     return new Promise<ReviewGateResult>((resolve) => {
       this.pendingGates.set(gateId, (val) => {
         if (val && typeof val === 'object' && 'action' in val) {
           const obj = val as { action?: string; feedback?: string };
-          if (obj.action === 'approve') return resolve({ action: 'approve' });
-          if (obj.action === 'revise' && typeof obj.feedback === 'string' && obj.feedback.trim()) {
-            return resolve({ action: 'revise', feedback: obj.feedback.trim() });
+          if (obj.action === 'approve') {
+            return resolve({ action: 'approve' });
+          }
+          if (obj.action === 'revise') {
+            const feedback = typeof obj.feedback === 'string' ? obj.feedback.trim() : '';
+            if (feedback || isDeployGate) {
+              return resolve({ action: 'revise', feedback });
+            }
           }
         }
         resolve({ action: 'cancel' });
@@ -98,6 +114,8 @@ export class WebUiHostAdapter implements IdeHostAdapter {
         kind: 'review',
         title,
         description,
+        isDeployGate,
+        prUrl: options?.gateMeta?.prUrl,
       });
     });
   }
@@ -122,6 +140,7 @@ export class WebUiHostAdapter implements IdeHostAdapter {
         choices: options?.choices,
         defaultValue: options?.defaultValue,
         allowCustom: options?.allowCustom,
+        isOrgSelectionGate: options?.gateMeta?.isOrgSelectionGate,
       });
     });
   }

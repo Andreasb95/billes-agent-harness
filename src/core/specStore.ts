@@ -3,6 +3,16 @@ import * as path from 'node:path';
 import { ArchitectBrief } from '../config/schemas/architectBrief';
 import { ReviewVerdict } from '../config/schemas/reviewVerdict';
 import { SwarmPlan } from '../config/schemas/swarmPlan';
+import { TesterReport } from '../config/schemas/testerReport';
+
+export interface QualityToolResultSummary {
+  id: string;
+  name: string;
+  preset: string;
+  status: 'passed' | 'findings' | 'error' | 'unavailable';
+  summary: string;
+  details?: string;
+}
 
 export interface AttachedContextFile {
   name: string;
@@ -34,14 +44,27 @@ export interface SpecSession {
   briefApproved?: boolean;
   plan?: SwarmPlan;
   planApproved?: boolean;
+  testerReports?: TesterReport[];
+  qualityResults?: QualityToolResultSummary[];
   reviewVerdict?: ReviewVerdict;
+  lastPrFeedbackAt?: string;
   transcript: string;
   lastError?: string;
   createdAt: string;
   updatedAt: string;
 }
 
-export type SpecSummary = Omit<SpecSession, 'attachedFiles' | 'brief' | 'plan' | 'reviewVerdict' | 'transcript'>;
+export type SpecSummary = Omit<
+  SpecSession,
+  | 'attachedFiles'
+  | 'brief'
+  | 'plan'
+  | 'testerReports'
+  | 'qualityResults'
+  | 'reviewVerdict'
+  | 'lastPrFeedbackAt'
+  | 'transcript'
+>;
 
 const SPECS_DIR_NAME = path.join('.sf-sdd', 'specs');
 
@@ -78,6 +101,18 @@ export async function loadSpecSession(workspaceRoot: string, specId: string): Pr
   const filePath = path.join(getSpecsDir(workspaceRoot), `${sanitizeSpecId(specId)}.json`);
   const raw = await fs.readFile(filePath, 'utf-8');
   return JSON.parse(raw) as SpecSession;
+}
+
+export async function deleteSpecSession(workspaceRoot: string, specId: string): Promise<boolean> {
+  const filePath = path.join(getSpecsDir(workspaceRoot), `${sanitizeSpecId(specId)}.json`);
+  try {
+    await fs.unlink(filePath);
+    return true;
+  } catch (err: unknown) {
+    const nodeErr = err as { code?: string };
+    if (nodeErr.code === 'ENOENT') return false;
+    throw err;
+  }
 }
 
 export async function listSpecSessions(workspaceRoot: string): Promise<SpecSummary[]> {

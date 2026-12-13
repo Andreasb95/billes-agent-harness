@@ -1,7 +1,14 @@
 import * as vscode from 'vscode';
+import { loadHarnessConfig, saveHarnessConfig } from '../../config/schemas/qualityConfig';
 import { ChatMessage, IdeHostAdapter, ToolDefinition } from '../../core/hostAdapter';
 import { runSalesforceSddPipeline } from '../../core/sfSddOrchestrator';
-import { AttachedContextFile, listSpecSessions, loadSpecSession } from '../../core/specStore';
+import {
+  AttachedContextFile,
+  deleteSpecSession,
+  listSpecSessions,
+  loadSpecSession,
+} from '../../core/specStore';
+import { PipelineAbortedError } from '../../core/telemetry';
 import { getCurrentBranch, isGitRepo, listGitBranches } from '../../tools/gitTools';
 import { listAuthenticatedOrgs } from '../../tools/sfCliTool';
 import { getUiHtml } from '../ui/uiHtml';
@@ -255,10 +262,12 @@ export function activate(context: vscode.ExtensionContext) {
     panel.webview.html = getUiHtml('vscode');
 
     let activeAdapter: WebUiHostAdapter | undefined;
+    let activeAbortController: AbortController | undefined;
     let isRunning = false;
     const cts = new vscode.CancellationTokenSource();
 
     panel.onDidDispose(() => {
+      activeAbortController?.abort();
       activeAdapter?.cancelAllGates();
       cts.cancel();
       cts.dispose();
@@ -266,10 +275,11 @@ export function activate(context: vscode.ExtensionContext) {
 
     panel.webview.onDidReceiveMessage(async (msg: Record<string, unknown>) => {
       if (msg.action === 'ready') {
-        const [orgs, gitRepo, specs] = await Promise.all([
+        const [orgs, gitRepo, specs, qualityConfig] = await Promise.all([
           listAuthenticatedOrgs(workspaceRoot).catch(() => []),
           isGitRepo(workspaceRoot).catch(() => false),
           listSpecSessions(workspaceRoot).catch(() => []),
+          loadHarnessConfig(workspaceRoot).catch(() => ({ reviewer: { qualityTools: [] } })),
         ]);
         const [branches, currentBranch] = gitRepo
           ? await Promise.all([
@@ -277,7 +287,15 @@ export function activate(context: vscode.ExtensionContext) {
               getCurrentBranch(workspaceRoot).catch(() => undefined),
             ])
           : [[], undefined];
-        void panel.webview.postMessage({ type: 'context', workspaceRoot, orgs, branches, currentBranch, specs });
+        void panel.webview.postMessage({
+          type: 'context',
+          workspaceRoot,
+          orgs,
+          branches,
+          currentBranch,
+          specs,
+          qualityConfig,
+        });
         return;
       }
 
@@ -286,6 +304,35 @@ export function activate(context: vscode.ExtensionContext) {
         if (spec) {
           void panel.webview.postMessage({ type: 'spec_loaded', spec });
         }
+        return;
+      }
+
+      if (msg.action === 'delete_spec') {
+        await deleteSpecSession(workspaceRoot, String(msg.specId ?? '')).catch(() => false);
+        const specs = await listSpecSessions(workspaceRoot).catch(() => []);
+        void panel.webview.postMessage({ type: 'specs_updated', specs });
+        return;
+      }
+
+      if (msg.action === 'get_config') {
+        const config = await loadHarnessConfig(workspaceRoot).catch(() => ({ reviewer: { qualityTools: [] } }));
+        void panel.webview.postMessage({ type: 'config_loaded', config });
+        return;
+      }
+
+      if (msg.action === 'save_config') {
+        try {
+          const config = await saveHarnessConfig(workspaceRoot, msg.config);
+          void panel.webview.postMessage({ type: 'config_loaded', config });
+        } catch (err: unknown) {
+          vscode.window.showErrorMessage(err instanceof Error ? err.message : String(err));
+        }
+        return;
+      }
+
+      if (msg.action === 'cancel') {
+        activeAbortController?.abort();
+        activeAdapter?.cancelAllGates();
         return;
       }
 
@@ -314,6 +361,7 @@ export function activate(context: vscode.ExtensionContext) {
           typeof msg.baseBranch === 'string' && msg.baseBranch.trim() ? msg.baseBranch.trim() : undefined;
 
         isRunning = true;
+        activeAbortController = new AbortController();
         const baseVsCodeAdapter = createVsCodeHostAdapter(workspaceRoot, outputChannel, {}, cts.token);
         activeAdapter = new WebUiHostAdapter(
           workspaceRoot,
@@ -321,28 +369,33 @@ export function activate(context: vscode.ExtensionContext) {
           baseBranch,
           (ev) => void panel.webview.postMessage(ev),
           (messages, tools, tier) => baseVsCodeAdapter.generateCompletion(messages, tools, tier),
-          () => baseVsCodeAdapter.getExternalTools?.() ?? []
+          () => baseVsCodeAdapter.getExternalTools?.() ?? [],
+          activeAbortController.signal
         );
 
         void panel.webview.postMessage({
           type: 'run_started',
           featureRequest: featureRequest || `Resuming ${resumeSpecId}`,
+          resumeSpecId,
         });
         runSalesforceSddPipeline(featureRequest, activeAdapter, {
           attachedFiles: attachedFiles.length > 0 ? attachedFiles : undefined,
           resumeSpecId,
         })
           .then(() => void panel.webview.postMessage({ type: 'run_finished', success: true }))
-          .catch((err: unknown) =>
+          .catch((err: unknown) => {
+            const aborted = activeAbortController?.signal.aborted || err instanceof PipelineAbortedError;
             void panel.webview.postMessage({
               type: 'run_finished',
               success: false,
+              aborted,
               error: err instanceof Error ? err.message : String(err),
-            })
-          )
+            });
+          })
           .finally(async () => {
             isRunning = false;
             activeAdapter = undefined;
+            activeAbortController = undefined;
             const specs = await listSpecSessions(workspaceRoot).catch(() => []);
             void panel.webview.postMessage({ type: 'specs_updated', specs });
           });

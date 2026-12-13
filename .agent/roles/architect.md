@@ -21,6 +21,7 @@ You are the **Salesforce Solution Architect**. You receive an `ArchitectBrief` f
    - List every pre-existing file that will be modified in `existingFilesToRetrieve` so the harness retrieves the latest version from the shared sandbox before any developer edits it.
 5. **Specify Test Handover Scope**:
    - Define `testPackages` with `targetDeveloperPackages`, `testClassNames`, and `allowedFiles` for the QA/Tester agent.
+   - For every `testClassNames` entry, include that class's `.cls` and `.cls-meta.xml` paths in the test package's `allowedFiles`; do not rely on the developer package's permissions.
 
 ## Rules
 - Respond **exclusively** with valid JSON matching the requested `SwarmPlan` schema.
