@@ -3,7 +3,9 @@ import * as readline from 'node:readline/promises';
 import {
   ApprovalOptions,
   ChatMessage,
+  CompletionMeta,
   IdeHostAdapter,
+  ModelUsageUpdate,
   PromptInputOptions,
   ReviewGateResult,
   ToolDefinition,
@@ -18,7 +20,8 @@ export class CliHostAdapter implements IdeHostAdapter {
     private readonly llmClient: (
       messages: ChatMessage[],
       tools: ToolDefinition[],
-      tier: 'fast' | 'standard' | 'reasoning'
+      tier: 'fast' | 'standard' | 'reasoning',
+      meta?: CompletionMeta
     ) => Promise<string>
   ) {}
 
@@ -122,11 +125,17 @@ export class CliHostAdapter implements IdeHostAdapter {
     }
   }
 
+  onModelUsed(usage: ModelUsageUpdate): void {
+    const pkgLabel = usage.packageId ? ` (${usage.packageId})` : '';
+    console.log(`\n[model] ${usage.role}${pkgLabel}: ${usage.model} [${usage.tier}]`);
+  }
+
   generateCompletion(
     messages: ChatMessage[],
     tools: ToolDefinition[],
-    tier: 'fast' | 'standard' | 'reasoning'
+    tier: 'fast' | 'standard' | 'reasoning',
+    meta?: CompletionMeta
   ): Promise<string> {
-    return this.llmClient(messages, tools, tier);
+    return this.llmClient(messages, tools, tier, meta);
   }
 }

@@ -1,7 +1,9 @@
 import {
   ApprovalOptions,
   ChatMessage,
+  CompletionMeta,
   IdeHostAdapter,
+  ModelUsageUpdate,
   PackageStatusUpdate,
   PromptInputOptions,
   ReviewGateResult,
@@ -37,7 +39,8 @@ export class WebUiHostAdapter implements IdeHostAdapter {
     private readonly llmClient: (
       messages: ChatMessage[],
       tools: ToolDefinition[],
-      tier: 'fast' | 'standard' | 'reasoning'
+      tier: 'fast' | 'standard' | 'reasoning',
+      meta?: CompletionMeta
     ) => Promise<string>,
     private readonly externalToolsProvider?: () => ToolDefinition[],
     public readonly signal?: AbortSignal
@@ -67,6 +70,10 @@ export class WebUiHostAdapter implements IdeHostAdapter {
 
   onToolActivity(activity: ToolActivityUpdate): void {
     this.emitEvent({ type: 'tool_activity', ...activity });
+  }
+
+  onModelUsed(usage: ModelUsageUpdate): void {
+    this.emitEvent({ type: 'model_used', ...usage });
   }
 
   onCycleUpdate(cycle: number, maxCycles: number): void {
@@ -165,9 +172,10 @@ export class WebUiHostAdapter implements IdeHostAdapter {
   generateCompletion(
     messages: ChatMessage[],
     tools: ToolDefinition[],
-    tier: 'fast' | 'standard' | 'reasoning'
+    tier: 'fast' | 'standard' | 'reasoning',
+    meta?: CompletionMeta
   ): Promise<string> {
-    return this.llmClient(messages, tools, tier);
+    return this.llmClient(messages, tools, tier, meta);
   }
 
   getExternalTools(): ToolDefinition[] {

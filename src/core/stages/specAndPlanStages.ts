@@ -43,6 +43,7 @@ export async function runBusinessDeveloperStage(
 
   return runInteractiveJsonStage({
     ctx,
+    role: 'business-developer',
     messages: bdMessages,
     tools: bdTools,
     schema: ArchitectBriefSchema,
@@ -128,6 +129,7 @@ export async function runArchitectStage(
 
   return runInteractiveJsonStage({
     ctx,
+    role: 'architect',
     messages: archMessages,
     tools: archTools,
     schema: SwarmPlanSchema,

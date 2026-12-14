@@ -1049,3 +1049,45 @@ test('sf_cli validate and sf_deploy block unworked files and track newly written
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('WebUiHostAdapter emits model_used events and forwards CompletionMeta to llmClient', async () => {
+  const events: UiEvent[] = [];
+  let capturedMeta: unknown;
+  const adapter = new WebUiHostAdapter(
+    process.cwd(),
+    undefined,
+    undefined,
+    (ev) => events.push(ev),
+    async (_msgs, _tools, tier, meta) => {
+      capturedMeta = { tier, meta };
+      adapter.onModelUsed({
+        role: meta?.role ?? 'unknown',
+        packageId: meta?.packageId,
+        tier,
+        model: 'claude-sonnet-4.5',
+        timestamp: new Date().toISOString(),
+      });
+      return 'ok';
+    }
+  );
+
+  await adapter.generateCompletion([{ role: 'user', content: 'hi' }], [], 'standard', {
+    role: 'developer',
+    packageId: 'wp-1',
+  });
+
+  assert.deepEqual(capturedMeta, {
+    tier: 'standard',
+    meta: { role: 'developer', packageId: 'wp-1' },
+  });
+  const modelEv = events.find((e) => e.type === 'model_used');
+  assert.ok(modelEv && modelEv.type === 'model_used');
+  assert.equal(modelEv.role, 'developer');
+  assert.equal(modelEv.packageId, 'wp-1');
+  assert.equal(modelEv.model, 'claude-sonnet-4.5');
+  assert.equal(modelEv.tier, 'standard');
+
+  const html = getUiHtml('http');
+  assert.ok(html.includes("case 'model_used':"));
+  assert.ok(html.includes('renderPkgModel'));
+});

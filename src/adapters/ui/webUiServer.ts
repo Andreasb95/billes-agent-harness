@@ -17,7 +17,7 @@ import { PipelineAbortedError } from '../../core/telemetry';
 import { createCopilotCliProvider } from '../../providers/copilotCliProvider';
 import { getCurrentBranch, isGitRepo, listGitBranches } from '../../tools/gitTools';
 import { listAuthenticatedOrgs } from '../../tools/sfCliTool';
-import { GateRequestEvent, PackageStatusInfo, ToolActivityInfo, UiEvent } from './uiEvents';
+import { GateRequestEvent, ModelUsageInfo, PackageStatusInfo, ToolActivityInfo, UiEvent } from './uiEvents';
 import { getUiHtml } from './uiHtml';
 import { WebUiHostAdapter } from './webUiHostAdapter';
 
@@ -163,6 +163,7 @@ export async function startWebUiServer(
   let snapActiveGate: GateRequestEvent | undefined;
   const snapPackageStatuses = new Map<string, PackageStatusInfo>();
   const snapToolActivities: ToolActivityInfo[] = [];
+  const snapModelUsages = new Map<string, ModelUsageInfo>();
   let snapCycle: { cycle: number; maxCycles: number } | undefined;
 
   const broadcast = (event: UiEvent | Record<string, unknown>) => {
@@ -174,6 +175,7 @@ export async function startWebUiServer(
       snapActiveGate = undefined;
       snapPackageStatuses.clear();
       snapToolActivities.length = 0;
+      snapModelUsages.clear();
       snapCycle = undefined;
     } else if (ev.type === 'markdown') {
       snapRawFeed += ev.chunk;
@@ -192,6 +194,8 @@ export async function startWebUiServer(
       const idx = snapToolActivities.findIndex((t) => t.id === ev.id);
       if (idx !== -1) snapToolActivities[idx] = ev;
       else snapToolActivities.push(ev);
+    } else if (ev.type === 'model_used') {
+      snapModelUsages.set(`${ev.role}:${ev.packageId ?? ''}`, ev);
     } else if (ev.type === 'cycle_update') {
       snapCycle = { cycle: ev.cycle, maxCycles: ev.maxCycles };
     } else if (ev.type === 'run_finished') {
@@ -340,6 +344,7 @@ export async function startWebUiServer(
             activeGate: snapActiveGate,
             packageStatuses: Array.from(snapPackageStatuses.values()),
             toolActivities: snapToolActivities.slice(-30),
+            modelUsages: Array.from(snapModelUsages.values()),
             cycle: snapCycle,
           };
           res.write(`data: ${JSON.stringify(snapshotEvent)}\n\n`);
@@ -383,7 +388,19 @@ export async function startWebUiServer(
         res.writeHead(202, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ started: true }));
 
-        const provider = createCopilotCliProvider({ modelOverride: activeModelOverride });
+        const provider = createCopilotCliProvider({
+          modelOverride: activeModelOverride,
+          onModelSelected: ({ tier, model, meta }) => {
+            broadcast({
+              type: 'model_used',
+              role: meta?.role ?? 'unknown',
+              packageId: meta?.packageId,
+              tier,
+              model,
+              timestamp: new Date().toISOString(),
+            });
+          },
+        });
         activeAdapter = new WebUiHostAdapter(
           currentWorkspaceRoot,
           devOrg,

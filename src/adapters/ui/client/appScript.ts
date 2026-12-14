@@ -72,6 +72,7 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
   let currentOrgs = [];
   let packageStatuses = new Map();
   let toolActivities = [];
+  let modelUsages = new Map();
   let currentCycle = null;
   let currentConfig = { reviewer: { qualityTools: [] } };
   let currentReviewFilter = 'all';
@@ -322,9 +323,18 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
       });
       const skills = Array.from(skillsSet);
 
+      const roleModels = Array.from(modelUsages.values()).filter((m) => m.role === roleInfo.id);
+
       html += '<div class="role-card' + (isRunningRole ? ' is-running' : '') + '">' +
         '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">' +
         '<strong>' + escapeHtml(roleInfo.label) + '</strong>' + statusPill + '</div>';
+
+      if (roleModels.length > 0) {
+        const uniqueModels = Array.from(new Map(roleModels.map((m) => [m.model + ':' + m.tier, m])).values());
+        html += '<div style="display:flex;flex-wrap:wrap;gap:5px;">' +
+          uniqueModels.map((m) => '<span class="skill-badge" title="Tier: ' + escapeHtml(m.tier) + '">🤖 ' + escapeHtml(m.model) + ' (' + escapeHtml(m.tier) + ')</span>').join('') +
+          '</div>';
+      }
 
       html += '<div><div style="font-size:0.74rem;color:var(--muted);margin-bottom:4px;">Skills Applied (' + skills.length + '):</div>';
       if (skills.length > 0) {
@@ -527,6 +537,12 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
       return shown + extra;
     };
 
+    const renderPkgModel = (pkgId) => {
+      const m = Array.from(modelUsages.values()).find((u) => u.packageId === pkgId);
+      if (!m) return '';
+      return '<span class="file-tag" title="Tier: ' + escapeHtml(m.tier) + '">🤖 ' + escapeHtml(m.model) + '</span>';
+    };
+
     const renderLatestTool = (pkgId) => {
       const pkgTools = toolActivities.filter((t) => t.packageId === pkgId);
       if (pkgTools.length === 0) return '';
@@ -549,7 +565,7 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
           '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:6px;">' +
           '<span class="pkg-title">' + specialtyIcon(p.specialty) + ' ' + escapeHtml(p.title) + '</span>' +
           '<span class="pill pill-' + escapeHtml(st.status) + '">' + escapeHtml(st.status) + '</span></div>' +
-          '<div class="pkg-meta"><code>' + escapeHtml(p.id) + '</code><span>' + escapeHtml(p.specialty) + '</span></div>' +
+          '<div class="pkg-meta"><code>' + escapeHtml(p.id) + '</code><span>' + escapeHtml(p.specialty) + '</span>' + renderPkgModel(p.id) + '</div>' +
           '<div class="pkg-files">' + renderFilesCompact(p.allowedFiles) + '</div>' +
           renderLatestTool(p.id) +
           (st.errorSummary ? '<div style="font-size:0.74rem;color:#fca5a5;">' + escapeHtml(st.errorSummary) + '</div>' : '') +
@@ -567,7 +583,7 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
           '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:6px;">' +
           '<span class="pkg-title">' + specialtyIcon('apex-test') + ' ' + escapeHtml(tp.title) + '</span>' +
           '<span class="pill pill-' + escapeHtml(st.status) + '">' + escapeHtml(st.status) + '</span></div>' +
-          '<div class="pkg-meta"><code>' + escapeHtml(tp.id) + '</code><span>' + (tp.testClassNames || []).length + ' test class(es)</span></div>' +
+          '<div class="pkg-meta"><code>' + escapeHtml(tp.id) + '</code><span>' + (tp.testClassNames || []).length + ' test class(es)</span>' + renderPkgModel(tp.id) + '</div>' +
           '<div class="pkg-files">' + (tp.testClassNames || []).map((c) => '<span class="file-tag">' + escapeHtml(c) + '</span>').join('') + '</div>' +
           renderLatestTool(tp.id) +
           (st.errorSummary ? '<div style="font-size:0.74rem;color:#fca5a5;">' + escapeHtml(st.errorSummary) + '</div>' : '') +
@@ -1093,6 +1109,8 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
         }
         (ev.packageStatuses || []).forEach((ps) => packageStatuses.set(ps.packageId, ps));
         toolActivities = ev.toolActivities || [];
+        modelUsages.clear();
+        (ev.modelUsages || []).forEach((m) => modelUsages.set(m.role + ':' + (m.packageId || ''), m));
         renderToolsPanel();
         if (ev.cycle) {
           currentCycle = ev.cycle;
@@ -1123,6 +1141,7 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
         }
         packageStatuses.clear();
         toolActivities = [];
+        modelUsages.clear();
         renderToolsPanel();
         cycleBadge.classList.add('hidden');
         startBtn.disabled = true;
@@ -1156,6 +1175,11 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
         renderToolsPanel();
         break;
       }
+      case 'model_used':
+        modelUsages.set(ev.role + ':' + (ev.packageId || ''), ev);
+        renderToolsPanel();
+        if (ev.packageId) renderDag();
+        break;
       case 'markdown':
         appendFeed(ev.chunk);
         break;

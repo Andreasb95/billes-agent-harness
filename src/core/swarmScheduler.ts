@@ -204,7 +204,10 @@ export async function runDeveloperSwarm(
           cycle,
         });
         try {
-          const summary = await adapter.generateCompletion(messages, trackedTools, effectiveTier);
+          const summary = await adapter.generateCompletion(messages, trackedTools, effectiveTier, {
+            role: 'developer',
+            packageId: pkg.id,
+          });
           completedSummaries.set(pkg.id, summary);
           adapter.onPackageStatus?.({
             packageId: pkg.id,
@@ -389,7 +392,10 @@ export async function runTesterSwarm(
         let parsedReport: TesterReport | null = null;
         for (let attempt = 1; attempt <= maxJsonAttempts; attempt++) {
           assertNotAborted(adapter);
-          const raw = await adapter.generateCompletion(messages, trackedTools, effectiveTier);
+          const raw = await adapter.generateCompletion(messages, trackedTools, effectiveTier, {
+            role: 'tester',
+            packageId: testPkg.id,
+          });
           messages.push({ role: 'assistant', content: raw });
           try {
             const candidate = JSON.parse(extractJsonString(raw));

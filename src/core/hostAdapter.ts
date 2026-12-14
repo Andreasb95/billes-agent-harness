@@ -57,6 +57,19 @@ export interface ToolActivityUpdate {
   timestamp: string;
 }
 
+export interface CompletionMeta {
+  role?: string;
+  packageId?: string;
+}
+
+export interface ModelUsageUpdate {
+  role: string;
+  packageId?: string;
+  tier: 'fast' | 'standard' | 'reasoning';
+  model: string;
+  timestamp: string;
+}
+
 export interface IdeHostAdapter {
   workspaceRoot: string;
   devOrg?: string;
@@ -67,6 +80,7 @@ export interface IdeHostAdapter {
   onSpecUpdated?(spec: unknown): void;
   onPackageStatus?(update: PackageStatusUpdate): void;
   onToolActivity?(activity: ToolActivityUpdate): void;
+  onModelUsed?(usage: ModelUsageUpdate): void;
   onCycleUpdate?(cycle: number, maxCycles: number): void;
   requestApproval(title: string, description: string, options?: ApprovalOptions): Promise<boolean>;
   requestReviewGate?(title: string, description: string, options?: ApprovalOptions): Promise<ReviewGateResult>;
@@ -74,7 +88,8 @@ export interface IdeHostAdapter {
   generateCompletion(
     messages: ChatMessage[],
     tools: ToolDefinition[],
-    tier: 'fast' | 'standard' | 'reasoning'
+    tier: 'fast' | 'standard' | 'reasoning',
+    meta?: CompletionMeta
   ): Promise<string>;
   getExternalTools?(): ToolDefinition[];
 }

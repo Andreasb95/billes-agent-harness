@@ -1,8 +1,15 @@
 import { CopilotClient, ModelInfo, approveAll } from '@github/copilot-sdk';
-import { ChatMessage, ToolDefinition } from '../core/hostAdapter';
+import { ChatMessage, CompletionMeta, ToolDefinition } from '../core/hostAdapter';
+
+export interface ModelSelectionEvent {
+  tier: 'fast' | 'standard' | 'reasoning';
+  model: string;
+  meta?: CompletionMeta;
+}
 
 export interface CopilotCliProviderOptions {
   modelOverride?: string;
+  onModelSelected?: (event: ModelSelectionEvent) => void;
 }
 
 const TIER_PREFERENCES: Record<'fast' | 'standard' | 'reasoning', string[]> = {
@@ -41,7 +48,8 @@ export interface CopilotCliCompletionFn {
   (
     messages: ChatMessage[],
     tools: ToolDefinition[],
-    tier: 'fast' | 'standard' | 'reasoning'
+    tier: 'fast' | 'standard' | 'reasoning',
+    meta?: CompletionMeta
   ): Promise<string>;
   dispose: () => Promise<void>;
 }
@@ -86,9 +94,15 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
   const generateCompletion: CopilotCliCompletionFn = async function generateCompletion(
     messages: ChatMessage[],
     tools: ToolDefinition[],
-    tier: 'fast' | 'standard' | 'reasoning'
+    tier: 'fast' | 'standard' | 'reasoning',
+    meta?: CompletionMeta
   ): Promise<string> {
     const chosenModel = await resolveModel(tier);
+    options?.onModelSelected?.({
+      tier,
+      model: chosenModel ?? 'default',
+      meta,
+    });
     const prompt = messages.map((m) => `[${m.role.toUpperCase()}]\n${m.content}`).join('\n\n');
 
     const runWithModel = async (modelId?: string): Promise<string> => {

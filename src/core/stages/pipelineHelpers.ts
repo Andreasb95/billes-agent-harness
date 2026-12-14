@@ -4,7 +4,7 @@ import { SddRole } from '../../config/agentPolicies';
 import { HarnessConfig } from '../../config/schemas/qualityConfig';
 import { extractJsonString } from '../../utils/jsonExtractor';
 import { resolveAgentFile } from '../agentAssets';
-import { ChatMessage, GateMeta, IdeHostAdapter, ReviewGateResult, ToolDefinition } from '../hostAdapter';
+import { ChatMessage, CompletionMeta, GateMeta, IdeHostAdapter, ReviewGateResult, ToolDefinition } from '../hostAdapter';
 import { AttachedContextFile, SpecSession, SpecStage, saveSpecSession } from '../specStore';
 import { assertNotAborted } from '../telemetry';
 
@@ -88,13 +88,14 @@ export async function generateValidatedJson<T>(
   schema: z.ZodType<T>,
   tier: 'fast' | 'standard' | 'reasoning',
   label: string,
-  maxAttempts = 3
+  maxAttempts = 3,
+  meta?: CompletionMeta
 ): Promise<T> {
   const limit = Math.max(1, maxAttempts);
   for (let attempt = 1; attempt <= limit; attempt++) {
     assertNotAborted(adapter);
     adapter.reportProgress(`${label} (attempt ${attempt}/${limit})...`);
-    const raw = await adapter.generateCompletion(messages, tools, tier);
+    const raw = await adapter.generateCompletion(messages, tools, tier, meta);
     messages.push({ role: 'assistant', content: raw });
 
     try {
@@ -122,6 +123,7 @@ export async function generateValidatedJson<T>(
 
 export interface InteractiveJsonStageOptions<T> {
   ctx: PipelineContext;
+  role: SddRole;
   messages: ChatMessage[];
   tools: ToolDefinition[];
   schema: z.ZodType<T>;
@@ -164,7 +166,8 @@ export async function runInteractiveJsonStage<T>(opts: InteractiveJsonStageOptio
         opts.schema,
         opts.tier,
         opts.generationLabel,
-        harnessConfig.retries.jsonSchemaAttempts
+        harnessConfig.retries.jsonSchemaAttempts,
+        { role: opts.role }
       );
       await opts.onGenerated(current);
     }

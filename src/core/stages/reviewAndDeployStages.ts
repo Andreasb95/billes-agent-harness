@@ -160,7 +160,8 @@ async function runReviewerRoundLoop(
       ReviewVerdictSchema,
       resolveEffectiveTier('reviewer', { complexity: plan.complexity, cycle: reviewCycle }),
       `Critical Code Reviewer auditing implementation & tests (round ${reviewCycle}/${retryLimits.reviewRounds})`,
-      retryLimits.jsonSchemaAttempts
+      retryLimits.jsonSchemaAttempts,
+      { role: 'reviewer' }
     );
 
     session.reviewVerdict = verdict;
@@ -451,7 +452,8 @@ async function executeDeployManagerStage(
       },
     ],
     deployTools,
-    deployPolicy.tier
+    deployPolicy.tier,
+    { role: 'deploy-manager' }
   );
 
   emitText(`\n### 7. Deployment Report (${targetDeployOrg})\n${deployReport}\n`);

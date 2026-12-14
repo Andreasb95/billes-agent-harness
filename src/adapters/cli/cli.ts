@@ -120,8 +120,20 @@ async function main() {
     .join(' ')
     .trim();
 
-  const provider = createCopilotCliProvider({ modelOverride });
-  const adapter = new CliHostAdapter(
+  let adapter: CliHostAdapter;
+  const provider = createCopilotCliProvider({
+    modelOverride,
+    onModelSelected: ({ tier, model, meta }) => {
+      adapter?.onModelUsed({
+        role: meta?.role ?? 'unknown',
+        packageId: meta?.packageId,
+        tier,
+        model,
+        timestamp: new Date().toISOString(),
+      });
+    },
+  });
+  adapter = new CliHostAdapter(
     workspaceRoot,
     devOrg,
     baseBranch,

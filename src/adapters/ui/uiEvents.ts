@@ -23,6 +23,14 @@ export interface ToolActivityInfo {
   timestamp: string;
 }
 
+export interface ModelUsageInfo {
+  role: string;
+  packageId?: string;
+  tier: 'fast' | 'standard' | 'reasoning';
+  model: string;
+  timestamp: string;
+}
+
 export type GateRequestEvent = {
   type: 'gate_request';
   gateId: string;
@@ -58,6 +66,7 @@ export type UiEvent =
   | { type: 'cycle_update'; cycle: number; maxCycles: number }
   | ({ type: 'package_status' } & PackageStatusInfo)
   | ({ type: 'tool_activity' } & ToolActivityInfo)
+  | ({ type: 'model_used' } & ModelUsageInfo)
   | GateRequestEvent
   | { type: 'gate_resolved'; gateId: string }
   | { type: 'run_finished'; success: boolean; error?: string; aborted?: boolean }
@@ -71,5 +80,6 @@ export type UiEvent =
       activeGate?: GateRequestEvent;
       packageStatuses: PackageStatusInfo[];
       toolActivities: ToolActivityInfo[];
+      modelUsages?: ModelUsageInfo[];
       cycle?: { cycle: number; maxCycles: number };
     };
