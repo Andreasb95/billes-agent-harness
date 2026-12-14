@@ -26,6 +26,7 @@ import { discoverSkills, loadSkillContent } from '../src/core/skillLoader.ts';
 import { createSpecId, listSpecSessions, loadSpecSession, saveSpecSession } from '../src/core/specStore.ts';
 import { createQualityToolsTool, runConfiguredQualityTool } from '../src/tools/qualityTools.ts';
 import { createScopedTools } from '../src/tools/scopedFileTools.ts';
+import { createSfCliTool, createSfDeployTool, resolveScopedSourceDirs } from '../src/tools/sfCliTool.ts';
 import { extractJsonString } from '../src/utils/jsonExtractor.ts';
 import { toSchemaJson } from '../src/utils/processRunner.ts';
 
@@ -934,6 +935,116 @@ test('runSalesforceSddPipeline skips branch, sandbox, and dev/test when resuming
 
     assert.equal(promptInputCalled, false);
     assert.equal(completionCalls, 1);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('resolveScopedSourceDirs restricts validation and deployment strictly to worked-on files', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-scope-'));
+  try {
+    await fs.mkdir(path.join(tmpDir, 'force-app/main/default/classes'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'force-app/main/default/lwc/myComp'), { recursive: true });
+    await fs.writeFile(path.join(tmpDir, 'force-app/main/default/classes/Worked.cls'), 'public class Worked {}');
+    await fs.writeFile(path.join(tmpDir, 'force-app/main/default/classes/Unrelated.cls'), 'public class Unrelated {}');
+    await fs.writeFile(path.join(tmpDir, 'force-app/main/default/lwc/myComp/myComp.js'), 'export default class {}');
+    await fs.writeFile(path.join(tmpDir, 'force-app/main/default/lwc/myComp/myComp.html'), '<template></template>');
+
+    const allowed = new Set([
+      'force-app/main/default/classes/Worked.cls',
+      'force-app/main/default/lwc/myComp/myComp.js',
+      'force-app/main/default/lwc/myComp/myComp.html',
+    ]);
+
+    await assert.rejects(
+      () => resolveScopedSourceDirs(tmpDir, undefined, [], 'VALIDATION'),
+      /VALIDATION BLOCKED/
+    );
+
+    const defaulted = await resolveScopedSourceDirs(tmpDir, undefined, allowed, 'VALIDATION');
+    assert.deepEqual(defaulted, Array.from(allowed));
+
+    const exact = await resolveScopedSourceDirs(
+      tmpDir,
+      ['force-app/main/default/classes/Worked.cls'],
+      allowed,
+      'DEPLOYMENT'
+    );
+    assert.deepEqual(exact, ['force-app/main/default/classes/Worked.cls']);
+
+    // Directory where every file is worked on is allowed
+    const lwcDir = await resolveScopedSourceDirs(
+      tmpDir,
+      ['force-app/main/default/lwc/myComp'],
+      allowed,
+      'VALIDATION'
+    );
+    assert.deepEqual(lwcDir, ['force-app/main/default/lwc/myComp']);
+
+    // Directory containing unworked files (force-app or classes) is blocked
+    await assert.rejects(
+      () => resolveScopedSourceDirs(tmpDir, ['force-app'], allowed, 'DEPLOYMENT'),
+      /DEPLOYMENT BLOCKED.*outside the worked-on scope/
+    );
+    await assert.rejects(
+      () => resolveScopedSourceDirs(tmpDir, ['force-app/main/default/classes'], allowed, 'VALIDATION'),
+      /VALIDATION BLOCKED.*outside the worked-on scope/
+    );
+
+    // Explicit unworked file is blocked
+    await assert.rejects(
+      () => resolveScopedSourceDirs(tmpDir, ['force-app/main/default/classes/Unrelated.cls'], allowed, 'DEPLOYMENT'),
+      /DEPLOYMENT BLOCKED.*not in the worked-on files scope/
+    );
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('sf_cli validate and sf_deploy block unworked files and track newly written files', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-sfcli-scope-'));
+  try {
+    await fs.mkdir(path.join(tmpDir, 'force-app/main/default/classes'), { recursive: true });
+    await fs.writeFile(path.join(tmpDir, 'force-app/main/default/classes/Worked.cls'), 'public class Worked {}');
+    await fs.writeFile(path.join(tmpDir, 'force-app/main/default/classes/Other.cls'), 'public class Other {}');
+
+    const devWorkedFiles = new Set<string>(['force-app/main/default/classes/Worked.cls']);
+    const scopedTools = createScopedTools(tmpDir, ['force-app/main/default/classes/Worked.cls'], undefined, {
+      allowCreateUnderPrefixes: ['force-app/'],
+      writtenFiles: devWorkedFiles,
+    });
+    const writeTool = scopedTools.find((t) => t.name === 'write_project_file')!;
+    await writeTool.execute({
+      filePath: 'force-app/main/default/classes/NewHelper.cls',
+      content: 'public class NewHelper {}',
+    });
+    assert.ok(devWorkedFiles.has('force-app/main/default/classes/NewHelper.cls'));
+
+    const sfCli = createSfCliTool(tmpDir, ['validate', 'validate_with_tests'], {
+      defaultOrg: 'dev-sandbox',
+      allowedValidateFiles: devWorkedFiles,
+    });
+
+    await assert.rejects(
+      () => sfCli.execute({ operation: 'validate', sourceDir: 'force-app' }),
+      /VALIDATION BLOCKED/
+    );
+    await assert.rejects(
+      () => sfCli.execute({ operation: 'validate_with_tests', sourceDirs: ['force-app/main/default/classes/Other.cls'] }),
+      /VALIDATION BLOCKED/
+    );
+
+    const sfDeploy = createSfDeployTool(tmpDir, 'prod-org', {
+      allowedDeployFiles: devWorkedFiles,
+    });
+    await assert.rejects(
+      () => sfDeploy.execute({ targetOrg: 'prod-org', sourceDir: 'force-app' }),
+      /DEPLOYMENT BLOCKED/
+    );
+    await assert.rejects(
+      () => sfDeploy.execute({ targetOrg: 'prod-org', sourceDirs: ['force-app/main/default/classes/Other.cls'] }),
+      /DEPLOYMENT BLOCKED/
+    );
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

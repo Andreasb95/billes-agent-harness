@@ -14,6 +14,7 @@ export interface ScopedFileToolOptions {
   allowCreateUnderPrefixes?: string[];
   reservedFiles?: string[];
   createdFiles?: Set<string>;
+  writtenFiles?: Set<string>;
 }
 
 const LoadSkillSchema = z.object({
@@ -95,6 +96,7 @@ export function createScopedTools(
   const allowCreatePrefixes = (options?.allowCreateUnderPrefixes ?? []).map((p) => p.replace(/\\/g, '/'));
   const reservedSet = new Set((options?.reservedFiles ?? []).map((f) => f.replace(/\\/g, '/')));
   const createdFiles = options?.createdFiles ?? new Set<string>();
+  const writtenFiles = options?.writtenFiles;
 
   return [
     {
@@ -177,6 +179,7 @@ export function createScopedTools(
         if (!fileExists) {
           createdFiles.add(cleanRel);
         }
+        writtenFiles?.add(cleanRel);
         // Record newly created/written file so iterative edits in the same session do not self-block
         sharedSandboxGuard?.retrievedFiles.add(cleanRel);
 

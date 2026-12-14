@@ -14,6 +14,7 @@ export interface DeveloperSwarmOptions {
   devOrg?: string;
   retrievedFiles: Set<string>;
   createdFiles?: Set<string>;
+  workedFilesByPackage?: Map<string, Set<string>>;
   priorSummaries?: Map<string, string>;
   feedbackByPackage?: Map<string, string[]>;
   maxConcurrency?: number;
@@ -25,6 +26,7 @@ export interface TesterSwarmOptions {
   devOrg?: string;
   retrievedFiles: Set<string>;
   createdFiles?: Set<string>;
+  developerWorkedFilesByPackage?: Map<string, Set<string>>;
   developerSummaries: Map<string, string>;
   feedbackByPackage?: Map<string, string[]>;
   maxConcurrency?: number;
@@ -134,17 +136,25 @@ export async function runDeveloperSwarm(
           ...plan.testPackages.flatMap((tp) => tp.allowedFiles),
         ];
 
+        const devWorkedFiles = options.workedFilesByPackage?.get(pkg.id) ?? new Set<string>();
+        for (const f of pkg.allowedFiles) {
+          devWorkedFiles.add(f);
+        }
+        options.workedFilesByPackage?.set(pkg.id, devWorkedFiles);
+
         const allTools = [
           ...createScopedTools(adapter.workspaceRoot, pkg.allowedFiles, sandboxGuard, {
             allowCreateUnderPrefixes: ['force-app/'],
             reservedFiles: otherPackageFiles,
             createdFiles: options.createdFiles,
+            writtenFiles: devWorkedFiles,
           }),
           ...(options.devOrg
             ? [
                 createSfCliTool(adapter.workspaceRoot, policy.allowedSfOperations, {
                   defaultOrg: options.devOrg,
                   retrievedFiles: options.retrievedFiles,
+                  allowedValidateFiles: devWorkedFiles,
                 }),
               ]
             : []),
@@ -302,17 +312,27 @@ export async function runTesterSwarm(
           ...plan.testPackages.filter((tp) => tp.id !== testPkg.id).flatMap((tp) => tp.allowedFiles),
         ];
 
+        const targetDevFiles = testPkg.targetDeveloperPackages.flatMap((devId) => {
+          const tracked = options.developerWorkedFilesByPackage?.get(devId);
+          if (tracked && tracked.size > 0) return Array.from(tracked);
+          const devPkg = plan.developerPackages.find((p) => p.id === devId);
+          return devPkg ? devPkg.allowedFiles : [];
+        });
+        const testerWorkedFiles = new Set<string>([...testPkg.allowedFiles, ...targetDevFiles]);
+
         const allTools = [
           ...createScopedTools(adapter.workspaceRoot, testPkg.allowedFiles, sandboxGuard, {
             allowCreateUnderPrefixes: ['force-app/'],
             reservedFiles: otherPackageFiles,
             createdFiles: options.createdFiles,
+            writtenFiles: testerWorkedFiles,
           }),
           ...(options.devOrg
             ? [
                 createSfCliTool(adapter.workspaceRoot, policy.allowedSfOperations, {
                   defaultOrg: options.devOrg,
                   retrievedFiles: options.retrievedFiles,
+                  allowedValidateFiles: testerWorkedFiles,
                 }),
               ]
             : []),

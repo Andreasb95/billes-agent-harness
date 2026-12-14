@@ -19,6 +19,11 @@ export interface SfOrgInfo {
 export interface SfCliToolOptions {
   defaultOrg?: string;
   retrievedFiles?: Set<string>;
+  allowedValidateFiles?: Set<string>;
+}
+
+export interface SfDeployToolOptions {
+  allowedDeployFiles?: Iterable<string>;
 }
 
 const SfCliInputSchema = z.object({
@@ -32,6 +37,7 @@ const SfCliInputSchema = z.object({
   ]),
   targetOrg: z.string().regex(ORG_ALIAS_REGEX).optional(),
   sourceDir: z.string().optional(),
+  sourceDirs: z.array(z.string()).optional(),
   query: z.string().optional(),
   sobject: z.string().optional(),
   testClasses: z.array(z.string().regex(TEST_NAME_REGEX)).optional(),
@@ -39,7 +45,8 @@ const SfCliInputSchema = z.object({
 
 const SfDeployInputSchema = z.object({
   targetOrg: z.string().regex(ORG_ALIAS_REGEX),
-  sourceDir: z.string().default('force-app'),
+  sourceDir: z.string().optional(),
+  sourceDirs: z.array(z.string()).optional(),
   testLevel: z.enum(['NoTestRun', 'RunSpecifiedTests', 'RunLocalTests', 'RunAllTestsInOrg']).default('RunSpecifiedTests'),
   testClasses: z.array(z.string().regex(TEST_NAME_REGEX)).optional(),
 });
@@ -55,6 +62,90 @@ function sanitizeRelativeSourceDir(workspaceRoot: string, sourceDir: string): st
     throw new Error(`sourceDir "${sourceDir}" escapes workspace root.`);
   }
   return clean;
+}
+
+async function collectFilesInDir(workspaceRoot: string, relDir: string): Promise<string[]> {
+  const fullDir = path.resolve(workspaceRoot, relDir);
+  const results: string[] = [];
+  const entries = await fs.readdir(fullDir, { withFileTypes: true });
+  for (const entry of entries) {
+    const childRel = `${relDir}/${entry.name}`.replace(/\/+/g, '/');
+    const childFull = path.join(fullDir, entry.name);
+    let isDir = entry.isDirectory();
+    let isFile = entry.isFile();
+    if (!isDir && !isFile && entry.isSymbolicLink()) {
+      try {
+        const st = await fs.stat(childFull);
+        isDir = st.isDirectory();
+        isFile = st.isFile();
+      } catch {
+        continue;
+      }
+    }
+    if (isDir) {
+      results.push(...(await collectFilesInDir(workspaceRoot, childRel)));
+    } else if (isFile) {
+      results.push(childRel);
+    }
+  }
+  return results;
+}
+
+export async function resolveScopedSourceDirs(
+  workspaceRoot: string,
+  requestedPaths: string[] | undefined,
+  allowedFiles: Iterable<string>,
+  actionLabel: string
+): Promise<string[]> {
+  const normalizedAllowed = new Set(
+    Array.from(allowedFiles)
+      .map((f) => f.replace(/\\/g, '/').replace(/^\/+/, ''))
+      .filter(Boolean)
+  );
+
+  if (normalizedAllowed.size === 0) {
+    throw new Error(`${actionLabel} BLOCKED: No worked-on files are scoped for ${actionLabel.toLowerCase()}.`);
+  }
+
+  if (!requestedPaths || requestedPaths.length === 0) {
+    return Array.from(normalizedAllowed);
+  }
+
+  const resolved: string[] = [];
+  for (const rawPath of requestedPaths) {
+    const clean = sanitizeRelativeSourceDir(workspaceRoot, rawPath);
+    if (normalizedAllowed.has(clean)) {
+      resolved.push(clean);
+      continue;
+    }
+
+    let isDirectory = false;
+    try {
+      isDirectory = (await fs.stat(path.resolve(workspaceRoot, clean))).isDirectory();
+    } catch {
+      isDirectory = false;
+    }
+
+    if (isDirectory) {
+      const filesInDir = await collectFilesInDir(workspaceRoot, clean);
+      if (filesInDir.length === 0) {
+        throw new Error(`${actionLabel} BLOCKED: Directory "${clean}" contains no worked-on files.`);
+      }
+      const unallowed = filesInDir.filter((f) => !normalizedAllowed.has(f));
+      if (unallowed.length > 0) {
+        throw new Error(
+          `${actionLabel} BLOCKED: "${clean}" includes file(s) outside the worked-on scope (${unallowed.slice(0, 5).join(', ')}).`
+        );
+      }
+      resolved.push(clean);
+    } else {
+      throw new Error(
+        `${actionLabel} BLOCKED: "${clean}" is not in the worked-on files scope. Allowed: ${Array.from(normalizedAllowed).join(', ')}`
+      );
+    }
+  }
+
+  return Array.from(new Set(resolved));
 }
 
 async function markPathAsRetrieved(
@@ -173,7 +264,7 @@ export function createSfCliTool(
 
   return {
     name: 'sf_cli',
-    description: `Execute permitted Salesforce CLI operations (${allowedOperations.join(', ')}) without performing actual deployments.`,
+    description: `Execute permitted Salesforce CLI operations (${allowedOperations.join(', ')}) without performing actual deployments. Validation operations are strictly scoped to worked-on files (omit sourceDir/sourceDirs to validate all worked-on files).`,
     inputSchema: toSchemaJson(SfCliInputSchema),
     execute: async (rawArgs) => {
       const args = SfCliInputSchema.parse(rawArgs);
@@ -229,18 +320,35 @@ export function createSfCliTool(
         }
 
         case 'validate': {
-          const sourceDir = sanitizeRelativeSourceDir(workspaceRoot, args.sourceDir ?? 'force-app');
-          const res = await execSf(
-            ['project', 'deploy', 'validate', '--source-dir', sourceDir, '--target-org', targetOrg, '--json'],
+          const requestedPaths = [...(args.sourceDirs ?? []), ...(args.sourceDir ? [args.sourceDir] : [])];
+          const scopedDirs = await resolveScopedSourceDirs(
             workspaceRoot,
-            180_000
+            requestedPaths.length > 0 ? requestedPaths : undefined,
+            options?.allowedValidateFiles ?? [],
+            'VALIDATION'
           );
+          const cliArgs = ['project', 'deploy', 'validate'];
+          for (const dir of scopedDirs) {
+            cliArgs.push('--source-dir', dir);
+          }
+          cliArgs.push('--target-org', targetOrg, '--json');
+          const res = await execSf(cliArgs, workspaceRoot, 180_000);
           return parseJsonOrText(res.stdout, res.stderr, res.exitCode);
         }
 
         case 'validate_with_tests': {
-          const sourceDir = sanitizeRelativeSourceDir(workspaceRoot, args.sourceDir ?? 'force-app');
-          const cliArgs = ['project', 'deploy', 'validate', '--source-dir', sourceDir, '--target-org', targetOrg];
+          const requestedPaths = [...(args.sourceDirs ?? []), ...(args.sourceDir ? [args.sourceDir] : [])];
+          const scopedDirs = await resolveScopedSourceDirs(
+            workspaceRoot,
+            requestedPaths.length > 0 ? requestedPaths : undefined,
+            options?.allowedValidateFiles ?? [],
+            'VALIDATION'
+          );
+          const cliArgs = ['project', 'deploy', 'validate'];
+          for (const dir of scopedDirs) {
+            cliArgs.push('--source-dir', dir);
+          }
+          cliArgs.push('--target-org', targetOrg);
           if (args.testClasses && args.testClasses.length > 0) {
             cliArgs.push('--test-level', 'RunSpecifiedTests', '--tests', ...args.testClasses);
           } else {
@@ -281,10 +389,14 @@ export function createSfCliTool(
   };
 }
 
-export function createSfDeployTool(workspaceRoot: string, approvedTargetOrg: string): ToolDefinition {
+export function createSfDeployTool(
+  workspaceRoot: string,
+  approvedTargetOrg: string,
+  options?: SfDeployToolOptions
+): ToolDefinition {
   return {
     name: 'sf_deploy',
-    description: `Deploy validated Salesforce metadata strictly to the human-approved target org ("${approvedTargetOrg}").`,
+    description: `Deploy validated Salesforce metadata strictly for worked-on files to the human-approved target org ("${approvedTargetOrg}").`,
     inputSchema: toSchemaJson(SfDeployInputSchema),
     execute: async (rawArgs) => {
       const args = SfDeployInputSchema.parse(rawArgs);
@@ -294,18 +406,19 @@ export function createSfDeployTool(workspaceRoot: string, approvedTargetOrg: str
         );
       }
 
-      const sourceDir = sanitizeRelativeSourceDir(workspaceRoot, args.sourceDir);
-      const cliArgs = [
-        'project',
-        'deploy',
-        'start',
-        '--source-dir',
-        sourceDir,
-        '--target-org',
-        approvedTargetOrg,
-        '--test-level',
-        args.testLevel,
-      ];
+      const requestedPaths = [...(args.sourceDirs ?? []), ...(args.sourceDir ? [args.sourceDir] : [])];
+      const scopedDirs = await resolveScopedSourceDirs(
+        workspaceRoot,
+        requestedPaths.length > 0 ? requestedPaths : undefined,
+        options?.allowedDeployFiles ?? [],
+        'DEPLOYMENT'
+      );
+
+      const cliArgs = ['project', 'deploy', 'start'];
+      for (const dir of scopedDirs) {
+        cliArgs.push('--source-dir', dir);
+      }
+      cliArgs.push('--target-org', approvedTargetOrg, '--test-level', args.testLevel);
 
       if (args.testLevel === 'RunSpecifiedTests') {
         if (!args.testClasses || args.testClasses.length === 0) {
