@@ -11,7 +11,7 @@ import {
   SonarQubeToolConfig,
 } from '../config/schemas/qualityConfig';
 import { ToolDefinition } from '../core/hostAdapter';
-import { execLocalCommand, execSf, toSchemaJson } from '../utils/processRunner';
+import { CommandResult, execLocalCommand, execSf, toSchemaJson } from '../utils/processRunner';
 
 export interface QualityToolContext {
   targetFiles: string[];
@@ -35,6 +35,35 @@ const RunQualityToolSchema = z.object({
   targetFiles: z.array(z.string().min(1)).optional(),
 });
 
+function buildResult(
+  tool: QualityToolConfig,
+  fields: Omit<QualityToolRunResult, 'toolId' | 'name' | 'preset'>
+): QualityToolRunResult {
+  return {
+    toolId: tool.id,
+    name: tool.name,
+    preset: tool.preset,
+    ...fields,
+  };
+}
+
+function buildFallbackExitResult(
+  tool: QualityToolConfig,
+  res: CommandResult,
+  label: string
+): QualityToolRunResult {
+  return buildResult(tool, {
+    status: res.exitCode === 0 ? 'passed' : 'findings',
+    exitCode: res.exitCode,
+    summary: `${label} exited with code ${res.exitCode}.`,
+    details: [res.stdout, res.stderr].filter(Boolean).join('\n').slice(0, 6000),
+  });
+}
+
+function isMissingBinaryOutput(stderr: string): boolean {
+  return /ENOENT|not recognized as an internal or external command|command not found|not a sf command/i.test(stderr);
+}
+
 function sanitizeTargetFiles(workspaceRoot: string, files: string[]): string[] {
   const resolvedRoot = path.resolve(workspaceRoot);
   return files.map((file) => {
@@ -50,10 +79,6 @@ function sanitizeTargetFiles(workspaceRoot: string, files: string[]): string[] {
   });
 }
 
-function isMissingBinaryOutput(stderr: string): boolean {
-  return /ENOENT|not recognized as an internal or external command|command not found|not a sf command/i.test(stderr);
-}
-
 async function resolveSonarToken(
   workspaceRoot: string,
   tool: SonarQubeToolConfig
@@ -63,30 +88,30 @@ async function resolveSonarToken(
     return { token: envToken };
   }
 
-  if (tool.onePasswordRef) {
-    const res = await execLocalCommand(
-      'op',
-      ['read', '--no-newline', tool.onePasswordRef],
-      workspaceRoot,
-      30_000
-    );
-    if (res.exitCode === 0 && res.stdout.trim()) {
-      return { token: res.stdout.trim() };
-    }
-
-    if (isMissingBinaryOutput(res.stderr)) {
-      return {
-        unavailableReason: `1Password CLI ("op") is not installed on PATH and environment variable ${tool.tokenEnvVar} is not set.`,
-      };
-    }
-
+  if (!tool.onePasswordRef) {
     return {
-      unavailableReason: `1Password CLI failed to read "${tool.onePasswordRef}" (sign in with "op signin" or enable 1Password desktop app integration): ${res.stderr.trim().slice(0, 300) || `exit code ${res.exitCode}`}`,
+      unavailableReason: `Environment variable ${tool.tokenEnvVar} is not set and no onePasswordRef is configured.`,
+    };
+  }
+
+  const res = await execLocalCommand(
+    'op',
+    ['read', '--no-newline', tool.onePasswordRef],
+    workspaceRoot,
+    30_000
+  );
+  if (res.exitCode === 0 && res.stdout.trim()) {
+    return { token: res.stdout.trim() };
+  }
+
+  if (isMissingBinaryOutput(res.stderr)) {
+    return {
+      unavailableReason: `1Password CLI ("op") is not installed on PATH and environment variable ${tool.tokenEnvVar} is not set.`,
     };
   }
 
   return {
-    unavailableReason: `Environment variable ${tool.tokenEnvVar} is not set and no onePasswordRef is configured.`,
+    unavailableReason: `1Password CLI failed to read "${tool.onePasswordRef}" (sign in with "op signin" or enable 1Password desktop app integration): ${res.stderr.trim().slice(0, 300) || `exit code ${res.exitCode}`}`,
   };
 }
 
@@ -97,20 +122,16 @@ async function runSonarQubeApi(
 ): Promise<QualityToolRunResult> {
   const resolved = await resolveSonarToken(workspaceRoot, tool);
   if (!resolved.token) {
-    return {
-      toolId: tool.id,
-      name: tool.name,
-      preset: tool.preset,
+    return buildResult(tool, {
       status: 'unavailable',
       summary: resolved.unavailableReason ?? `SonarQube token unavailable; skipped ${tool.name}.`,
       details: `Configure ${tool.tokenEnvVar} or onePasswordRef ("op://vault/item/field") to query ${tool.hostUrl} for project "${tool.projectKey}".`,
-    };
+    });
   }
-  const token = resolved.token;
 
   const baseUrl = tool.hostUrl.replace(/\/+$/, '');
   const headers = {
-    Authorization: `Bearer ${token}`,
+    Authorization: `Bearer ${resolved.token}`,
     Accept: 'application/json',
   };
 
@@ -139,14 +160,11 @@ async function runSonarQubeApi(
 
     if (!gateRes.ok) {
       const body = await gateRes.text();
-      return {
-        toolId: tool.id,
-        name: tool.name,
-        preset: tool.preset,
+      return buildResult(tool, {
         status: 'error',
         summary: `SonarQube quality gate API returned HTTP ${gateRes.status}.`,
         details: body.slice(0, 2000),
-      };
+      });
     }
 
     const gateJson = (await gateRes.json()) as {
@@ -186,25 +204,19 @@ async function runSonarQubeApi(
       (c) => `- Condition ${c.metricKey}: ${c.status} (actual=${c.actualValue}, threshold=${c.errorThreshold})`
     );
 
-    return {
-      toolId: tool.id,
-      name: tool.name,
-      preset: tool.preset,
+    return buildResult(tool, {
       status: hasFindings ? 'findings' : 'passed',
       findingsCount: totalIssues + failedConditions.length,
       summary: `SonarQube Quality Gate: ${gateStatus}; Open issues: ${totalIssues}`,
       details: [...conditionLines, ...issueLines].join('\n') || 'Quality Gate OK and zero open issues.',
-    };
+    });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
-    return {
-      toolId: tool.id,
-      name: tool.name,
-      preset: tool.preset,
+    return buildResult(tool, {
       status: 'error',
       summary: `Failed to reach SonarQube API at ${tool.hostUrl}: ${msg}`,
       details: msg,
-    };
+    });
   }
 }
 
@@ -215,16 +227,12 @@ async function runSonarQubeScanner(
 ): Promise<QualityToolRunResult> {
   const resolved = await resolveSonarToken(workspaceRoot, tool);
   if (!resolved.token) {
-    return {
-      toolId: tool.id,
-      name: tool.name,
-      preset: tool.preset,
+    return buildResult(tool, {
       status: 'unavailable',
-      summary: resolved.unavailableReason ?? `SonarQube token unavailable; skipped sonar-scanner.`,
+      summary: resolved.unavailableReason ?? 'SonarQube token unavailable; skipped sonar-scanner.',
       details: `Configure ${tool.tokenEnvVar} or onePasswordRef ("op://vault/item/field") to run sonar-scanner against ${tool.hostUrl}.`,
-    };
+    });
   }
-  const token = resolved.token;
 
   const args = [
     `-Dsonar.projectKey=${tool.projectKey}`,
@@ -235,30 +243,24 @@ async function runSonarQubeScanner(
   if (branch) args.push(`-Dsonar.branch.name=${branch}`);
 
   const res = await execLocalCommand('sonar-scanner', args, workspaceRoot, tool.timeoutMs, {
-    SONAR_TOKEN: token,
+    SONAR_TOKEN: resolved.token,
   });
 
   if (res.exitCode !== 0 && isMissingBinaryOutput(res.stderr)) {
-    return {
-      toolId: tool.id,
-      name: tool.name,
-      preset: tool.preset,
+    return buildResult(tool, {
       status: 'unavailable',
       exitCode: res.exitCode,
       summary: 'sonar-scanner CLI is not installed on PATH.',
       details: res.stderr.slice(0, 2000),
-    };
+    });
   }
 
-  return {
-    toolId: tool.id,
-    name: tool.name,
-    preset: tool.preset,
+  return buildResult(tool, {
     status: res.exitCode === 0 ? 'passed' : 'findings',
     exitCode: res.exitCode,
     summary: res.exitCode === 0 ? 'sonar-scanner completed successfully.' : `sonar-scanner exited with code ${res.exitCode}.`,
     details: [res.stdout, res.stderr].filter(Boolean).join('\n').slice(0, 6000),
-  };
+  });
 }
 
 async function runSfCodeAnalyzer(
@@ -277,15 +279,12 @@ async function runSfCodeAnalyzer(
 
     const res = await execSf(cliArgs, workspaceRoot, tool.timeoutMs);
     if (res.exitCode !== 0 && isMissingBinaryOutput(res.stderr + res.stdout)) {
-      return {
-        toolId: tool.id,
-        name: tool.name,
-        preset: tool.preset,
+      return buildResult(tool, {
         status: 'unavailable',
         exitCode: res.exitCode,
         summary: 'Salesforce Code Analyzer CLI plugin (`sf code-analyzer`) is not available.',
         details: (res.stderr || res.stdout).slice(0, 2000),
-      };
+      });
     }
 
     try {
@@ -300,9 +299,7 @@ async function runSfCodeAnalyzer(
         }>;
       };
 
-      const violations = (parsed.violations ?? []).filter(
-        (v) => (v.severity ?? 5) <= tool.severityThreshold
-      );
+      const violations = (parsed.violations ?? []).filter((v) => (v.severity ?? 5) <= tool.severityThreshold);
       const lines = violations.slice(0, 40).map((v) => {
         const loc = v.locations?.[0];
         const filePart = loc?.file ? path.relative(workspaceRoot, loc.file).replace(/\\/g, '/') : 'unknown';
@@ -310,26 +307,15 @@ async function runSfCodeAnalyzer(
         return `- [Sev ${v.severity ?? '?'} / ${v.engine ?? 'ca'}] ${filePart}${linePart} (${v.rule ?? 'rule'}): ${v.message ?? ''}`;
       });
 
-      return {
-        toolId: tool.id,
-        name: tool.name,
-        preset: tool.preset,
+      return buildResult(tool, {
         status: violations.length > 0 ? 'findings' : 'passed',
         exitCode: res.exitCode,
         findingsCount: violations.length,
         summary: `Salesforce Code Analyzer found ${violations.length} violation(s) at severity <= ${tool.severityThreshold}.`,
         details: lines.join('\n') || 'No violations at configured threshold.',
-      };
+      });
     } catch {
-      return {
-        toolId: tool.id,
-        name: tool.name,
-        preset: tool.preset,
-        status: res.exitCode === 0 ? 'passed' : 'findings',
-        exitCode: res.exitCode,
-        summary: `Salesforce Code Analyzer finished with exit code ${res.exitCode}.`,
-        details: [res.stdout, res.stderr].filter(Boolean).join('\n').slice(0, 6000),
-      };
+      return buildFallbackExitResult(tool, res, 'Salesforce Code Analyzer');
     }
   } finally {
     await fs.rm(tmpFile, { force: true }).catch(() => {});
@@ -352,15 +338,12 @@ async function runPmdTool(
   );
 
   if (res.exitCode !== 0 && isMissingBinaryOutput(res.stderr) && !res.stdout.trim()) {
-    return {
-      toolId: tool.id,
-      name: tool.name,
-      preset: tool.preset,
+    return buildResult(tool, {
       status: 'unavailable',
       exitCode: res.exitCode,
       summary: `PMD binary "${tool.command}" was not found on PATH.`,
       details: res.stderr.slice(0, 2000),
-    };
+    });
   }
 
   try {
@@ -378,26 +361,15 @@ async function runPmdTool(
       }
     }
 
-    return {
-      toolId: tool.id,
-      name: tool.name,
-      preset: tool.preset,
+    return buildResult(tool, {
       status: findings.length > 0 ? 'findings' : 'passed',
       exitCode: res.exitCode,
       findingsCount: findings.length,
       summary: `PMD found ${findings.length} violation(s).`,
       details: findings.slice(0, 40).join('\n') || 'No PMD violations found.',
-    };
+    });
   } catch {
-    return {
-      toolId: tool.id,
-      name: tool.name,
-      preset: tool.preset,
-      status: res.exitCode === 0 ? 'passed' : 'findings',
-      exitCode: res.exitCode,
-      summary: `PMD exited with code ${res.exitCode}.`,
-      details: [res.stdout, res.stderr].filter(Boolean).join('\n').slice(0, 6000),
-    };
+    return buildFallbackExitResult(tool, res, 'PMD');
   }
 }
 
@@ -408,30 +380,27 @@ async function runEslintTool(
 ): Promise<QualityToolRunResult> {
   const jsFiles = targetFiles.filter((f) => /\.(js|ts|mjs|cjs)$/i.test(f));
   if (jsFiles.length === 0) {
-    return {
-      toolId: tool.id,
-      name: tool.name,
-      preset: tool.preset,
+    return buildResult(tool, {
       status: 'passed',
       findingsCount: 0,
       summary: 'No JS/TS files in modified change set; ESLint skipped cleanly.',
       details: 'No matching JS/TS files.',
-    };
+    });
   }
 
-  const baseArgs = tool.command === 'npx' ? ['eslint', '--format', 'json', ...tool.extraArgs, ...jsFiles] : ['--format', 'json', ...tool.extraArgs, ...jsFiles];
+  const baseArgs =
+    tool.command === 'npx'
+      ? ['eslint', '--format', 'json', ...tool.extraArgs, ...jsFiles]
+      : ['--format', 'json', ...tool.extraArgs, ...jsFiles];
   const res = await execLocalCommand(tool.command, baseArgs, workspaceRoot, tool.timeoutMs);
 
   if (res.exitCode !== 0 && isMissingBinaryOutput(res.stderr) && !res.stdout.trim()) {
-    return {
-      toolId: tool.id,
-      name: tool.name,
-      preset: tool.preset,
+    return buildResult(tool, {
       status: 'unavailable',
       exitCode: res.exitCode,
       summary: `ESLint command "${tool.command}" is not available.`,
       details: res.stderr.slice(0, 2000),
-    };
+    });
   }
 
   try {
@@ -457,26 +426,15 @@ async function runEslintTool(
     }
 
     const total = totalErrors + totalWarnings;
-    return {
-      toolId: tool.id,
-      name: tool.name,
-      preset: tool.preset,
+    return buildResult(tool, {
       status: total > 0 ? 'findings' : 'passed',
       exitCode: res.exitCode,
       findingsCount: total,
       summary: `ESLint reported ${totalErrors} error(s) and ${totalWarnings} warning(s).`,
       details: lines.slice(0, 40).join('\n') || 'No ESLint issues found.',
-    };
+    });
   } catch {
-    return {
-      toolId: tool.id,
-      name: tool.name,
-      preset: tool.preset,
-      status: res.exitCode === 0 ? 'passed' : 'findings',
-      exitCode: res.exitCode,
-      summary: `ESLint exited with code ${res.exitCode}.`,
-      details: [res.stdout, res.stderr].filter(Boolean).join('\n').slice(0, 6000),
-    };
+    return buildFallbackExitResult(tool, res, 'ESLint');
   }
 }
 
@@ -505,22 +463,16 @@ async function runCustomQualityTool(
 
   const res = await execLocalCommand(tool.command, expandedArgs, cwd, tool.timeoutMs);
   if (res.exitCode !== 0 && isMissingBinaryOutput(res.stderr) && !res.stdout.trim()) {
-    return {
-      toolId: tool.id,
-      name: tool.name,
-      preset: tool.preset,
+    return buildResult(tool, {
       status: 'unavailable',
       exitCode: res.exitCode,
       summary: `Custom tool command "${tool.command}" was not found.`,
       details: res.stderr.slice(0, 2000),
-    };
+    });
   }
 
   const combined = [res.stdout, res.stderr].filter(Boolean).join('\n').slice(0, 8000);
-  return {
-    toolId: tool.id,
-    name: tool.name,
-    preset: tool.preset,
+  return buildResult(tool, {
     status: res.exitCode === 0 ? 'passed' : 'findings',
     exitCode: res.exitCode,
     summary:
@@ -528,7 +480,7 @@ async function runCustomQualityTool(
         ? `${tool.name} passed (exit code 0).`
         : `${tool.name} reported findings or non-zero exit (code ${res.exitCode}).`,
     details: combined || '(no output)',
-  };
+  });
 }
 
 export async function runConfiguredQualityTool(
@@ -593,7 +545,7 @@ export function createQualityToolsTool(
         ? sanitizeTargetFiles(workspaceRoot, args.targetFiles)
         : defaultContext.targetFiles;
 
-      return await runConfiguredQualityTool(workspaceRoot, tool, {
+      return runConfiguredQualityTool(workspaceRoot, tool, {
         targetFiles,
         branch: defaultContext.branch,
       });

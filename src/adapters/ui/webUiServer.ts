@@ -96,6 +96,11 @@ async function pickFolderNative(initialDir: string): Promise<string | undefined>
   return stdout.trim() || undefined;
 }
 
+function sendJson(res: http.ServerResponse, statusCode: number, data: unknown): void {
+  res.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(data));
+}
+
 async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   for await (const chunk of req) {
@@ -104,6 +109,16 @@ async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, u
   const raw = Buffer.concat(chunks).toString('utf-8').trim();
   if (!raw) return {};
   return JSON.parse(raw) as Record<string, unknown>;
+}
+
+function parseAttachedFiles(rawFiles: unknown): AttachedContextFile[] {
+  if (!Array.isArray(rawFiles)) return [];
+  return rawFiles
+    .filter(
+      (f): f is { name: string; content: string } =>
+        Boolean(f && typeof f === 'object' && typeof (f as any).name === 'string' && typeof (f as any).content === 'string')
+    )
+    .map((f) => ({ name: f.name, content: f.content }));
 }
 
 async function buildWorkspaceContext(workspaceRoot: string, modelOverride?: string) {
@@ -137,6 +152,86 @@ async function buildWorkspaceContext(workspaceRoot: string, modelOverride?: stri
   };
 }
 
+class UiSnapshotState {
+  rawFeed = '';
+  stageIndex = -1;
+  liveStatus = 'Waiting to start...';
+  activeSpec: SpecSession | undefined;
+  activeGate: GateRequestEvent | undefined;
+  packageStatuses = new Map<string, PackageStatusInfo>();
+  toolActivities: ToolActivityInfo[] = [];
+  modelUsages = new Map<string, ModelUsageInfo>();
+  cycle: { cycle: number; maxCycles: number } | undefined;
+
+  applyEvent(ev: UiEvent): void {
+    switch (ev.type) {
+      case 'run_started':
+        this.rawFeed = '';
+        this.stageIndex = -1;
+        this.liveStatus = 'Starting workflow...';
+        this.activeGate = undefined;
+        this.packageStatuses.clear();
+        this.toolActivities = [];
+        this.modelUsages.clear();
+        this.cycle = undefined;
+        break;
+      case 'markdown':
+        this.rawFeed += ev.chunk;
+        break;
+      case 'status':
+        this.liveStatus = ev.message;
+        if (ev.stageIndex >= 0) this.stageIndex = ev.stageIndex;
+        break;
+      case 'spec_updated':
+      case 'spec_loaded':
+        this.activeSpec = ev.spec;
+        break;
+      case 'gate_request':
+        this.activeGate = ev;
+        break;
+      case 'gate_resolved':
+      case 'run_finished':
+        this.activeGate = undefined;
+        break;
+      case 'package_status':
+        this.packageStatuses.set(ev.packageId, ev);
+        break;
+      case 'tool_activity': {
+        const idx = this.toolActivities.findIndex((t) => t.id === ev.id);
+        if (idx !== -1) this.toolActivities[idx] = ev;
+        else this.toolActivities.push(ev);
+        break;
+      }
+      case 'model_used':
+        this.modelUsages.set(`${ev.role}:${ev.packageId ?? ''}`, ev);
+        break;
+      case 'cycle_update':
+        this.cycle = { cycle: ev.cycle, maxCycles: ev.maxCycles };
+        break;
+    }
+  }
+
+  hasContent(isRunning: boolean): boolean {
+    return Boolean(isRunning || this.rawFeed || this.activeSpec || this.activeGate);
+  }
+
+  toSnapshotEvent(isRunning: boolean): UiEvent {
+    return {
+      type: 'snapshot',
+      isRunning,
+      rawFeed: this.rawFeed,
+      stageIndex: this.stageIndex,
+      liveStatus: this.liveStatus,
+      activeSpec: this.activeSpec,
+      activeGate: this.activeGate,
+      packageStatuses: Array.from(this.packageStatuses.values()),
+      toolActivities: this.toolActivities.slice(-30),
+      modelUsages: Array.from(this.modelUsages.values()),
+      cycle: this.cycle,
+    };
+  }
+}
+
 export async function startWebUiServer(
   initialWorkspaceRoot: string,
   options?: {
@@ -151,181 +246,112 @@ export async function startWebUiServer(
   const persistWorkspace = options?.persistWorkspace !== false;
   const stateFilePath = options?.stateFilePath ?? getDefaultUiStatePath();
   const sseClients = new Set<http.ServerResponse>();
+  const snapshot = new UiSnapshotState();
+
   let activeAdapter: WebUiHostAdapter | undefined;
   let activeAbortController: AbortController | undefined;
   let isRunning = false;
 
-  // Live snapshot state for SSE reconnects / browser refresh
-  let snapRawFeed = '';
-  let snapStageIndex = -1;
-  let snapLiveStatus = 'Waiting to start...';
-  let snapActiveSpec: SpecSession | undefined;
-  let snapActiveGate: GateRequestEvent | undefined;
-  const snapPackageStatuses = new Map<string, PackageStatusInfo>();
-  const snapToolActivities: ToolActivityInfo[] = [];
-  const snapModelUsages = new Map<string, ModelUsageInfo>();
-  let snapCycle: { cycle: number; maxCycles: number } | undefined;
-
   const broadcast = (event: UiEvent | Record<string, unknown>) => {
-    const ev = event as UiEvent;
-    if (ev.type === 'run_started') {
-      snapRawFeed = '';
-      snapStageIndex = -1;
-      snapLiveStatus = 'Starting workflow...';
-      snapActiveGate = undefined;
-      snapPackageStatuses.clear();
-      snapToolActivities.length = 0;
-      snapModelUsages.clear();
-      snapCycle = undefined;
-    } else if (ev.type === 'markdown') {
-      snapRawFeed += ev.chunk;
-    } else if (ev.type === 'status') {
-      snapLiveStatus = ev.message;
-      if (ev.stageIndex >= 0) snapStageIndex = ev.stageIndex;
-    } else if (ev.type === 'spec_updated' || ev.type === 'spec_loaded') {
-      snapActiveSpec = ev.spec;
-    } else if (ev.type === 'gate_request') {
-      snapActiveGate = ev;
-    } else if (ev.type === 'gate_resolved') {
-      snapActiveGate = undefined;
-    } else if (ev.type === 'package_status') {
-      snapPackageStatuses.set(ev.packageId, ev);
-    } else if (ev.type === 'tool_activity') {
-      const idx = snapToolActivities.findIndex((t) => t.id === ev.id);
-      if (idx !== -1) snapToolActivities[idx] = ev;
-      else snapToolActivities.push(ev);
-    } else if (ev.type === 'model_used') {
-      snapModelUsages.set(`${ev.role}:${ev.packageId ?? ''}`, ev);
-    } else if (ev.type === 'cycle_update') {
-      snapCycle = { cycle: ev.cycle, maxCycles: ev.maxCycles };
-    } else if (ev.type === 'run_finished') {
-      snapActiveGate = undefined;
-    }
-
+    snapshot.applyEvent(event as UiEvent);
     const payload = `data: ${JSON.stringify(event)}\n\n`;
-    for (const res of sseClients) {
-      res.write(payload);
+    for (const client of sseClients) {
+      client.write(payload);
     }
+  };
+
+  const switchWorkspace = async (nextRoot: string) => {
+    currentWorkspaceRoot = path.resolve(nextRoot);
+    if (persistWorkspace) {
+      await saveLastWorkspaceRoot(currentWorkspaceRoot, stateFilePath).catch(() => {});
+    }
+    const ctx = await buildWorkspaceContext(currentWorkspaceRoot, activeModelOverride);
+    broadcast({ type: 'context', ...ctx });
+    return ctx;
   };
 
   const server = http.createServer(async (req, res) => {
     const parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
     const urlPath = parsedUrl.pathname;
+    const method = req.method ?? 'GET';
 
     try {
-      if (req.method === 'GET' && urlPath === '/') {
+      if (method === 'GET' && urlPath === '/') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end(getUiHtml('http'));
         return;
       }
 
-      if (req.method === 'GET' && urlPath === '/api/context') {
+      if (method === 'GET' && urlPath === '/api/context') {
         const ctx = await buildWorkspaceContext(currentWorkspaceRoot, activeModelOverride);
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify(ctx));
-        return;
+        return sendJson(res, 200, ctx);
       }
 
-      if (req.method === 'POST' && urlPath === '/api/workspace') {
+      if (method === 'POST' && urlPath === '/api/workspace') {
         if (isRunning) {
-          res.writeHead(409, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Cannot switch project while a workflow is running.' }));
-          return;
+          return sendJson(res, 409, { error: 'Cannot switch project while a workflow is running.' });
         }
         const body = await readJsonBody(req);
         const requestedPath = String(body.workspaceRoot ?? '').trim();
         if (!requestedPath) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'workspaceRoot is required.' }));
-          return;
+          return sendJson(res, 400, { error: 'workspaceRoot is required.' });
         }
         const resolved = path.resolve(requestedPath);
         const stat = await fs.stat(resolved).catch(() => undefined);
         if (!stat || !stat.isDirectory()) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: `Directory not found: "${resolved}"` }));
-          return;
+          return sendJson(res, 400, { error: `Directory not found: "${resolved}"` });
         }
-
-        currentWorkspaceRoot = resolved;
-        if (persistWorkspace) {
-          await saveLastWorkspaceRoot(currentWorkspaceRoot, stateFilePath).catch(() => {});
-        }
-        const ctx = await buildWorkspaceContext(currentWorkspaceRoot, activeModelOverride);
-        broadcast({ type: 'context', ...ctx });
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify(ctx));
-        return;
+        const ctx = await switchWorkspace(resolved);
+        return sendJson(res, 200, ctx);
       }
 
-      if (req.method === 'POST' && urlPath === '/api/browse-folder') {
+      if (method === 'POST' && urlPath === '/api/browse-folder') {
         if (isRunning) {
-          res.writeHead(409, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Cannot switch project while a workflow is running.' }));
-          return;
+          return sendJson(res, 409, { error: 'Cannot switch project while a workflow is running.' });
         }
         const picked = await pickFolderNative(currentWorkspaceRoot).catch(() => undefined);
         if (!picked) {
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ cancelled: true }));
-          return;
+          return sendJson(res, 200, { cancelled: true });
         }
-        currentWorkspaceRoot = path.resolve(picked);
-        if (persistWorkspace) {
-          await saveLastWorkspaceRoot(currentWorkspaceRoot, stateFilePath).catch(() => {});
-        }
-        const ctx = await buildWorkspaceContext(currentWorkspaceRoot, activeModelOverride);
-        broadcast({ type: 'context', ...ctx });
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ cancelled: false, ...ctx }));
-        return;
+        const ctx = await switchWorkspace(picked);
+        return sendJson(res, 200, { cancelled: false, ...ctx });
       }
 
-      if (req.method === 'GET' && urlPath === '/api/specs') {
+      if (method === 'GET' && urlPath === '/api/specs') {
         const specs = await listSpecSessions(currentWorkspaceRoot).catch(() => []);
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ specs }));
-        return;
+        return sendJson(res, 200, { specs });
       }
 
-      if (req.method === 'GET' && urlPath === '/api/spec') {
+      if (method === 'GET' && urlPath === '/api/spec') {
         const specId = parsedUrl.searchParams.get('id') ?? '';
         const spec = await loadSpecSession(currentWorkspaceRoot, specId);
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ spec }));
-        return;
+        return sendJson(res, 200, { spec });
       }
 
-      if (req.method === 'DELETE' && urlPath === '/api/spec') {
+      if (method === 'DELETE' && urlPath === '/api/spec') {
         const specId = parsedUrl.searchParams.get('id') ?? '';
         const deleted = await deleteSpecSession(currentWorkspaceRoot, specId);
         const specs = await listSpecSessions(currentWorkspaceRoot).catch(() => []);
         broadcast({ type: 'specs_updated', specs });
-        res.writeHead(deleted ? 200 : 404, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ deleted, specs }));
-        return;
+        return sendJson(res, deleted ? 200 : 404, { deleted, specs });
       }
 
-      if (req.method === 'GET' && urlPath === '/api/config') {
+      if (method === 'GET' && urlPath === '/api/config') {
         const config = await loadHarnessConfig(currentWorkspaceRoot).catch(() => ({ reviewer: { qualityTools: [] } }));
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ config, modelOverride: activeModelOverride }));
-        return;
+        return sendJson(res, 200, { config, modelOverride: activeModelOverride });
       }
 
-      if (req.method === 'POST' && urlPath === '/api/config') {
+      if (method === 'POST' && urlPath === '/api/config') {
         const body = await readJsonBody(req);
         const saved = await saveHarnessConfig(currentWorkspaceRoot, body.config);
         activeModelOverride =
           typeof body.modelOverride === 'string' && body.modelOverride.trim()
             ? body.modelOverride.trim()
             : undefined;
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ config: saved, modelOverride: activeModelOverride }));
-        return;
+        return sendJson(res, 200, { config: saved, modelOverride: activeModelOverride });
       }
 
-      if (req.method === 'GET' && urlPath === '/api/events') {
+      if (method === 'GET' && urlPath === '/api/events') {
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache',
@@ -333,31 +359,16 @@ export async function startWebUiServer(
         });
         res.write('\n');
         sseClients.add(res);
-        if (isRunning || snapRawFeed || snapActiveSpec || snapActiveGate) {
-          const snapshotEvent: UiEvent = {
-            type: 'snapshot',
-            isRunning,
-            rawFeed: snapRawFeed,
-            stageIndex: snapStageIndex,
-            liveStatus: snapLiveStatus,
-            activeSpec: snapActiveSpec,
-            activeGate: snapActiveGate,
-            packageStatuses: Array.from(snapPackageStatuses.values()),
-            toolActivities: snapToolActivities.slice(-30),
-            modelUsages: Array.from(snapModelUsages.values()),
-            cycle: snapCycle,
-          };
-          res.write(`data: ${JSON.stringify(snapshotEvent)}\n\n`);
+        if (snapshot.hasContent(isRunning)) {
+          res.write(`data: ${JSON.stringify(snapshot.toSnapshotEvent(isRunning))}\n\n`);
         }
         req.on('close', () => sseClients.delete(res));
         return;
       }
 
-      if (req.method === 'POST' && urlPath === '/api/start') {
+      if (method === 'POST' && urlPath === '/api/start') {
         if (isRunning) {
-          res.writeHead(409, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Workflow is already running.' }));
-          return;
+          return sendJson(res, 409, { error: 'Workflow is already running.' });
         }
 
         const body = await readJsonBody(req);
@@ -365,28 +376,17 @@ export async function startWebUiServer(
           typeof body.resumeSpecId === 'string' && body.resumeSpecId.trim() ? body.resumeSpecId.trim() : undefined;
         const featureRequest = String(body.featureRequest ?? '').trim();
         if (!featureRequest && !resumeSpecId) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'featureRequest or resumeSpecId is required.' }));
-          return;
+          return sendJson(res, 400, { error: 'featureRequest or resumeSpecId is required.' });
         }
 
-        const attachedFiles: AttachedContextFile[] = Array.isArray(body.attachedFiles)
-          ? body.attachedFiles
-              .filter(
-                (f): f is { name: string; content: string } =>
-                  Boolean(f && typeof f === 'object' && typeof (f as any).name === 'string' && typeof (f as any).content === 'string')
-              )
-              .map((f) => ({ name: f.name, content: f.content }))
-          : [];
-
+        const attachedFiles = parseAttachedFiles(body.attachedFiles);
         const devOrg = typeof body.devOrg === 'string' && body.devOrg.trim() ? body.devOrg.trim() : undefined;
         const baseBranch =
           typeof body.baseBranch === 'string' && body.baseBranch.trim() ? body.baseBranch.trim() : undefined;
 
         isRunning = true;
         activeAbortController = new AbortController();
-        res.writeHead(202, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ started: true }));
+        sendJson(res, 202, { started: true });
 
         const provider = createCopilotCliProvider({
           modelOverride: activeModelOverride,
@@ -437,33 +437,26 @@ export async function startWebUiServer(
         return;
       }
 
-      if (req.method === 'POST' && urlPath === '/api/cancel') {
+      if (method === 'POST' && urlPath === '/api/cancel') {
         if (isRunning && activeAbortController) {
           activeAbortController.abort();
           activeAdapter?.cancelAllGates();
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ cancelling: true }));
-        } else {
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ cancelling: false }));
+          return sendJson(res, 200, { cancelling: true });
         }
-        return;
+        return sendJson(res, 200, { cancelling: false });
       }
 
-      if (req.method === 'POST' && urlPath === '/api/gate') {
+      if (method === 'POST' && urlPath === '/api/gate') {
         const body = await readJsonBody(req);
         const gateId = String(body.gateId ?? '');
         const resolved = activeAdapter?.resolveGate(gateId, body.value) ?? false;
-        res.writeHead(resolved ? 200 : 404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ resolved }));
-        return;
+        return sendJson(res, resolved ? 200 : 404, { resolved });
       }
 
       res.writeHead(404, { 'Content-Type': 'text/plain' });
       res.end('Not found');
     } catch (err: unknown) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+      sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
     }
   });
 

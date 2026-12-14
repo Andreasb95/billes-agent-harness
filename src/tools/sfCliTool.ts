@@ -1,3 +1,4 @@
+import { Dirent } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { z } from 'zod';
@@ -64,27 +65,31 @@ function sanitizeRelativeSourceDir(workspaceRoot: string, sourceDir: string): st
   return clean;
 }
 
+async function resolveEntryKind(fullPath: string, entry: Dirent): Promise<'dir' | 'file' | 'other'> {
+  if (entry.isDirectory()) return 'dir';
+  if (entry.isFile()) return 'file';
+  if (entry.isSymbolicLink()) {
+    try {
+      const stat = await fs.stat(fullPath);
+      if (stat.isDirectory()) return 'dir';
+      if (stat.isFile()) return 'file';
+    } catch {
+      return 'other';
+    }
+  }
+  return 'other';
+}
+
 async function collectFilesInDir(workspaceRoot: string, relDir: string): Promise<string[]> {
   const fullDir = path.resolve(workspaceRoot, relDir);
   const results: string[] = [];
   const entries = await fs.readdir(fullDir, { withFileTypes: true });
   for (const entry of entries) {
     const childRel = `${relDir}/${entry.name}`.replace(/\/+/g, '/');
-    const childFull = path.join(fullDir, entry.name);
-    let isDir = entry.isDirectory();
-    let isFile = entry.isFile();
-    if (!isDir && !isFile && entry.isSymbolicLink()) {
-      try {
-        const st = await fs.stat(childFull);
-        isDir = st.isDirectory();
-        isFile = st.isFile();
-      } catch {
-        continue;
-      }
-    }
-    if (isDir) {
+    const kind = await resolveEntryKind(path.join(fullDir, entry.name), entry);
+    if (kind === 'dir') {
       results.push(...(await collectFilesInDir(workspaceRoot, childRel)));
-    } else if (isFile) {
+    } else if (kind === 'file') {
       results.push(childRel);
     }
   }
@@ -119,33 +124,56 @@ export async function resolveScopedSourceDirs(
       continue;
     }
 
-    let isDirectory = false;
-    try {
-      isDirectory = (await fs.stat(path.resolve(workspaceRoot, clean))).isDirectory();
-    } catch {
-      isDirectory = false;
-    }
+    const isDirectory = await fs
+      .stat(path.resolve(workspaceRoot, clean))
+      .then((s) => s.isDirectory())
+      .catch(() => false);
 
-    if (isDirectory) {
-      const filesInDir = await collectFilesInDir(workspaceRoot, clean);
-      if (filesInDir.length === 0) {
-        throw new Error(`${actionLabel} BLOCKED: Directory "${clean}" contains no worked-on files.`);
-      }
-      const unallowed = filesInDir.filter((f) => !normalizedAllowed.has(f));
-      if (unallowed.length > 0) {
-        throw new Error(
-          `${actionLabel} BLOCKED: "${clean}" includes file(s) outside the worked-on scope (${unallowed.slice(0, 5).join(', ')}).`
-        );
-      }
-      resolved.push(clean);
-    } else {
+    if (!isDirectory) {
       throw new Error(
         `${actionLabel} BLOCKED: "${clean}" is not in the worked-on files scope. Allowed: ${Array.from(normalizedAllowed).join(', ')}`
       );
     }
+
+    const filesInDir = await collectFilesInDir(workspaceRoot, clean);
+    if (filesInDir.length === 0) {
+      throw new Error(`${actionLabel} BLOCKED: Directory "${clean}" contains no worked-on files.`);
+    }
+    const unallowed = filesInDir.filter((f) => !normalizedAllowed.has(f));
+    if (unallowed.length > 0) {
+      throw new Error(
+        `${actionLabel} BLOCKED: "${clean}" includes file(s) outside the worked-on scope (${unallowed.slice(0, 5).join(', ')}).`
+      );
+    }
+    resolved.push(clean);
   }
 
   return Array.from(new Set(resolved));
+}
+
+async function buildScopedDeployArgs(params: {
+  subcommand: 'validate' | 'start';
+  workspaceRoot: string;
+  sourceDir?: string;
+  sourceDirs?: string[];
+  allowedFiles: Iterable<string>;
+  actionLabel: string;
+  targetOrg: string;
+}): Promise<string[]> {
+  const requestedPaths = [...(params.sourceDirs ?? []), ...(params.sourceDir ? [params.sourceDir] : [])];
+  const scopedDirs = await resolveScopedSourceDirs(
+    params.workspaceRoot,
+    requestedPaths.length > 0 ? requestedPaths : undefined,
+    params.allowedFiles,
+    params.actionLabel
+  );
+
+  const cliArgs = ['project', 'deploy', params.subcommand];
+  for (const dir of scopedDirs) {
+    cliArgs.push('--source-dir', dir);
+  }
+  cliArgs.push('--target-org', params.targetOrg);
+  return cliArgs;
 }
 
 async function markPathAsRetrieved(
@@ -162,29 +190,19 @@ async function markPathAsRetrieved(
   try {
     const stat = await fs.stat(full);
     if (stat.isDirectory()) {
-      const entries = await fs.readdir(full, { withFileTypes: true });
-      for (const entry of entries) {
-        const childRel = `${clean}/${entry.name}`.replace(/\/+/g, '/');
-        let isDir = entry.isDirectory();
-        if (!isDir && entry.isSymbolicLink()) {
-          try {
-            isDir = (await fs.stat(path.join(full, entry.name))).isDirectory();
-          } catch {}
-        }
-        if (isDir) {
-          await markPathAsRetrieved(workspaceRoot, childRel, retrievedFiles);
-        } else {
-          retrievedFiles.add(childRel);
-        }
+      const files = await collectFilesInDir(workspaceRoot, clean);
+      for (const file of files) {
+        retrievedFiles.add(file);
       }
-    } else {
-      const metaRel = `${clean}-meta.xml`;
-      try {
-        await fs.access(path.resolve(workspaceRoot, metaRel));
-        retrievedFiles.add(metaRel);
-      } catch {}
+      return;
     }
-  } catch {}
+
+    const metaRel = `${clean}-meta.xml`;
+    await fs.access(path.resolve(workspaceRoot, metaRel));
+    retrievedFiles.add(metaRel);
+  } catch {
+    // Ignore missing local files or companion metadata
+  }
 }
 
 function parseJsonOrText(stdout: string, stderr: string, exitCode: number): unknown {
@@ -192,7 +210,9 @@ function parseJsonOrText(stdout: string, stderr: string, exitCode: number): unkn
   if (trimmed) {
     try {
       return JSON.parse(trimmed);
-    } catch {}
+    } catch {
+      // Fall back to plain output payload below
+    }
   }
   return {
     exitCode,
@@ -320,35 +340,30 @@ export function createSfCliTool(
         }
 
         case 'validate': {
-          const requestedPaths = [...(args.sourceDirs ?? []), ...(args.sourceDir ? [args.sourceDir] : [])];
-          const scopedDirs = await resolveScopedSourceDirs(
+          const cliArgs = await buildScopedDeployArgs({
+            subcommand: 'validate',
             workspaceRoot,
-            requestedPaths.length > 0 ? requestedPaths : undefined,
-            options?.allowedValidateFiles ?? [],
-            'VALIDATION'
-          );
-          const cliArgs = ['project', 'deploy', 'validate'];
-          for (const dir of scopedDirs) {
-            cliArgs.push('--source-dir', dir);
-          }
-          cliArgs.push('--target-org', targetOrg, '--json');
+            sourceDir: args.sourceDir,
+            sourceDirs: args.sourceDirs,
+            allowedFiles: options?.allowedValidateFiles ?? [],
+            actionLabel: 'VALIDATION',
+            targetOrg,
+          });
+          cliArgs.push('--json');
           const res = await execSf(cliArgs, workspaceRoot, 180_000);
           return parseJsonOrText(res.stdout, res.stderr, res.exitCode);
         }
 
         case 'validate_with_tests': {
-          const requestedPaths = [...(args.sourceDirs ?? []), ...(args.sourceDir ? [args.sourceDir] : [])];
-          const scopedDirs = await resolveScopedSourceDirs(
+          const cliArgs = await buildScopedDeployArgs({
+            subcommand: 'validate',
             workspaceRoot,
-            requestedPaths.length > 0 ? requestedPaths : undefined,
-            options?.allowedValidateFiles ?? [],
-            'VALIDATION'
-          );
-          const cliArgs = ['project', 'deploy', 'validate'];
-          for (const dir of scopedDirs) {
-            cliArgs.push('--source-dir', dir);
-          }
-          cliArgs.push('--target-org', targetOrg);
+            sourceDir: args.sourceDir,
+            sourceDirs: args.sourceDirs,
+            allowedFiles: options?.allowedValidateFiles ?? [],
+            actionLabel: 'VALIDATION',
+            targetOrg,
+          });
           if (args.testClasses && args.testClasses.length > 0) {
             cliArgs.push('--test-level', 'RunSpecifiedTests', '--tests', ...args.testClasses);
           } else {
@@ -406,20 +421,17 @@ export function createSfDeployTool(
         );
       }
 
-      const requestedPaths = [...(args.sourceDirs ?? []), ...(args.sourceDir ? [args.sourceDir] : [])];
-      const scopedDirs = await resolveScopedSourceDirs(
+      const cliArgs = await buildScopedDeployArgs({
+        subcommand: 'start',
         workspaceRoot,
-        requestedPaths.length > 0 ? requestedPaths : undefined,
-        options?.allowedDeployFiles ?? [],
-        'DEPLOYMENT'
-      );
+        sourceDir: args.sourceDir,
+        sourceDirs: args.sourceDirs,
+        allowedFiles: options?.allowedDeployFiles ?? [],
+        actionLabel: 'DEPLOYMENT',
+        targetOrg: approvedTargetOrg,
+      });
 
-      const cliArgs = ['project', 'deploy', 'start'];
-      for (const dir of scopedDirs) {
-        cliArgs.push('--source-dir', dir);
-      }
-      cliArgs.push('--target-org', approvedTargetOrg, '--test-level', args.testLevel);
-
+      cliArgs.push('--test-level', args.testLevel);
       if (args.testLevel === 'RunSpecifiedTests') {
         if (!args.testClasses || args.testClasses.length === 0) {
           throw new Error('RunSpecifiedTests requires non-empty testClasses.');

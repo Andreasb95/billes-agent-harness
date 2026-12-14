@@ -1,5 +1,6 @@
 import { ROLE_POLICIES, isToolAllowed, resolveEffectiveTier } from '../../config/agentPolicies';
 import { ArchitectBrief } from '../../config/schemas/architectBrief';
+import { QualityToolConfig } from '../../config/schemas/qualityConfig';
 import { ReviewVerdict, ReviewVerdictSchema } from '../../config/schemas/reviewVerdict';
 import { SwarmPlan } from '../../config/schemas/swarmPlan';
 import {
@@ -65,6 +66,52 @@ function routeReviewIssuesToState(
   state.testFeedbackByPackage = testFeedback;
 }
 
+async function runAutoQualityTools(
+  ctx: PipelineContext,
+  enabledQualityTools: QualityToolConfig[],
+  allModifiedFiles: string[],
+  featureBranch: string | undefined
+): Promise<string> {
+  const { adapter, session } = ctx;
+  const autoTools = enabledQualityTools.filter((t) => t.autoRunBeforeReview);
+
+  if (autoTools.length === 0) {
+    return enabledQualityTools.length > 0
+      ? `ENABLED QUALITY TOOLS (run via run_quality_tool): ${enabledQualityTools.map((t) => `${t.id} (${t.preset})`).join(', ')}`
+      : '';
+  }
+
+  const reports: string[] = [];
+  const summaries: NonNullable<SpecSession['qualityResults']> = [];
+  adapter.reportProgress(`Running ${autoTools.length} configured code quality tool(s)...`);
+
+  for (const qTool of autoTools) {
+    assertNotAborted(adapter);
+    const result = await runConfiguredQualityTool(adapter.workspaceRoot, qTool, {
+      targetFiles: allModifiedFiles,
+      branch: featureBranch,
+    });
+    summaries.push({
+      id: result.toolId,
+      name: result.name,
+      preset: result.preset,
+      status: result.status,
+      summary: result.summary,
+      details: result.details,
+    });
+    adapter.streamText(
+      `- Quality Tool **${result.name}** (\`${result.preset}\`): ${result.status.toUpperCase()} — ${result.summary}\n`
+    );
+    reports.push(
+      `### ${result.name} (${result.toolId} / ${result.preset}) -> ${result.status.toUpperCase()}\nSummary: ${result.summary}\nDetails:\n${result.details}`
+    );
+  }
+
+  session.qualityResults = summaries;
+  await persistSession(adapter, session);
+  return `AUTOMATED CODE QUALITY TOOL REPORTS:\n${reports.join('\n\n')}`;
+}
+
 async function runReviewerRoundLoop(
   ctx: PipelineContext,
   brief: ArchitectBrief,
@@ -99,43 +146,12 @@ async function runReviewerRoundLoop(
 
   for (let reviewCycle = 1; reviewCycle <= retryLimits.reviewRounds; reviewCycle++) {
     assertNotAborted(adapter);
-    const autoQualityReports: string[] = [];
-    const qualitySummaries: NonNullable<SpecSession['qualityResults']> = [];
-    const autoTools = enabledQualityTools.filter((t) => t.autoRunBeforeReview);
-
-    if (autoTools.length > 0) {
-      adapter.reportProgress(`Running ${autoTools.length} configured code quality tool(s)...`);
-      for (const qTool of autoTools) {
-        assertNotAborted(adapter);
-        const result = await runConfiguredQualityTool(adapter.workspaceRoot, qTool, {
-          targetFiles: allModifiedFiles,
-          branch: branchInfo.featureBranch,
-        });
-        qualitySummaries.push({
-          id: result.toolId,
-          name: result.name,
-          preset: result.preset,
-          status: result.status,
-          summary: result.summary,
-          details: result.details,
-        });
-        adapter.streamText(
-          `- Quality Tool **${result.name}** (\`${result.preset}\`): ${result.status.toUpperCase()} — ${result.summary}\n`
-        );
-        autoQualityReports.push(
-          `### ${result.name} (${result.toolId} / ${result.preset}) -> ${result.status.toUpperCase()}\nSummary: ${result.summary}\nDetails:\n${result.details}`
-        );
-      }
-      session.qualityResults = qualitySummaries;
-      await persistSession(adapter, session);
-    }
-
-    const qualitySection =
-      autoQualityReports.length > 0
-        ? `AUTOMATED CODE QUALITY TOOL REPORTS:\n${autoQualityReports.join('\n\n')}`
-        : enabledQualityTools.length > 0
-          ? `ENABLED QUALITY TOOLS (run via run_quality_tool): ${enabledQualityTools.map((t) => `${t.id} (${t.preset})`).join(', ')}`
-          : '';
+    const qualitySection = await runAutoQualityTools(
+      ctx,
+      enabledQualityTools,
+      allModifiedFiles,
+      branchInfo.featureBranch
+    );
 
     const verdict = await generateValidatedJson(
       adapter,
@@ -180,7 +196,10 @@ async function runReviewerRoundLoop(
     if (verdict.issues.length > 0) {
       adapter.streamText(
         `**Issues:**\n${verdict.issues
-          .map((i) => `- [${i.severity.toUpperCase()} / ${i.ownerRole}] \`${i.filePath}\`: ${i.description} (Fix: ${i.recommendation})`)
+          .map(
+            (i) =>
+              `- [${i.severity.toUpperCase()} / ${i.ownerRole}] \`${i.filePath}\`: ${i.description} (Fix: ${i.recommendation})`
+          )
           .join('\n')}\n`
       );
     }
@@ -253,6 +272,105 @@ async function pushAndOpenPullRequest(
   return { prUrl: prRes.url, prCompareUrl: prRes.compareUrl };
 }
 
+async function collectPrFeedback(
+  ctx: PipelineContext,
+  plan: SwarmPlan,
+  branchInfo: BranchAndSyncResult,
+  modalFeedback?: string
+): Promise<{ items: string[]; byPackage: Map<string, string[]> }> {
+  const { adapter, session, emitText } = ctx;
+  const items: string[] = [];
+  const byPackage = new Map<string, string[]>();
+
+  if (branchInfo.inGitRepo && branchInfo.featureBranch) {
+    adapter.reportProgress(`Fetching Pull Request comments for branch "${branchInfo.featureBranch}"...`);
+    const prCommentsRes = await fetchPullRequestFeedback(adapter.workspaceRoot, branchInfo.featureBranch);
+    if (prCommentsRes.error) {
+      emitText(`\nWarning fetching PR comments: ${prCommentsRes.error}\n`);
+    }
+
+    for (const comment of prCommentsRes.comments) {
+      if (comment.createdAt && session.lastPrFeedbackAt && comment.createdAt <= session.lastPrFeedbackAt) {
+        continue;
+      }
+      const loc = comment.path ? `${comment.path}${comment.line ? `:${comment.line}` : ''}` : 'PR';
+      const formatted = `[PR comment by @${comment.author} on ${loc}]: ${comment.body}`;
+      items.push(formatted);
+
+      if (comment.path) {
+        const matchedPkg = plan.developerPackages.find((p) =>
+          p.allowedFiles.some((f) => f === comment.path || f.endsWith(comment.path!) || comment.path!.endsWith(f))
+        );
+        if (matchedPkg) {
+          byPackage.set(matchedPkg.id, [...(byPackage.get(matchedPkg.id) ?? []), formatted]);
+        }
+      }
+    }
+  }
+
+  if (modalFeedback?.trim()) {
+    items.push(`[Human Reviewer Feedback]: ${modalFeedback.trim()}`);
+  }
+
+  const mappedItems = new Set(Array.from(byPackage.values()).flat());
+  const generalFeedback = items.filter((item) => !mappedItems.has(item));
+  if (generalFeedback.length > 0) {
+    for (const pkg of plan.developerPackages) {
+      byPackage.set(pkg.id, [...(byPackage.get(pkg.id) ?? []), ...generalFeedback]);
+    }
+  }
+
+  return { items, byPackage };
+}
+
+async function waitForDeployGateOrRevision(
+  ctx: PipelineContext,
+  plan: SwarmPlan,
+  state: DevTestCycleState,
+  branchInfo: BranchAndSyncResult,
+  prUrl?: string,
+  prCompareUrl?: string
+): Promise<'approve' | 'cancel' | 'revise'> {
+  const { adapter, session, emitText } = ctx;
+  const prSummary = prUrl ? `\n\nPull Request: ${prUrl}` : prCompareUrl ? `\n\nCreate PR: ${prCompareUrl}` : '';
+
+  while (true) {
+    const decision = await askReviewGate(
+      adapter,
+      'Human Review & Deployment Authorization',
+      `Reviewer approved the implementation${branchInfo.featureBranch ? ` on branch "${branchInfo.featureBranch}"` : ''}.${prSummary}\n\nReview the PR on GitHub, then **Approve** to deploy or **Request Changes** to pull your PR comments and revise the code.`,
+      { isDeployGate: true, prUrl }
+    );
+
+    if (decision.action === 'approve' || decision.action === 'cancel') {
+      return decision.action;
+    }
+
+    const feedback = await collectPrFeedback(ctx, plan, branchInfo, decision.feedback);
+    if (feedback.items.length === 0) {
+      emitText('\nNo PR comments or feedback found. Add comments on the GitHub PR or type feedback in the modal.\n');
+      continue;
+    }
+
+    emitText(
+      `\n### Human PR Feedback Received (${feedback.items.length} item(s))\n${feedback.items.map((f) => `- ${f}`).join('\n')}\n`
+    );
+
+    state.activeDevPackages = plan.developerPackages.filter((p) => feedback.byPackage.has(p.id));
+    if (state.activeDevPackages.length === 0) {
+      state.activeDevPackages = plan.developerPackages;
+    }
+    state.activeTestPackages = plan.testPackages;
+    state.devFeedbackByPackage = feedback.byPackage;
+    state.testFeedbackByPackage = new Map();
+
+    session.lastPrFeedbackAt = new Date().toISOString();
+    session.currentStage = 'review';
+    await persistSession(adapter, session);
+    return 'revise';
+  }
+}
+
 /**
  * Stage 6 & 7: Runs the Critical Code Review loop, pushes the branch / PR, handles human PR revision
  * cycles, and executes the scoped Deploy Manager upon approval.
@@ -264,7 +382,7 @@ export async function runReviewAndDeployStages(
   state: DevTestCycleState,
   branchInfo: BranchAndSyncResult
 ): Promise<void> {
-  const { adapter, session, rolePrompts, harnessConfig, emitText } = ctx;
+  const { adapter, session, harnessConfig, emitText } = ctx;
   const allModifiedFiles = collectWorkedOnFiles(plan, state.createdFiles);
   const retryLimits = harnessConfig.retries;
 
@@ -278,98 +396,20 @@ export async function runReviewAndDeployStages(
     }
 
     const { prUrl, prCompareUrl } = await pushAndOpenPullRequest(ctx, brief, branchInfo, allModifiedFiles);
-    const prSummary = prUrl ? `\n\nPull Request: ${prUrl}` : prCompareUrl ? `\n\nCreate PR: ${prCompareUrl}` : '';
+    const gateOutcome = await waitForDeployGateOrRevision(ctx, plan, state, branchInfo, prUrl, prCompareUrl);
 
-    let approvedForDeploy = false;
-    while (true) {
-      const deployDecision = await askReviewGate(
-        adapter,
-        'Human Review & Deployment Authorization',
-        `Reviewer approved the implementation${branchInfo.featureBranch ? ` on branch "${branchInfo.featureBranch}"` : ''}.${prSummary}\n\nReview the PR on GitHub, then **Approve** to deploy or **Request Changes** to pull your PR comments and revise the code.`,
-        { isDeployGate: true, prUrl }
-      );
-
-      if (deployDecision.action === 'approve') {
-        approvedForDeploy = true;
-        break;
-      }
-
-      if (deployDecision.action === 'cancel') {
-        session.status = 'completed';
-        session.currentStage = 'completed';
-        await persistSession(adapter, session);
-        emitText('\nHandover complete. Deployment was skipped by human reviewer.\n');
-        return;
-      }
-
-      const prFeedbackItems: string[] = [];
-      const feedbackByPkg = new Map<string, string[]>();
-
-      if (branchInfo.inGitRepo && branchInfo.featureBranch) {
-        adapter.reportProgress(`Fetching Pull Request comments for branch "${branchInfo.featureBranch}"...`);
-        const prCommentsRes = await fetchPullRequestFeedback(adapter.workspaceRoot, branchInfo.featureBranch);
-        if (prCommentsRes.error) {
-          emitText(`\nWarning fetching PR comments: ${prCommentsRes.error}\n`);
-        }
-        for (const c of prCommentsRes.comments) {
-          if (c.createdAt && session.lastPrFeedbackAt && c.createdAt <= session.lastPrFeedbackAt) {
-            continue;
-          }
-          const loc = c.path ? `${c.path}${c.line ? `:${c.line}` : ''}` : 'PR';
-          const formatted = `[PR comment by @${c.author} on ${loc}]: ${c.body}`;
-          prFeedbackItems.push(formatted);
-
-          if (c.path) {
-            const matchedPkg = plan.developerPackages.find((p) =>
-              p.allowedFiles.some((f) => f === c.path || f.endsWith(c.path!) || c.path!.endsWith(f))
-            );
-            if (matchedPkg) {
-              feedbackByPkg.set(matchedPkg.id, [...(feedbackByPkg.get(matchedPkg.id) ?? []), formatted]);
-            }
-          }
-        }
-      }
-
-      if (deployDecision.feedback?.trim()) {
-        prFeedbackItems.push(`[Human Reviewer Feedback]: ${deployDecision.feedback.trim()}`);
-      }
-
-      if (prFeedbackItems.length === 0) {
-        emitText('\nNo PR comments or feedback found. Add comments on the GitHub PR or type feedback in the modal.\n');
-        continue;
-      }
-
-      emitText(
-        `\n### Human PR Feedback Received (${prFeedbackItems.length} item(s))\n${prFeedbackItems.map((f) => `- ${f}`).join('\n')}\n`
-      );
-
-      const generalFeedback = prFeedbackItems.filter(
-        (item) => !Array.from(feedbackByPkg.values()).some((list) => list.includes(item))
-      );
-      if (generalFeedback.length > 0) {
-        for (const pkg of plan.developerPackages) {
-          feedbackByPkg.set(pkg.id, [...(feedbackByPkg.get(pkg.id) ?? []), ...generalFeedback]);
-        }
-      }
-
-      state.activeDevPackages = plan.developerPackages.filter((p) => feedbackByPkg.has(p.id));
-      if (state.activeDevPackages.length === 0) {
-        state.activeDevPackages = plan.developerPackages;
-      }
-      state.activeTestPackages = plan.testPackages;
-      state.devFeedbackByPackage = feedbackByPkg;
-      state.testFeedbackByPackage = new Map();
-
-      session.lastPrFeedbackAt = new Date().toISOString();
-      session.currentStage = 'review';
+    if (gateOutcome === 'approve') {
+      break;
+    }
+    if (gateOutcome === 'cancel') {
+      session.status = 'completed';
+      session.currentStage = 'completed';
       await persistSession(adapter, session);
-      await runDevTestValidationCycle(ctx, brief, plan, state, retryLimits.reviewRepairCycles);
-      break;
+      emitText('\nHandover complete. Deployment was skipped by human reviewer.\n');
+      return;
     }
 
-    if (approvedForDeploy) {
-      break;
-    }
+    await runDevTestValidationCycle(ctx, brief, plan, state, retryLimits.reviewRepairCycles);
   }
 
   await executeDeployManagerStage(ctx, brief, plan, branchInfo.devOrg, allModifiedFiles);
