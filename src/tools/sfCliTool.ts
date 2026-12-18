@@ -52,6 +52,7 @@ const SfDeployInputSchema = z.object({
   sourceDirs: z.array(z.string()).optional(),
   testLevel: z.enum(['NoTestRun', 'RunSpecifiedTests', 'RunLocalTests', 'RunAllTestsInOrg']).default('RunSpecifiedTests'),
   testClasses: z.array(z.string().regex(TEST_NAME_REGEX)).optional(),
+  quickDeployJobId: z.string().regex(/^0Af[a-zA-Z0-9]{12,15}$/).optional(),
 });
 
 function sanitizeRelativeSourceDir(workspaceRoot: string, sourceDir: string): string {
@@ -589,6 +590,21 @@ export function createSfDeployTool(
         throw new Error(
           `DEPLOYMENT BLOCKED: Target org "${args.targetOrg}" does not match human-approved org "${approvedTargetOrg}".`
         );
+      }
+
+      if (args.quickDeployJobId) {
+        const quickArgs = [
+          'project',
+          'deploy',
+          'quick',
+          '--job-id',
+          args.quickDeployJobId,
+          '--target-org',
+          approvedTargetOrg,
+          '--json',
+        ];
+        const res = await execSfDeploy(quickArgs, workspaceRoot, { targetOrg: approvedTargetOrg, waitMinutes: 30 });
+        return parseJsonOrText(res.stdout, res.stderr, res.exitCode);
       }
 
       const cliArgs = await buildScopedDeployArgs({

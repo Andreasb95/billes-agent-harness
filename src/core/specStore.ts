@@ -40,6 +40,13 @@ export type SpecStage =
 
 export type SpecStatus = 'open' | 'completed' | 'aborted' | 'failed';
 
+export interface ValidatedDeployJobRecord {
+  jobId: string;
+  targetOrg: string;
+  filesHash: string;
+  validatedAt: string;
+}
+
 export interface SpecSession {
   id: string;
   featureTitle: string;
@@ -55,6 +62,11 @@ export interface SpecSession {
   plan?: SwarmPlan;
   planApproved?: boolean;
   skipTests?: boolean;
+  retrievedFiles?: string[];
+  createdFiles?: string[];
+  workedFilesByPackage?: Record<string, string[]>;
+  developerSummaries?: Record<string, string>;
+  validatedDeployJob?: ValidatedDeployJobRecord;
   developerHandovers?: DeveloperHandover[];
   testerReports?: TesterReport[];
   qualityResults?: QualityToolResultSummary[];
@@ -73,6 +85,11 @@ export type SpecSummary = Omit<
   | 'attachedFiles'
   | 'brief'
   | 'plan'
+  | 'retrievedFiles'
+  | 'createdFiles'
+  | 'workedFilesByPackage'
+  | 'developerSummaries'
+  | 'validatedDeployJob'
   | 'developerHandovers'
   | 'testerReports'
   | 'qualityResults'

@@ -45,6 +45,18 @@ import { formatDesignDecisionsSection } from '../src/config/schemas/designDecisi
 import { findOwningPackages } from '../src/core/stages/reviewAndDeployStages.ts';
 import { createReplayAdapter, createRunRecorder, RunRecording } from '../src/core/runRecorder.ts';
 import { getProjectKey, getSpecsDir } from '../src/core/specStore.ts';
+import { createSwarmPlanSchema } from '../src/config/schemas/swarmPlan.ts';
+import { loadSfdxProjectInfo } from '../src/utils/sfdxProject.ts';
+import {
+  runLocalMetadataPreflightGate,
+  validateSalesforceXmlContent,
+} from '../src/core/gates/localMetadataPreflightGate.ts';
+import { inferMetadataComponentSpec } from '../src/core/gates/sharedSandboxRetrieveGate.ts';
+import { buildCodebaseFingerprint } from '../src/core/codebaseFingerprint.ts';
+import { createDirectApiProvider } from '../src/providers/directApiProviders.ts';
+import { resolveProviderName } from '../src/providers/providerFactory.ts';
+import { EVAL_SCENARIOS } from '../src/evals/scenarios.ts';
+import { formatEvalScorecardMarkdown, runEvalSuite } from '../src/evals/evalRunner.ts';
 
 test('extractJsonString handles fenced JSON and embedded JSON prose', () => {
   const fenced = 'Here is the plan:\n```json\n{"ok": true}\n```\nDone.';
@@ -1446,6 +1458,31 @@ test('getUiHtml renders Context Window tab, usage bar, startup overlay, skipTest
   assert.ok(html.includes('id="skipTestsCheckbox"'));
   assert.ok(html.includes('id="budgetToolCallsInput"'));
   assert.ok(html.includes('id="budgetCreditsInput"'));
+  assert.ok(html.includes('id="quickProviderSelect"'));
+  assert.ok(html.includes('id="providerSelect"'));
+  assert.ok(html.includes('id="tierFastModelInput"'));
+  assert.ok(html.includes('id="minCoverageInput"'));
+  assert.ok(html.includes('data-tab="evals"'));
+  assert.ok(html.includes('id="evalsPanel"'));
+});
+
+test('startWebUiServer exposes evalScenarios in /api/context and serves /api/evals', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-ui-evals-'));
+  const server = await startWebUiServer(tmpDir, { openBrowser: false, persistWorkspace: false, skipOrgLookup: true });
+  try {
+    const ctxRes = await fetch(`${server.url}/api/context`);
+    assert.equal(ctxRes.status, 200);
+    const ctxJson = (await ctxRes.json()) as { evalScenarios: Array<{ id: string }> };
+    assert.equal(ctxJson.evalScenarios.length, 6);
+
+    const evalsRes = await fetch(`${server.url}/api/evals`);
+    assert.equal(evalsRes.status, 200);
+    const evalsJson = (await evalsRes.json()) as { scenarios: Array<{ id: string }> };
+    assert.equal(evalsJson.scenarios.length, 6);
+  } finally {
+    server.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test('read_project_file supports startLine/endLine pagination and preloadRoleSkills loads SKILL.md', async () => {
@@ -1557,4 +1594,560 @@ test('toCompactPromptSchemaJson strips schema noise and load_skill supports line
     endLine: 5,
   })) as string;
   assert.ok(slice.split(/\r?\n/).length <= 5);
+});
+
+test('edit_project_file, search_project_files, line-shrinkage guard, and Tester quality guards work end-to-end', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-edit-search-'));
+  try {
+    const svcRel = 'force-app/main/default/classes/LargeService.cls';
+    const testRel = 'force-app/main/default/classes/LargeServiceTest.cls';
+    const flowRel = 'force-app/main/default/flows/AccountFlow.flow-meta.xml';
+    await fs.mkdir(path.dirname(path.join(tmpDir, svcRel)), { recursive: true });
+
+    const fortyLines = Array.from({ length: 40 }, (_, i) => `  // line ${i + 1}: existing logic`).join('\n');
+    await fs.writeFile(
+      path.join(tmpDir, svcRel),
+      `public with sharing class LargeService {\n${fortyLines}\n  public static String greet() { return 'hi'; }\n}`,
+      'utf-8'
+    );
+
+    const loadedSkills = new Set<string>();
+    const tools = createScopedTools(tmpDir, [svcRel, testRel, flowRel], undefined, {
+      forbidDeprecatedTestPatterns: true,
+      writePrerequisites: {
+        extensions: ['.flow-meta.xml'],
+        requiredAnySkill: ['flows', 'automation-flow-generate'],
+        loadedReferences: new Set(),
+        loadedSkills,
+      },
+    });
+    const writeTool = tools.find((t) => t.name === 'write_project_file')!;
+    const editTool = tools.find((t) => t.name === 'edit_project_file')!;
+    const searchTool = tools.find((t) => t.name === 'search_project_files')!;
+
+    // Search finds greet() method with file and line number
+    const searchRes = (await searchTool.execute({
+      query: 'greet()',
+      filePattern: '.cls',
+    })) as { matchCount: number; matches: Array<{ filePath: string; line: number }> };
+    assert.equal(searchRes.matchCount, 1);
+    assert.equal(searchRes.matches[0].filePath, svcRel);
+
+    // Accidental >35% truncation via write_project_file is blocked by LINE SHRINKAGE GUARD
+    await assert.rejects(
+      () =>
+        writeTool.execute({
+          filePath: svcRel,
+          content: 'public with sharing class LargeService {\n  // oops truncated\n}',
+        }),
+      /LINE SHRINKAGE GUARD/
+    );
+
+    // Surgical edit via edit_project_file preserves all 40 existing lines cleanly
+    const editRes = (await editTool.execute({
+      filePath: svcRel,
+      target: "public static String greet() { return 'hi'; }",
+      replacement: "public static String greet() { return 'hello salesforce'; }",
+    })) as { status: string; editsApplied: number };
+    assert.equal(editRes.status, 'edited');
+    assert.equal(editRes.editsApplied, 1);
+    const updatedContent = await fs.readFile(path.join(tmpDir, svcRel), 'utf-8');
+    assert.ok(updatedContent.includes('line 40: existing logic'));
+    assert.ok(updatedContent.includes('hello salesforce'));
+
+    // Tester guards reject @IsTest(SeeAllData=true) and deprecated System.assertEquals at write time
+    await assert.rejects(
+      () =>
+        writeTool.execute({
+          filePath: testRel,
+          content: '@IsTest(SeeAllData=true) private class LargeServiceTest {}',
+        }),
+      /SEEALLDATA GUARD/
+    );
+    await assert.rejects(
+      () =>
+        writeTool.execute({
+          filePath: testRel,
+          content:
+            "@IsTest private class LargeServiceTest { @IsTest static void t() { System.assertEquals('a', 'a'); } }",
+        }),
+      /MODERN ASSERT GUARD/
+    );
+
+    // Modern Assert.areEqual passes cleanly
+    const okTest = (await writeTool.execute({
+      filePath: testRel,
+      content: "@IsTest private class LargeServiceTest { @IsTest static void t() { Assert.areEqual('a', 'a'); } }",
+    })) as { status: string };
+    assert.equal(okTest.status, 'created');
+
+    // requiredAnySkill blocks .flow-meta.xml until either 'flows' or 'automation-flow-generate' is loaded
+    await assert.rejects(
+      () => writeTool.execute({ filePath: flowRel, content: '<Flow/>' }),
+      /WRITE PREREQUISITE GUARD/
+    );
+    loadedSkills.add('flows');
+    const okFlow = (await writeTool.execute({ filePath: flowRel, content: '<Flow/>' })) as { status: string };
+    assert.equal(okFlow.status, 'created');
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('loadSfdxProjectInfo and createSwarmPlanSchema support multi-package enterprise SFDX repositories', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-multipkg-'));
+  try {
+    await fs.writeFile(
+      path.join(tmpDir, 'sfdx-project.json'),
+      JSON.stringify({
+        packageDirectories: [{ path: 'core-crm', default: true }, { path: 'packages/integrations' }],
+        sourceApiVersion: '63.0',
+      }),
+      'utf-8'
+    );
+
+    const info = await loadSfdxProjectInfo(tmpDir);
+    assert.equal(info.hasSfdxProjectJson, true);
+    assert.deepEqual(info.packagePrefixes, ['core-crm/', 'packages/integrations/']);
+    assert.equal(info.sourceApiVersion, '63.0');
+
+    const multiSchema = createSwarmPlanSchema(info.packagePrefixes);
+    const parsed = multiSchema.safeParse({
+      architectureSummary: 'Multi-package service and integration.',
+      complexity: 'medium',
+      complexityRationale: 'Spans two unlocked packages.',
+      suggestedBranchName: 'feat/multi-pkg',
+      detectedMockingPattern: 'StubProvider',
+      developerPackages: [
+        {
+          id: 'wp-core',
+          specialty: 'apex-backend',
+          title: 'Core Service',
+          instructions: 'Implement CoreAccountService in core-crm.',
+          allowedFiles: ['core-crm/main/default/classes/CoreAccountService.cls'],
+        },
+        {
+          id: 'wp-int',
+          specialty: 'apex-backend',
+          title: 'Integration Client',
+          instructions: 'Implement ErpClient in packages/integrations.',
+          allowedFiles: ['packages/integrations/main/default/classes/ErpClient.cls'],
+          dependsOn: ['wp-core'],
+        },
+      ],
+      testPackages: [
+        {
+          id: 'tp-core',
+          title: 'Core Service Test',
+          instructions: 'Test CoreAccountService and ErpClient.',
+          targetDeveloperPackages: ['wp-core', 'wp-int'],
+          testClassNames: ['CoreAccountServiceTest'],
+          allowedFiles: ['core-crm/main/default/classes/CoreAccountServiceTest.cls'],
+        },
+      ],
+    });
+    assert.equal(parsed.success, true);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('localMetadataPreflightGate catches missing companion -meta.xml, unescaped ampersands, and mismatched XML tags', async () => {
+  assert.ok(validateSalesforceXmlContent('<Flow><label>R&D</label></Flow>')?.problem.includes('Unescaped "&"'));
+  assert.ok(validateSalesforceXmlContent('<Flow><label>R&amp;D</status></Flow>')?.problem.includes('Mismatched XML tag'));
+  assert.ok(validateSalesforceXmlContent('<ApexClass><apiVersion>bad</apiVersion></ApexClass>')?.problem.includes('Invalid <apiVersion>'));
+  assert.equal(
+    validateSalesforceXmlContent(
+      '<?xml version="1.0" encoding="UTF-8"?>\n<ApexClass xmlns="http://soap.sforce.com/2006/04/metadata"><apiVersion>62.0</apiVersion><status>Active</status></ApexClass>'
+    ),
+    undefined
+  );
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-preflight-'));
+  try {
+    const clsRel = 'force-app/main/default/classes/MissingMeta.cls';
+    const badXmlRel = 'force-app/main/default/permissionsets/Bad.permissionset-meta.xml';
+    await fs.mkdir(path.dirname(path.join(tmpDir, clsRel)), { recursive: true });
+    await fs.mkdir(path.dirname(path.join(tmpDir, badXmlRel)), { recursive: true });
+    await fs.writeFile(path.join(tmpDir, clsRel), 'public class MissingMeta {}', 'utf-8');
+    await fs.writeFile(path.join(tmpDir, badXmlRel), '<PermissionSet><label>Sales & Ops</label></PermissionSet>', 'utf-8');
+
+    const res = await runLocalMetadataPreflightGate(tmpDir, [clsRel, badXmlRel], { requireCompanionMeta: true });
+    assert.equal(res.success, false);
+    assert.equal(res.failures.length, 2);
+    assert.ok(res.failures.some((f) => f.filePath === clsRel && f.problem.includes('Missing companion metadata')));
+    assert.ok(res.failures.some((f) => f.filePath === badXmlRel && f.problem.includes('Unescaped "&"')));
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('routeFailuresToPackages routes Apex coverage threshold failures with uncovered line numbers to Tester', () => {
+  const devPackages: WorkPackage[] = [
+    {
+      id: 'wp-tier',
+      specialty: 'apex-backend',
+      title: 'TierService',
+      instructions: 'Implement TierService.',
+      requiredSkills: [],
+      allowedFiles: ['force-app/main/default/classes/TierService.cls'],
+      dependsOn: [],
+    },
+  ];
+  const testPackages: TestPackage[] = [
+    {
+      id: 'tp-tier',
+      title: 'TierServiceTest',
+      instructions: 'Test TierService.',
+      targetDeveloperPackages: ['wp-tier'],
+      testClassNames: ['TierServiceTest'],
+      allowedFiles: ['force-app/main/default/classes/TierServiceTest.cls'],
+    },
+  ];
+
+  const repair = routeFailuresToPackages(devPackages, testPackages, {
+    success: false,
+    componentFailures: [],
+    testFailures: [],
+    coverageFailures: [
+      {
+        className: 'TierService',
+        coveragePct: 58,
+        requiredPct: 75,
+        uncoveredLines: [34, 35, 41],
+      },
+    ],
+    coverageWarnings: [],
+  });
+
+  assert.deepEqual(repair.developerPackagesToRerun, []);
+  assert.deepEqual(repair.testPackagesToRerun.map((p) => p.id), ['tp-tier']);
+  const msgs = repair.brokenTestPackages.get('tp-tier') ?? [];
+  assert.equal(msgs.length, 1);
+  assert.match(msgs[0], /58%.*required >= 75%.*34, 35, 41/);
+});
+
+test('buildCodebaseFingerprint detects mocking framework, existing SObject triggers, conventions, and metadata specs', async () => {
+  assert.equal(inferMetadataComponentSpec('force-app/main/default/classes/Foo.cls'), 'ApexClass:Foo');
+  assert.equal(inferMetadataComponentSpec('force-app/main/default/triggers/AccTrg.trigger'), 'ApexTrigger:AccTrg');
+  assert.equal(inferMetadataComponentSpec('force-app/main/default/lwc/tierBadge/tierBadge.js'), 'LightningComponentBundle:tierBadge');
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-fp-'));
+  try {
+    await fs.writeFile(
+      path.join(tmpDir, 'sfdx-project.json'),
+      JSON.stringify({ packageDirectories: [{ path: 'force-app', default: true }], sourceApiVersion: '62.0' }),
+      'utf-8'
+    );
+    await fs.writeFile(path.join(tmpDir, 'AGENTS.md'), 'Always use Nebula Logger instead of System.debug.', 'utf-8');
+    await fs.mkdir(path.join(tmpDir, 'force-app/main/default/classes'), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, 'force-app/main/default/triggers'), { recursive: true });
+    await fs.writeFile(
+      path.join(tmpDir, 'force-app/main/default/classes/TestDataFactory.cls'),
+      '@IsTest public class TestDataFactory {}',
+      'utf-8'
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'force-app/main/default/classes/OrderServiceTest.cls'),
+      '@IsTest private class OrderServiceTest { static void t() { fflib_ApexMocks mocks = new fflib_ApexMocks(); } }',
+      'utf-8'
+    );
+    await fs.writeFile(
+      path.join(tmpDir, 'force-app/main/default/triggers/AccountTrigger.trigger'),
+      'trigger AccountTrigger on Account (before insert, before update) { new AccountTriggerHandler().run(); }',
+      'utf-8'
+    );
+
+    const fp = await buildCodebaseFingerprint(tmpDir);
+    assert.ok(fp.detectedMockingPatterns.includes('fflib_ApexMocks'));
+    assert.ok(fp.detectedTriggerFrameworks.includes('TriggerHandler.run() pattern'));
+    assert.ok(fp.triggersBySObject.Account?.[0].includes('AccountTrigger'));
+    assert.ok(fp.testUtilityClasses.includes('TestDataFactory'));
+    assert.match(fp.promptSection, /Nebula Logger/);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('createDirectApiProvider executes tool loops and reports cached tokens for Anthropic, OpenAI, and Gemini', async () => {
+  assert.equal(resolveProviderName('anthropic'), 'anthropic');
+  assert.equal(resolveProviderName(undefined, 'gemini'), 'gemini');
+  assert.throws(() => resolveProviderName('unknown-llm'), /Unsupported LLM provider/);
+
+  const echoTool = {
+    name: 'ping_org',
+    description: 'Ping org',
+    inputSchema: { $schema: 'http://json-schema.org/draft-07/schema#', type: 'object', properties: {}, additionalProperties: false },
+    execute: async () => ({ ok: true }),
+  };
+
+  // 1. Anthropic with ephemeral prompt caching + tool_use -> tool_result
+  const anthropicBodies: Array<Record<string, unknown>> = [];
+  const anthropicUsages: Array<{ inputTokens: number; cacheReadTokens: number }> = [];
+  let anthropicTurn = 0;
+  const anthropic = createDirectApiProvider({
+    provider: 'anthropic',
+    apiKey: 'sk-ant-test',
+    onUsage: (u) => anthropicUsages.push({ inputTokens: u.inputTokens, cacheReadTokens: u.cacheReadTokens }),
+    fetchImpl: (async (_url: unknown, init?: RequestInit) => {
+      anthropicTurn++;
+      anthropicBodies.push(JSON.parse(String(init?.body ?? '{}')));
+      if (anthropicTurn === 1) {
+        return new Response(
+          JSON.stringify({
+            content: [{ type: 'tool_use', id: 'tu_1', name: 'ping_org', input: {} }],
+            usage: { input_tokens: 200, cache_creation_input_tokens: 800, cache_read_input_tokens: 0, output_tokens: 40 },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          content: [{ type: 'text', text: 'anthropic-done' }],
+          usage: { input_tokens: 150, cache_creation_input_tokens: 0, cache_read_input_tokens: 800, output_tokens: 20 },
+        }),
+        { status: 200 }
+      );
+    }) as typeof fetch,
+  });
+
+  const antOut = await anthropic(
+    [
+      { role: 'system', content: 'Salesforce Developer role prompt' },
+      { role: 'user', content: 'Check org' },
+    ],
+    [echoTool],
+    'standard',
+    { role: 'developer', packageId: 'wp-1' }
+  );
+  assert.equal(antOut, 'anthropic-done');
+  const firstAntSys = (anthropicBodies[0].system as Array<Record<string, unknown>>)[0];
+  const firstAntTool = (anthropicBodies[0].tools as Array<Record<string, unknown>>)[0];
+  assert.deepEqual(firstAntSys.cache_control, { type: 'ephemeral' });
+  assert.deepEqual(firstAntTool.cache_control, { type: 'ephemeral' });
+  assert.equal(anthropicUsages[1].cacheReadTokens, 800);
+
+  // 2. OpenAI tool_calls loop + cached_tokens
+  let openAiTurn = 0;
+  let openAiCached = 0;
+  const openai = createDirectApiProvider({
+    provider: 'openai',
+    apiKey: 'sk-oai-test',
+    onUsage: (u) => {
+      openAiCached += u.cacheReadTokens;
+    },
+    fetchImpl: (async () => {
+      openAiTurn++;
+      if (openAiTurn === 1) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'ping_org', arguments: '{}' } }],
+                },
+              },
+            ],
+            usage: { prompt_tokens: 500, completion_tokens: 25, prompt_tokens_details: { cached_tokens: 320 } },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { role: 'assistant', content: 'openai-done' } }],
+          usage: { prompt_tokens: 540, completion_tokens: 15, prompt_tokens_details: { cached_tokens: 400 } },
+        }),
+        { status: 200 }
+      );
+    }) as typeof fetch,
+  });
+  assert.equal(await openai([{ role: 'user', content: 'Ping' }], [echoTool], 'fast'), 'openai-done');
+  assert.equal(openAiCached, 720);
+
+  // 3. Gemini functionCall -> functionResponse loop + schema sanitization
+  let geminiTurn = 0;
+  const geminiBodies: Array<Record<string, unknown>> = [];
+  const gemini = createDirectApiProvider({
+    provider: 'gemini',
+    apiKey: 'gem-test',
+    fetchImpl: (async (_url: unknown, init?: RequestInit) => {
+      geminiTurn++;
+      geminiBodies.push(JSON.parse(String(init?.body ?? '{}')));
+      if (geminiTurn === 1) {
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ functionCall: { name: 'ping_org', args: {} } }] } }],
+            usageMetadata: { promptTokenCount: 300, cachedContentTokenCount: 100, candidatesTokenCount: 20 },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: 'gemini-done' }] } }],
+          usageMetadata: { promptTokenCount: 350, cachedContentTokenCount: 250, candidatesTokenCount: 12 },
+        }),
+        { status: 200 }
+      );
+    }) as typeof fetch,
+  });
+  assert.equal(
+    await gemini(
+      [
+        { role: 'system', content: 'Sys' },
+        { role: 'user', content: 'Go' },
+      ],
+      [echoTool],
+      'reasoning'
+    ),
+    'gemini-done'
+  );
+  const gemToolsJson = JSON.stringify(geminiBodies[0].tools);
+  assert.equal(gemToolsJson.includes('$schema'), false);
+  assert.equal(gemToolsJson.includes('additionalProperties'), false);
+});
+
+test('runEvalSuite scores 100/100 on trigger-handler-one-per-object and writes Markdown + JSON scorecards', async () => {
+  assert.equal(EVAL_SCENARIOS.length, 6);
+  const tmpOut = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-eval-out-'));
+
+  try {
+    const { report, jsonPath, markdownPath } = await runEvalSuite({
+      scenarioIds: ['trigger-handler-one-per-object'],
+      provider: 'anthropic',
+      outputDir: tmpOut,
+      completionDriverFactory: () => async (_messages, tools, _tier, meta) => {
+        if (meta?.role === 'business-developer') {
+          return JSON.stringify({
+            featureTitle: 'DK Account Default Industry',
+            businessSummary: 'Default Industry to Technology for DK Accounts when blank.',
+            userStory: 'As a sales user I want DK Accounts defaulted to Technology.',
+            acceptanceCriteria: ['DK Accounts with blank Industry default to Technology'],
+            functionalRequirements: ['Default Industry in before trigger handler'],
+            nonFunctionalRequirements: [],
+            affectedDomains: ['trigger', 'apex'],
+            edgeCases: [],
+            assumptions: [],
+            openQuestions: [],
+            designDecisions: [],
+            architectPrompt: 'Extend existing AccountTriggerHandler without creating a second Account trigger.',
+          });
+        }
+        if (meta?.role === 'architect') {
+          return JSON.stringify({
+            architectureSummary: 'Extend existing AccountTriggerHandler.handleBefore and add unit test.',
+            complexity: 'low',
+            complexityRationale: 'Single handler extension.',
+            suggestedBranchName: 'feat/dk-account-industry',
+            detectedMockingPattern: 'StubProvider',
+            existingFilesToRetrieve: ['force-app/main/default/classes/AccountTriggerHandler.cls'],
+            openQuestions: [],
+            designDecisions: [],
+            developerPackages: [
+              {
+                id: 'wp-handler',
+                specialty: 'apex-trigger',
+                title: 'Extend AccountTriggerHandler',
+                instructions: 'Preserve trim() and set Industry = Technology for DK.',
+                requiredSkills: [],
+                allowedFiles: [
+                  'force-app/main/default/classes/AccountTriggerHandler.cls',
+                  'force-app/main/default/classes/AccountTriggerHandler.cls-meta.xml',
+                ],
+                dependsOn: [],
+              },
+            ],
+            testPackages: [
+              {
+                id: 'tp-handler',
+                title: 'Test AccountTriggerHandler',
+                instructions: 'Verify DK default and Name trim.',
+                targetDeveloperPackages: ['wp-handler'],
+                testClassNames: ['AccountTriggerHandlerTest'],
+                allowedFiles: [
+                  'force-app/main/default/classes/AccountTriggerHandlerTest.cls',
+                  'force-app/main/default/classes/AccountTriggerHandlerTest.cls-meta.xml',
+                ],
+              },
+            ],
+          });
+        }
+        if (meta?.role === 'developer') {
+          const editTool = tools.find((t) => t.name === 'edit_project_file')!;
+          await editTool.execute({
+            filePath: 'force-app/main/default/classes/AccountTriggerHandler.cls',
+            target: 'if (acc.Name != null) {\n                acc.Name = acc.Name.trim();\n            }',
+            replacement:
+              "if (acc.Name != null) {\n                acc.Name = acc.Name.trim();\n            }\n            if (acc.BillingCountry == 'DK' && String.isBlank(acc.Industry)) {\n                acc.Industry = 'Technology';\n            }",
+          });
+          return JSON.stringify({
+            packageId: 'wp-handler',
+            status: 'completed',
+            summary: 'Extended AccountTriggerHandler.handleBefore with DK Industry default.',
+            filesWritten: ['force-app/main/default/classes/AccountTriggerHandler.cls'],
+            entryPoints: ['AccountTriggerHandler.handleBefore'],
+            mockableCollaborators: [],
+            fixedClaims: [
+              {
+                filePath: 'force-app/main/default/classes/AccountTriggerHandler.cls',
+                description: 'Added DK Industry default while preserving Name.trim()',
+              },
+            ],
+            blockers: [],
+          });
+        }
+        if (meta?.role === 'tester') {
+          const writeTool = tools.find((t) => t.name === 'write_project_file')!;
+          await writeTool.execute({
+            filePath: 'force-app/main/default/classes/AccountTriggerHandlerTest.cls',
+            content:
+              "@IsTest\nprivate class AccountTriggerHandlerTest {\n    @IsTest static void defaultsDkIndustry() {\n        Account a = new Account(Name = ' Lego ', BillingCountry = 'DK');\n        AccountTriggerHandler.handleBefore(new List<Account>{ a }, null);\n        Assert.areEqual('Lego', a.Name);\n        Assert.areEqual('Technology', a.Industry);\n    }\n}\n",
+          });
+          await writeTool.execute({
+            filePath: 'force-app/main/default/classes/AccountTriggerHandlerTest.cls-meta.xml',
+            content:
+              '<?xml version="1.0" encoding="UTF-8"?>\n<ApexClass xmlns="http://soap.sforce.com/2006/04/metadata">\n    <apiVersion>62.0</apiVersion>\n    <status>Active</status>\n</ApexClass>\n',
+          });
+          return JSON.stringify({
+            packageId: 'tp-handler',
+            passed: true,
+            mockingPatternUsed: 'Pure SObject in-memory unit test',
+            testClassesCreatedOrUpdated: ['AccountTriggerHandlerTest'],
+            cliValidationExecuted: false,
+            testsSummary: 'Verified DK Industry default and Name trim.',
+            acceptanceCriteriaCoverage: [
+              {
+                criterion: 'DK Accounts with blank Industry default to Technology',
+                coveredByTests: ['AccountTriggerHandlerTest.defaultsDkIndustry'],
+                status: 'covered',
+              },
+            ],
+            defectsForDeveloper: [],
+          });
+        }
+        return JSON.stringify({
+          approved: true,
+          simplicityAssessment: 'Minimal surgical extension.',
+          securityAndBulkificationAssessment: 'Bulkified with sharing.',
+          testAndMockingAssessment: 'Modern Assert.areEqual without DML.',
+          summary: 'Approved cleanly with full test coverage.',
+          issues: [],
+        });
+      },
+    });
+
+    assert.equal(report.totalScenarios, 1);
+    assert.equal(report.passedScenarios, 1, JSON.stringify(report.scenarios[0], null, 2));
+    assert.equal(report.averageScore, 100);
+    assert.equal(report.scenarios[0].score, 100);
+    assert.ok(jsonPath && markdownPath);
+    const md = formatEvalScorecardMarkdown(report);
+    assert.match(md, /100\/100/);
+    assert.match(md, /trigger-handler-one-per-object/);
+  } finally {
+    await fs.rm(tmpOut, { recursive: true, force: true });
+  }
 });

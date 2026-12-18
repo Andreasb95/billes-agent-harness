@@ -39,7 +39,7 @@
       "writes": [
         {
           "filePath": "force-app/main/default/classes/AccountHelperTest.cls",
-          "content": "@IsTest private class AccountHelperTest { @IsTest static void testTrimName() { System.assertEquals('Acme', AccountHelper.trimName(' Acme ')); } }"
+          "content": "@IsTest private class AccountHelperTest { @IsTest static void testTrimName() { Assert.areEqual('Acme', AccountHelper.trimName(' Acme ')); } }"
         }
       ]
     },

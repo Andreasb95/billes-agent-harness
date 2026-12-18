@@ -18,7 +18,12 @@ import { toCompactPromptSchemaJson } from '../../utils/processRunner';
 import { SpecSession } from '../specStore';
 import { assertNotAborted, wrapToolsWithTelemetry } from '../telemetry';
 import { BranchAndSyncResult } from './branchAndSyncStage';
-import { DevTestCycleState, collectWorkedOnFiles, runDevTestValidationCycle } from './devTestStage';
+import {
+  DevTestCycleState,
+  collectWorkedOnFiles,
+  computeFilesContentHash,
+  runDevTestValidationCycle,
+} from './devTestStage';
 import { PipelineContext, askReviewGate, generateValidatedJson, persistSession } from './pipelineHelpers';
 
 export interface OwningPackagesResult {
@@ -208,10 +213,11 @@ async function runReviewerRoundLoop(
             .join('\n')}`
         : '';
 
+    const reviewerSystemPrompt = [rolePrompts.reviewer, ctx.projectFingerprint].filter(Boolean).join('\n\n');
     const verdict = await generateValidatedJson(
       adapter,
       [
-        { role: 'system', content: rolePrompts.reviewer },
+        { role: 'system', content: reviewerSystemPrompt },
         {
           role: 'user',
           content: [
@@ -559,12 +565,7 @@ async function executeDeployManagerStage(
   adapter.reportProgress(`Deploy Manager deploying to "${targetDeployOrg}"...`);
   let deployReport: string;
   try {
-    const rawDeployRes = (await sfDeployTool.execute({
-      targetOrg: targetDeployOrg,
-      sourceDirs: allModifiedFiles,
-      testLevel: testLevelChoice,
-      ...(testLevelChoice === 'RunSpecifiedTests' ? { testClasses: allTestClasses } : {}),
-    })) as {
+    type RawDeployPayload = {
       status?: number;
       result?: {
         id?: string;
@@ -577,10 +578,43 @@ async function executeDeployManagerStage(
       };
     };
 
+    let rawDeployRes: RawDeployPayload | undefined;
+    let usedQuickDeploy = false;
+
+    if (
+      session.validatedDeployJob &&
+      session.validatedDeployJob.targetOrg === targetDeployOrg &&
+      testLevelChoice === 'RunSpecifiedTests'
+    ) {
+      const currentHash = await computeFilesContentHash(adapter.workspaceRoot, allModifiedFiles);
+      if (currentHash === session.validatedDeployJob.filesHash) {
+        adapter.reportProgress(
+          `Attempting Salesforce Quick-Deploy (validated job ${session.validatedDeployJob.jobId}) on "${targetDeployOrg}"...`
+        );
+        const quickRes = (await sfDeployTool.execute({
+          targetOrg: targetDeployOrg,
+          quickDeployJobId: session.validatedDeployJob.jobId,
+        })) as RawDeployPayload;
+        if (quickRes?.result?.success || quickRes?.status === 0) {
+          rawDeployRes = quickRes;
+          usedQuickDeploy = true;
+        }
+      }
+    }
+
+    if (!rawDeployRes) {
+      rawDeployRes = (await sfDeployTool.execute({
+        targetOrg: targetDeployOrg,
+        sourceDirs: allModifiedFiles,
+        testLevel: testLevelChoice,
+        ...(testLevelChoice === 'RunSpecifiedTests' ? { testClasses: allTestClasses } : {}),
+      })) as RawDeployPayload;
+    }
+
     const r = rawDeployRes?.result;
     if (r?.success || rawDeployRes?.status === 0) {
       deployReport = [
-        `- **Status:** ${r?.status ?? 'Succeeded'}`,
+        `- **Status:** ${r?.status ?? 'Succeeded'}${usedQuickDeploy ? ' (Quick-Deploy)' : ''}`,
         r?.id ? `- **Deploy ID:** \`${r.id}\`` : '',
         r?.numberComponentsDeployed !== undefined
           ? `- **Components:** ${r.numberComponentsDeployed}/${r.numberComponentsTotal ?? r.numberComponentsDeployed}`

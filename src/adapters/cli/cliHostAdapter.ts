@@ -8,6 +8,7 @@ import {
   ModelUsageUpdate,
   PromptInputOptions,
   ReviewGateResult,
+  ToolActivityUpdate,
   ToolDefinition,
 } from '../../core/hostAdapter';
 
@@ -23,8 +24,13 @@ export class CliHostAdapter implements IdeHostAdapter {
       tier: 'fast' | 'standard' | 'reasoning',
       meta?: CompletionMeta
     ) => Promise<string>,
-    public readonly skipTests?: boolean
+    public readonly skipTests?: boolean,
+    private readonly toolActivityListener?: (activity: ToolActivityUpdate) => void
   ) {}
+
+  onToolActivity(activity: ToolActivityUpdate): void {
+    this.toolActivityListener?.(activity);
+  }
 
   streamText(markdown: string): void {
     process.stdout.write(markdown);

@@ -1,6 +1,8 @@
+import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { loadHarnessConfig, saveHarnessConfig } from '../../config/schemas/qualityConfig';
-import { ChatMessage, IdeHostAdapter, ToolDefinition } from '../../core/hostAdapter';
+import { ContextWindowBreakdown, computeContextWindowBreakdown, estimateTokens } from '../../core/contextWindow';
+import { ChatMessage, CompletionMeta, IdeHostAdapter, ModelUsageUpdate, ToolDefinition } from '../../core/hostAdapter';
 import { runSalesforceSddPipeline } from '../../core/sfSddOrchestrator';
 import {
   AttachedContextFile,
@@ -9,11 +11,14 @@ import {
   loadSpecSession,
 } from '../../core/specStore';
 import { PipelineAbortedError } from '../../core/telemetry';
-import { wrapToolsWithBudget } from '../../providers/llmDecorators';
+import { UsageEventInput, UsageTracker } from '../../core/usageTracker';
+import { runEvalSuite } from '../../evals/evalRunner';
+import { createUnifiedLlmProvider, resolveProviderName } from '../../providers/providerFactory';
 import { getCurrentBranch, isGitRepo, listGitBranches } from '../../tools/gitTools';
 import { listAuthenticatedOrgs } from '../../tools/sfCliTool';
 import { getUiHtml } from '../ui/uiHtml';
 import { WebUiHostAdapter } from '../ui/webUiHostAdapter';
+import { getEvalScenariosMeta, loadLatestEvalReport } from '../ui/webUiServer';
 
 const PIPELINE_TOOL_NAME = 'sf-sdd-agent-harness_runPipeline';
 const PIPELINE_COMMAND_ID = 'sf-sdd-agent-harness.runPipeline';
@@ -33,6 +38,9 @@ interface VsCodeAdapterOptions {
   maxAgentTurns?: number;
   toolInvocationToken?: vscode.ChatParticipantToolToken;
   progressReporter?: vscode.Progress<{ message?: string }>;
+  onModelSelected?: (event: ModelUsageUpdate) => void;
+  onUsage?: (event: UsageEventInput) => void;
+  onContextWindow?: (breakdown: ContextWindowBreakdown) => void;
 }
 
 function createVsCodeHostAdapter(
@@ -116,25 +124,22 @@ function createVsCodeHostAdapter(
       return value.trim();
     },
     getExternalTools: () =>
-      wrapToolsWithBudget(
-        vscode.lm.tools
-          .filter((t) => t.name !== PIPELINE_TOOL_NAME)
-          .map((t) => ({
-            name: t.name,
-            description: t.description,
-            inputSchema: (t.inputSchema as Record<string, unknown>) ?? {},
-            execute: async (args) => {
-              const res = await vscode.lm.invokeTool(
-                t.name,
-                { input: args as object, toolInvocationToken: options.toolInvocationToken },
-                token
-              );
-              return res.content;
-            },
-          })),
-        { maxToolCalls: options.maxToolCallsPerAgent }
-      ),
-    generateCompletion: async (messages: ChatMessage[], tools: ToolDefinition[], tier) => {
+      vscode.lm.tools
+        .filter((t) => t.name !== PIPELINE_TOOL_NAME)
+        .map((t) => ({
+          name: t.name,
+          description: t.description,
+          inputSchema: (t.inputSchema as Record<string, unknown>) ?? {},
+          execute: async (args) => {
+            const res = await vscode.lm.invokeTool(
+              t.name,
+              { input: args as object, toolInvocationToken: options.toolInvocationToken },
+              token
+            );
+            return res.content;
+          },
+        })),
+    generateCompletion: async (messages: ChatMessage[], tools: ToolDefinition[], tier, meta?: CompletionMeta) => {
       const preferredFamilies =
         tier === 'fast'
           ? ['gpt-4o-mini', 'gpt-4.1-mini']
@@ -157,6 +162,15 @@ function createVsCodeHostAdapter(
         throw new Error('No Copilot language model available.');
       }
 
+      const modelId = activeModel.id || activeModel.family || 'vscode-copilot';
+      options.onModelSelected?.({
+        role: meta?.role ?? 'unknown',
+        packageId: meta?.packageId,
+        tier,
+        model: modelId,
+        timestamp: new Date().toISOString(),
+      });
+
       const lmMessages = messages.map((m) =>
         m.role === 'assistant'
           ? vscode.LanguageModelChatMessage.Assistant(m.content)
@@ -172,6 +186,7 @@ function createVsCodeHostAdapter(
       const maxTurns = options.maxAgentTurns ?? 30;
       const toolResultMessageIndices: Array<{ index: number; summary: string }> = [];
       let turnCount = 0;
+      let toolResultsTokens = 0;
 
       while (true) {
         turnCount += 1;
@@ -205,6 +220,24 @@ function createVsCodeHostAdapter(
           else if (part instanceof vscode.LanguageModelToolCallPart) calls.push(part);
         }
 
+        const breakdown = computeContextWindowBreakdown({
+          role: meta?.role ?? 'unknown',
+          packageId: meta?.packageId,
+          model: modelId,
+          messages,
+          tools,
+          toolResultsTokens,
+          maxPromptTokens: activeModel.maxInputTokens,
+        });
+        options.onContextWindow?.(breakdown);
+        options.onUsage?.({
+          role: meta?.role ?? 'unknown',
+          packageId: meta?.packageId,
+          model: modelId,
+          inputTokens: breakdown.totalTokens,
+          outputTokens: estimateTokens(text),
+        });
+
         if (calls.length === 0) return text;
 
         lmMessages.push(vscode.LanguageModelChatMessage.Assistant(calls));
@@ -216,6 +249,7 @@ function createVsCodeHostAdapter(
           const out = tool ? await tool.execute(call.input) : { error: `Unknown tool: ${call.name}` };
           const outText = typeof out === 'string' ? out : JSON.stringify(out);
           totalResultChars += outText.length;
+          toolResultsTokens += estimateTokens(outText);
           results.push(
             new vscode.LanguageModelToolResultPart(call.callId, [
               new vscode.LanguageModelTextPart(outText),
@@ -350,11 +384,12 @@ export function activate(context: vscode.ExtensionContext) {
 
     panel.webview.onDidReceiveMessage(async (msg: Record<string, unknown>) => {
       if (msg.action === 'ready') {
-        const [orgs, gitRepo, specs, qualityConfig] = await Promise.all([
+        const [orgs, gitRepo, specs, qualityConfig, latestEvalReport] = await Promise.all([
           listAuthenticatedOrgs(workspaceRoot).catch(() => []),
           isGitRepo(workspaceRoot).catch(() => false),
           listSpecSessions(workspaceRoot).catch(() => []),
           loadHarnessConfig(workspaceRoot).catch(() => ({ reviewer: { qualityTools: [] } })),
+          loadLatestEvalReport(workspaceRoot),
         ]);
         const [branches, currentBranch] = gitRepo
           ? await Promise.all([
@@ -370,6 +405,8 @@ export function activate(context: vscode.ExtensionContext) {
           currentBranch,
           specs,
           qualityConfig,
+          evalScenarios: getEvalScenariosMeta(),
+          latestEvalReport,
         });
         return;
       }
@@ -416,6 +453,68 @@ export function activate(context: vscode.ExtensionContext) {
         return;
       }
 
+      if (msg.action === 'run_eval' && !isRunning) {
+        const scenarioIds = Array.isArray(msg.scenarioIds)
+          ? msg.scenarioIds.map((x) => String(x).trim()).filter(Boolean)
+          : undefined;
+        const reqProvider = typeof msg.provider === 'string' && msg.provider.trim() ? msg.provider.trim() : undefined;
+        const reqModel =
+          typeof msg.modelOverride === 'string' && msg.modelOverride.trim() ? msg.modelOverride.trim() : undefined;
+        const cfg = await loadHarnessConfig(workspaceRoot).catch(() => undefined);
+        const resolvedProvider = resolveProviderName(reqProvider, cfg?.provider);
+
+        isRunning = true;
+        void panel.webview.postMessage({
+          type: 'eval_started',
+          scenarioIds: scenarioIds ?? getEvalScenariosMeta().map((s) => s.id),
+          provider: resolvedProvider,
+        });
+
+        const baseVsCodeAdapter = createVsCodeHostAdapter(
+          workspaceRoot,
+          outputChannel,
+          {
+            maxToolCallsPerAgent: cfg?.budgets?.maxToolCallsPerAgent,
+            maxAgentTurns: cfg?.budgets?.maxAgentTurns,
+          },
+          cts.token
+        );
+
+        runEvalSuite({
+          scenarioIds,
+          provider: resolvedProvider,
+          modelOverride: reqModel,
+          outputDir: path.join(workspaceRoot, '.sf-sdd', 'evals'),
+          ...(resolvedProvider === 'copilot'
+            ? {
+                completionDriverFactory: () => (messages, tools, tier, meta) =>
+                  baseVsCodeAdapter.generateCompletion(messages, tools, tier, meta),
+              }
+            : {}),
+          onProgress: (message) => void panel.webview.postMessage({ type: 'eval_progress', message }),
+        })
+          .then(({ report, markdownPath, jsonPath }) => {
+            void panel.webview.postMessage({
+              type: 'eval_finished',
+              success: true,
+              report,
+              markdownPath,
+              jsonPath,
+            });
+          })
+          .catch((err: unknown) => {
+            void panel.webview.postMessage({
+              type: 'eval_finished',
+              success: false,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          })
+          .finally(() => {
+            isRunning = false;
+          });
+        return;
+      }
+
       if (msg.action === 'start' && !isRunning) {
         const resumeSpecId =
           typeof msg.resumeSpecId === 'string' && msg.resumeSpecId.trim() ? msg.resumeSpecId.trim() : undefined;
@@ -434,18 +533,78 @@ export function activate(context: vscode.ExtensionContext) {
         const devOrg = typeof msg.devOrg === 'string' && msg.devOrg.trim() ? msg.devOrg.trim() : undefined;
         const baseBranch =
           typeof msg.baseBranch === 'string' && msg.baseBranch.trim() ? msg.baseBranch.trim() : undefined;
+        const skipTests = Boolean(msg.skipTests);
+        const reqProvider = typeof msg.provider === 'string' && msg.provider.trim() ? msg.provider.trim() : undefined;
 
         isRunning = true;
         activeAbortController = new AbortController();
-        const baseVsCodeAdapter = createVsCodeHostAdapter(workspaceRoot, outputChannel, {}, cts.token);
+        const cfg = await loadHarnessConfig(workspaceRoot).catch(() => undefined);
+        const resolvedProvider = resolveProviderName(reqProvider, cfg?.provider);
+        const usageTracker = new UsageTracker({
+          maxCreditsPerRun: cfg?.budgets?.maxCreditsPerRun,
+          maxTokensPerRun: cfg?.budgets?.maxTokensPerRun,
+        });
+        const postEvent = (ev: unknown) => void panel.webview.postMessage(ev);
+        const baseVsCodeAdapter = createVsCodeHostAdapter(
+          workspaceRoot,
+          outputChannel,
+          {
+            maxToolCallsPerAgent: cfg?.budgets?.maxToolCallsPerAgent,
+            maxAgentTurns: cfg?.budgets?.maxAgentTurns,
+            skipTests,
+            onModelSelected: (m) => postEvent({ type: 'model_used', ...m }),
+            onUsage: (u) => {
+              const summary = usageTracker.recordUsage(u);
+              postEvent({ type: 'workflow_usage', usage: summary });
+            },
+            onContextWindow: (breakdown) => postEvent({ type: 'context_window', breakdown }),
+          },
+          cts.token
+        );
+
+        const directProvider =
+          resolvedProvider !== 'copilot'
+            ? createUnifiedLlmProvider({
+                provider: resolvedProvider,
+                tierModels: cfg?.models,
+                maxAgentTurns: cfg?.budgets?.maxAgentTurns,
+                onModelSelected: ({ tier, model, meta }) =>
+                  postEvent({
+                    type: 'model_used',
+                    role: meta?.role ?? 'unknown',
+                    packageId: meta?.packageId,
+                    tier,
+                    model,
+                    timestamp: new Date().toISOString(),
+                  }),
+                onUsage: (u) => {
+                  const summary = usageTracker.recordUsage(u);
+                  postEvent({ type: 'workflow_usage', usage: summary });
+                },
+                onContextWindow: (breakdown) => postEvent({ type: 'context_window', breakdown }),
+              })
+            : undefined;
+
+        const completionDriver = directProvider
+          ? directProvider
+          : (messages: ChatMessage[], tools: ToolDefinition[], tier: 'fast' | 'standard' | 'reasoning', meta?: CompletionMeta) =>
+              baseVsCodeAdapter.generateCompletion(messages, tools, tier, meta);
+
         activeAdapter = new WebUiHostAdapter(
           workspaceRoot,
           devOrg,
           baseBranch,
-          (ev) => void panel.webview.postMessage(ev),
-          (messages, tools, tier) => baseVsCodeAdapter.generateCompletion(messages, tools, tier),
+          (ev) => {
+            if (ev.type === 'tool_activity' && ev.status === 'running') {
+              const summary = usageTracker.recordToolCall(ev.role, ev.packageId);
+              postEvent({ type: 'workflow_usage', usage: summary });
+            }
+            postEvent(ev);
+          },
+          completionDriver,
           () => baseVsCodeAdapter.getExternalTools?.() ?? [],
-          activeAbortController.signal
+          activeAbortController.signal,
+          skipTests
         );
 
         void panel.webview.postMessage({

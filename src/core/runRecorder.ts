@@ -7,6 +7,13 @@ export interface RecordedFileWrite {
   content: string;
 }
 
+export interface RecordedFileEdit {
+  filePath: string;
+  target?: string;
+  replacement?: string;
+  edits?: Array<{ target: string; replacement: string }>;
+}
+
 export interface RecordedCompletion {
   index: number;
   role: string;
@@ -14,6 +21,7 @@ export interface RecordedCompletion {
   tier: 'fast' | 'standard' | 'reasoning';
   response: string;
   writes: RecordedFileWrite[];
+  edits?: RecordedFileEdit[];
 }
 
 export interface RunRecording {
@@ -44,21 +52,36 @@ export function createRunRecorder(
       meta?: CompletionMeta
     ): Promise<string> => {
       const writes: RecordedFileWrite[] = [];
-      const instrumentedTools = tools.map((t) =>
-        t.name === 'write_project_file'
-          ? {
-              ...t,
-              execute: async (args: unknown) => {
-                const res = await t.execute(args);
-                const parsed = args as { filePath?: string; content?: string } | undefined;
-                if (parsed?.filePath && typeof parsed.content === 'string') {
-                  writes.push({ filePath: parsed.filePath, content: parsed.content });
-                }
-                return res;
-              },
-            }
-          : t
-      );
+      const edits: RecordedFileEdit[] = [];
+      const instrumentedTools = tools.map((t) => {
+        if (t.name === 'write_project_file') {
+          return {
+            ...t,
+            execute: async (args: unknown) => {
+              const res = await t.execute(args);
+              const parsed = args as { filePath?: string; content?: string } | undefined;
+              if (parsed?.filePath && typeof parsed.content === 'string') {
+                writes.push({ filePath: parsed.filePath, content: parsed.content });
+              }
+              return res;
+            },
+          };
+        }
+        if (t.name === 'edit_project_file') {
+          return {
+            ...t,
+            execute: async (args: unknown) => {
+              const res = await t.execute(args);
+              const parsed = args as RecordedFileEdit | undefined;
+              if (parsed?.filePath) {
+                edits.push(parsed);
+              }
+              return res;
+            },
+          };
+        }
+        return t;
+      });
 
       const response = await adapter.generateCompletion(messages, instrumentedTools, tier, meta);
       completions.push({
@@ -68,6 +91,7 @@ export function createRunRecorder(
         tier,
         response,
         writes,
+        ...(edits.length > 0 ? { edits } : {}),
       });
       return response;
     },
@@ -117,6 +141,12 @@ export function createReplayAdapter(baseAdapter: IdeHostAdapter, recording: RunR
       if (writeTool && entry.writes.length > 0) {
         for (const w of entry.writes) {
           await writeTool.execute({ filePath: w.filePath, content: w.content });
+        }
+      }
+      const editTool = tools.find((t) => t.name === 'edit_project_file');
+      if (editTool && entry.edits && entry.edits.length > 0) {
+        for (const ed of entry.edits) {
+          await editTool.execute(ed);
         }
       }
 

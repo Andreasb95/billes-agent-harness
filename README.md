@@ -32,18 +32,19 @@ flowchart TD
 
 | Role | Purpose | Key Tools & Restrictions |
 | :--- | :--- | :--- |
-| **Business Developer** | Translates raw feature requests into `ArchitectBrief` JSON (single source of truth for acceptance criteria) | Read-only workspace inspection (`list_project_files`, `read_project_file`) |
-| **Solution Architect** | Evaluates complexity, detects mocking framework, plans WorkPackages | Read-only files, `load_skill`, `git_inspect`, `sf_org_list`, read-only `sf_cli` (`soql_query`, `describe_sobject`) |
-| **Developer** | Implements assigned `WorkPackage` (`allowedFiles` scoped) and emits Technical Handover | `load_skill`, `read_project_file`, `write_project_file` (with shared-sandbox retrieve guard), `sf_cli` (`retrieve`, `soql_query`, `describe_sobject`, `validate`) |
-| **Tester** | Verifies Business Developer Acceptance Criteria using Technical Handover, codebase mocking, and Apex CLI validation | `load_skill`, `read_project_file`, `write_project_file` (test files), `sf_cli` (`retrieve`, `soql_query`, `describe_sobject`, `validate_with_tests`, `run_apex_tests`) |
-| **Reviewer** | Critically audits Developer + Tester code for simplicity, best practices & quality gates | Read-only (`load_skill`, `list_project_files`, `read_project_file`, `git_diff`, `run_quality_tool`) |
-| **Deploy Manager** | Executes final deployment after human sign-off | Exclusive `sf_deploy` tool locked to the exact human-approved target org |
+| **Business Developer** | Translates raw feature requests into `ArchitectBrief` JSON (single source of truth for acceptance criteria) | Read-only workspace inspection (`list_project_files`, `search_project_files`, `read_project_file`) |
+| **Solution Architect** | Evaluates complexity, receives deterministic codebase fingerprint, plans conflict-free WorkPackages | Read-only files (`search_project_files`, `read_project_file`), `load_skill`, `git_inspect`, `sf_org_list`, read-only `sf_cli` (`soql_query`, `describe_sobject`) |
+| **Developer** | Implements assigned `WorkPackage` (`allowedFiles` scoped) and emits validated `DeveloperHandover` JSON | `load_skill`, `search_project_files`, `read_project_file`, `edit_project_file`, `write_project_file` (with shared-sandbox retrieve & line-shrinkage guards), `sf_cli` (`retrieve`, `soql_query`, `describe_sobject`, `validate`) |
+| **Tester** | Verifies Business Developer Acceptance Criteria using Technical Handover, codebase mocking, LWC Jest, and Apex CLI validation + coverage | `load_skill`, `search_project_files`, `read_project_file`, `edit_project_file`, `write_project_file` (with `Assert.*` & `SeeAllData` guards), `run_lwc_jest`, `sf_cli` (`retrieve`, `soql_query`, `describe_sobject`, `validate_with_tests`, `run_apex_tests`) |
+| **Reviewer** | Critically audits Developer + Tester code for simplicity, best practices & quality gates | Read-only (`load_skill`, `list_project_files`, `search_project_files`, `read_project_file`, `git_diff`, `run_quality_tool`) |
+| **Deploy Manager** | Executes final deployment (including `0Af` Quick-Deploy when validated hashes match) after human sign-off | Exclusive `sf_deploy` tool locked to the exact human-approved target org |
 
 ## Shared Development Sandbox Safeguard
 
 When a shared development sandbox is active:
-1. Before any Developer runs, the orchestrator deterministically retrieves pre-existing planned files from the target sandbox (`sf project retrieve start`).
-2. `write_project_file` enforces a **Shared Sandbox Write Guard**: attempting to overwrite an existing file that has not been retrieved in the current session is rejected with an explicit error requiring `sf_cli` `retrieve` first.
+1. Before any Developer runs, the orchestrator batch-retrieves pre-existing planned files from the target sandbox in a single `sf project retrieve start` invocation and reports any **Org Drift** (SHA-256 diff vs. Git base).
+2. `write_project_file` and `edit_project_file` enforce a **Shared Sandbox Write Guard** and **Line-Shrinkage Guard**: overwriting an un-retrieved existing file or truncating >35% of a large file is blocked deterministically.
+3. **Local Millisecond Pre-Flight & Coverage Gates**: Missing companion `-meta.xml` files, malformed XML, `@IsTest(SeeAllData=true)`, and deprecated `System.assert*` calls are caught locally in milliseconds before invoking `sf project deploy validate`, alongside deterministic LWC Jest and per-class Apex coverage thresholds (`validation.minApexCoveragePct` in `sf-sdd.config.json`).
 
 ## Included Salesforce Skills (`.agent/skills/`)
 
@@ -115,9 +116,20 @@ sf-sdd "Add an Account tier calculation service and trigger with validation rule
 ```
 
 Optional flags:
+- `--provider <copilot|anthropic|openai|gemini>`: Select LLM backend (defaults to `copilot`; direct providers use `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY` with prompt caching).
 - `--dev-org <alias>` (or `--org <alias>`): Shared development sandbox alias/username.
 - `--base-branch <branch>`: Base Git branch to create the new feature branch from (if omitted, the CLI prompts the human).
 - `--yes` / `-y`: Auto-approve intermediate specification/plan gates (never bypasses human branch choice when unset, human deployment confirmation, or target deployment org selection).
+
+### Benchmark Evaluation Suite (`sf-sdd eval`)
+
+```bash
+# List the 6 built-in Salesforce SDD benchmark scenarios
+sf-sdd eval --list
+
+# Run full evaluation suite or a specific scenario (writes Markdown + JSON scorecards to .sf-sdd/evals/)
+sf-sdd eval --scenario trigger-handler-one-per-object --provider anthropic
+```
 
 ### VS Code Copilot Chat & Command Palette
 

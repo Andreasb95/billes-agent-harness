@@ -56,7 +56,15 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
   const cancelSettingsBtn = document.getElementById('cancelSettingsBtn');
   const saveSettingsBtn = document.getElementById('saveSettingsBtn');
   const settingsToolsList = document.getElementById('settingsToolsList');
+  const providerSelect = document.getElementById('providerSelect');
+  const quickProviderSelect = document.getElementById('quickProviderSelect');
   const modelOverrideInput = document.getElementById('modelOverrideInput');
+  const tierFastModelInput = document.getElementById('tierFastModelInput');
+  const tierStandardModelInput = document.getElementById('tierStandardModelInput');
+  const tierReasoningModelInput = document.getElementById('tierReasoningModelInput');
+  const minCoverageInput = document.getElementById('minCoverageInput');
+  const enforcePreflightCheckbox = document.getElementById('enforcePreflightCheckbox');
+  const enforceLwcJestCheckbox = document.getElementById('enforceLwcJestCheckbox');
   const retryJsonInput = document.getElementById('retryJsonInput');
   const retryDevTestInput = document.getElementById('retryDevTestInput');
   const retryReviewRoundsInput = document.getElementById('retryReviewRoundsInput');
@@ -67,6 +75,7 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
   const startupOverlay = document.getElementById('startupOverlay');
   const usageBar = document.getElementById('usageBar');
   const contextPanel = document.getElementById('contextPanel');
+  const evalsPanel = document.getElementById('evalsPanel');
 
   let currentStep = -1;
   let feedStarted = false;
@@ -82,9 +91,14 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
   let usageSummary = null;
   let contextWindows = new Map();
   let currentCycle = null;
-  let currentConfig = { reviewer: { qualityTools: [] } };
+  let currentConfig = { provider: 'copilot', reviewer: { qualityTools: [] } };
   let currentReviewFilter = 'all';
   let selectedDagPkgId = null;
+  let evalScenarios = [];
+  let selectedEvalIds = new Set();
+  let latestEvalReport = null;
+  let isEvalRunning = false;
+  let evalProgressMsg = '';
   let baseTitle = 'Salesforce SDD Agent Harness';
 
   document.addEventListener('click', (e) => {
@@ -266,6 +280,7 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
           }
           sendToHost('start', {
             resumeSpecId: s.id,
+            provider: quickProviderSelect ? quickProviderSelect.value : undefined,
             devOrg: orgSelect.value || undefined,
             baseBranch: branchSelect.value || undefined,
           });
@@ -784,12 +799,136 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
     });
   }
 
+  function renderEvalsPanel() {
+    if (!evalsPanel) return;
+    const countEl = document.getElementById('tabCountEvals');
+    if (countEl) countEl.textContent = String(evalScenarios.length || 6);
+
+    const activeProv = (quickProviderSelect && quickProviderSelect.value) || currentConfig.provider || 'copilot';
+    let html = '<div class="subcard" style="margin-bottom:14px;">' +
+      '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">' +
+      '<div><h3 style="margin:0;">Salesforce SDD Benchmark Suite (100-Point Rubric)</h3>' +
+      '<div style="font-size:0.8rem;color:var(--muted);margin-top:2px;">Runs isolated SFDX workspaces headlessly and scores Pipeline/Review (30p), Metadata XML Pre-Flight (25p), Best Practices (25p), and Domain Checks (20p).</div></div>' +
+      '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">' +
+      '<button type="button" class="btn-primary btn-sm" id="runAllEvalsBtn" ' + (isEvalRunning ? 'disabled' : '') + '>' +
+      (isEvalRunning ? '⏳ Running Benchmarks...' : '▶ Run All (' + evalScenarios.length + ')') + '</button>' +
+      '<button type="button" class="btn-secondary btn-sm" id="runSelectedEvalsBtn" ' + (isEvalRunning || selectedEvalIds.size === 0 ? 'disabled' : '') + '>▶ Run Selected (' + selectedEvalIds.size + ')</button>' +
+      '</div></div>';
+
+    if (isEvalRunning || evalProgressMsg) {
+      html += '<div class="status-bar" style="margin-top:10px;margin-bottom:0;">' +
+        '<span>' + escapeHtml(evalProgressMsg || 'Initializing benchmark workspace...') + '</span>' +
+        '<span class="pill pill-' + (isEvalRunning ? 'running' : 'passed') + '">' + escapeHtml(activeProv) + '</span></div>';
+    }
+    html += '</div>';
+
+    if (latestEvalReport && Array.isArray(latestEvalReport.scenarios)) {
+      const r = latestEvalReport;
+      const cachePct = r.totalInputTokens > 0 ? Math.round((r.totalCacheReadTokens / r.totalInputTokens) * 100) : 0;
+      html += '<div class="subcard" style="margin-bottom:14px;border-color:rgba(14,165,233,0.45);">' +
+        '<h3>Latest Benchmark Scorecard — ' + r.passedScenarios + '/' + r.totalScenarios + ' Passed (Avg: ' + r.averageScore + '/100)' +
+        '<span class="pill pill-' + (r.passedScenarios === r.totalScenarios ? 'passed' : 'failed') + '">Provider: ' + escapeHtml(r.provider) + '</span></h3>' +
+        '<div style="font-size:0.81rem;color:var(--muted);margin-bottom:10px;">' +
+        'Duration: <strong>' + (r.totalDurationMs / 1000).toFixed(1) + 's</strong> · ' +
+        'Tokens: <strong>' + (r.totalInputTokens || 0).toLocaleString() + '</strong> in (' + (r.totalCacheReadTokens || 0).toLocaleString() + ' cached / ' + cachePct + '%) · ' +
+        '<strong>' + (r.totalOutputTokens || 0).toLocaleString() + '</strong> out · ' +
+        'Timestamp: ' + escapeHtml((r.timestamp || '').slice(0, 19).replace('T', ' ')) + '</div>' +
+        '<table class="matrix-table"><thead><tr><th>Scenario</th><th>Score</th><th>Pipeline (30)</th><th>XML Gate (25)</th><th>Best Practices (25)</th><th>Domain (20)</th><th>Findings &amp; Checks</th></tr></thead><tbody>';
+
+      r.scenarios.forEach((sc) => {
+        const checksHtml = (sc.scenarioAssertions || []).map((a) =>
+          '<div>' + (a.passed ? '✅ ' : '❌ ') + escapeHtml(a.name) + '</div>'
+        ).join('');
+        const warnHtml = [...(sc.preflightFailures || []), ...(sc.bestPracticeFindings || []), ...(sc.error ? [sc.error] : [])]
+          .map((w) => '<div style="color:#fca5a5;">⚠️ ' + escapeHtml(w) + '</div>').join('');
+        html += '<tr>' +
+          '<td><code>' + escapeHtml(sc.scenarioId) + '</code><div style="font-size:0.75rem;color:var(--muted);">' + (sc.durationMs / 1000).toFixed(1) + 's</div></td>' +
+          '<td><span class="pill pill-' + (sc.passed ? 'passed' : 'failed') + '">' + sc.score + '/100</span></td>' +
+          '<td>' + sc.rubric.pipelineAndReviewPoints + '/30</td>' +
+          '<td>' + sc.rubric.metadataPreflightPoints + '/25</td>' +
+          '<td>' + sc.rubric.bestPracticesPoints + '/25</td>' +
+          '<td>' + sc.rubric.scenarioAssertionsPoints + '/20</td>' +
+          '<td style="font-size:0.78rem;">' + checksHtml + warnHtml + '</td>' +
+          '</tr>';
+      });
+      html += '</tbody></table></div>';
+    }
+
+    if (evalScenarios.length === 0) {
+      html += '<span class="empty-feed">No benchmark scenarios loaded.</span>';
+    } else {
+      html += '<div class="role-grid">';
+      evalScenarios.forEach((sc) => {
+        const checked = selectedEvalIds.has(sc.id) ? 'checked' : '';
+        const prevRes = latestEvalReport?.scenarios?.find((x) => x.scenarioId === sc.id);
+        const scoreBadge = prevRes
+          ? '<span class="pill pill-' + (prevRes.passed ? 'passed' : 'failed') + '">' + prevRes.score + '/100</span>'
+          : '<span class="file-tag">' + escapeHtml(sc.domain) + '</span>';
+
+        html += '<div class="role-card">' +
+          '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">' +
+          '<label style="margin:0;display:flex;align-items:center;gap:7px;cursor:pointer;color:var(--text);font-weight:600;">' +
+          '<input type="checkbox" class="eval-sc-cb" data-id="' + escapeHtml(sc.id) + '" ' + checked + ' style="width:auto;" />' +
+          '<span>' + escapeHtml(sc.title) + '</span></label>' + scoreBadge + '</div>' +
+          '<div style="font-size:0.75rem;color:var(--muted);"><code>' + escapeHtml(sc.id) + '</code> · Domain: ' + escapeHtml(sc.domain) + '</div>' +
+          '<p style="font-size:0.81rem;margin:2px 0 6px;color:#cbd5e1;">' + escapeHtml(sc.featureRequest) + '</p>' +
+          '<div style="display:flex;gap:6px;margin-top:auto;flex-wrap:wrap;">' +
+          '<button type="button" class="btn-primary btn-xs eval-run-one-btn" data-id="' + escapeHtml(sc.id) + '" ' + (isEvalRunning ? 'disabled' : '') + '>▶ Run Scenario</button>' +
+          '<button type="button" class="btn-secondary btn-xs eval-use-prompt-btn" data-id="' + escapeHtml(sc.id) + '">Use Prompt in Workflow</button>' +
+          '</div></div>';
+      });
+      html += '</div>';
+    }
+
+    evalsPanel.innerHTML = html;
+
+    evalsPanel.querySelectorAll('.eval-sc-cb').forEach((cb) => {
+      cb.addEventListener('change', () => {
+        const id = cb.dataset.id;
+        if (cb.checked) selectedEvalIds.add(id);
+        else selectedEvalIds.delete(id);
+        renderEvalsPanel();
+      });
+    });
+
+    const triggerEvalRun = (ids) => {
+      const prov = (quickProviderSelect && quickProviderSelect.value) || currentConfig.provider || 'copilot';
+      sendToHost('run_eval', {
+        scenarioIds: ids,
+        provider: prov,
+        modelOverride: modelOverrideInput?.value?.trim() || undefined,
+      });
+    };
+
+    const runAllBtn = document.getElementById('runAllEvalsBtn');
+    if (runAllBtn) runAllBtn.onclick = () => triggerEvalRun(evalScenarios.map((s) => s.id));
+
+    const runSelBtn = document.getElementById('runSelectedEvalsBtn');
+    if (runSelBtn) runSelBtn.onclick = () => triggerEvalRun(Array.from(selectedEvalIds));
+
+    evalsPanel.querySelectorAll('.eval-run-one-btn').forEach((btn) => {
+      btn.addEventListener('click', () => triggerEvalRun([btn.dataset.id]));
+    });
+
+    evalsPanel.querySelectorAll('.eval-use-prompt-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sc = evalScenarios.find((s) => s.id === btn.dataset.id);
+        if (sc) {
+          featureInput.value = sc.featureRequest;
+          featureInput.focus();
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }
+      });
+    });
+  }
+
   function syncStructuredViews() {
     renderOverview();
     renderDag();
     renderTests();
     renderReview();
     renderToolsPanel();
+    renderEvalsPanel();
   }
 
   function setBadge(state, text) {
@@ -1035,14 +1174,25 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
   }
 
   function renderSettingsModal(cfg, modelOverride) {
-    currentConfig = cfg || { reviewer: { qualityTools: [] } };
+    currentConfig = cfg || { provider: 'copilot', reviewer: { qualityTools: [] } };
+    const prov = currentConfig.provider || 'copilot';
+    if (providerSelect) providerSelect.value = prov;
+    if (quickProviderSelect) quickProviderSelect.value = prov;
+    const models = currentConfig.models || {};
+    if (tierFastModelInput) tierFastModelInput.value = models.fast || '';
+    if (tierStandardModelInput) tierStandardModelInput.value = models.standard || '';
+    if (tierReasoningModelInput) tierReasoningModelInput.value = models.reasoning || '';
+    const validation = currentConfig.validation || {};
+    if (minCoverageInput) minCoverageInput.value = String(validation.minApexCoveragePct ?? 75);
+    if (enforcePreflightCheckbox) enforcePreflightCheckbox.checked = validation.enforceLocalMetadataPreflight !== false;
+    if (enforceLwcJestCheckbox) enforceLwcJestCheckbox.checked = validation.enforceLwcJest !== false;
     const retries = currentConfig.retries || {};
     retryJsonInput.value = String(retries.jsonSchemaAttempts ?? 3);
     retryDevTestInput.value = String(retries.devTestCycles ?? 3);
     retryReviewRoundsInput.value = String(retries.reviewRounds ?? 2);
     retryReviewRepairInput.value = String(retries.reviewRepairCycles ?? 2);
     const budgets = currentConfig.budgets || {};
-    if (budgetToolCallsInput) budgetToolCallsInput.value = String(budgets.maxToolCallsPerAgent ?? 80);
+    if (budgetToolCallsInput) budgetToolCallsInput.value = String(budgets.maxToolCallsPerAgent ?? 40);
     if (budgetCreditsInput) budgetCreditsInput.value = budgets.maxCreditsPerRun !== undefined ? String(budgets.maxCreditsPerRun) : '';
     modelOverrideInput.value = modelOverride || '';
     const tools = currentConfig.reviewer?.qualityTools || [];
@@ -1084,7 +1234,36 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
 
   [closeSettingsBtn, cancelSettingsBtn].forEach((b) => b.addEventListener('click', () => settingsBackdrop.classList.add('hidden')));
 
+  if (quickProviderSelect) {
+    quickProviderSelect.addEventListener('change', () => {
+      currentConfig.provider = quickProviderSelect.value;
+      if (providerSelect) providerSelect.value = quickProviderSelect.value;
+      renderEvalsPanel();
+    });
+  }
+
   saveSettingsBtn.addEventListener('click', async () => {
+    if (providerSelect) {
+      currentConfig.provider = providerSelect.value || 'copilot';
+      if (quickProviderSelect) quickProviderSelect.value = currentConfig.provider;
+    }
+    const fastM = tierFastModelInput?.value?.trim();
+    const stdM = tierStandardModelInput?.value?.trim();
+    const reasM = tierReasoningModelInput?.value?.trim();
+    if (fastM || stdM || reasM) {
+      currentConfig.models = {
+        ...(fastM ? { fast: fastM } : {}),
+        ...(stdM ? { standard: stdM } : {}),
+        ...(reasM ? { reasoning: reasM } : {}),
+      };
+    } else {
+      delete currentConfig.models;
+    }
+    currentConfig.validation = {
+      minApexCoveragePct: Math.max(0, Math.min(100, Number(minCoverageInput?.value ?? 75))),
+      enforceLocalMetadataPreflight: enforcePreflightCheckbox ? enforcePreflightCheckbox.checked : true,
+      enforceLwcJest: enforceLwcJestCheckbox ? enforceLwcJestCheckbox.checked : true,
+    };
     currentConfig.retries = {
       jsonSchemaAttempts: Math.max(1, Math.min(10, Number(retryJsonInput.value) || 3)),
       devTestCycles: Math.max(1, Math.min(10, Number(retryDevTestInput.value) || 3)),
@@ -1093,7 +1272,7 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
     };
     const maxCreditsRaw = budgetCreditsInput ? budgetCreditsInput.value.trim() : '';
     currentConfig.budgets = {
-      maxToolCallsPerAgent: Math.max(1, Math.min(1000, Number(budgetToolCallsInput?.value) || 80)),
+      maxToolCallsPerAgent: Math.max(1, Math.min(1000, Number(budgetToolCallsInput?.value) || 40)),
       ...(maxCreditsRaw !== '' ? { maxCreditsPerRun: Math.max(0, Number(maxCreditsRaw) || 0) } : {}),
     };
     const tools = currentConfig.reviewer?.qualityTools || [];
@@ -1146,7 +1325,21 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
           if (b === ev.currentBranch) opt.selected = true;
           branchSelect.appendChild(opt);
         });
-        if (ev.qualityConfig) currentConfig = ev.qualityConfig;
+        if (ev.qualityConfig) {
+          currentConfig = ev.qualityConfig;
+          if (quickProviderSelect && currentConfig.provider) {
+            quickProviderSelect.value = currentConfig.provider;
+          }
+        }
+        if (Array.isArray(ev.evalScenarios)) {
+          evalScenarios = ev.evalScenarios;
+          if (selectedEvalIds.size === 0) {
+            evalScenarios.forEach((s) => selectedEvalIds.add(s.id));
+          }
+        }
+        if (ev.latestEvalReport) {
+          latestEvalReport = ev.latestEvalReport;
+        }
         activeSpecId = null;
         activeSpec = null;
         renderSpecHistory(ev.specs || []);
@@ -1289,6 +1482,34 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
         gateMinimizedBar.classList.add('hidden');
         setBadge('running', 'Running');
         break;
+      case 'eval_started':
+        isEvalRunning = true;
+        evalProgressMsg = 'Running ' + (ev.scenarioIds?.length || 0) + ' benchmark scenario(s) on ' + (ev.provider || 'copilot') + '...';
+        startBtn.disabled = true;
+        setBadge('running', 'Running Evals');
+        renderEvalsPanel();
+        break;
+      case 'eval_progress':
+        evalProgressMsg = ev.message || '';
+        liveStatus.textContent = ev.message || 'Running benchmark...';
+        renderEvalsPanel();
+        break;
+      case 'eval_finished':
+        isEvalRunning = false;
+        startBtn.disabled = false;
+        if (ev.report) {
+          latestEvalReport = ev.report;
+          evalProgressMsg = 'Completed: ' + ev.report.passedScenarios + '/' + ev.report.totalScenarios + ' passed (Avg ' + ev.report.averageScore + '/100)' +
+            (ev.markdownPath ? ' · Saved to ' + ev.markdownPath : '');
+          setBadge('done', 'Evals Done');
+          liveStatus.textContent = evalProgressMsg;
+        } else {
+          evalProgressMsg = 'Benchmark error: ' + (ev.error || 'Unknown error');
+          setBadge('error', 'Eval Failed');
+          liveStatus.textContent = evalProgressMsg;
+        }
+        renderEvalsPanel();
+        break;
       case 'run_finished':
         clearGateNotification();
         gateBackdrop.classList.add('hidden');
@@ -1375,6 +1596,7 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
     sendToHost('start', {
       featureRequest,
       attachedFiles,
+      provider: quickProviderSelect ? quickProviderSelect.value : undefined,
       devOrg: orgSelect.value || undefined,
       baseBranch: branchSelect.value || undefined,
       skipTests: Boolean(skipTestsCheckbox && skipTestsCheckbox.checked),

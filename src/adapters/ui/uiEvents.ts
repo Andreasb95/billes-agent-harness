@@ -2,7 +2,15 @@ import { HarnessConfig } from '../../config/schemas/qualityConfig';
 import { ContextWindowBreakdown } from '../../core/contextWindow';
 import { SpecSession, SpecSummary } from '../../core/specStore';
 import { WorkflowUsageSummary } from '../../core/usageTracker';
+import { EvalSuiteReport } from '../../evals/evalRunner';
 import { SfOrgInfo } from '../../tools/sfCliTool';
+
+export interface EvalScenarioMeta {
+  id: string;
+  title: string;
+  domain: string;
+  featureRequest: string;
+}
 
 export interface PackageStatusInfo {
   packageId: string;
@@ -58,6 +66,8 @@ export type UiEvent =
       specs: SpecSummary[];
       qualityConfig?: HarnessConfig;
       modelOverride?: string;
+      evalScenarios?: EvalScenarioMeta[];
+      latestEvalReport?: EvalSuiteReport;
     }
   | { type: 'specs_updated'; specs: SpecSummary[] }
   | { type: 'spec_loaded'; spec: SpecSession }
@@ -74,6 +84,16 @@ export type UiEvent =
   | GateRequestEvent
   | { type: 'gate_resolved'; gateId: string }
   | { type: 'run_finished'; success: boolean; error?: string; aborted?: boolean }
+  | { type: 'eval_started'; scenarioIds: string[]; provider: string }
+  | { type: 'eval_progress'; message: string }
+  | {
+      type: 'eval_finished';
+      success: boolean;
+      report?: EvalSuiteReport;
+      markdownPath?: string;
+      jsonPath?: string;
+      error?: string;
+    }
   | {
       type: 'snapshot';
       isRunning: boolean;

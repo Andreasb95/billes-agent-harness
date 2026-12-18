@@ -16,15 +16,26 @@ export interface ApexTestFailure {
   stackTrace?: string;
 }
 
+export interface ApexCoverageFailure {
+  className: string;
+  coveragePct: number;
+  requiredPct: number;
+  uncoveredLines: number[];
+}
+
 export interface ValidationGateOptions {
   sourceDirs?: string[];
   testClasses?: string[];
+  minCoveragePct?: number;
+  requiredApexClasses?: string[];
 }
 
 export interface ValidationGateResult {
   success: boolean;
+  jobId?: string;
   componentFailures: ComponentFailure[];
   testFailures: ApexTestFailure[];
+  coverageFailures?: ApexCoverageFailure[];
   coverageWarnings: string[];
   rawErrorSummary?: string;
 }
@@ -67,22 +78,64 @@ export async function runSalesforceValidationGate(
       status?: number;
       message?: string;
       result?: {
+        id?: string;
         success?: boolean;
         details?: {
           componentFailures?: unknown;
           runTestResult?: {
             failures?: unknown;
+            codeCoverage?: unknown;
             codeCoverageWarnings?: unknown;
           };
         };
       };
     };
 
-    if (parsed.status === 0 && parsed.result?.success === true) {
+    const jobId = typeof parsed.result?.id === 'string' && parsed.result.id ? parsed.result.id : undefined;
+
+    const rawCov = parsed.result?.details?.runTestResult?.codeCoverage;
+    const covEntries = Array.isArray(rawCov) ? rawCov : rawCov ? [rawCov] : [];
+    const minCov = options?.minCoveragePct ?? 0;
+    const targetApexSet = new Set((options?.requiredApexClasses ?? []).map((c) => c.toLowerCase()));
+    const coverageFailures: ApexCoverageFailure[] = [];
+
+    if (minCov > 0 && targetApexSet.size > 0 && covEntries.length > 0) {
+      for (const rawEntry of covEntries) {
+        const entry = rawEntry as Record<string, unknown>;
+        const name = String(entry.name ?? '');
+        if (!name || !targetApexSet.has(name.toLowerCase())) continue;
+        const numLocations = Number(entry.numLocations ?? 0);
+        const numNotCovered = Number(entry.numLocationsNotCovered ?? 0);
+        if (numLocations <= 0) continue;
+        const pct = Math.round(((numLocations - numNotCovered) / numLocations) * 100);
+        if (pct < minCov) {
+          const rawUncovered = entry.locationsNotCovered;
+          const uncovList = Array.isArray(rawUncovered)
+            ? rawUncovered
+            : rawUncovered
+              ? [rawUncovered]
+              : [];
+          const uncoveredLines = uncovList
+            .map((loc) => Number((loc as Record<string, unknown>).line ?? 0))
+            .filter((n) => n > 0)
+            .slice(0, 25);
+          coverageFailures.push({
+            className: name,
+            coveragePct: pct,
+            requiredPct: minCov,
+            uncoveredLines,
+          });
+        }
+      }
+    }
+
+    if (parsed.status === 0 && parsed.result?.success === true && coverageFailures.length === 0) {
       return {
         success: true,
+        ...(jobId ? { jobId } : {}),
         componentFailures: [],
         testFailures: [],
+        coverageFailures: [],
         coverageWarnings: [],
       };
     }
@@ -140,10 +193,16 @@ export async function runSalesforceValidationGate(
 
     return {
       success: false,
+      ...(jobId ? { jobId } : {}),
       componentFailures,
       testFailures,
+      coverageFailures,
       coverageWarnings,
-      rawErrorSummary: parsed.message,
+      rawErrorSummary:
+        parsed.message ??
+        (coverageFailures.length > 0
+          ? `Apex code coverage below ${minCov}% threshold for ${coverageFailures.map((c) => `${c.className} (${c.coveragePct}%)`).join(', ')}.`
+          : undefined),
     };
   } catch {
     return {

@@ -1,15 +1,49 @@
 import { ROLE_POLICIES, isToolAllowed, resolveEffectiveTier } from '../../config/agentPolicies';
 import { ArchitectBrief, ArchitectBriefSchema } from '../../config/schemas/architectBrief';
-import { SwarmPlan, SwarmPlanSchema } from '../../config/schemas/swarmPlan';
+import { OpenQuestion } from '../../config/schemas/designDecisions';
+import { SwarmPlan, createSwarmPlanSchema } from '../../config/schemas/swarmPlan';
 import { wrapToolsWithBudget } from '../../providers/llmDecorators';
 import { createGitInspectTool } from '../../tools/gitTools';
 import { createScopedTools } from '../../tools/scopedFileTools';
 import { createSfCliTool, createSfOrgListTool } from '../../tools/sfCliTool';
 import { toCompactPromptSchemaJson } from '../../utils/processRunner';
+import { loadSfdxProjectInfo } from '../../utils/sfdxProject';
 import { ChatMessage } from '../hostAdapter';
 import { loadRoleReferences } from '../referenceLoader';
 import { wrapToolsWithTelemetry } from '../telemetry';
 import { PipelineContext, persistSession, runInteractiveJsonStage } from './pipelineHelpers';
+
+async function resolveUnansweredOpenQuestions(
+  ctx: PipelineContext,
+  stageLabel: string,
+  questions: OpenQuestion[]
+): Promise<boolean> {
+  const unanswered = questions.filter((q) => !q.selectedAnswer);
+  if (unanswered.length === 0) return false;
+
+  let changed = false;
+  for (const q of unanswered) {
+    const contextHint = q.context ? `\nContext: ${q.context}` : '';
+    try {
+      const answer = await ctx.adapter.promptInput(
+        `${stageLabel} — Open Question (${q.id})`,
+        `${q.question}${contextHint}`,
+        {
+          choices: [q.recommendedAnswer],
+          defaultValue: q.recommendedAnswer,
+          allowCustom: true,
+          requireHuman: false,
+        }
+      );
+      q.selectedAnswer = answer?.trim() || q.recommendedAnswer;
+    } catch {
+      q.selectedAnswer = q.recommendedAnswer;
+    }
+    changed = true;
+    ctx.emitText(`- **Resolved Question (\`${q.id}\`):** ${q.question} -> **${q.selectedAnswer}**\n`);
+  }
+  return changed;
+}
 
 /**
  * Stage 1: Converts the stakeholder feature request into a human-approved ArchitectBrief.
@@ -18,7 +52,7 @@ export async function runBusinessDeveloperStage(
   ctx: PipelineContext,
   effectiveRequest: string
 ): Promise<ArchitectBrief | undefined> {
-  const { adapter, session, rolePrompts, attachedSection, emitText } = ctx;
+  const { adapter, session, rolePrompts, attachedSection, projectFingerprint, emitText } = ctx;
   const bdPolicy = ROLE_POLICIES['business-developer'];
   const bdTools = wrapToolsWithTelemetry(
     adapter,
@@ -29,8 +63,9 @@ export async function runBusinessDeveloperStage(
   const bdComplexity =
     effectiveRequest.length < 400 && ctx.attachedSection.length === 0 ? 'low' : 'medium';
 
+  const bdSystemPrompt = [rolePrompts['business-developer'], projectFingerprint].filter(Boolean).join('\n\n');
   const bdMessages: ChatMessage[] = [
-    { role: 'system', content: rolePrompts['business-developer'] },
+    { role: 'system', content: bdSystemPrompt },
     {
       role: 'user',
       content: [
@@ -72,6 +107,9 @@ export async function runBusinessDeveloperStage(
       );
     },
     onApproved: async () => {
+      if (session.brief?.openQuestions?.length) {
+        await resolveUnansweredOpenQuestions(ctx, 'Business Specification', session.brief.openQuestions);
+      }
       session.briefApproved = true;
       session.currentStage = 'architect';
       await persistSession(adapter, session);
@@ -93,7 +131,7 @@ export async function runArchitectStage(
   ctx: PipelineContext,
   brief: ArchitectBrief
 ): Promise<SwarmPlan | undefined> {
-  const { adapter, session, rolePrompts, harnessConfig, skillIndex, emitText } = ctx;
+  const { adapter, session, rolePrompts, harnessConfig, skillIndex, projectFingerprint, emitText } = ctx;
   const archPolicy = ROLE_POLICIES.architect;
   const archReferences = await loadRoleReferences(
     adapter.workspaceRoot,
@@ -126,10 +164,18 @@ export async function runArchitectStage(
     })
     .join('\n');
 
-  const swarmPlanJsonSchema = toCompactPromptSchemaJson(SwarmPlanSchema);
+  const sfdxInfo = await loadSfdxProjectInfo(adapter.workspaceRoot);
+  const dynamicSwarmPlanSchema = createSwarmPlanSchema(sfdxInfo.packagePrefixes);
+  const swarmPlanJsonSchema = toCompactPromptSchemaJson(dynamicSwarmPlanSchema);
   const archComplexity =
     brief.affectedDomains.length <= 1 && brief.functionalRequirements.length <= 4 ? 'low' : 'medium';
-  const archSystemPrompt = [rolePrompts.architect, archReferences, `Available skills:\n${filteredSkillIndex}`]
+  const sfdxDirsLine = `SFDX Package Directories: ${sfdxInfo.packagePrefixes.join(', ')} (sourceApiVersion: ${sfdxInfo.sourceApiVersion})`;
+  const archSystemPrompt = [
+    rolePrompts.architect,
+    archReferences,
+    projectFingerprint ?? sfdxDirsLine,
+    `Available skills:\n${filteredSkillIndex}`,
+  ]
     .filter(Boolean)
     .join('\n\n');
   const archMessages: ChatMessage[] = [
@@ -151,7 +197,7 @@ export async function runArchitectStage(
     role: 'architect',
     messages: archMessages,
     tools: archTools,
-    schema: SwarmPlanSchema,
+    schema: dynamicSwarmPlanSchema,
     tier: resolveEffectiveTier('architect', { complexity: archComplexity }),
     generationLabel: 'Solution Architect designing SwarmPlan',
     gateTitle: 'Approve Architecture & SwarmPlan',
@@ -182,6 +228,9 @@ export async function runArchitectStage(
       );
     },
     onApproved: async () => {
+      if (session.plan?.openQuestions?.length) {
+        await resolveUnansweredOpenQuestions(ctx, 'Solution Architecture', session.plan.openQuestions);
+      }
       session.planApproved = true;
       session.currentStage = 'branch-and-sync';
       await persistSession(adapter, session);

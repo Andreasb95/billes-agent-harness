@@ -102,10 +102,33 @@ export const DEFAULT_BUDGETS = {
   maxAgentTurns: 25,
 } as const;
 
+export const LlmProviderNameSchema = z.enum(['copilot', 'anthropic', 'openai', 'gemini']);
+
+export const TierModelsConfigSchema = z.object({
+  fast: z.string().min(1).optional(),
+  standard: z.string().min(1).optional(),
+  reasoning: z.string().min(1).optional(),
+});
+
+export const ValidationConfigSchema = z.object({
+  minApexCoveragePct: z.number().int().min(0).max(100).default(75),
+  enforceLwcJest: z.boolean().default(true),
+  enforceLocalMetadataPreflight: z.boolean().default(true),
+});
+
+export const DEFAULT_VALIDATION_CONFIG = {
+  minApexCoveragePct: 75,
+  enforceLwcJest: true,
+  enforceLocalMetadataPreflight: true,
+} as const;
+
 export const HarnessConfigSchema = z
   .object({
+    provider: LlmProviderNameSchema.default('copilot'),
     retries: RetryLimitsSchema.default({ ...DEFAULT_RETRY_LIMITS }),
     budgets: BudgetsConfigSchema.default({ ...DEFAULT_BUDGETS }),
+    models: TierModelsConfigSchema.optional(),
+    validation: ValidationConfigSchema.default({ ...DEFAULT_VALIDATION_CONFIG }),
     reviewer: z
       .object({
         qualityTools: z.array(QualityToolConfigSchema).default([]),
@@ -134,6 +157,9 @@ export type CustomQualityToolConfig = z.infer<typeof CustomQualityToolConfigSche
 export type QualityToolConfig = z.infer<typeof QualityToolConfigSchema>;
 export type RetryLimits = z.infer<typeof RetryLimitsSchema>;
 export type BudgetsConfig = z.infer<typeof BudgetsConfigSchema>;
+export type LlmProviderName = z.infer<typeof LlmProviderNameSchema>;
+export type TierModelsConfig = z.infer<typeof TierModelsConfigSchema>;
+export type ValidationConfig = z.infer<typeof ValidationConfigSchema>;
 export type HarnessConfig = z.infer<typeof HarnessConfigSchema>;
 
 export const CONFIG_FILE_NAME = 'sf-sdd.config.json';
@@ -147,8 +173,10 @@ export async function loadHarnessConfig(workspaceRoot: string): Promise<HarnessC
     const nodeErr = err as { code?: string };
     if (nodeErr.code === 'ENOENT') {
       return {
+        provider: 'copilot',
         retries: { ...DEFAULT_RETRY_LIMITS },
         budgets: { ...DEFAULT_BUDGETS },
+        validation: { ...DEFAULT_VALIDATION_CONFIG },
         reviewer: { qualityTools: [] },
       };
     }
@@ -174,8 +202,10 @@ export async function loadHarnessConfig(workspaceRoot: string): Promise<HarnessC
 
 export function getDefaultHarnessConfig(): HarnessConfig {
   return {
+    provider: 'copilot',
     retries: { ...DEFAULT_RETRY_LIMITS },
     budgets: { ...DEFAULT_BUDGETS },
+    validation: { ...DEFAULT_VALIDATION_CONFIG },
     reviewer: {
       qualityTools: [
         {

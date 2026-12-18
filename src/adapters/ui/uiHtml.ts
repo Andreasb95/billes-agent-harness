@@ -101,6 +101,15 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
     </div>
     <div class="actions" style="align-items:center;">
       <button id="startBtn" class="btn-primary">Start SDD Workflow</button>
+      <div style="display:inline-flex;align-items:center;gap:6px;">
+        <label for="quickProviderSelect" style="margin:0;font-size:0.8rem;">Provider:</label>
+        <select id="quickProviderSelect" style="width:auto;padding:6px 10px;font-size:0.82rem;">
+          <option value="copilot">GitHub Copilot</option>
+          <option value="anthropic">Anthropic (Prompt Cache)</option>
+          <option value="openai">OpenAI</option>
+          <option value="gemini">Google Gemini</option>
+        </select>
+      </div>
       <label class="checkbox-inline" style="margin:0;display:flex;align-items:center;gap:6px;cursor:pointer;">
         <input id="skipTestsCheckbox" type="checkbox" style="width:auto;" />
         <span>Skip Tests (<code>--skip-tests</code>)</span>
@@ -151,9 +160,56 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
         <button id="closeSettingsBtn" class="btn-secondary btn-sm" type="button">Close</button>
       </div>
       <div class="gate-modal-body">
-        <div style="margin-bottom:14px;">
-          <label for="modelOverrideInput">LLM Model Override (optional, e.g. claude-sonnet-4, gpt-4o)</label>
-          <input id="modelOverrideInput" type="text" placeholder="Leave blank for default tier routing" />
+        <div style="margin-bottom:16px;">
+          <label>LLM Provider &amp; Tier Model Routing (<code>sf-sdd.config.json</code>)</label>
+          <div class="row" style="margin-top:6px;">
+            <div>
+              <label for="providerSelect">Active LLM Provider</label>
+              <select id="providerSelect">
+                <option value="copilot">GitHub Copilot (SDK / VS Code LM)</option>
+                <option value="anthropic">Anthropic API (ANTHROPIC_API_KEY + Ephemeral Cache)</option>
+                <option value="openai">OpenAI API (OPENAI_API_KEY)</option>
+                <option value="gemini">Google Gemini API (GEMINI_API_KEY)</option>
+              </select>
+            </div>
+            <div>
+              <label for="modelOverrideInput">Global Model Override (optional, all tiers)</label>
+              <input id="modelOverrideInput" type="text" placeholder="Leave blank for per-tier routing" />
+            </div>
+          </div>
+          <div class="row" style="margin-top:8px;grid-template-columns:repeat(3,1fr);">
+            <div>
+              <label for="tierFastModelInput">Fast Tier Model (optional)</label>
+              <input id="tierFastModelInput" type="text" placeholder="e.g. claude-haiku-4-5" />
+            </div>
+            <div>
+              <label for="tierStandardModelInput">Standard Tier Model (optional)</label>
+              <input id="tierStandardModelInput" type="text" placeholder="e.g. claude-sonnet-4-5" />
+            </div>
+            <div>
+              <label for="tierReasoningModelInput">Reasoning Tier Model (optional)</label>
+              <input id="tierReasoningModelInput" type="text" placeholder="e.g. claude-opus-4-5" />
+            </div>
+          </div>
+        </div>
+        <div style="margin-bottom:16px;">
+          <label>Salesforce Validation &amp; Local Pre-Flight Gates (<code>sf-sdd.config.json</code>)</label>
+          <div class="row" style="margin-top:6px;">
+            <div>
+              <label for="minCoverageInput">Minimum Apex Code Coverage (%)</label>
+              <input id="minCoverageInput" type="number" min="0" max="100" value="75" />
+            </div>
+            <div style="display:flex;flex-direction:column;justify-content:center;gap:8px;padding-top:14px;">
+              <label style="margin:0;display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+                <input id="enforcePreflightCheckbox" type="checkbox" checked style="width:auto;" />
+                <span>Millisecond XML &amp; <code>-meta.xml</code> Pre-Flight Gate</span>
+              </label>
+              <label style="margin:0;display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+                <input id="enforceLwcJestCheckbox" type="checkbox" checked style="width:auto;" />
+                <span>Deterministic LWC Jest Gate (<code>sfdx-lwc-jest</code>)</span>
+              </label>
+            </div>
+          </div>
         </div>
         <div style="margin-bottom:16px;">
           <label>Step Retry &amp; Attempt Limits (<code>sf-sdd.config.json</code>)</label>
@@ -216,6 +272,7 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
       <button type="button" class="tab-btn" data-tab="tests">Tests &amp; Coverage <span id="tabCountTests" class="tab-count">0</span></button>
       <button type="button" class="tab-btn" data-tab="review">Review &amp; Quality <span id="tabCountReview" class="tab-count">0</span></button>
       <button type="button" class="tab-btn" data-tab="context">Context Window <span id="tabCountContext" class="tab-count">0</span></button>
+      <button type="button" class="tab-btn" data-tab="evals">Evals &amp; Benchmarks <span id="tabCountEvals" class="tab-count">6</span></button>
     </div>
 
     <div id="tab-feed" class="tab-panel active">
@@ -227,6 +284,7 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
     <div id="tab-tests" class="tab-panel"><div id="testsPanel"><span class="empty-feed">No Tester reports yet.</span></div></div>
     <div id="tab-review" class="tab-panel"><div id="reviewPanel"><span class="empty-feed">No Code Review yet.</span></div></div>
     <div id="tab-context" class="tab-panel"><div id="contextPanel"><span class="empty-feed">No context window metrics yet.</span></div></div>
+    <div id="tab-evals" class="tab-panel"><div id="evalsPanel"><span class="empty-feed">Loading Salesforce benchmark scenarios...</span></div></div>
   </div>
   </main>
 </div>

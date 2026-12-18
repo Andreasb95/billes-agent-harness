@@ -22,6 +22,7 @@ export interface UsageReportedEvent {
 
 export interface CopilotCliProviderOptions {
   modelOverride?: string;
+  tierModels?: Partial<Record<'fast' | 'standard' | 'reasoning', string>>;
   timeoutMs?: number;
   maxAgentTurns?: number;
   onModelSelected?: (event: ModelSelectionEvent) => void;
@@ -94,9 +95,14 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
   }
 
   async function resolveModel(tier: 'fast' | 'standard' | 'reasoning'): Promise<string | undefined> {
-    const perTier = process.env[`SF_SDD_MODEL_${tier.toUpperCase()}`];
-    if (perTier?.trim()) {
-      return perTier.trim();
+    const perTierEnv = process.env[`SF_SDD_MODEL_${tier.toUpperCase()}`];
+    if (perTierEnv?.trim()) {
+      return perTierEnv.trim();
+    }
+
+    const configuredTier = options?.tierModels?.[tier];
+    if (configuredTier?.trim()) {
+      return configuredTier.trim();
     }
 
     const explicit = options?.modelOverride || process.env.SF_SDD_MODEL || process.env.COPILOT_MODEL;
@@ -104,7 +110,14 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
       return explicit.trim();
     }
 
-    // Default to Copilot Fusion unless overridden
+    // Use a genuine fast/low-cost model for 'fast' tier when available, rather than defaulting to standard Fusion
+    if (tier === 'fast') {
+      const models = await ensureStartedAndListModels();
+      const fastPick = pickModelFromList(models, 'fast');
+      if (fastPick) return fastPick;
+    }
+
+    // Default standard/reasoning to Copilot Fusion unless disabled
     if (!process.env.SF_SDD_DISABLE_FUSION) {
       return 'fusion';
     }

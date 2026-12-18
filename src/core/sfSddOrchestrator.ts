@@ -1,4 +1,5 @@
 import { loadHarnessConfig } from '../config/schemas/qualityConfig';
+import { buildCodebaseFingerprint } from './codebaseFingerprint';
 import { IdeHostAdapter } from './hostAdapter';
 import { discoverSkills } from './skillLoader';
 import {
@@ -107,10 +108,11 @@ export async function runSalesforceSddPipeline(
   await persistSession(adapter, session);
 
   try {
-    const [rolePrompts, harnessConfig, skills] = await Promise.all([
+    const [rolePrompts, harnessConfig, skills, fingerprint] = await Promise.all([
       loadAllRolePrompts(adapter.workspaceRoot),
       loadHarnessConfig(adapter.workspaceRoot),
       discoverSkills(adapter.workspaceRoot),
+      buildCodebaseFingerprint(adapter.workspaceRoot),
     ]);
 
     const ctx: PipelineContext = {
@@ -120,6 +122,7 @@ export async function runSalesforceSddPipeline(
       harnessConfig,
       skillIndex: skills.map((s) => `- ${s.name}: ${s.description}`).join('\n'),
       attachedSection: formatAttachedFilesSection(attachedFiles),
+      projectFingerprint: fingerprint.promptSection || undefined,
       emitText,
     };
 
@@ -135,7 +138,7 @@ export async function runSalesforceSddPipeline(
     const branchInfo = await runBranchAndSandboxSyncStage(ctx, plan);
 
     // Stage 4 & 5: Developer Swarm <-> Tester Handover & Validation Loop
-    const devTestState = createDevTestCycleState(plan, branchInfo.devOrg, branchInfo.retrievedFiles);
+    const devTestState = createDevTestCycleState(plan, branchInfo.devOrg, branchInfo.retrievedFiles, session);
     if (STAGE_ORDER[session.currentStage] < STAGE_ORDER['review']) {
       await runDevTestValidationCycle(ctx, brief, plan, devTestState, harnessConfig.retries.devTestCycles);
       session.currentStage = 'review';

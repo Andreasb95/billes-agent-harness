@@ -79,6 +79,8 @@
     "vscode:prepublish": "npm run build:prod",
     "package:vsix": "npx @vscode/vsce package --no-dependencies",
     "ui": "node dist/cli.js ui",
+    "eval": "node dist/cli.js eval",
+    "eval:list": "node dist/cli.js eval --list",
     "sf-sdd": "node dist/cli.js"
   },
   "dependencies": {

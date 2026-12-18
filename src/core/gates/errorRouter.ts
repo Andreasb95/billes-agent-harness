@@ -90,6 +90,39 @@ export function routeFailuresToPackages(
     }
   }
 
+  // 2b. Route Apex code coverage threshold failures directly to Tester packages with uncovered line numbers
+  for (const covFailure of validationResult?.coverageFailures ?? []) {
+    const linesHint =
+      covFailure.uncoveredLines.length > 0
+        ? ` (uncovered lines: ${covFailure.uncoveredLines.join(', ')})`
+        : '';
+    const msg = `Apex coverage for ${covFailure.className} is ${covFailure.coveragePct}% (required >= ${covFailure.requiredPct}%)${linesHint}. Add assertions/tests exercising those branches.`;
+
+    const owningDevPkg = developerPackages.find((pkg) => {
+      const candidateFiles = new Set<string>([
+        ...pkg.allowedFiles,
+        ...(workedFilesByPackage?.get(pkg.id) ?? []),
+      ]);
+      return Array.from(candidateFiles).some((f) =>
+        new RegExp(`/${covFailure.className}\\.(cls|trigger)$`, 'i').test(f)
+      );
+    });
+
+    const targetTestPkgs = owningDevPkg
+      ? testPackages.filter((tp) => tp.targetDeveloperPackages.includes(owningDevPkg.id))
+      : [];
+
+    if (targetTestPkgs.length > 0) {
+      for (const tp of targetTestPkgs) {
+        appendError(brokenTestPackages, tp.id, msg);
+      }
+    } else if (testPackages.length > 0) {
+      appendError(brokenTestPackages, testPackages[0].id, msg);
+    } else {
+      unmappedErrors.push(msg);
+    }
+  }
+
   // 3. Route Tester-reported defects directly to Developer packages
   for (const defect of testerDefects) {
     const testCtx = defect.testName ? ` [${defect.testName}]` : '';

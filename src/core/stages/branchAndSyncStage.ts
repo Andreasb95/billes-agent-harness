@@ -110,7 +110,8 @@ export async function runBranchAndSandboxSyncStage(
   );
 
   if (resumedPastBranchSync) {
-    for (const f of allPlannedFiles) retrievedFiles.add(f);
+    const persisted = session.retrievedFiles ?? allPlannedFiles;
+    for (const f of persisted) retrievedFiles.add(f);
   } else if (devOrg) {
     adapter.reportProgress(`Shared Sandbox Sync: retrieving existing files from "${devOrg}" before coding...`);
     const retrieveRes = await retrieveExistingFilesFromSharedSandbox(
@@ -119,9 +120,15 @@ export async function runBranchAndSandboxSyncStage(
       allPlannedFiles,
       retrievedFiles
     );
+    session.retrievedFiles = Array.from(retrievedFiles);
     adapter.streamText(
       `\n### 3. Shared Sandbox Retrieve (${devOrg})\n- Retrieved existing files: ${retrieveRes.retrieved.length}\n- New/not-yet-in-org files: ${retrieveRes.skippedNewOrMissing.length}\n`
     );
+    if (retrieveRes.driftedFiles.length > 0) {
+      adapter.streamText(
+        `- **Org Drift Synced (${retrieveRes.driftedFiles.length} file(s) differed in sandbox vs Git base):** ${retrieveRes.driftedFiles.map((f) => `\`${f}\``).join(', ')}\n`
+      );
+    }
     if (retrieveRes.warnings.length > 0) {
       adapter.streamText(`- Warnings:\n${retrieveRes.warnings.map((w) => `  - ${w}`).join('\n')}\n`);
     }

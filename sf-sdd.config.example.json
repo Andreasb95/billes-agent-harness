@@ -1,9 +1,19 @@
 {
+  "provider": "copilot",
   "retries": {
     "jsonSchemaAttempts": 3,
     "devTestCycles": 3,
     "reviewRounds": 2,
     "reviewRepairCycles": 2
+  },
+  "budgets": {
+    "maxToolCallsPerAgent": 40,
+    "maxAgentTurns": 25
+  },
+  "validation": {
+    "minApexCoveragePct": 75,
+    "enforceLwcJest": true,
+    "enforceLocalMetadataPreflight": true
   },
   "reviewer": {
     "qualityTools": [

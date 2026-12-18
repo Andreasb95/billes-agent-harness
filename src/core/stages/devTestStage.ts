@@ -1,13 +1,20 @@
+import * as crypto from 'node:crypto';
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
 import { ArchitectBrief } from '../../config/schemas/architectBrief';
 import { DeveloperHandover } from '../../config/schemas/developerHandover';
 import { SwarmPlan, TestPackage, WorkPackage } from '../../config/schemas/swarmPlan';
 import { TesterDefect, TesterReport } from '../../config/schemas/testerReport';
 import { commitBranchChanges } from '../../tools/gitTools';
+import { createLwcJestTool } from '../../tools/lwcJestTool';
+import { loadSfdxProjectInfo } from '../../utils/sfdxProject';
 import { routeFailuresToPackages } from '../gates/errorRouter';
+import { runLocalMetadataPreflightGate } from '../gates/localMetadataPreflightGate';
 import { runSalesforceValidationGate, ValidationGateResult } from '../gates/salesforceValidationGate';
 import { runDeveloperSwarm, runTesterSwarm } from '../swarmScheduler';
 import { assertNotAborted } from '../telemetry';
 import { resolveDeveloperBlockers } from './blockerResolutionStage';
+import { SpecSession } from '../specStore';
 import { PipelineContext, persistSession } from './pipelineHelpers';
 
 export interface DevTestCycleState {
@@ -27,28 +34,45 @@ export interface DevTestCycleState {
 }
 
 /**
- * Creates the initial mutable state shared across development, test, and review-repair cycles.
+ * Creates the initial mutable state shared across development, test, and review-repair cycles,
+ * hydrating any previously persisted files/summaries when resuming an interrupted spec.
  */
 export function createDevTestCycleState(
   plan: SwarmPlan,
   devOrg: string | undefined,
-  retrievedFiles: Set<string>
+  retrievedFiles: Set<string>,
+  session?: SpecSession
 ): DevTestCycleState {
+  const workedFilesByPackage = new Map<string, Set<string>>();
+  for (const [pkgId, files] of Object.entries(session?.workedFilesByPackage ?? {})) {
+    workedFilesByPackage.set(pkgId, new Set(files));
+  }
+  const developerSummaries = new Map<string, string>(Object.entries(session?.developerSummaries ?? {}));
+
   return {
     devOrg,
     retrievedFiles,
-    developerSummaries: new Map<string, string>(),
-    developerHandovers: [],
+    developerSummaries,
+    developerHandovers: session?.developerHandovers ?? [],
     handoverWarnings: [],
-    createdFiles: new Set<string>(),
-    developerWorkedFilesByPackage: new Map<string, Set<string>>(),
+    createdFiles: new Set<string>(session?.createdFiles ?? []),
+    developerWorkedFilesByPackage: workedFilesByPackage,
     activeDevPackages: plan.developerPackages,
     activeTestPackages: plan.testPackages,
     devFeedbackByPackage: new Map<string, string[]>(),
     testFeedbackByPackage: new Map<string, string[]>(),
-    latestTesterReports: [],
+    latestTesterReports: session?.testerReports ?? [],
     latestValidationResult: undefined,
   };
+}
+
+function syncCycleStateToSession(state: DevTestCycleState, session: SpecSession): void {
+  session.retrievedFiles = Array.from(state.retrievedFiles);
+  session.createdFiles = Array.from(state.createdFiles);
+  session.workedFilesByPackage = Object.fromEntries(
+    Array.from(state.developerWorkedFilesByPackage.entries()).map(([k, set]) => [k, Array.from(set)])
+  );
+  session.developerSummaries = Object.fromEntries(state.developerSummaries.entries());
 }
 
 /**
@@ -64,8 +88,62 @@ export function collectWorkedOnFiles(plan: SwarmPlan, createdFiles: Set<string>)
   );
 }
 
+export async function computeFilesContentHash(workspaceRoot: string, relFiles: string[]): Promise<string> {
+  const hash = crypto.createHash('sha256');
+  for (const rel of [...relFiles].sort()) {
+    hash.update(rel);
+    try {
+      const content = await fs.readFile(path.resolve(workspaceRoot, rel));
+      hash.update(content);
+    } catch {
+      hash.update('<missing>');
+    }
+  }
+  return hash.digest('hex').slice(0, 16);
+}
+
+function extractProductionApexNames(files: string[]): string[] {
+  const names = new Set<string>();
+  for (const f of files) {
+    const m = f.match(/\/([A-Za-z0-9_]+)\.(cls|trigger)$/);
+    if (m && !/Test$/i.test(m[1])) {
+      names.add(m[1]);
+    }
+  }
+  return Array.from(names);
+}
+
+async function hasLwcJestConfigured(workspaceRoot: string): Promise<boolean> {
+  try {
+    const pkgRaw = await fs.readFile(path.join(workspaceRoot, 'package.json'), 'utf-8');
+    return pkgRaw.includes('sfdx-lwc-jest');
+  } catch {
+    return false;
+  }
+}
+
+function buildFailureFingerprint(
+  devErrors: Map<string, string[]>,
+  testErrors: Map<string, string[]>,
+  unmapped: string[]
+): string {
+  const parts = [
+    ...Array.from(devErrors.entries()).map(([k, v]) => `D:${k}:${v.join('|')}`),
+    ...Array.from(testErrors.entries()).map(([k, v]) => `T:${k}:${v.join('|')}`),
+    ...unmapped.map((u) => `U:${u}`),
+  ].sort();
+  return crypto.createHash('sha1').update(parts.join('\n')).digest('hex').slice(0, 12);
+}
+
+function injectOscillationEscalation(feedbackMap: Map<string, string[]>): void {
+  const notice =
+    'REPEATED FAILURE ESCALATION: The exact same validation/test failure persisted from the previous cycle. Do NOT repeat the same patch — inspect exact line numbers, imports, and metadata XML structure and change your implementation approach.';
+  for (const [pkgId, list] of feedbackMap.entries()) {
+    feedbackMap.set(pkgId, [notice, ...list]);
+  }
+}
 /**
- * Stage 4 & 5: Runs iterative Developer -> Compile Gate -> Tester -> Salesforce Validation cycles.
+ * Stage 4 & 5: Runs iterative Developer -> Pre-Flight -> Compile Gate -> Tester -> Validation/Coverage/Jest cycles.
  */
 export async function runDevTestValidationCycle(
   ctx: PipelineContext,
@@ -75,6 +153,9 @@ export async function runDevTestValidationCycle(
   maxCycles: number
 ): Promise<void> {
   const { adapter, session, rolePrompts, harnessConfig } = ctx;
+  const sfdxInfo = await loadSfdxProjectInfo(adapter.workspaceRoot);
+  const requireCompanionMeta = Boolean(state.devOrg || sfdxInfo.hasSfdxProjectJson);
+  let previousFailureFingerprint: string | undefined;
 
   for (let cycle = 1; cycle <= maxCycles; cycle++) {
     assertNotAborted(adapter);
@@ -99,6 +180,8 @@ export async function runDevTestValidationCycle(
           handovers: roundHandovers,
           handoverWarnings: state.handoverWarnings,
           maxToolCallsPerAgent: harnessConfig.budgets.maxToolCallsPerAgent,
+          maxJsonAttempts: harnessConfig.retries.jsonSchemaAttempts,
+          projectFingerprint: ctx.projectFingerprint,
           cycle,
         }
       );
@@ -108,8 +191,11 @@ export async function runDevTestValidationCycle(
       if (roundHandovers.length > 0) {
         state.developerHandovers = roundHandovers;
         session.developerHandovers = roundHandovers;
-        await persistSession(adapter, session);
+      }
+      syncCycleStateToSession(state, session);
+      await persistSession(adapter, session);
 
+      if (roundHandovers.length > 0) {
         const blockerOutcome = await resolveDeveloperBlockers(ctx, brief, plan, roundHandovers);
         if (blockerOutcome.action === 'stop') {
           throw new Error('Pipeline stopped at Developer blocker resolution gate.');
@@ -133,6 +219,35 @@ export async function runDevTestValidationCycle(
       );
       if (checkpoint.committed) {
         adapter.streamText(`- ${checkpoint.message}\n`);
+      }
+
+      // Fast local millisecond pre-flight check on developer XML & companion -meta.xml files before CLI compile
+      if (harnessConfig.validation.enforceLocalMetadataPreflight) {
+        const preflight = await runLocalMetadataPreflightGate(adapter.workspaceRoot, devFiles, {
+          requireCompanionMeta,
+        });
+        if (!preflight.success && cycle < maxCycles) {
+          const preflightRepair = routeFailuresToPackages(
+            plan.developerPackages,
+            plan.testPackages,
+            {
+              success: false,
+              componentFailures: preflight.failures,
+              testFailures: [],
+              coverageWarnings: [],
+            },
+            [],
+            state.developerWorkedFilesByPackage
+          );
+          if (preflightRepair.developerPackagesToRerun.length > 0) {
+            adapter.streamText(
+              `\nLocal metadata pre-flight caught ${preflight.failures.length} issue(s) in <15ms — returning directly to Developer...\n`
+            );
+            state.activeDevPackages = preflightRepair.developerPackagesToRerun;
+            state.devFeedbackByPackage = preflightRepair.brokenDeveloperPackages;
+            continue;
+          }
+        }
       }
     }
 
@@ -209,9 +324,11 @@ export async function runDevTestValidationCycle(
           maxToolCallsPerAgent: harnessConfig.budgets.maxToolCallsPerAgent,
           cycle,
           maxJsonAttempts: harnessConfig.retries.jsonSchemaAttempts,
+          projectFingerprint: ctx.projectFingerprint,
         }
       );
       session.testerReports = state.latestTesterReports;
+      syncCycleStateToSession(state, session);
       await persistSession(adapter, session);
     }
 
@@ -224,16 +341,85 @@ export async function runDevTestValidationCycle(
         : []
     );
 
-    // Deterministic Salesforce Validation Gate with Apex Tests (scoped strictly to worked-on files)
-    if (state.devOrg) {
+    const allWorkedFiles = collectWorkedOnFiles(plan, state.createdFiles);
+
+    // Local pre-flight gate on all Developer + Tester worked files
+    let preflightFailures: ValidationGateResult['componentFailures'] = [];
+    if (harnessConfig.validation.enforceLocalMetadataPreflight) {
+      const preflight = await runLocalMetadataPreflightGate(adapter.workspaceRoot, allWorkedFiles, {
+        requireCompanionMeta,
+      });
+      preflightFailures = preflight.failures;
+    }
+
+    // Deterministic LWC Jest Gate when LWC bundles and sfdx-lwc-jest are present
+    const touchedLwcFiles = allWorkedFiles.filter((f) => /\/lwc\/[A-Za-z0-9_]+\//.test(f));
+    if (
+      harnessConfig.validation.enforceLwcJest &&
+      touchedLwcFiles.length > 0 &&
+      (await hasLwcJestConfigured(adapter.workspaceRoot))
+    ) {
+      const lwcNames = Array.from(
+        new Set(
+          touchedLwcFiles
+            .map((f) => f.match(/\/lwc\/([A-Za-z0-9_]+)\//)?.[1])
+            .filter((n): n is string => Boolean(n))
+        )
+      );
+      adapter.reportProgress(`Running deterministic LWC Jest tests (${lwcNames.join(', ')})...`);
+      const jestTool = createLwcJestTool(adapter.workspaceRoot);
+      const jestRes = (await jestTool.execute({
+        testPathPattern: lwcNames.join('|'),
+        coverage: false,
+      })) as { passed: boolean; output: string };
+
+      if (!jestRes.passed) {
+        const ownerFile = touchedLwcFiles[0];
+        testerDefects.push({
+          filePath: ownerFile,
+          testName: 'sfdx-lwc-jest',
+          reason: `LWC Jest suite failed:\n${jestRes.output.slice(0, 1500)}`,
+        });
+      } else {
+        adapter.streamText('Deterministic LWC Jest gate passed.\n');
+      }
+    }
+
+    // Deterministic Salesforce Validation Gate with Apex Tests & Coverage (scoped strictly to worked-on files)
+    if (state.devOrg && preflightFailures.length === 0) {
       const allTestClasses = Array.from(new Set(plan.testPackages.flatMap((tp) => tp.testClassNames)));
+      const devOnlyFiles = Array.from(
+        new Set([...plan.developerPackages.flatMap((p) => p.allowedFiles), ...state.createdFiles])
+      );
+      const requiredApexClasses = extractProductionApexNames(devOnlyFiles);
+
       adapter.reportProgress(
         `Running deterministic Salesforce validation & Apex tests (${allTestClasses.join(', ')}) on "${state.devOrg}"...`
       );
       state.latestValidationResult = await runSalesforceValidationGate(adapter.workspaceRoot, state.devOrg, {
-        sourceDirs: collectWorkedOnFiles(plan, state.createdFiles),
+        sourceDirs: allWorkedFiles,
         testClasses: allTestClasses,
+        minCoveragePct: harnessConfig.validation.minApexCoveragePct,
+        requiredApexClasses,
       });
+
+      if (state.latestValidationResult.success && state.latestValidationResult.jobId) {
+        session.validatedDeployJob = {
+          jobId: state.latestValidationResult.jobId,
+          targetOrg: state.devOrg,
+          filesHash: await computeFilesContentHash(adapter.workspaceRoot, allWorkedFiles),
+          validatedAt: new Date().toISOString(),
+        };
+        await persistSession(adapter, session);
+      }
+    } else if (preflightFailures.length > 0) {
+      state.latestValidationResult = {
+        success: false,
+        componentFailures: preflightFailures,
+        testFailures: [],
+        coverageWarnings: [],
+        rawErrorSummary: `Local metadata pre-flight failed with ${preflightFailures.length} error(s).`,
+      };
     } else {
       state.latestValidationResult = undefined;
     }
@@ -251,6 +437,21 @@ export async function runDevTestValidationCycle(
       testerDefects,
       state.developerWorkedFilesByPackage
     );
+
+    const currentFingerprint = buildFailureFingerprint(
+      repair.brokenDeveloperPackages,
+      repair.brokenTestPackages,
+      repair.unmappedErrors
+    );
+    const isOscillating = previousFailureFingerprint === currentFingerprint;
+    previousFailureFingerprint = currentFingerprint;
+    if (isOscillating) {
+      adapter.streamText(
+        '\n> **Repeated Failure Detected:** Injecting oscillation-breaker escalation guidance into retry prompt.\n'
+      );
+      injectOscillationEscalation(repair.brokenDeveloperPackages);
+      injectOscillationEscalation(repair.brokenTestPackages);
+    }
 
     if (cycle === maxCycles) {
       const summaryMsgs = [

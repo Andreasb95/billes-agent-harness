@@ -17,8 +17,10 @@ export const DeveloperHandoverSchema = z.object({
   packageId: z.string().min(1),
   status: z.enum(['completed', 'blocked', 'partial']).default('completed'),
   summary: z.string().min(5),
-  fixedClaims: z.array(FixedClaimSchema).default([]),
   filesWritten: z.array(z.string()).default([]),
+  entryPoints: z.array(z.string()).default([]),
+  mockableCollaborators: z.array(z.string()).default([]),
+  fixedClaims: z.array(FixedClaimSchema).default([]),
   blockers: z.array(DeveloperBlockerSchema).default([]),
   notesForTester: z.string().optional(),
 });

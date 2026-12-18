@@ -27,6 +27,7 @@ export interface PipelineContext {
   harnessConfig: HarnessConfig;
   skillIndex: string;
   attachedSection: string;
+  projectFingerprint?: string;
   emitText: (markdown: string) => void;
 }
 

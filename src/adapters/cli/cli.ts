@@ -5,7 +5,9 @@ import { createRunRecorder } from '../../core/runRecorder';
 import { runSalesforceSddPipeline } from '../../core/sfSddOrchestrator';
 import { AttachedContextFile, listSpecSessions } from '../../core/specStore';
 import { UsageTracker } from '../../core/usageTracker';
-import { createCopilotCliProvider } from '../../providers/copilotCliProvider';
+import { EVAL_SCENARIOS } from '../../evals/scenarios';
+import { formatEvalScorecardMarkdown, runEvalSuite } from '../../evals/evalRunner';
+import { createUnifiedLlmProvider, resolveProviderName } from '../../providers/providerFactory';
 import { loadLastWorkspaceRoot, saveLastWorkspaceRoot, startWebUiServer } from '../ui/webUiServer';
 import { CliHostAdapter } from './cliHostAdapter';
 
@@ -31,7 +33,8 @@ async function main() {
         '  --resume <specId>         Resume an existing open/aborted/failed spec by ID',
         '  --dev-org, --org <alias>  Shared development sandbox org alias or username',
         '  --base-branch <branch>    Base Git branch to create the feature branch from',
-        '  --model <id>              Override Copilot model ID for all agent tiers',
+        '  --provider <name>         LLM provider: copilot (default), anthropic, openai, or gemini',
+        '  --model <id>              Override model ID for all agent tiers',
         '  --skip-tests              Skip Tester swarm and Apex test execution',
         '  --record                  Record LLM responses and file writes to .sf-sdd/recordings',
         '  --yes, -y                 Auto-approve intermediate spec/plan gates',
@@ -40,6 +43,8 @@ async function main() {
         'Commands:',
         '  sf-sdd ui                 Open the visual browser UI widget',
         '  sf-sdd specs              List open and completed specs in this project',
+        '  sf-sdd eval               Run the 6-scenario Salesforce SDD benchmark evaluation suite',
+        '  sf-sdd eval --list        List all available Salesforce benchmark scenarios',
         '  sf-sdd                    Start in interactive terminal mode',
       ].join('\n')
     );
@@ -59,6 +64,52 @@ async function main() {
     return;
   }
 
+  if (args[0] === 'eval') {
+    if (args.includes('--list')) {
+      console.log('Available Salesforce SDD Benchmark Scenarios:\n');
+      for (const s of EVAL_SCENARIOS) {
+        console.log(`  - ${s.id} [${s.domain}]: ${s.title}`);
+        console.log(`      ${s.featureRequest}\n`);
+      }
+      return;
+    }
+
+    const providerFlag = getFlagValue(args, '--provider');
+    const evalModel = getFlagValue(args, '--model');
+    const evalOrg = getFlagValue(args, '--dev-org') ?? getFlagValue(args, '--org');
+    const scenarioArg = getFlagValue(args, '--scenario');
+    const outArg = getFlagValue(args, '--out');
+    const strict = args.includes('--strict');
+    const cfg = await loadHarnessConfig(process.cwd()).catch(() => undefined);
+    const provider = resolveProviderName(providerFlag, cfg?.provider);
+    const scenarioIds = scenarioArg
+      ? scenarioArg
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : undefined;
+    const outputDir = outArg ? path.resolve(process.cwd(), outArg) : path.join(process.cwd(), '.sf-sdd', 'evals');
+
+    const { report, jsonPath, markdownPath } = await runEvalSuite({
+      scenarioIds,
+      provider,
+      modelOverride: evalModel,
+      devOrg: evalOrg,
+      outputDir,
+      onProgress: (msg) => console.log(`\x1b[36m${msg}\x1b[0m`),
+    });
+
+    console.log('\n' + formatEvalScorecardMarkdown(report));
+    if (markdownPath && jsonPath) {
+      console.log(`Scorecard saved to:\n  - ${markdownPath}\n  - ${jsonPath}`);
+    }
+    if (strict && report.passedScenarios < report.totalScenarios) {
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  const providerFlag = getFlagValue(args, '--provider');
   const modelOverride = getFlagValue(args, '--model');
   const projectDir = getFlagValue(args, '--project') ?? getFlagValue(args, '--cwd');
   const workspaceRoot = projectDir ? path.resolve(process.cwd(), projectDir) : process.cwd();
@@ -82,7 +133,11 @@ async function main() {
       }
     }
 
-    const { url, close } = await startWebUiServer(uiWorkspaceRoot, { modelOverride, openBrowser: true });
+    const { url, close } = await startWebUiServer(uiWorkspaceRoot, {
+      providerOverride: providerFlag,
+      modelOverride,
+      openBrowser: true,
+    });
     console.log(`\nSalesforce SDD Visual UI running at ${url}`);
     console.log('Press Ctrl+C to stop the server.\n');
     await new Promise<void>((resolve) => {
@@ -107,7 +162,9 @@ async function main() {
   const consumedIndexes = new Set<number>();
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    if (['--dev-org', '--org', '--base-branch', '--model', '--resume', '--project', '--cwd'].includes(arg)) {
+    if (
+      ['--dev-org', '--org', '--base-branch', '--provider', '--model', '--resume', '--project', '--cwd'].includes(arg)
+    ) {
       consumedIndexes.add(i);
       if (i + 1 < args.length) consumedIndexes.add(i + 1);
     } else if (arg === '--file') {
@@ -133,9 +190,12 @@ async function main() {
     maxTokensPerRun: harnessConfig?.budgets?.maxTokensPerRun,
   });
 
+  const activeProviderName = resolveProviderName(providerFlag, harnessConfig?.provider);
   let adapter: CliHostAdapter;
-  const provider = createCopilotCliProvider({
+  const provider = createUnifiedLlmProvider({
+    provider: activeProviderName,
     modelOverride,
+    tierModels: harnessConfig?.models,
     maxAgentTurns: harnessConfig?.budgets?.maxAgentTurns,
     onModelSelected: ({ tier, model, meta }) => {
       adapter?.onModelUsed({
@@ -156,7 +216,12 @@ async function main() {
     baseBranch,
     autoApprove,
     provider,
-    skipTests
+    skipTests,
+    (ev) => {
+      if (ev.status === 'running') {
+        usageTracker.recordToolCall(ev.role, ev.packageId);
+      }
+    }
   );
 
   if (!featureRequest && !resumeSpecId) {

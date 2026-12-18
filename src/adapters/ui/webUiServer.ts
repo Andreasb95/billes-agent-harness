@@ -16,7 +16,9 @@ import {
 } from '../../core/specStore';
 import { PipelineAbortedError } from '../../core/telemetry';
 import { UsageTracker, WorkflowUsageSummary } from '../../core/usageTracker';
-import { createCopilotCliProvider } from '../../providers/copilotCliProvider';
+import { EvalSuiteReport, runEvalSuite } from '../../evals/evalRunner';
+import { EVAL_SCENARIOS } from '../../evals/scenarios';
+import { createUnifiedLlmProvider, resolveProviderName } from '../../providers/providerFactory';
 import { getCurrentBranch, isGitRepo, listGitBranches } from '../../tools/gitTools';
 import { SfOrgInfo, listAuthenticatedOrgs } from '../../tools/sfCliTool';
 import { GateRequestEvent, ModelUsageInfo, PackageStatusInfo, ToolActivityInfo, UiEvent } from './uiEvents';
@@ -123,6 +125,27 @@ function parseAttachedFiles(rawFiles: unknown): AttachedContextFile[] {
     .map((f) => ({ name: f.name, content: f.content }));
 }
 
+export async function loadLatestEvalReport(workspaceRoot: string): Promise<EvalSuiteReport | undefined> {
+  const dir = path.join(workspaceRoot, '.sf-sdd', 'evals');
+  try {
+    const files = (await fs.readdir(dir)).filter((f) => f.startsWith('eval-') && f.endsWith('.json')).sort().reverse();
+    if (files.length === 0) return undefined;
+    const raw = await fs.readFile(path.join(dir, files[0]), 'utf-8');
+    return JSON.parse(raw) as EvalSuiteReport;
+  } catch {
+    return undefined;
+  }
+}
+
+export function getEvalScenariosMeta() {
+  return EVAL_SCENARIOS.map(({ id, title, domain, featureRequest }) => ({
+    id,
+    title,
+    domain,
+    featureRequest,
+  }));
+}
+
 const cachedOrgsByWorkspace = new Map<string, SfOrgInfo[]>();
 
 async function buildWorkspaceContext(
@@ -140,7 +163,7 @@ async function buildWorkspaceContext(
       .catch(() => {});
   }
 
-  const [orgs, gitRepo, specs, hasSfdxProject, qualityConfig] = await Promise.all([
+  const [orgs, gitRepo, specs, hasSfdxProject, qualityConfig, latestEvalReport] = await Promise.all([
     cachedOrgs !== undefined
       ? Promise.resolve(cachedOrgs)
       : onOrgsRefreshed
@@ -153,6 +176,7 @@ async function buildWorkspaceContext(
       .then(() => true)
       .catch(() => false),
     loadHarnessConfig(workspaceRoot).catch(() => ({ reviewer: { qualityTools: [] } })),
+    loadLatestEvalReport(workspaceRoot),
   ]);
 
   const [branches, currentBranch] = gitRepo
@@ -171,6 +195,8 @@ async function buildWorkspaceContext(
     specs,
     qualityConfig,
     modelOverride,
+    evalScenarios: getEvalScenariosMeta(),
+    latestEvalReport,
   };
 }
 
@@ -269,6 +295,7 @@ class UiSnapshotState {
 export async function startWebUiServer(
   initialWorkspaceRoot: string,
   options?: {
+    providerOverride?: string;
     modelOverride?: string;
     openBrowser?: boolean;
     persistWorkspace?: boolean;
@@ -421,6 +448,68 @@ export async function startWebUiServer(
         return;
       }
 
+      if (method === 'GET' && urlPath === '/api/evals') {
+        const latestEvalReport = await loadLatestEvalReport(currentWorkspaceRoot);
+        return sendJson(res, 200, {
+          scenarios: getEvalScenariosMeta(),
+          latestEvalReport,
+        });
+      }
+
+      if (method === 'POST' && urlPath === '/api/run_eval') {
+        if (isRunning) {
+          return sendJson(res, 409, { error: 'A workflow or benchmark is already running.' });
+        }
+        const body = await readJsonBody(req);
+        const scenarioIds = Array.isArray(body.scenarioIds)
+          ? body.scenarioIds.map((x) => String(x).trim()).filter(Boolean)
+          : undefined;
+        const reqProvider = typeof body.provider === 'string' && body.provider.trim() ? body.provider.trim() : undefined;
+        const reqModel =
+          typeof body.modelOverride === 'string' && body.modelOverride.trim()
+            ? body.modelOverride.trim()
+            : activeModelOverride;
+
+        const harnessConfig = await loadHarnessConfig(currentWorkspaceRoot).catch(() => undefined);
+        const resolvedProvider = resolveProviderName(reqProvider ?? options?.providerOverride, harnessConfig?.provider);
+
+        isRunning = true;
+        sendJson(res, 202, { started: true });
+        broadcast({
+          type: 'eval_started',
+          scenarioIds: scenarioIds ?? EVAL_SCENARIOS.map((s) => s.id),
+          provider: resolvedProvider,
+        });
+
+        runEvalSuite({
+          scenarioIds,
+          provider: resolvedProvider,
+          modelOverride: reqModel,
+          outputDir: path.join(currentWorkspaceRoot, '.sf-sdd', 'evals'),
+          onProgress: (message) => broadcast({ type: 'eval_progress', message }),
+        })
+          .then(({ report, markdownPath, jsonPath }) => {
+            broadcast({
+              type: 'eval_finished',
+              success: true,
+              report,
+              markdownPath,
+              jsonPath,
+            });
+          })
+          .catch((err: unknown) => {
+            broadcast({
+              type: 'eval_finished',
+              success: false,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          })
+          .finally(() => {
+            isRunning = false;
+          });
+        return;
+      }
+
       if (method === 'POST' && urlPath === '/api/start') {
         if (isRunning) {
           return sendJson(res, 409, { error: 'Workflow is already running.' });
@@ -450,8 +539,12 @@ export async function startWebUiServer(
           maxTokensPerRun: harnessConfig?.budgets?.maxTokensPerRun,
         });
 
-        const provider = createCopilotCliProvider({
+        const reqProvider = typeof body.provider === 'string' && body.provider.trim() ? body.provider.trim() : undefined;
+        const resolvedProvider = resolveProviderName(reqProvider ?? options?.providerOverride, harnessConfig?.provider);
+        const provider = createUnifiedLlmProvider({
+          provider: resolvedProvider,
           modelOverride: activeModelOverride,
+          tierModels: harnessConfig?.models,
           maxAgentTurns: harnessConfig?.budgets?.maxAgentTurns,
           onModelSelected: ({ tier, model, meta }) => {
             broadcast({
@@ -475,7 +568,13 @@ export async function startWebUiServer(
           currentWorkspaceRoot,
           devOrg,
           baseBranch,
-          broadcast,
+          (ev) => {
+            if (ev.type === 'tool_activity' && ev.status === 'running') {
+              const summary = usageTracker.recordToolCall(ev.role, ev.packageId);
+              broadcast({ type: 'workflow_usage', usage: summary });
+            }
+            broadcast(ev);
+          },
           provider,
           undefined,
           activeAbortController.signal,

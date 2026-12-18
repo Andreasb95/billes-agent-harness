@@ -12,8 +12,8 @@ import { wrapToolsWithBudget } from '../providers/llmDecorators';
 import { createLwcJestTool } from '../tools/lwcJestTool';
 import { createScopedTools, SharedSandboxWriteGuard } from '../tools/scopedFileTools';
 import { createSfCliTool } from '../tools/sfCliTool';
-import { extractJsonString } from '../utils/jsonExtractor';
 import { toCompactPromptSchemaJson } from '../utils/processRunner';
+import { loadSfdxProjectInfo } from '../utils/sfdxProject';
 import { IdeHostAdapter, ToolDefinition } from './hostAdapter';
 import { createLoadReferenceTool, loadRoleReferences } from './referenceLoader';
 import { indexRoleSkills } from './skillLoader';
@@ -33,6 +33,7 @@ export interface DeveloperSwarmOptions {
   maxConcurrency?: number;
   cycle?: number;
   maxJsonAttempts?: number;
+  projectFingerprint?: string;
 }
 
 export interface TesterSwarmOptions {
@@ -46,6 +47,7 @@ export interface TesterSwarmOptions {
   maxConcurrency?: number;
   cycle?: number;
   maxJsonAttempts?: number;
+  projectFingerprint?: string;
 }
 
 const SPECIALTY_DEFAULT_SKILLS: Record<WorkPackage['specialty'], string[]> = {
@@ -90,6 +92,7 @@ function buildPackageTools(params: {
   createdFiles?: Set<string>;
   devOrg?: string;
   retrievedFiles: Set<string>;
+  packagePrefixes?: string[];
   maxToolCallsPerAgent?: number;
 }): ToolDefinition[] {
   const {
@@ -103,6 +106,7 @@ function buildPackageTools(params: {
     createdFiles,
     devOrg,
     retrievedFiles,
+    packagePrefixes,
     maxToolCallsPerAgent,
   } = params;
   const policy = ROLE_POLICIES[role];
@@ -116,15 +120,29 @@ function buildPackageTools(params: {
     validateFiles.add(f);
   }
 
+  const loadedReferences = new Set<string>(policy.inlineReferences ?? []);
+  const loadedSkills = new Set<string>();
+  const flowWritePrerequisites =
+    role === 'developer'
+      ? {
+          extensions: ['.flow-meta.xml'],
+          requiredAnySkill: ['flows', 'automation-flow-generate'],
+          loadedReferences,
+          loadedSkills,
+        }
+      : undefined;
+
   const tools: ToolDefinition[] = [
     ...createScopedTools(adapter.workspaceRoot, allowedFiles, sandboxGuard, {
-      allowCreateUnderPrefixes: ['force-app/'],
+      allowCreateUnderPrefixes: packagePrefixes && packagePrefixes.length > 0 ? packagePrefixes : ['force-app/'],
       reservedFiles,
       createdFiles,
       writtenFiles,
       forbidTestClasses: role === 'developer',
+      forbidDeprecatedTestPatterns: role === 'tester',
+      writePrerequisites: flowWritePrerequisites,
     }),
-    createLoadReferenceTool(adapter.workspaceRoot, policy.references),
+    createLoadReferenceTool(adapter.workspaceRoot, policy.references, (refName) => loadedReferences.add(refName)),
   ];
 
   if (role === 'tester') {
@@ -157,9 +175,10 @@ async function runSingleDeveloperPackage(params: {
   adapter: IdeHostAdapter;
   options: DeveloperSwarmOptions;
   completedSummaries: Map<string, string>;
+  packagePrefixes: string[];
   cycle: number;
 }): Promise<void> {
-  const { pkg, plan, systemPrompt, adapter, options, completedSummaries, cycle } = params;
+  const { pkg, plan, systemPrompt, adapter, options, completedSummaries, packagePrefixes, cycle } = params;
   const policy = ROLE_POLICIES.developer;
 
   assertNotAborted(adapter);
@@ -198,10 +217,11 @@ async function runSingleDeveloperPackage(params: {
     createdFiles: options.createdFiles,
     devOrg: options.devOrg,
     retrievedFiles: options.retrievedFiles,
+    packagePrefixes,
     maxToolCallsPerAgent: options.maxToolCallsPerAgent,
   });
   const trackedTools = rawTools.map((t) =>
-    t.name === 'write_project_file'
+    t.name === 'write_project_file' || t.name === 'edit_project_file'
       ? {
           ...t,
           execute: async (args: unknown) => {
@@ -245,8 +265,11 @@ async function runSingleDeveloperPackage(params: {
           `RETRY / FIX FOR WORK PACKAGE (${pkg.id} / ${pkg.specialty}): ${pkg.title}`,
           orgContext,
           feedbackSection,
+          upstreamSection,
+          `ORIGINAL PACKAGE INSTRUCTIONS (preserve all existing requirements while fixing the reported issues):\n${pkg.instructions}`,
           `ALLOWED FILES:\n${pkg.allowedFiles.map((f) => `- ${f}`).join('\n')}`,
-          `Read the existing files on disk, apply the targeted fix, and respond with JSON matching DeveloperHandover (packageId="${pkg.id}").`,
+          skillIndexSection,
+          `Read the existing files on disk, apply the targeted fix, and respond EXCLUSIVELY with valid JSON matching DeveloperHandover (packageId="${pkg.id}").`,
         ]
       : [
           orgContext,
@@ -259,7 +282,7 @@ async function runSingleDeveloperPackage(params: {
           plan.existingFilesToRetrieve.length > 0
             ? `PRE-EXISTING FILES FLAGGED FOR SHARED SANDBOX RETRIEVAL:\n${plan.existingFilesToRetrieve.join(', ')}`
             : '',
-          `When finished (or if blocked), respond with JSON matching DeveloperHandover (packageId="${pkg.id}").`,
+          `When finished (or if blocked), respond EXCLUSIVELY with valid JSON matching DeveloperHandover (packageId="${pkg.id}").`,
         ]
   )
     .filter(Boolean)
@@ -273,31 +296,38 @@ async function runSingleDeveloperPackage(params: {
   });
 
   try {
-    const rawResponse = await adapter.generateCompletion(
+    const handover = await generateValidatedJson(
+      adapter,
       [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userPrompt },
       ],
       trackedTools,
+      DeveloperHandoverSchema,
       effectiveTier,
+      `Developer implementing ${pkg.title} (${pkg.id})`,
+      Math.max(1, options.maxJsonAttempts ?? 3),
       { role: 'developer', packageId: pkg.id }
     );
-    let summary = rawResponse;
-    try {
-      const parsed = DeveloperHandoverSchema.safeParse(JSON.parse(extractJsonString(rawResponse)));
-      if (parsed.success) {
-        const verification = verifyDeveloperHandover(parsed.data, actualWrittenInInvocation);
-        options.handovers?.push(verification.handover);
-        if (verification.warnings.length > 0) {
-          options.handoverWarnings?.push(...verification.warnings);
-          adapter.streamText(`\n> **Handover Warning (${pkg.id}):** ${verification.warnings.join(' ')}\n`);
-        }
-        summary = `${verification.handover.summary}${verification.handover.notesForTester ? `\nNotes for Tester: ${verification.handover.notesForTester}` : ''}`;
-      }
-    } catch {
-      // Plain-text summary fallback for backwards compatibility
+
+    const verification = verifyDeveloperHandover(handover, actualWrittenInInvocation);
+    options.handovers?.push(verification.handover);
+    if (verification.warnings.length > 0) {
+      options.handoverWarnings?.push(...verification.warnings);
+      adapter.streamText(`\n> **Handover Warning (${pkg.id}):** ${verification.warnings.join(' ')}\n`);
     }
-    completedSummaries.set(pkg.id, summary);
+
+    const summaryLines = [verification.handover.summary];
+    if (verification.handover.entryPoints.length > 0) {
+      summaryLines.push(`Entry Points: ${verification.handover.entryPoints.join(', ')}`);
+    }
+    if (verification.handover.mockableCollaborators.length > 0) {
+      summaryLines.push(`Mockable Collaborators: ${verification.handover.mockableCollaborators.join(', ')}`);
+    }
+    if (verification.handover.notesForTester) {
+      summaryLines.push(`Notes for Tester: ${verification.handover.notesForTester}`);
+    }
+    completedSummaries.set(pkg.id, summaryLines.join('\n'));
     adapter.onPackageStatus?.({
       packageId: pkg.id,
       kind: 'developer',
@@ -333,6 +363,7 @@ export async function runDeveloperSwarm(
   const remaining = new Map(activePackages.map((p) => [p.id, p]));
   const completedSummaries = new Map<string, string>(options.priorSummaries ?? []);
   const running = new Set<Promise<void>>();
+  const sfdxInfo = await loadSfdxProjectInfo(adapter.workspaceRoot);
   const roleReferences = await loadRoleReferences(
     adapter.workspaceRoot,
     ROLE_POLICIES.developer.references,
@@ -347,6 +378,7 @@ export async function runDeveloperSwarm(
   const sharedDeveloperSystemPrompt = [
     developerRoleMd,
     roleReferences,
+    options.projectFingerprint,
     `FEATURE: ${brief.featureTitle}`,
     `ACCEPTANCE CRITERIA:\n${brief.acceptanceCriteria.map((c) => `- ${c}`).join('\n')}`,
     `ARCHITECTURE SUMMARY: ${plan.architectureSummary}`,
@@ -383,6 +415,7 @@ export async function runDeveloperSwarm(
         adapter,
         options,
         completedSummaries,
+        packagePrefixes: sfdxInfo.packagePrefixes,
         cycle,
       }).finally(() => running.delete(task));
 
@@ -403,9 +436,10 @@ async function runSingleTesterPackage(params: {
   systemPrompt: string;
   adapter: IdeHostAdapter;
   options: TesterSwarmOptions;
+  packagePrefixes: string[];
   cycle: number;
 }): Promise<TesterReport> {
-  const { testPkg, plan, systemPrompt, adapter, options, cycle } = params;
+  const { testPkg, plan, systemPrompt, adapter, options, packagePrefixes, cycle } = params;
   const policy = ROLE_POLICIES.tester;
 
   assertNotAborted(adapter);
@@ -443,6 +477,7 @@ async function runSingleTesterPackage(params: {
     createdFiles: options.createdFiles,
     devOrg: options.devOrg,
     retrievedFiles: options.retrievedFiles,
+    packagePrefixes,
     maxToolCallsPerAgent: options.maxToolCallsPerAgent,
   });
 
@@ -473,8 +508,12 @@ async function runSingleTesterPackage(params: {
           `RETRY / FIX FOR TEST PACKAGE (${testPkg.id}): ${testPkg.title}`,
           orgContext,
           feedbackSection,
+          '=== TECHNICAL IMPLEMENTATION HANDOVER (FROM DEVELOPER — ORIENTATION ONLY, NOT REQUIREMENTS) ===',
+          handoverSections.join('\n\n'),
           `TEST CLASSES: ${testPkg.testClassNames.join(', ')}`,
+          `ORIGINAL TEST PACKAGE INSTRUCTIONS (preserve full AC coverage while fixing the issues):\n${testPkg.instructions}`,
           `ALLOWED FILES:\n${testPkg.allowedFiles.map((f) => `- ${f}`).join('\n')}`,
+          skillIndexSection,
           `Read existing test/production files, fix the issues, and respond EXCLUSIVELY with valid JSON matching TesterReport (packageId="${testPkg.id}").`,
         ]
       : [
@@ -556,6 +595,7 @@ export async function runTesterSwarm(
   const queue = [...testPackages];
   const reports: TesterReport[] = [];
   const running = new Set<Promise<void>>();
+  const sfdxInfo = await loadSfdxProjectInfo(adapter.workspaceRoot);
   const roleReferences = await loadRoleReferences(adapter.workspaceRoot, ROLE_POLICIES.tester.references);
   const testerReportJsonSchema = toCompactPromptSchemaJson(TesterReportSchema);
   const designSection = formatDesignDecisionsSection(
@@ -566,6 +606,7 @@ export async function runTesterSwarm(
   const sharedTesterSystemPrompt = [
     testerRoleMd,
     roleReferences,
+    options.projectFingerprint,
     '=== AUTHORITATIVE SPECIFICATION (FROM BUSINESS DEVELOPER — SOLE SOURCE OF TRUTH) ===',
     `FEATURE: ${brief.featureTitle}`,
     `ACCEPTANCE CRITERIA:\n${brief.acceptanceCriteria.map((c) => `- ${c}`).join('\n')}`,
@@ -592,6 +633,7 @@ export async function runTesterSwarm(
         systemPrompt: sharedTesterSystemPrompt,
         adapter,
         options,
+        packagePrefixes: sfdxInfo.packagePrefixes,
         cycle,
       })
         .then((report) => {
