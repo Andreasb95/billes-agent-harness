@@ -9,9 +9,16 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Salesforce SDD Agent Harness</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230176d3'/%3E%3Cpath d='M9 17l4 4 10-10' stroke='white' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
 <style>${getUiStyles()}</style>
 </head>
 <body>
+<div id="startupOverlay" class="startup-overlay">
+  <div class="startup-card">
+    <div class="startup-spinner"></div>
+    <div>Initializing Salesforce SDD Harness...</div>
+  </div>
+</div>
 <div class="app-shell">
   <aside class="sidebar">
     <div class="card" id="historyCard">
@@ -92,8 +99,12 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
         <div id="attachedFilesList" class="file-chips"></div>
       </div>
     </div>
-    <div class="actions">
+    <div class="actions" style="align-items:center;">
       <button id="startBtn" class="btn-primary">Start SDD Workflow</button>
+      <label class="checkbox-inline" style="margin:0;display:flex;align-items:center;gap:6px;cursor:pointer;">
+        <input id="skipTestsCheckbox" type="checkbox" style="width:auto;" />
+        <span>Skip Tests (<code>--skip-tests</code>)</span>
+      </label>
     </div>
   </div>
 
@@ -165,6 +176,19 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
             </div>
           </div>
         </div>
+        <div style="margin-bottom:16px;">
+          <label>Token &amp; Cost Budgets (<code>sf-sdd.config.json</code>)</label>
+          <div class="row" style="margin-top:6px;">
+            <div>
+              <label for="budgetToolCallsInput">Max Tool Calls per Agent</label>
+              <input id="budgetToolCallsInput" type="number" min="1" max="1000" value="80" />
+            </div>
+            <div>
+              <label for="budgetCreditsInput">Max AI Credits per Run (optional)</label>
+              <input id="budgetCreditsInput" type="number" min="0" step="0.1" placeholder="Unlimited" />
+            </div>
+          </div>
+        </div>
         <label>Configured Quality Tools (<code>sf-sdd.config.json</code>)</label>
         <div id="settingsToolsList"></div>
       </div>
@@ -182,6 +206,7 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
       <span id="liveStatus">Waiting to start...</span>
       <span id="cycleBadge" class="pill pill-open hidden">Cycle 1/3</span>
     </div>
+    <div id="usageBar" class="usage-bar hidden"></div>
 
     <div class="tabs-bar">
       <button type="button" class="tab-btn active" data-tab="feed">Live Feed</button>
@@ -190,6 +215,7 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
       <button type="button" class="tab-btn" data-tab="dag">Swarm &amp; DAG <span id="tabCountDag" class="tab-count">0</span></button>
       <button type="button" class="tab-btn" data-tab="tests">Tests &amp; Coverage <span id="tabCountTests" class="tab-count">0</span></button>
       <button type="button" class="tab-btn" data-tab="review">Review &amp; Quality <span id="tabCountReview" class="tab-count">0</span></button>
+      <button type="button" class="tab-btn" data-tab="context">Context Window <span id="tabCountContext" class="tab-count">0</span></button>
     </div>
 
     <div id="tab-feed" class="tab-panel active">
@@ -200,6 +226,7 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
     <div id="tab-dag" class="tab-panel"><div id="dagPanel"><span class="empty-feed">No SwarmPlan yet.</span></div></div>
     <div id="tab-tests" class="tab-panel"><div id="testsPanel"><span class="empty-feed">No Tester reports yet.</span></div></div>
     <div id="tab-review" class="tab-panel"><div id="reviewPanel"><span class="empty-feed">No Code Review yet.</span></div></div>
+    <div id="tab-context" class="tab-panel"><div id="contextPanel"><span class="empty-feed">No context window metrics yet.</span></div></div>
   </div>
   </main>
 </div>

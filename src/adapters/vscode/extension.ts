@@ -9,6 +9,7 @@ import {
   loadSpecSession,
 } from '../../core/specStore';
 import { PipelineAbortedError } from '../../core/telemetry';
+import { wrapToolsWithBudget } from '../../providers/llmDecorators';
 import { getCurrentBranch, isGitRepo, listGitBranches } from '../../tools/gitTools';
 import { listAuthenticatedOrgs } from '../../tools/sfCliTool';
 import { getUiHtml } from '../ui/uiHtml';
@@ -27,6 +28,8 @@ export interface RunPipelineToolInput {
 interface VsCodeAdapterOptions {
   devOrg?: string;
   baseBranch?: string;
+  skipTests?: boolean;
+  maxToolCallsPerAgent?: number;
   toolInvocationToken?: vscode.ChatParticipantToolToken;
   progressReporter?: vscode.Progress<{ message?: string }>;
 }
@@ -43,6 +46,7 @@ function createVsCodeHostAdapter(
     workspaceRoot,
     devOrg: options.devOrg,
     baseBranch: options.baseBranch,
+    skipTests: options.skipTests,
     getTranscript: () => transcriptChunks.join(''),
     streamText: (md: string) => {
       transcriptChunks.push(md);
@@ -111,21 +115,24 @@ function createVsCodeHostAdapter(
       return value.trim();
     },
     getExternalTools: () =>
-      vscode.lm.tools
-        .filter((t) => t.name !== PIPELINE_TOOL_NAME)
-        .map((t) => ({
-          name: t.name,
-          description: t.description,
-          inputSchema: (t.inputSchema as Record<string, unknown>) ?? {},
-          execute: async (args) => {
-            const res = await vscode.lm.invokeTool(
-              t.name,
-              { input: args as object, toolInvocationToken: options.toolInvocationToken },
-              token
-            );
-            return res.content;
-          },
-        })),
+      wrapToolsWithBudget(
+        vscode.lm.tools
+          .filter((t) => t.name !== PIPELINE_TOOL_NAME)
+          .map((t) => ({
+            name: t.name,
+            description: t.description,
+            inputSchema: (t.inputSchema as Record<string, unknown>) ?? {},
+            execute: async (args) => {
+              const res = await vscode.lm.invokeTool(
+                t.name,
+                { input: args as object, toolInvocationToken: options.toolInvocationToken },
+                token
+              );
+              return res.content;
+            },
+          })),
+        { maxToolCalls: options.maxToolCallsPerAgent }
+      ),
     generateCompletion: async (messages: ChatMessage[], tools: ToolDefinition[], tier) => {
       const family = tier === 'fast' ? 'gpt-4o-mini' : 'claude-sonnet-4';
       const [model] = await vscode.lm.selectChatModels({ vendor: 'copilot', family });
@@ -227,6 +234,13 @@ export function activate(context: vscode.ExtensionContext) {
       return;
     }
 
+    const testPhaseChoice = await vscode.window.showQuickPick(
+      ['Run tests (Developer + Tester)', 'Skip tests (--skip-tests)'],
+      { title: 'Test Phase Mode', placeHolder: 'Choose whether to run Tester swarm & Apex tests', ignoreFocusOut: true }
+    );
+    if (!testPhaseChoice) return;
+    const skipTests = testPhaseChoice.startsWith('Skip');
+
     outputChannel.show(true);
     await vscode.window.withProgress(
       {
@@ -235,10 +249,15 @@ export function activate(context: vscode.ExtensionContext) {
         cancellable: true,
       },
       async (progress, token) => {
+        const cfg = await loadHarnessConfig(workspaceRoot).catch(() => undefined);
         const adapter = createVsCodeHostAdapter(
           workspaceRoot,
           outputChannel,
-          { progressReporter: progress },
+          {
+            progressReporter: progress,
+            skipTests,
+            maxToolCallsPerAgent: cfg?.budgets?.maxToolCallsPerAgent,
+          },
           token
         );
         await runSalesforceSddPipeline(featureRequest.trim(), adapter);

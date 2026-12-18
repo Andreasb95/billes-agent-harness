@@ -10,3 +10,4 @@ bootstrap.mjs.txt
 .vscode/sf-intelligence-index.json
 *.vsix
 .sf-sdd/
+specs/

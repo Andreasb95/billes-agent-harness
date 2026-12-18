@@ -1,7 +1,10 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { loadHarnessConfig } from '../../config/schemas/qualityConfig';
+import { createRunRecorder } from '../../core/runRecorder';
 import { runSalesforceSddPipeline } from '../../core/sfSddOrchestrator';
 import { AttachedContextFile, listSpecSessions } from '../../core/specStore';
+import { UsageTracker } from '../../core/usageTracker';
 import { createCopilotCliProvider } from '../../providers/copilotCliProvider';
 import { loadLastWorkspaceRoot, saveLastWorkspaceRoot, startWebUiServer } from '../ui/webUiServer';
 import { CliHostAdapter } from './cliHostAdapter';
@@ -29,6 +32,8 @@ async function main() {
         '  --dev-org, --org <alias>  Shared development sandbox org alias or username',
         '  --base-branch <branch>    Base Git branch to create the feature branch from',
         '  --model <id>              Override Copilot model ID for all agent tiers',
+        '  --skip-tests              Skip Tester swarm and Apex test execution',
+        '  --record                  Record LLM responses and file writes to .sf-sdd/recordings',
         '  --yes, -y                 Auto-approve intermediate spec/plan gates',
         '  --help, -h                Show this help message',
         '',
@@ -92,6 +97,8 @@ async function main() {
   }
 
   const autoApprove = args.includes('--yes') || args.includes('-y');
+  const skipTests = args.includes('--skip-tests');
+  const recordRun = args.includes('--record');
   const devOrg = getFlagValue(args, '--dev-org') ?? getFlagValue(args, '--org');
   const baseBranch = getFlagValue(args, '--base-branch');
   const resumeSpecId = getFlagValue(args, '--resume');
@@ -120,9 +127,16 @@ async function main() {
     .join(' ')
     .trim();
 
+  const harnessConfig = await loadHarnessConfig(workspaceRoot).catch(() => undefined);
+  const usageTracker = new UsageTracker({
+    maxCreditsPerRun: harnessConfig?.budgets?.maxCreditsPerRun,
+    maxTokensPerRun: harnessConfig?.budgets?.maxTokensPerRun,
+  });
+
   let adapter: CliHostAdapter;
   const provider = createCopilotCliProvider({
     modelOverride,
+    maxAgentTurns: harnessConfig?.budgets?.maxAgentTurns,
     onModelSelected: ({ tier, model, meta }) => {
       adapter?.onModelUsed({
         role: meta?.role ?? 'unknown',
@@ -132,13 +146,17 @@ async function main() {
         timestamp: new Date().toISOString(),
       });
     },
+    onUsage: (u) => {
+      usageTracker.recordUsage(u);
+    },
   });
   adapter = new CliHostAdapter(
     workspaceRoot,
     devOrg,
     baseBranch,
     autoApprove,
-    provider
+    provider,
+    skipTests
   );
 
   if (!featureRequest && !resumeSpecId) {
@@ -149,12 +167,27 @@ async function main() {
     );
   }
 
+  const recorder = recordRun ? createRunRecorder(adapter, featureRequest) : undefined;
+  const effectiveAdapter = recorder ? recorder.adapter : adapter;
+
   try {
-    await runSalesforceSddPipeline(featureRequest, adapter, {
+    await runSalesforceSddPipeline(featureRequest, effectiveAdapter, {
       attachedFiles: attachedFiles.length > 0 ? attachedFiles : undefined,
       resumeSpecId,
     });
   } finally {
+    if (recorder) {
+      const savedPath = await recorder.save().catch(() => undefined);
+      if (savedPath) {
+        console.log(`\nRun recording saved to: ${savedPath}`);
+      }
+    }
+    const summary = usageTracker.getSummary();
+    if (summary.totalCalls > 0) {
+      console.log(
+        `\nUsage Summary: ${summary.totalInputTokens} input (${summary.totalCacheReadTokens} cached) / ${summary.totalOutputTokens} output tokens, ${summary.totalAiCredits.toFixed(4)} AI credits across ${summary.totalCalls} LLM call(s).`
+      );
+    }
     await provider.dispose();
   }
 }

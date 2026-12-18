@@ -1,16 +1,21 @@
 import { ArchitectBrief } from '../../config/schemas/architectBrief';
+import { DeveloperHandover } from '../../config/schemas/developerHandover';
 import { SwarmPlan, TestPackage, WorkPackage } from '../../config/schemas/swarmPlan';
 import { TesterDefect, TesterReport } from '../../config/schemas/testerReport';
+import { commitBranchChanges } from '../../tools/gitTools';
 import { routeFailuresToPackages } from '../gates/errorRouter';
 import { runSalesforceValidationGate, ValidationGateResult } from '../gates/salesforceValidationGate';
 import { runDeveloperSwarm, runTesterSwarm } from '../swarmScheduler';
 import { assertNotAborted } from '../telemetry';
+import { resolveDeveloperBlockers } from './blockerResolutionStage';
 import { PipelineContext, persistSession } from './pipelineHelpers';
 
 export interface DevTestCycleState {
   devOrg?: string;
   retrievedFiles: Set<string>;
   developerSummaries: Map<string, string>;
+  developerHandovers: DeveloperHandover[];
+  handoverWarnings: string[];
   createdFiles: Set<string>;
   developerWorkedFilesByPackage: Map<string, Set<string>>;
   activeDevPackages: WorkPackage[];
@@ -33,6 +38,8 @@ export function createDevTestCycleState(
     devOrg,
     retrievedFiles,
     developerSummaries: new Map<string, string>(),
+    developerHandovers: [],
+    handoverWarnings: [],
     createdFiles: new Set<string>(),
     developerWorkedFilesByPackage: new Map<string, Set<string>>(),
     activeDevPackages: plan.developerPackages,
@@ -75,6 +82,7 @@ export async function runDevTestValidationCycle(
     adapter.streamText(`\n### 4. Development & Testing Cycle (${cycle}/${maxCycles})\n`);
 
     if (state.activeDevPackages.length > 0) {
+      const roundHandovers: DeveloperHandover[] = [];
       const roundSummaries = await runDeveloperSwarm(
         state.activeDevPackages,
         brief,
@@ -88,11 +96,43 @@ export async function runDevTestValidationCycle(
           workedFilesByPackage: state.developerWorkedFilesByPackage,
           priorSummaries: state.developerSummaries,
           feedbackByPackage: state.devFeedbackByPackage,
+          handovers: roundHandovers,
+          handoverWarnings: state.handoverWarnings,
+          maxToolCallsPerAgent: harnessConfig.budgets.maxToolCallsPerAgent,
           cycle,
         }
       );
       for (const [id, summary] of roundSummaries) {
         state.developerSummaries.set(id, summary);
+      }
+      if (roundHandovers.length > 0) {
+        state.developerHandovers = roundHandovers;
+        session.developerHandovers = roundHandovers;
+        await persistSession(adapter, session);
+
+        const blockerOutcome = await resolveDeveloperBlockers(ctx, brief, plan, roundHandovers);
+        if (blockerOutcome.action === 'stop') {
+          throw new Error('Pipeline stopped at Developer blocker resolution gate.');
+        }
+        if (blockerOutcome.guidanceByPackage.size > 0 && cycle < maxCycles) {
+          state.activeDevPackages = plan.developerPackages.filter((p) =>
+            blockerOutcome.guidanceByPackage.has(p.id)
+          );
+          state.devFeedbackByPackage = blockerOutcome.guidanceByPackage;
+          continue;
+        }
+      }
+
+      const devFiles = Array.from(
+        new Set([...plan.developerPackages.flatMap((p) => p.allowedFiles), ...state.createdFiles])
+      );
+      const checkpoint = await commitBranchChanges(
+        adapter.workspaceRoot,
+        `chore(sf-sdd): developer checkpoint cycle ${cycle}`,
+        devFiles
+      );
+      if (checkpoint.committed) {
+        adapter.streamText(`- ${checkpoint.message}\n`);
       }
     }
 
@@ -107,7 +147,13 @@ export async function runDevTestValidationCycle(
       });
 
       if (!compileGate.success) {
-        const compileRepair = routeFailuresToPackages(plan.developerPackages, [], compileGate, []);
+        const compileRepair = routeFailuresToPackages(
+          plan.developerPackages,
+          plan.testPackages,
+          compileGate,
+          [],
+          state.developerWorkedFilesByPackage
+        );
         if (compileRepair.developerPackagesToRerun.length > 0) {
           adapter.streamText(
             `\nCompile validation failed in ${compileRepair.brokenDeveloperPackages.size} developer package(s) — returning to Developer...\n`
@@ -116,9 +162,33 @@ export async function runDevTestValidationCycle(
           state.devFeedbackByPackage = compileRepair.brokenDeveloperPackages;
           continue;
         }
-        throw new Error(`Salesforce compile gate failed with unmapped errors: ${compileGate.rawErrorSummary}`);
+        if (
+          !(adapter.skipTests || session.skipTests) &&
+          plan.testPackages.length > 0 &&
+          cycle < maxCycles
+        ) {
+          adapter.streamText(
+            '\nUnmapped compile errors detected — routing to Tester for diagnosis before stopping...\n'
+          );
+          const diagMsg = `Unmapped compile error(s) — diagnose root cause and report defects:\n${compileGate.rawErrorSummary}`;
+          const diagMap = new Map<string, string[]>();
+          for (const tp of plan.testPackages) {
+            diagMap.set(tp.id, [diagMsg]);
+          }
+          state.testFeedbackByPackage = diagMap;
+          state.activeTestPackages = plan.testPackages;
+        } else {
+          throw new Error(`Salesforce compile gate failed with unmapped errors: ${compileGate.rawErrorSummary}`);
+        }
+      } else {
+        adapter.streamText('Developer compile check passed.\n');
       }
-      adapter.streamText('Developer compile check passed.\n');
+    }
+
+    const skipTests = Boolean(adapter.skipTests || session.skipTests);
+    if (skipTests) {
+      adapter.streamText('\n**skipTests enabled** — skipping Tester swarm and Apex test execution.\n');
+      return;
     }
 
     // Handover to Tester Swarm
@@ -136,6 +206,7 @@ export async function runDevTestValidationCycle(
           developerWorkedFilesByPackage: state.developerWorkedFilesByPackage,
           developerSummaries: state.developerSummaries,
           feedbackByPackage: state.testFeedbackByPackage,
+          maxToolCallsPerAgent: harnessConfig.budgets.maxToolCallsPerAgent,
           cycle,
           maxJsonAttempts: harnessConfig.retries.jsonSchemaAttempts,
         }
@@ -177,7 +248,8 @@ export async function runDevTestValidationCycle(
       plan.developerPackages,
       plan.testPackages,
       state.latestValidationResult,
-      testerDefects
+      testerDefects,
+      state.developerWorkedFilesByPackage
     );
 
     if (cycle === maxCycles) {

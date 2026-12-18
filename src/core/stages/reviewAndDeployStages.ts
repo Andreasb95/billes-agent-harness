@@ -1,8 +1,10 @@
 import { ROLE_POLICIES, isToolAllowed, resolveEffectiveTier } from '../../config/agentPolicies';
 import { ArchitectBrief } from '../../config/schemas/architectBrief';
+import { formatDesignDecisionsSection } from '../../config/schemas/designDecisions';
 import { QualityToolConfig } from '../../config/schemas/qualityConfig';
 import { ReviewVerdict, ReviewVerdictSchema } from '../../config/schemas/reviewVerdict';
-import { SwarmPlan } from '../../config/schemas/swarmPlan';
+import { SwarmPlan, TestPackage, WorkPackage } from '../../config/schemas/swarmPlan';
+import { wrapToolsWithBudget } from '../../providers/llmDecorators';
 import {
   commitAndPushBranch,
   createGitDiffTool,
@@ -12,12 +14,31 @@ import {
 import { createQualityToolsTool, runConfiguredQualityTool } from '../../tools/qualityTools';
 import { createScopedTools } from '../../tools/scopedFileTools';
 import { createSfDeployTool, listAuthenticatedOrgs } from '../../tools/sfCliTool';
-import { toSchemaJson } from '../../utils/processRunner';
+import { toCompactPromptSchemaJson } from '../../utils/processRunner';
 import { SpecSession } from '../specStore';
 import { assertNotAborted, wrapToolsWithTelemetry } from '../telemetry';
 import { BranchAndSyncResult } from './branchAndSyncStage';
 import { DevTestCycleState, collectWorkedOnFiles, runDevTestValidationCycle } from './devTestStage';
 import { PipelineContext, askReviewGate, generateValidatedJson, persistSession } from './pipelineHelpers';
+
+export interface OwningPackagesResult {
+  developerPackages: WorkPackage[];
+  testPackages: TestPackage[];
+}
+
+/**
+ * Finds the developer and/or test packages that own a given file path.
+ */
+export function findOwningPackages(filePath: string, plan: SwarmPlan): OwningPackagesResult {
+  const norm = filePath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const matches = (allowed: string[]) =>
+    allowed.some((f) => f === norm || f.endsWith(`/${norm}`) || norm.endsWith(`/${f}`));
+
+  return {
+    developerPackages: plan.developerPackages.filter((p) => matches(p.allowedFiles)),
+    testPackages: plan.testPackages.filter((tp) => matches(tp.allowedFiles)),
+  };
+}
 
 function routeReviewIssuesToState(
   verdict: ReviewVerdict,
@@ -33,21 +54,20 @@ function routeReviewIssuesToState(
     if (issue.severity === 'minor') continue;
     const msg = `[Reviewer ${issue.severity}] ${issue.filePath}: ${issue.description} — ${issue.recommendation}`;
 
+    const owners = findOwningPackages(issue.filePath, plan);
     if (issue.ownerRole === 'developer') {
-      const owner =
-        (issue.packageId && plan.developerPackages.find((p) => p.id === issue.packageId)) ||
-        plan.developerPackages.find((p) => p.allowedFiles.includes(issue.filePath));
-      if (owner) {
-        devRerunSet.add(owner.id);
-        devFeedback.set(owner.id, [...(devFeedback.get(owner.id) ?? []), msg]);
+      const explicit = issue.packageId ? plan.developerPackages.find((p) => p.id === issue.packageId) : undefined;
+      const target = explicit ?? owners.developerPackages[0];
+      if (target) {
+        devRerunSet.add(target.id);
+        devFeedback.set(target.id, [...(devFeedback.get(target.id) ?? []), msg]);
       }
     } else {
-      const owner =
-        (issue.packageId && plan.testPackages.find((p) => p.id === issue.packageId)) ||
-        plan.testPackages.find((p) => p.allowedFiles.includes(issue.filePath));
-      if (owner) {
-        testRerunSet.add(owner.id);
-        testFeedback.set(owner.id, [...(testFeedback.get(owner.id) ?? []), msg]);
+      const explicit = issue.packageId ? plan.testPackages.find((p) => p.id === issue.packageId) : undefined;
+      const target = explicit ?? owners.testPackages[0];
+      if (target) {
+        testRerunSet.add(target.id);
+        testFeedback.set(target.id, [...(testFeedback.get(target.id) ?? []), msg]);
       }
     }
   }
@@ -83,14 +103,19 @@ async function runAutoQualityTools(
 
   const reports: string[] = [];
   const summaries: NonNullable<SpecSession['qualityResults']> = [];
-  adapter.reportProgress(`Running ${autoTools.length} configured code quality tool(s)...`);
+  adapter.reportProgress(`Running ${autoTools.length} configured code quality tool(s) in parallel...`);
+  assertNotAborted(adapter);
 
-  for (const qTool of autoTools) {
-    assertNotAborted(adapter);
-    const result = await runConfiguredQualityTool(adapter.workspaceRoot, qTool, {
-      targetFiles: allModifiedFiles,
-      branch: featureBranch,
-    });
+  const results = await Promise.all(
+    autoTools.map((qTool) =>
+      runConfiguredQualityTool(adapter.workspaceRoot, qTool, {
+        targetFiles: allModifiedFiles,
+        branch: featureBranch,
+      })
+    )
+  );
+
+  for (const result of results) {
     summaries.push({
       id: result.toolId,
       name: result.name,
@@ -102,8 +127,13 @@ async function runAutoQualityTools(
     adapter.streamText(
       `- Quality Tool **${result.name}** (\`${result.preset}\`): ${result.status.toUpperCase()} — ${result.summary}\n`
     );
+    const MAX_REPORT_DETAILS_CHARS = 2_000;
+    const compactDetails =
+      result.details.length > MAX_REPORT_DETAILS_CHARS
+        ? `${result.details.slice(0, MAX_REPORT_DETAILS_CHARS)}\n... [truncated; call run_quality_tool for full details]`
+        : result.details;
     reports.push(
-      `### ${result.name} (${result.toolId} / ${result.preset}) -> ${result.status.toUpperCase()}\nSummary: ${result.summary}\nDetails:\n${result.details}`
+      `### ${result.name} (${result.toolId} / ${result.preset}) -> ${result.status.toUpperCase()}\nSummary: ${result.summary}\nDetails:\n${compactDetails}`
     );
   }
 
@@ -123,35 +153,52 @@ async function runReviewerRoundLoop(
   const { adapter, session, rolePrompts, harnessConfig } = ctx;
   const revPolicy = ROLE_POLICIES.reviewer;
   const enabledQualityTools = harnessConfig.reviewer.qualityTools.filter((t) => t.enabled);
-  const reviewJsonSchema = JSON.stringify(toSchemaJson(ReviewVerdictSchema), null, 2);
+  const reviewJsonSchema = toCompactPromptSchemaJson(ReviewVerdictSchema);
   const retryLimits = harnessConfig.retries;
 
   const revTools = wrapToolsWithTelemetry(
     adapter,
     'reviewer',
-    [
-      ...createScopedTools(adapter.workspaceRoot, []),
-      createGitDiffTool(adapter.workspaceRoot, branchInfo.baseBranch),
-      ...(enabledQualityTools.length > 0
-        ? [
-            createQualityToolsTool(adapter.workspaceRoot, enabledQualityTools, {
-              targetFiles: allModifiedFiles,
-              branch: branchInfo.featureBranch,
-            }),
-          ]
-        : []),
-      ...(adapter.getExternalTools?.() ?? []),
-    ].filter((t) => isToolAllowed(t.name, revPolicy.allowedTools))
+    wrapToolsWithBudget(
+      [
+        ...createScopedTools(adapter.workspaceRoot, []),
+        createGitDiffTool(adapter.workspaceRoot, branchInfo.baseBranch),
+        ...(enabledQualityTools.length > 0
+          ? [
+              createQualityToolsTool(adapter.workspaceRoot, enabledQualityTools, {
+                targetFiles: allModifiedFiles,
+                branch: branchInfo.featureBranch,
+              }),
+            ]
+          : []),
+        ...(adapter.getExternalTools?.() ?? []),
+      ].filter((t) => isToolAllowed(t.name, revPolicy.allowedTools)),
+      { maxToolCalls: harnessConfig.budgets.maxToolCallsPerAgent }
+    )
   );
+
+  let cachedQualityKey: string | undefined;
+  let cachedQualitySection: string | undefined;
 
   for (let reviewCycle = 1; reviewCycle <= retryLimits.reviewRounds; reviewCycle++) {
     assertNotAborted(adapter);
-    const qualitySection = await runAutoQualityTools(
-      ctx,
-      enabledQualityTools,
-      allModifiedFiles,
-      branchInfo.featureBranch
+    const qualityKey = `${branchInfo.featureBranch ?? ''}::${allModifiedFiles.slice().sort().join('|')}`;
+    const qualitySection =
+      cachedQualityKey === qualityKey && cachedQualitySection !== undefined
+        ? cachedQualitySection
+        : await runAutoQualityTools(ctx, enabledQualityTools, allModifiedFiles, branchInfo.featureBranch);
+    cachedQualityKey = qualityKey;
+    cachedQualitySection = qualitySection;
+
+    const designSection = formatDesignDecisionsSection(
+      brief.designDecisions,
+      plan.designDecisions,
+      [...(brief.openQuestions ?? []), ...(plan.openQuestions ?? [])]
     );
+    const handoverWarningSection =
+      state.handoverWarnings.length > 0
+        ? `HANDOVER VERIFICATION WARNINGS:\n${state.handoverWarnings.map((w) => `- ${w}`).join('\n')}`
+        : '';
 
     const verdict = await generateValidatedJson(
       adapter,
@@ -162,6 +209,8 @@ async function runReviewerRoundLoop(
           content: [
             `Review BOTH Developer and Tester changes for feature: ${brief.featureTitle}`,
             `ACCEPTANCE CRITERIA:\n${brief.acceptanceCriteria.map((c) => `- ${c}`).join('\n')}`,
+            designSection,
+            handoverWarningSection,
             `DETECTED CODEBASE MOCKING PATTERN: ${plan.detectedMockingPattern}`,
             `MODIFIED / CREATED FILES:\n${allModifiedFiles.map((f) => `- ${f}`).join('\n')}`,
             qualitySection,
@@ -209,7 +258,35 @@ async function runReviewerRoundLoop(
     }
 
     if (reviewCycle === retryLimits.reviewRounds) {
-      throw new Error(`Critical Code Reviewer did not approve changes after ${retryLimits.reviewRounds} review rounds.`);
+      const gateChoice = await adapter.promptInput(
+        'Reviewer Did Not Approve — Override Gate',
+        `Critical Code Reviewer requested changes after ${reviewCycle} round(s):\n${verdict.summary}\n\nChoose: "revise" (send back to Developer/Tester), "override" (override with justification), or "stop" (abort pipeline).`,
+        {
+          defaultValue: 'revise',
+          choices: ['revise', 'override', 'stop'],
+          allowCustom: true,
+          requireHuman: true,
+        }
+      );
+      const normalized = gateChoice.trim().toLowerCase();
+      if (normalized === 'override') {
+        const reason = await adapter.promptInput(
+          'Override Justification',
+          'Provide a justification for overriding the Reviewer findings (saved in spec and PR):',
+          { requireHuman: true }
+        );
+        session.reviewOverride = {
+          reason: reason.trim() || 'Human override without additional details',
+          overriddenAt: new Date().toISOString(),
+          overriddenIssuesCount: verdict.issues.length,
+        };
+        await persistSession(adapter, session);
+        adapter.streamText(`\n**Reviewer Override Applied:** ${session.reviewOverride.reason}\n`);
+        return { ...verdict, approved: true };
+      }
+      if (normalized === 'stop' || normalized === 'cancel') {
+        throw new Error(`Critical Code Reviewer did not approve changes after ${retryLimits.reviewRounds} review rounds.`);
+      }
     }
 
     routeReviewIssuesToState(verdict, plan, state);
@@ -244,15 +321,21 @@ async function pushAndOpenPullRequest(
   }
 
   adapter.reportProgress(`Creating Pull Request for branch "${branchInfo.featureBranch}"...`);
+  const overrideLine = ctx.session.reviewOverride
+    ? `- **Reviewer Override:** ${ctx.session.reviewOverride.reason} (${ctx.session.reviewOverride.overriddenIssuesCount} issue(s) overridden at ${ctx.session.reviewOverride.overriddenAt})`
+    : '';
   const prBody = [
     `## ${brief.featureTitle}`,
     '',
     brief.businessSummary,
     '',
     '### Review Summary',
-    '- **Reviewer:** Approved',
+    `- **Reviewer:** ${ctx.session.reviewOverride ? 'Overridden by Human' : 'Approved'}`,
+    overrideLine,
     `- **Files:** ${allModifiedFiles.length > 0 ? allModifiedFiles.join(', ') : 'See branch diff'}`,
-  ].join('\n');
+  ]
+    .filter(Boolean)
+    .join('\n');
 
   const prRes = await createOrGetPullRequest(adapter.workspaceRoot, {
     headBranch: branchInfo.featureBranch,
@@ -458,43 +541,83 @@ async function executeDeployManagerStage(
   );
 
   const deployPolicy = ROLE_POLICIES['deploy-manager'];
-  const deployTools = wrapToolsWithTelemetry(
-    adapter,
-    'deploy-manager',
-    [
-      ...createScopedTools(adapter.workspaceRoot, []),
-      createSfDeployTool(adapter.workspaceRoot, targetDeployOrg, {
-        allowedDeployFiles: allModifiedFiles,
-      }),
-    ].filter((t) => isToolAllowed(t.name, deployPolicy.allowedTools))
-  );
-
+  const sfDeployTool = createSfDeployTool(adapter.workspaceRoot, targetDeployOrg, {
+    allowedDeployFiles: allModifiedFiles,
+  });
   const allTestClasses = Array.from(new Set(plan.testPackages.flatMap((tp) => tp.testClassNames)));
 
   adapter.reportProgress(`Deploy Manager deploying to "${targetDeployOrg}"...`);
-  const deployReport = await adapter.generateCompletion(
-    [
-      {
-        role: 'system',
-        content: `${rolePrompts['deploy-manager']}\n\nLoad skill via load_skill if needed: ${deployPolicy.requiredSkills.join(', ')}`,
-      },
-      {
-        role: 'user',
-        content: [
-          `Human reviewer has approved deployment of "${brief.featureTitle}" to targetOrg="${targetDeployOrg}".`,
-          `Test level: ${testLevelChoice}`,
-          testLevelChoice === 'RunSpecifiedTests' ? `Test classes: ${allTestClasses.join(', ')}` : '',
-          `Source paths to deploy (strictly limited to worked-on files): ${allModifiedFiles.join(', ')}. Pass these paths in sourceDirs (or omit sourceDirs/sourceDir to deploy all worked-on files).`,
-          'Execute sf_deploy now and report the Deploy ID, status, component count, and test results.',
-        ]
-          .filter(Boolean)
-          .join('\n\n'),
-      },
-    ],
-    deployTools,
-    deployPolicy.tier,
-    { role: 'deploy-manager' }
-  );
+  let deployReport: string;
+  try {
+    const rawDeployRes = (await sfDeployTool.execute({
+      targetOrg: targetDeployOrg,
+      sourceDirs: allModifiedFiles,
+      testLevel: testLevelChoice,
+      ...(testLevelChoice === 'RunSpecifiedTests' ? { testClasses: allTestClasses } : {}),
+    })) as {
+      status?: number;
+      result?: {
+        id?: string;
+        status?: string;
+        success?: boolean;
+        numberComponentsDeployed?: number;
+        numberComponentsTotal?: number;
+        numberTestsCompleted?: number;
+        numberTestsTotal?: number;
+      };
+    };
+
+    const r = rawDeployRes?.result;
+    if (r?.success || rawDeployRes?.status === 0) {
+      deployReport = [
+        `- **Status:** ${r?.status ?? 'Succeeded'}`,
+        r?.id ? `- **Deploy ID:** \`${r.id}\`` : '',
+        r?.numberComponentsDeployed !== undefined
+          ? `- **Components:** ${r.numberComponentsDeployed}/${r.numberComponentsTotal ?? r.numberComponentsDeployed}`
+          : '',
+        r?.numberTestsTotal !== undefined
+          ? `- **Tests:** ${r.numberTestsCompleted ?? 0}/${r.numberTestsTotal}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+    } else {
+      throw new Error(`Deployment did not succeed: ${JSON.stringify(rawDeployRes).slice(0, 2000)}`);
+    }
+  } catch (err: unknown) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    const deployTools = wrapToolsWithTelemetry(
+      adapter,
+      'deploy-manager',
+      [...createScopedTools(adapter.workspaceRoot, []), sfDeployTool].filter((t) =>
+        isToolAllowed(t.name, deployPolicy.allowedTools)
+      )
+    );
+    deployReport = await adapter.generateCompletion(
+      [
+        {
+          role: 'system',
+          content: `${rolePrompts['deploy-manager']}\n\nLoad skill via load_skill if needed: ${deployPolicy.requiredSkills.join(', ')}`,
+        },
+        {
+          role: 'user',
+          content: [
+            `Human reviewer has approved deployment of "${brief.featureTitle}" to targetOrg="${targetDeployOrg}".`,
+            `Test level: ${testLevelChoice}`,
+            testLevelChoice === 'RunSpecifiedTests' ? `Test classes: ${allTestClasses.join(', ')}` : '',
+            `Source paths to deploy: ${allModifiedFiles.join(', ')}.`,
+            `Direct deterministic sf_deploy failed with:\n${errMsg}`,
+            'Diagnose the failure, retry sf_deploy if appropriate, or report the Deploy ID, status, and errors.',
+          ]
+            .filter(Boolean)
+            .join('\n\n'),
+        },
+      ],
+      deployTools,
+      deployPolicy.tier,
+      { role: 'deploy-manager' }
+    );
+  }
 
   emitText(`\n### 7. Deployment Report (${targetDeployOrg})\n${deployReport}\n`);
   session.status = 'completed';

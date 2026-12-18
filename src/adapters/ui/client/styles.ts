@@ -905,5 +905,52 @@ export function getUiStyles(): string {
   .pill-minor, .pill-pending, .pill-not-applicable, .pill-unavailable { background: rgba(148, 163, 184, 0.2); color: #cbd5e1; }
   .pill-running { background: rgba(14, 165, 233, 0.25); color: #7dd3fc; }
   .hidden { display: none !important; }
+  .startup-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(15, 23, 42, 0.86);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 9999;
+  }
+  .startup-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 20px 28px;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    font-size: 0.95rem;
+    color: var(--text);
+  }
+  .startup-spinner {
+    width: 20px;
+    height: 20px;
+    border: 2.5px solid var(--border);
+    border-top-color: var(--accent);
+    border-radius: 50%;
+    animation: sfSpin 0.8s linear infinite;
+  }
+  @keyframes sfSpin { to { transform: rotate(360deg); } }
+  .usage-bar {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 14px;
+    margin-bottom: 12px;
+    font-size: 0.82rem;
+  }
+  .usage-table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 0.78rem; }
+  .usage-table th, .usage-table td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--border); }
+  .cw-card { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 12px; margin-bottom: 10px; }
+  .cw-bar { display: flex; height: 14px; border-radius: 6px; overflow: hidden; background: var(--bg); margin: 8px 0; }
+  .cw-seg-system { background: #38bdf8; }
+  .cw-seg-tools { background: #a855f7; }
+  .cw-seg-user { background: #22c55e; }
+  .cw-seg-assistant { background: #f59e0b; }
+  .cw-seg-toolResults { background: #ec4899; }
+  .cw-legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 0.76rem; color: var(--muted); }
   `;
 }

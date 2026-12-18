@@ -10,11 +10,21 @@ export interface SharedSandboxWriteGuard {
   retrievedFiles: Set<string>;
 }
 
+export interface WritePrerequisites {
+  extensions: string[];
+  requiredReferences?: string[];
+  requiredSkills?: string[];
+  loadedReferences: Set<string>;
+  loadedSkills: Set<string>;
+}
+
 export interface ScopedFileToolOptions {
   allowCreateUnderPrefixes?: string[];
   reservedFiles?: string[];
   createdFiles?: Set<string>;
   writtenFiles?: Set<string>;
+  forbidTestClasses?: boolean;
+  writePrerequisites?: WritePrerequisites;
 }
 
 const LoadSkillSchema = z.object({
@@ -29,12 +39,17 @@ const ListFilesSchema = z.object({
 
 const ReadInputSchema = z.object({
   filePath: z.string().min(1),
+  startLine: z.number().int().min(1).optional(),
+  endLine: z.number().int().min(1).optional(),
 });
 
 const WriteInputSchema = z.object({
   filePath: z.string().min(1),
   content: z.string(),
 });
+
+const MAX_FULL_READ_LINES = 300;
+const MAX_FULL_READ_CHARS = 24_000;
 
 function resolveSafeWorkspacePath(workspaceRoot: string, relPath: string): { cleanRel: string; fullPath: string } {
   const cleanRel = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
@@ -97,6 +112,8 @@ export function createScopedTools(
   const reservedSet = new Set((options?.reservedFiles ?? []).map((f) => f.replace(/\\/g, '/')));
   const createdFiles = options?.createdFiles ?? new Set<string>();
   const writtenFiles = options?.writtenFiles;
+  const forbidTestClasses = options?.forbidTestClasses ?? false;
+  const writePrerequisites = options?.writePrerequisites;
 
   return [
     {
@@ -106,7 +123,9 @@ export function createScopedTools(
       inputSchema: toSchemaJson(LoadSkillSchema),
       execute: async (rawArgs) => {
         const { skillName, subPath } = LoadSkillSchema.parse(rawArgs);
-        return await loadSkillContent(workspaceRoot, skillName, subPath);
+        const content = await loadSkillContent(workspaceRoot, skillName, subPath);
+        writePrerequisites?.loadedSkills.add(skillName);
+        return content;
       },
     },
     {
@@ -123,12 +142,30 @@ export function createScopedTools(
     },
     {
       name: 'read_project_file',
-      description: 'Read an existing file inside the Salesforce project workspace.',
+      description:
+        'Read an existing file inside the Salesforce project workspace. Optionally pass startLine/endLine (1-based) to read a slice and save context tokens.',
       inputSchema: toSchemaJson(ReadInputSchema),
       execute: async (rawArgs) => {
-        const { filePath } = ReadInputSchema.parse(rawArgs);
+        const { filePath, startLine, endLine } = ReadInputSchema.parse(rawArgs);
         const { fullPath } = resolveSafeWorkspacePath(workspaceRoot, filePath);
-        return await fs.readFile(fullPath, 'utf-8');
+        const content = await fs.readFile(fullPath, 'utf-8');
+        if (startLine === undefined && endLine === undefined) {
+          const lines = content.split(/\r?\n/);
+          if (lines.length <= MAX_FULL_READ_LINES && content.length <= MAX_FULL_READ_CHARS) {
+            return content;
+          }
+          let sliced = lines.slice(0, MAX_FULL_READ_LINES).join('\n');
+          let shownLines = Math.min(lines.length, MAX_FULL_READ_LINES);
+          if (sliced.length > MAX_FULL_READ_CHARS) {
+            sliced = sliced.slice(0, MAX_FULL_READ_CHARS);
+            shownLines = sliced.split(/\r?\n/).length;
+          }
+          return `${sliced}\n... [truncated: showing lines 1-${shownLines} of ${lines.length} (${content.length} chars). Pass startLine/endLine to read specific sections.]`;
+        }
+        const lines = content.split(/\r?\n/);
+        const startIdx = Math.max(0, (startLine ?? 1) - 1);
+        const endIdx = endLine !== undefined ? Math.min(lines.length, endLine) : lines.length;
+        return lines.slice(startIdx, endIdx).join('\n');
       },
     },
     {
@@ -171,6 +208,32 @@ export function createScopedTools(
             throw new Error(
               `ACCESS DENIED: "${cleanRel}" already exists and is outside your assigned allowedFiles. You may create NEW files under ${allowCreatePrefixes.join(', ')} or modify your assigned allowedFiles.`
             );
+          }
+        }
+
+        if (forbidTestClasses && (/@isTest\b/i.test(content) || /\btestMethod\b/i.test(content))) {
+          throw new Error(
+            `TEST OWNERSHIP GUARD: Developer agents must not write @IsTest classes ("${cleanRel}"). Apex test classes are owned exclusively by Tester.`
+          );
+        }
+
+        if (writePrerequisites) {
+          const matchesExt = writePrerequisites.extensions.some((ext) => cleanRel.toLowerCase().endsWith(ext.toLowerCase()));
+          if (matchesExt) {
+            const missingRefs = (writePrerequisites.requiredReferences ?? []).filter(
+              (r) => !writePrerequisites.loadedReferences.has(r)
+            );
+            const missingSkills = (writePrerequisites.requiredSkills ?? []).filter(
+              (s) => !writePrerequisites.loadedSkills.has(s)
+            );
+            if (missingRefs.length > 0 || missingSkills.length > 0) {
+              const parts: string[] = [];
+              if (missingRefs.length > 0) parts.push(`load_reference(${missingRefs.join(', ')})`);
+              if (missingSkills.length > 0) parts.push(`load_skill(${missingSkills.join(', ')})`);
+              throw new Error(
+                `WRITE PREREQUISITE GUARD: Before writing "${cleanRel}", you must load: ${parts.join(' and ')}.`
+              );
+            }
           }
         }
 

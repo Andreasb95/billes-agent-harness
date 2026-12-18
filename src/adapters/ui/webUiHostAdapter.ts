@@ -10,7 +10,9 @@ import {
   ToolActivityUpdate,
   ToolDefinition,
 } from '../../core/hostAdapter';
+import { ContextWindowBreakdown } from '../../core/contextWindow';
 import { SpecSession } from '../../core/specStore';
+import { WorkflowUsageSummary } from '../../core/usageTracker';
 import { GateRequestEvent, UiEvent } from './uiEvents';
 
 export type { UiEvent } from './uiEvents';
@@ -43,7 +45,8 @@ export class WebUiHostAdapter implements IdeHostAdapter {
       meta?: CompletionMeta
     ) => Promise<string>,
     private readonly externalToolsProvider?: () => ToolDefinition[],
-    public readonly signal?: AbortSignal
+    public readonly signal?: AbortSignal,
+    public readonly skipTests?: boolean
   ) {}
 
   streamText(markdown: string): void {
@@ -74,6 +77,14 @@ export class WebUiHostAdapter implements IdeHostAdapter {
 
   onModelUsed(usage: ModelUsageUpdate): void {
     this.emitEvent({ type: 'model_used', ...usage });
+  }
+
+  onUsageUpdated(usage: WorkflowUsageSummary): void {
+    this.emitEvent({ type: 'workflow_usage', usage });
+  }
+
+  onContextWindow(breakdown: ContextWindowBreakdown): void {
+    this.emitEvent({ type: 'context_window', breakdown });
   }
 
   onCycleUpdate(cycle: number, maxCycles: number): void {

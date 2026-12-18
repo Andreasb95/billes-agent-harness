@@ -76,6 +76,7 @@ export async function runSalesforceSddPipeline(
         lastError: undefined,
         devOrg: adapter.devOrg ?? existingSession.devOrg,
         baseBranch: adapter.baseBranch ?? existingSession.baseBranch,
+        skipTests: adapter.skipTests ?? existingSession.skipTests,
       }
     : {
         id: createSpecId(effectiveRequest),
@@ -86,6 +87,7 @@ export async function runSalesforceSddPipeline(
         currentStage: 'business-developer',
         devOrg: adapter.devOrg,
         baseBranch: adapter.baseBranch,
+        skipTests: adapter.skipTests,
         transcript: '',
         createdAt: now,
         updatedAt: now,

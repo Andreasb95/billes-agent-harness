@@ -21,6 +21,15 @@ export function toSchemaJson(schema: z.ZodType): Record<string, unknown> {
 }
 
 /**
+ * Produces a compact JSON schema string for LLM prompts by stripping `$schema` metadata.
+ */
+export function toCompactPromptSchemaJson(schema: z.ZodType): string {
+  const json = toSchemaJson(schema);
+  const { $schema: _ignored, ...rest } = json;
+  return JSON.stringify(rest);
+}
+
+/**
  * Escapes a single argument for safe invocation under Windows cmd.exe when launching .cmd/.bat shims.
  */
 function escapeWindowsCmdArg(arg: string): string {
@@ -126,6 +135,42 @@ export async function execGit(args: string[], cwd: string, timeoutMs = 60_000): 
 
 export async function execSf(args: string[], cwd: string, timeoutMs = 180_000): Promise<CommandResult> {
   return execLocalCommand('sf', args, cwd, timeoutMs);
+}
+
+export interface ExecSfDeployOptions {
+  waitMinutes?: number;
+  timeoutMs?: number;
+  targetOrg?: string;
+}
+
+/**
+ * Executes an `sf project deploy` command with `--wait` and cancels the remote
+ * deploy job if the local process times out or fails with a timeout.
+ */
+export async function execSfDeploy(
+  args: string[],
+  cwd: string,
+  options?: ExecSfDeployOptions
+): Promise<CommandResult> {
+  const waitMinutes = options?.waitMinutes ?? 30;
+  const timeoutMs = options?.timeoutMs ?? waitMinutes * 60_000 + 60_000;
+  const fullArgs = args.includes('--wait') ? [...args] : [...args, '--wait', String(waitMinutes)];
+
+  const res = await execSf(fullArgs, cwd, timeoutMs);
+  const combined = `${res.stdout}\n${res.stderr}`;
+  const timedOut =
+    res.exitCode !== 0 &&
+    (/timed?\s*out/i.test(combined) || /ETIMEDOUT/i.test(combined) || /SIGTERM/i.test(combined));
+
+  if (timedOut && options?.targetOrg) {
+    const idMatch = combined.match(/\b(0Af[a-zA-Z0-9]{12,15})\b/);
+    const cancelArgs = idMatch
+      ? ['project', 'deploy', 'cancel', '--job-id', idMatch[1], '--target-org', options.targetOrg, '--json']
+      : ['project', 'deploy', 'cancel', '--use-most-recent', '--target-org', options.targetOrg, '--json'];
+    await execSf(cancelArgs, cwd, 30_000).catch(() => {});
+  }
+
+  return res;
 }
 
 export async function execGh(args: string[], cwd: string, timeoutMs = 60_000): Promise<CommandResult> {

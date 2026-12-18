@@ -115,14 +115,22 @@ export async function createFeatureBranch(
   }
 }
 
-export async function getGitDiff(workspaceRoot: string, baseBranch?: string): Promise<string> {
+export async function getGitDiff(
+  workspaceRoot: string,
+  baseBranch?: string,
+  options?: { statOnly?: boolean; filePath?: string }
+): Promise<string> {
   const status = await execGit(['status', '--short'], workspaceRoot);
-  const diffArgs = baseBranch ? ['diff', `${baseBranch}...HEAD`] : ['diff'];
-  const unstaged = await execGit(['diff'], workspaceRoot);
-  const staged = await execGit(['diff', '--cached'], workspaceRoot);
+  const pathSuffix = options?.filePath ? ['--', options.filePath] : [];
+  const statFlag = options?.statOnly ? ['--stat'] : [];
+  const diffArgs = baseBranch
+    ? ['diff', ...statFlag, `${baseBranch}...HEAD`, ...pathSuffix]
+    : ['diff', ...statFlag, ...pathSuffix];
+  const unstaged = await execGit(['diff', ...statFlag, ...pathSuffix], workspaceRoot);
+  const staged = await execGit(['diff', '--cached', ...statFlag, ...pathSuffix], workspaceRoot);
   const branchDiff = baseBranch ? await execGit(diffArgs, workspaceRoot) : { stdout: '' };
 
-  return [
+  const combined = [
     '=== GIT STATUS ===',
     status.stdout.trim() || '(clean)',
     '',
@@ -132,9 +140,46 @@ export async function getGitDiff(workspaceRoot: string, baseBranch?: string): Pr
     '=== STAGED DIFF ===',
     staged.stdout.trim() || '(none)',
     baseBranch ? `\n=== COMMITTED DIFF vs ${baseBranch} ===\n${branchDiff.stdout.trim() || '(none)'}` : '',
-  ]
-    .join('\n')
-    .slice(0, 30_000);
+  ].join('\n');
+
+  const MAX_GIT_DIFF_CHARS = 16_000;
+  if (combined.length <= MAX_GIT_DIFF_CHARS) {
+    return combined;
+  }
+  return `${combined.slice(0, MAX_GIT_DIFF_CHARS)}\n... [truncated at ${MAX_GIT_DIFF_CHARS} chars; pass statOnly=true or filePath to inspect specific files]`;
+}
+
+export async function commitBranchChanges(
+  workspaceRoot: string,
+  commitMessage: string,
+  filesToStage: string[] = ['force-app']
+): Promise<{ committed: boolean; sha?: string; message: string }> {
+  if (!(await isGitRepo(workspaceRoot))) {
+    return { committed: false, message: 'Workspace is not a git repository; skipped checkpoint commit.' };
+  }
+  const stageTargets = filesToStage.length > 0 ? filesToStage : ['force-app'];
+  const addRes = await execGit(['add', '--', ...stageTargets], workspaceRoot);
+  if (addRes.exitCode !== 0) {
+    return { committed: false, message: `git add failed: ${addRes.stderr || addRes.stdout}` };
+  }
+
+  const diffCheck = await execGit(['diff', '--cached', '--quiet'], workspaceRoot);
+  if (diffCheck.exitCode === 0) {
+    return { committed: false, message: 'No staged changes to commit.' };
+  }
+
+  const commitRes = await execGit(['commit', '-m', commitMessage], workspaceRoot);
+  if (commitRes.exitCode !== 0) {
+    return { committed: false, message: `git commit failed: ${commitRes.stderr || commitRes.stdout}` };
+  }
+
+  const shaRes = await execGit(['rev-parse', '--short', 'HEAD'], workspaceRoot);
+  const sha = shaRes.exitCode === 0 ? shaRes.stdout.trim() : undefined;
+  return {
+    committed: true,
+    sha,
+    message: sha ? `Checkpoint commit ${sha}: ${commitMessage}` : `Checkpoint commit: ${commitMessage}`,
+  };
 }
 
 export async function commitAndPushBranch(
@@ -393,18 +438,21 @@ export function createGitInspectTool(workspaceRoot: string): ToolDefinition {
 
 const GitDiffInputSchema = z.object({
   baseBranch: z.string().optional(),
+  statOnly: z.boolean().optional(),
+  filePath: z.string().optional(),
 });
 
 export function createGitDiffTool(workspaceRoot: string, defaultBaseBranch?: string): ToolDefinition {
   return {
     name: 'git_diff',
-    description: 'Inspect Git status and diffs for all modified/added files during code review.',
+    description:
+      'Inspect Git status and diffs for modified/added files during code review. Supports statOnly=true or filePath filtering to save tokens.',
     inputSchema: toSchemaJson(GitDiffInputSchema),
     execute: async (rawArgs) => {
-      const { baseBranch } = GitDiffInputSchema.parse(rawArgs ?? {});
+      const { baseBranch, statOnly, filePath } = GitDiffInputSchema.parse(rawArgs ?? {});
       const repo = await isGitRepo(workspaceRoot);
       if (!repo) return 'Workspace is not a Git repository; inspect files directly with read_project_file.';
-      return await getGitDiff(workspaceRoot, baseBranch ?? defaultBaseBranch);
+      return await getGitDiff(workspaceRoot, baseBranch ?? defaultBaseBranch, { statOnly, filePath });
     },
   };
 }

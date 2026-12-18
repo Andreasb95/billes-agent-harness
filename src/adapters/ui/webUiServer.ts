@@ -5,6 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
 import { loadHarnessConfig, saveHarnessConfig } from '../../config/schemas/qualityConfig';
+import { ContextWindowBreakdown } from '../../core/contextWindow';
 import { runSalesforceSddPipeline } from '../../core/sfSddOrchestrator';
 import {
   AttachedContextFile,
@@ -14,9 +15,10 @@ import {
   loadSpecSession,
 } from '../../core/specStore';
 import { PipelineAbortedError } from '../../core/telemetry';
+import { UsageTracker, WorkflowUsageSummary } from '../../core/usageTracker';
 import { createCopilotCliProvider } from '../../providers/copilotCliProvider';
 import { getCurrentBranch, isGitRepo, listGitBranches } from '../../tools/gitTools';
-import { listAuthenticatedOrgs } from '../../tools/sfCliTool';
+import { SfOrgInfo, listAuthenticatedOrgs } from '../../tools/sfCliTool';
 import { GateRequestEvent, ModelUsageInfo, PackageStatusInfo, ToolActivityInfo, UiEvent } from './uiEvents';
 import { getUiHtml } from './uiHtml';
 import { WebUiHostAdapter } from './webUiHostAdapter';
@@ -121,9 +123,29 @@ function parseAttachedFiles(rawFiles: unknown): AttachedContextFile[] {
     .map((f) => ({ name: f.name, content: f.content }));
 }
 
-async function buildWorkspaceContext(workspaceRoot: string, modelOverride?: string) {
+const cachedOrgsByWorkspace = new Map<string, SfOrgInfo[]>();
+
+async function buildWorkspaceContext(
+  workspaceRoot: string,
+  modelOverride?: string,
+  onOrgsRefreshed?: (orgs: SfOrgInfo[]) => void
+) {
+  const cachedOrgs = cachedOrgsByWorkspace.get(workspaceRoot);
+  if (!cachedOrgs && onOrgsRefreshed) {
+    void listAuthenticatedOrgs(workspaceRoot)
+      .then((fresh) => {
+        cachedOrgsByWorkspace.set(workspaceRoot, fresh);
+        onOrgsRefreshed(fresh);
+      })
+      .catch(() => {});
+  }
+
   const [orgs, gitRepo, specs, hasSfdxProject, qualityConfig] = await Promise.all([
-    listAuthenticatedOrgs(workspaceRoot).catch(() => []),
+    cachedOrgs !== undefined
+      ? Promise.resolve(cachedOrgs)
+      : onOrgsRefreshed
+        ? Promise.resolve([])
+        : listAuthenticatedOrgs(workspaceRoot).catch(() => []),
     isGitRepo(workspaceRoot).catch(() => false),
     listSpecSessions(workspaceRoot).catch(() => []),
     fs
@@ -161,6 +183,8 @@ class UiSnapshotState {
   packageStatuses = new Map<string, PackageStatusInfo>();
   toolActivities: ToolActivityInfo[] = [];
   modelUsages = new Map<string, ModelUsageInfo>();
+  usageSummary: WorkflowUsageSummary | undefined;
+  contextWindows = new Map<string, ContextWindowBreakdown>();
   cycle: { cycle: number; maxCycles: number } | undefined;
 
   applyEvent(ev: UiEvent): void {
@@ -173,6 +197,8 @@ class UiSnapshotState {
         this.packageStatuses.clear();
         this.toolActivities = [];
         this.modelUsages.clear();
+        this.usageSummary = undefined;
+        this.contextWindows.clear();
         this.cycle = undefined;
         break;
       case 'markdown':
@@ -205,6 +231,12 @@ class UiSnapshotState {
       case 'model_used':
         this.modelUsages.set(`${ev.role}:${ev.packageId ?? ''}`, ev);
         break;
+      case 'workflow_usage':
+        this.usageSummary = ev.usage;
+        break;
+      case 'context_window':
+        this.contextWindows.set(`${ev.breakdown.role}:${ev.breakdown.packageId ?? ''}`, ev.breakdown);
+        break;
       case 'cycle_update':
         this.cycle = { cycle: ev.cycle, maxCycles: ev.maxCycles };
         break;
@@ -227,6 +259,8 @@ class UiSnapshotState {
       packageStatuses: Array.from(this.packageStatuses.values()),
       toolActivities: this.toolActivities.slice(-30),
       modelUsages: Array.from(this.modelUsages.values()),
+      usageSummary: this.usageSummary,
+      contextWindows: Array.from(this.contextWindows.values()),
       cycle: this.cycle,
     };
   }
@@ -239,6 +273,7 @@ export async function startWebUiServer(
     openBrowser?: boolean;
     persistWorkspace?: boolean;
     stateFilePath?: string;
+    skipOrgLookup?: boolean;
   }
 ): Promise<{ url: string; close: () => void }> {
   let currentWorkspaceRoot = path.resolve(initialWorkspaceRoot);
@@ -265,7 +300,17 @@ export async function startWebUiServer(
     if (persistWorkspace) {
       await saveLastWorkspaceRoot(currentWorkspaceRoot, stateFilePath).catch(() => {});
     }
-    const ctx = await buildWorkspaceContext(currentWorkspaceRoot, activeModelOverride);
+    const ctx = await buildWorkspaceContext(
+      currentWorkspaceRoot,
+      activeModelOverride,
+      options?.skipOrgLookup
+        ? undefined
+        : () => {
+            void buildWorkspaceContext(currentWorkspaceRoot, activeModelOverride).then((freshCtx) => {
+              broadcast({ type: 'context', ...freshCtx });
+            });
+          }
+    );
     broadcast({ type: 'context', ...ctx });
     return ctx;
   };
@@ -283,7 +328,17 @@ export async function startWebUiServer(
       }
 
       if (method === 'GET' && urlPath === '/api/context') {
-        const ctx = await buildWorkspaceContext(currentWorkspaceRoot, activeModelOverride);
+        const ctx = await buildWorkspaceContext(
+          currentWorkspaceRoot,
+          activeModelOverride,
+          options?.skipOrgLookup
+            ? undefined
+            : () => {
+                void buildWorkspaceContext(currentWorkspaceRoot, activeModelOverride).then((freshCtx) => {
+                  broadcast({ type: 'context', ...freshCtx });
+                });
+              }
+        );
         return sendJson(res, 200, ctx);
       }
 
@@ -383,13 +438,21 @@ export async function startWebUiServer(
         const devOrg = typeof body.devOrg === 'string' && body.devOrg.trim() ? body.devOrg.trim() : undefined;
         const baseBranch =
           typeof body.baseBranch === 'string' && body.baseBranch.trim() ? body.baseBranch.trim() : undefined;
+        const skipTests = Boolean(body.skipTests);
 
         isRunning = true;
         activeAbortController = new AbortController();
         sendJson(res, 202, { started: true });
 
+        const harnessConfig = await loadHarnessConfig(currentWorkspaceRoot).catch(() => undefined);
+        const usageTracker = new UsageTracker({
+          maxCreditsPerRun: harnessConfig?.budgets?.maxCreditsPerRun,
+          maxTokensPerRun: harnessConfig?.budgets?.maxTokensPerRun,
+        });
+
         const provider = createCopilotCliProvider({
           modelOverride: activeModelOverride,
+          maxAgentTurns: harnessConfig?.budgets?.maxAgentTurns,
           onModelSelected: ({ tier, model, meta }) => {
             broadcast({
               type: 'model_used',
@@ -400,6 +463,13 @@ export async function startWebUiServer(
               timestamp: new Date().toISOString(),
             });
           },
+          onUsage: (u) => {
+            const summary = usageTracker.recordUsage(u);
+            broadcast({ type: 'workflow_usage', usage: summary });
+          },
+          onContextWindow: (breakdown) => {
+            broadcast({ type: 'context_window', breakdown });
+          },
         });
         activeAdapter = new WebUiHostAdapter(
           currentWorkspaceRoot,
@@ -408,10 +478,16 @@ export async function startWebUiServer(
           broadcast,
           provider,
           undefined,
-          activeAbortController.signal
+          activeAbortController.signal,
+          skipTests
         );
 
-        broadcast({ type: 'run_started', featureRequest: featureRequest || `Resuming ${resumeSpecId}`, resumeSpecId });
+        broadcast({
+          type: 'run_started',
+          featureRequest: featureRequest || `Resuming ${resumeSpecId}`,
+          resumeSpecId,
+          skipTests,
+        });
         runSalesforceSddPipeline(featureRequest, activeAdapter, {
           attachedFiles: attachedFiles.length > 0 ? attachedFiles : undefined,
           resumeSpecId,

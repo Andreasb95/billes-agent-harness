@@ -90,9 +90,22 @@ export const DEFAULT_RETRY_LIMITS = {
   reviewRepairCycles: 2,
 } as const;
 
+export const BudgetsConfigSchema = z.object({
+  maxToolCallsPerAgent: z.number().int().min(1).max(1000).default(40),
+  maxCreditsPerRun: z.number().min(0).optional(),
+  maxTokensPerRun: z.number().int().min(0).optional(),
+  maxAgentTurns: z.number().int().min(1).max(200).default(25),
+});
+
+export const DEFAULT_BUDGETS = {
+  maxToolCallsPerAgent: 40,
+  maxAgentTurns: 25,
+} as const;
+
 export const HarnessConfigSchema = z
   .object({
     retries: RetryLimitsSchema.default({ ...DEFAULT_RETRY_LIMITS }),
+    budgets: BudgetsConfigSchema.default({ ...DEFAULT_BUDGETS }),
     reviewer: z
       .object({
         qualityTools: z.array(QualityToolConfigSchema).default([]),
@@ -120,6 +133,7 @@ export type EslintToolConfig = z.infer<typeof EslintToolConfigSchema>;
 export type CustomQualityToolConfig = z.infer<typeof CustomQualityToolConfigSchema>;
 export type QualityToolConfig = z.infer<typeof QualityToolConfigSchema>;
 export type RetryLimits = z.infer<typeof RetryLimitsSchema>;
+export type BudgetsConfig = z.infer<typeof BudgetsConfigSchema>;
 export type HarnessConfig = z.infer<typeof HarnessConfigSchema>;
 
 export const CONFIG_FILE_NAME = 'sf-sdd.config.json';
@@ -132,7 +146,11 @@ export async function loadHarnessConfig(workspaceRoot: string): Promise<HarnessC
   } catch (err: unknown) {
     const nodeErr = err as { code?: string };
     if (nodeErr.code === 'ENOENT') {
-      return { retries: { ...DEFAULT_RETRY_LIMITS }, reviewer: { qualityTools: [] } };
+      return {
+        retries: { ...DEFAULT_RETRY_LIMITS },
+        budgets: { ...DEFAULT_BUDGETS },
+        reviewer: { qualityTools: [] },
+      };
     }
     throw err;
   }
@@ -157,6 +175,7 @@ export async function loadHarnessConfig(workspaceRoot: string): Promise<HarnessC
 export function getDefaultHarnessConfig(): HarnessConfig {
   return {
     retries: { ...DEFAULT_RETRY_LIMITS },
+    budgets: { ...DEFAULT_BUDGETS },
     reviewer: {
       qualityTools: [
         {

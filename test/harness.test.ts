@@ -22,13 +22,29 @@ import { SwarmPlanSchema, TestPackage, WorkPackage } from '../src/config/schemas
 import { TesterReportSchema } from '../src/config/schemas/testerReport.ts';
 import { routeFailuresToPackages } from '../src/core/gates/errorRouter.ts';
 import { loadRoleReferences } from '../src/core/referenceLoader.ts';
-import { discoverSkills, loadSkillContent } from '../src/core/skillLoader.ts';
+import { discoverSkills, indexRoleSkills, loadSkillContent, preloadRoleSkills } from '../src/core/skillLoader.ts';
 import { createSpecId, listSpecSessions, loadSpecSession, saveSpecSession } from '../src/core/specStore.ts';
 import { createQualityToolsTool, runConfiguredQualityTool } from '../src/tools/qualityTools.ts';
 import { createScopedTools } from '../src/tools/scopedFileTools.ts';
-import { createSfCliTool, createSfDeployTool, resolveScopedSourceDirs } from '../src/tools/sfCliTool.ts';
+import {
+  compressApexTestResult,
+  compressDeployValidationResult,
+  compressSoqlResult,
+  createSfCliTool,
+  createSfDeployTool,
+  resolveScopedSourceDirs,
+} from '../src/tools/sfCliTool.ts';
 import { extractJsonString } from '../src/utils/jsonExtractor.ts';
 import { toSchemaJson } from '../src/utils/processRunner.ts';
+import { BudgetExceededError, UsageTracker } from '../src/core/usageTracker.ts';
+import { computeContextWindowBreakdown } from '../src/core/contextWindow.ts';
+import { wrapToolsWithBudget } from '../src/providers/llmDecorators.ts';
+import { createLoadReferenceTool } from '../src/core/referenceLoader.ts';
+import { DeveloperHandoverSchema, verifyDeveloperHandover } from '../src/config/schemas/developerHandover.ts';
+import { formatDesignDecisionsSection } from '../src/config/schemas/designDecisions.ts';
+import { findOwningPackages } from '../src/core/stages/reviewAndDeployStages.ts';
+import { createReplayAdapter, createRunRecorder, RunRecording } from '../src/core/runRecorder.ts';
+import { getProjectKey, getSpecsDir } from '../src/core/specStore.ts';
 
 test('extractJsonString handles fenced JSON and embedded JSON prose', () => {
   const fenced = 'Here is the plan:\n```json\n{"ok": true}\n```\nDone.';
@@ -634,7 +650,7 @@ test('startWebUiServer reports isSalesforceProject and allows switching workspac
   const stateFilePath = path.join(tmpDir1, 'ui-state.json');
   await fs.writeFile(path.join(tmpDir2, 'sfdx-project.json'), '{"packageDirectories":[]}', 'utf8');
 
-  const server = await startWebUiServer(tmpDir1, { openBrowser: false, stateFilePath });
+  const server = await startWebUiServer(tmpDir1, { openBrowser: false, stateFilePath, skipOrgLookup: true });
   try {
     const res1 = await fetch(`${server.url}/api/context`);
     assert.equal(res1.status, 200);
@@ -767,7 +783,9 @@ test('startWebUiServer serves /api/config, /api/cancel, and DELETE /api/spec', a
 test('resolveEffectiveTier routes cheap models for low complexity and escalates on high or retry', () => {
   assert.equal(resolveEffectiveTier('deploy-manager'), 'fast');
   assert.equal(resolveEffectiveTier('business-developer'), 'standard');
+  assert.equal(resolveEffectiveTier('business-developer', { complexity: 'low' }), 'fast');
   assert.equal(resolveEffectiveTier('architect'), 'reasoning');
+  assert.equal(resolveEffectiveTier('architect', { complexity: 'low' }), 'standard');
 
   assert.equal(resolveEffectiveTier('developer', { complexity: 'low', specialty: 'apex-backend' }), 'fast');
   assert.equal(resolveEffectiveTier('developer', { complexity: 'medium', specialty: 'metadata-config' }), 'fast');
@@ -1090,4 +1108,438 @@ test('WebUiHostAdapter emits model_used events and forwards CompletionMeta to ll
   const html = getUiHtml('http');
   assert.ok(html.includes("case 'model_used':"));
   assert.ok(html.includes('renderPkgModel'));
+});
+
+test('UsageTracker tracks tokens, cache, credits and throws BudgetExceededError', () => {
+  const tracker = new UsageTracker({ maxCreditsPerRun: 1.5 });
+  tracker.recordUsage({
+    role: 'developer',
+    packageId: 'wp-1',
+    model: 'fusion',
+    inputTokens: 1000,
+    cacheReadTokens: 400,
+    outputTokens: 200,
+    aiCredits: 0.75,
+  });
+
+  const summary = tracker.getSummary();
+  assert.equal(summary.totalInputTokens, 1000);
+  assert.equal(summary.totalCacheReadTokens, 400);
+  assert.equal(summary.totalOutputTokens, 200);
+  assert.equal(summary.byAgent['developer:wp-1'].aiCredits, 0.75);
+
+  assert.throws(
+    () =>
+      tracker.recordUsage({
+        role: 'reviewer',
+        model: 'fusion',
+        inputTokens: 500,
+        outputTokens: 100,
+        aiCredits: 0.8,
+      }),
+    BudgetExceededError
+  );
+});
+
+test('computeContextWindowBreakdown calibrates segments against actualInputTokens', () => {
+  const breakdown = computeContextWindowBreakdown({
+    role: 'developer',
+    model: 'fusion',
+    messages: [
+      { role: 'system', content: 'You are an Apex developer.' },
+      { role: 'user', content: 'Implement AccountService.' },
+    ],
+    tools: [
+      {
+        name: 'write_project_file',
+        description: 'Write a file',
+        inputSchema: { type: 'object' },
+        execute: async () => ({}),
+      },
+    ],
+    actualInputTokens: 500,
+    maxPromptTokens: 128000,
+  });
+
+  assert.equal(breakdown.calibrated, true);
+  assert.equal(breakdown.totalTokens, 500);
+  const sum =
+    breakdown.segments.system +
+    breakdown.segments.tools +
+    breakdown.segments.user +
+    breakdown.segments.assistant +
+    breakdown.segments.toolResults;
+  assert.equal(sum, 500);
+});
+
+test('wrapToolsWithBudget enforces per-agent tool call limit', async () => {
+  const tools = wrapToolsWithBudget(
+    [
+      {
+        name: 'ping',
+        description: 'Ping',
+        inputSchema: { type: 'object' },
+        execute: async () => 'pong',
+      },
+    ],
+    { maxToolCalls: 2 }
+  );
+
+  assert.equal(await tools[0].execute({}), 'pong');
+  assert.equal(await tools[0].execute({}), 'pong');
+  await assert.rejects(() => tools[0].execute({}), /Tool call budget exhausted/);
+});
+
+test('loadRoleReferences lazy-indexes non-inline references and createLoadReferenceTool loads them', async () => {
+  const indexed = await loadRoleReferences(process.cwd(), ['shared-sandbox'], []);
+  assert.ok(indexed.includes('Available Reference Documents'));
+  assert.ok(indexed.includes('shared-sandbox'));
+
+  const tool = createLoadReferenceTool(process.cwd(), ['shared-sandbox']);
+  const loaded = (await tool.execute({ name: 'shared-sandbox' })) as { name: string; content: string };
+  assert.equal(loaded.name, 'shared-sandbox');
+  assert.ok(loaded.content.length > 20);
+});
+
+test('verifyDeveloperHandover flags unverified fixedClaims', () => {
+  const handover = DeveloperHandoverSchema.parse({
+    packageId: 'wp-1',
+    status: 'completed',
+    summary: 'Updated Apex classes.',
+    fixedClaims: [
+      { filePath: 'force-app/main/default/classes/A.cls', description: 'Fixed NPE' },
+      { filePath: 'force-app/main/default/classes/B.cls', description: 'Claimed fix' },
+    ],
+    filesWritten: ['force-app/main/default/classes/A.cls'],
+    blockers: [],
+  });
+
+  const result = verifyDeveloperHandover(handover, ['force-app/main/default/classes/A.cls']);
+  assert.equal(result.verifiedFixedClaims.length, 1);
+  assert.equal(result.unverifiedFixedClaims.length, 1);
+  assert.equal(result.warnings.length, 1);
+  assert.ok(result.warnings[0].includes('B.cls'));
+});
+
+test('formatDesignDecisionsSection formats binding decisions and resolved openQuestions', () => {
+  const text = formatDesignDecisionsSection(
+    [{ id: 'dd-1', topic: 'Sharing', decision: 'Use with sharing', binding: true }],
+    [{ id: 'dd-2', topic: 'Optional', decision: 'Ignored if non-binding', binding: false }],
+    [{ id: 'oq-1', question: 'Bulk limit?', recommendedAnswer: '200 records', selectedAnswer: '250 records' }]
+  );
+  assert.ok(text.includes('[dd-1] **Sharing**: Use with sharing'));
+  assert.ok(!text.includes('dd-2'));
+  assert.ok(text.includes('[oq-1] Bulk limit? -> **Answer**: 250 records'));
+});
+
+test('routeFailuresToPackages routes test failures without production stacktrace to Tester first', () => {
+  const devPackages: WorkPackage[] = [
+    {
+      id: 'wp-service',
+      specialty: 'apex-backend',
+      title: 'Service',
+      instructions: 'Implement service logic.',
+      requiredSkills: [],
+      allowedFiles: ['force-app/main/default/classes/TierService.cls'],
+      dependsOn: [],
+    },
+  ];
+  const testPackages: TestPackage[] = [
+    {
+      id: 'tp-service',
+      title: 'Service Test',
+      instructions: 'Test TierService.',
+      targetDeveloperPackages: ['wp-service'],
+      testClassNames: ['TierServiceTest'],
+      allowedFiles: ['force-app/main/default/classes/TierServiceTest.cls'],
+    },
+  ];
+
+  const repair = routeFailuresToPackages(
+    devPackages,
+    testPackages,
+    {
+      success: false,
+      componentFailures: [],
+      testFailures: [
+        {
+          className: 'TierServiceTest',
+          methodName: 'testSetup',
+          message: 'Test setup assertion failed',
+          stackTrace: 'Class.TierServiceTest.testSetup: line 12',
+        },
+      ],
+      coverageWarnings: [],
+    },
+    []
+  );
+
+  assert.deepEqual(repair.developerPackagesToRerun.map((p) => p.id), []);
+  assert.deepEqual(repair.testPackagesToRerun.map((p) => p.id), ['tp-service']);
+});
+
+test('scopedFileTools enforces forbidTestClasses and writePrerequisites guards', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-guards-'));
+  try {
+    const loadedReferences = new Set<string>();
+    const loadedSkills = new Set<string>();
+    const tools = createScopedTools(
+      tmpDir,
+      ['force-app/main/default/classes/MyService.cls', 'force-app/main/default/classes/MyServiceTest.cls'],
+      undefined,
+      {
+        forbidTestClasses: true,
+        writePrerequisites: {
+          extensions: ['.cls', '.trigger'],
+          requiredReferences: ['apex-standards'],
+          loadedReferences,
+          loadedSkills,
+        },
+      }
+    );
+    const writeTool = tools.find((t) => t.name === 'write_project_file')!;
+
+    await assert.rejects(
+      () =>
+        writeTool.execute({
+          filePath: 'force-app/main/default/classes/MyServiceTest.cls',
+          content: '@IsTest private class MyServiceTest {}',
+        }),
+      /TEST OWNERSHIP GUARD/
+    );
+
+    await assert.rejects(
+      () =>
+        writeTool.execute({
+          filePath: 'force-app/main/default/classes/MyService.cls',
+          content: 'public with sharing class MyService {}',
+        }),
+      /WRITE PREREQUISITE GUARD/
+    );
+
+    loadedReferences.add('apex-standards');
+    const ok = (await writeTool.execute({
+      filePath: 'force-app/main/default/classes/MyService.cls',
+      content: 'public with sharing class MyService {}',
+    })) as { status: string };
+    assert.equal(ok.status, 'created');
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('findOwningPackages locates owning developer and test packages', () => {
+  const plan = SwarmPlanSchema.parse({
+    architectureSummary: 'Account helper and test.',
+    complexity: 'low',
+    complexityRationale: 'Simple helper.',
+    suggestedBranchName: 'feat/helper',
+    detectedMockingPattern: 'StubProvider',
+    developerPackages: [
+      {
+        id: 'wp-helper',
+        specialty: 'apex-backend',
+        title: 'Helper',
+        instructions: 'Write AccountHelper.',
+        allowedFiles: ['force-app/main/default/classes/AccountHelper.cls'],
+      },
+    ],
+    testPackages: [
+      {
+        id: 'tp-helper',
+        title: 'Helper Test',
+        instructions: 'Write AccountHelperTest.',
+        targetDeveloperPackages: ['wp-helper'],
+        testClassNames: ['AccountHelperTest'],
+        allowedFiles: ['force-app/main/default/classes/AccountHelperTest.cls'],
+      },
+    ],
+  });
+
+  const devOwners = findOwningPackages('force-app/main/default/classes/AccountHelper.cls', plan);
+  assert.deepEqual(devOwners.developerPackages.map((p) => p.id), ['wp-helper']);
+  assert.deepEqual(devOwners.testPackages.map((p) => p.id), []);
+});
+
+test('specStore stores specs under SF_SDD_SPECS_ROOT/<project-key> and migrates legacy .sf-sdd/specs', async () => {
+  const tmpProject = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-proj-'));
+  const tmpSpecsRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-specs-root-'));
+  const prevEnv = process.env.SF_SDD_SPECS_ROOT;
+  process.env.SF_SDD_SPECS_ROOT = tmpSpecsRoot;
+
+  try {
+    const legacyDir = path.join(tmpProject, '.sf-sdd', 'specs');
+    await fs.mkdir(legacyDir, { recursive: true });
+    const legacySpec = {
+      id: 'spec-legacy-1',
+      featureTitle: 'Legacy Spec',
+      featureRequest: 'Legacy request',
+      attachedFiles: [],
+      status: 'open',
+      currentStage: 'business-developer',
+      transcript: '',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    await fs.writeFile(path.join(legacyDir, 'spec-legacy-1.json'), JSON.stringify(legacySpec), 'utf-8');
+
+    const list = await listSpecSessions(tmpProject);
+    assert.equal(list.length, 1);
+    assert.equal(list[0].id, 'spec-legacy-1');
+    assert.ok(getSpecsDir(tmpProject).startsWith(tmpSpecsRoot));
+    assert.ok(getSpecsDir(tmpProject).includes(getProjectKey(tmpProject)));
+  } finally {
+    if (prevEnv === undefined) delete process.env.SF_SDD_SPECS_ROOT;
+    else process.env.SF_SDD_SPECS_ROOT = prevEnv;
+    await fs.rm(tmpProject, { recursive: true, force: true });
+    await fs.rm(tmpSpecsRoot, { recursive: true, force: true });
+  }
+});
+
+test('runRecorder records completions and createReplayAdapter replays fixture deterministically', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-replay-'));
+  const tmpSpecsRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-replay-specs-'));
+  const prevEnv = process.env.SF_SDD_SPECS_ROOT;
+  process.env.SF_SDD_SPECS_ROOT = tmpSpecsRoot;
+
+  try {
+    const fixtureRaw = await fs.readFile(path.join(process.cwd(), 'test', 'fixtures', 'sample-recording.json'), 'utf-8');
+    const recording = JSON.parse(fixtureRaw) as RunRecording;
+
+    const baseAdapter = {
+      workspaceRoot: tmpDir,
+      skipTests: false,
+      streamText: () => {},
+      reportProgress: () => {},
+      requestApproval: async (title: string) => !title.toLowerCase().includes('deploy'),
+      requestReviewGate: async (title: string) =>
+        title.toLowerCase().includes('deploy') ? { action: 'cancel' as const } : { action: 'approve' as const },
+      promptInput: async () => '',
+      generateCompletion: async () => '',
+    };
+
+    const replayAdapter = createReplayAdapter(baseAdapter, recording);
+    const recorder = createRunRecorder(replayAdapter, recording.featureRequest);
+
+    await runSalesforceSddPipeline(recording.featureRequest, recorder.adapter);
+
+    const writtenCls = await fs.readFile(
+      path.join(tmpDir, 'force-app/main/default/classes/AccountHelper.cls'),
+      'utf-8'
+    );
+    assert.ok(writtenCls.includes('AccountHelper'));
+    const savedRecording = recorder.getRecording();
+    assert.equal(savedRecording.completions.length, 5);
+  } finally {
+    if (prevEnv === undefined) delete process.env.SF_SDD_SPECS_ROOT;
+    else process.env.SF_SDD_SPECS_ROOT = prevEnv;
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {});
+    await fs.rm(tmpSpecsRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {});
+  }
+});
+
+test('getUiHtml renders Context Window tab, usage bar, startup overlay, skipTests, and budget fields', () => {
+  const html = getUiHtml('http');
+  assert.ok(html.includes('data-tab="context"'));
+  assert.ok(html.includes('id="usageBar"'));
+  assert.ok(html.includes('id="startupOverlay"'));
+  assert.ok(html.includes('id="skipTestsCheckbox"'));
+  assert.ok(html.includes('id="budgetToolCallsInput"'));
+  assert.ok(html.includes('id="budgetCreditsInput"'));
+});
+
+test('read_project_file supports startLine/endLine pagination and preloadRoleSkills loads SKILL.md', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-read-'));
+  try {
+    await fs.mkdir(path.join(tmpDir, 'force-app'), { recursive: true });
+    await fs.writeFile(path.join(tmpDir, 'force-app', 'Sample.cls'), 'line1\nline2\nline3\nline4', 'utf-8');
+
+    const tools = createScopedTools(tmpDir, []);
+    const readTool = tools.find((t) => t.name === 'read_project_file')!;
+    const slice = await readTool.execute({ filePath: 'force-app/Sample.cls', startLine: 2, endLine: 3 });
+    assert.equal(slice, 'line2\nline3');
+
+    const preloaded = await preloadRoleSkills(process.cwd(), ['platform-apex-test-generate']);
+    assert.ok(preloaded.includes('### Skill: platform-apex-test-generate'));
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('sfCliTool compression helpers strip attributes, cap SOQL rows, and summarize validation/test outputs', () => {
+  const soql = compressSoqlResult(
+    {
+      status: 0,
+      result: {
+        totalSize: 3,
+        done: true,
+        records: [
+          { attributes: { type: 'Account', url: '/a/1' }, Id: '001', Name: 'A' },
+          { attributes: { type: 'Account', url: '/a/2' }, Id: '002', Name: 'B' },
+          { attributes: { type: 'Account', url: '/a/3' }, Id: '003', Name: 'C' },
+        ],
+      },
+    },
+    2
+  ) as { truncated: boolean; totalSize: number; records: Array<Record<string, unknown>> };
+
+  assert.equal(soql.totalSize, 3);
+  assert.equal(soql.truncated, true);
+  assert.equal(soql.records.length, 2);
+  assert.equal('attributes' in soql.records[0], false);
+
+  const deploy = compressDeployValidationResult({
+    status: 1,
+    result: {
+      success: false,
+      status: 'Failed',
+      numberComponentErrors: 1,
+      details: {
+        componentFailures: [{ filePath: 'A.cls', problem: 'Syntax error' }],
+        runTestResult: { numTestsRun: 5, numFailures: 0, failures: [], codeCoverageWarnings: [] },
+      },
+    },
+  }) as { success: boolean; componentFailures: unknown[]; testSummary: { numTestsRun: number } };
+
+  assert.equal(deploy.success, false);
+  assert.equal(deploy.componentFailures.length, 1);
+  assert.equal(deploy.testSummary.numTestsRun, 5);
+
+  const apexTests = compressApexTestResult({
+    status: 1,
+    result: {
+      summary: { passing: 9, failing: 1 },
+      tests: [
+        { FullName: 'T.passTest', Outcome: 'Pass' },
+        { FullName: 'T.failTest', Outcome: 'Fail', Message: 'Assertion failed' },
+      ],
+    },
+  }) as { failedTests: Array<{ FullName: string }> };
+
+  assert.equal(apexTests.failedTests.length, 1);
+  assert.equal(apexTests.failedTests[0].FullName, 'T.failTest');
+});
+
+test('indexRoleSkills returns compact index and read_project_file caps oversized full reads', async () => {
+  const index = await indexRoleSkills(process.cwd(), ['platform-apex-generate', 'platform-apex-test-generate']);
+  assert.ok(index.includes('## Available Skills (lazy-load via load_skill only when needed)'));
+  assert.ok(index.includes('- platform-apex-generate:'));
+  assert.ok(index.includes('- platform-apex-test-generate:'));
+  assert.ok(index.length < 1500);
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-cap-'));
+  try {
+    await fs.mkdir(path.join(tmpDir, 'force-app'), { recursive: true });
+    const bigContent = Array.from({ length: 350 }, (_, i) => `line-${i + 1}`).join('\n');
+    await fs.writeFile(path.join(tmpDir, 'force-app', 'Big.cls'), bigContent, 'utf-8');
+
+    const tools = createScopedTools(tmpDir, []);
+    const readTool = tools.find((t) => t.name === 'read_project_file')!;
+    const truncated = (await readTool.execute({ filePath: 'force-app/Big.cls' })) as string;
+    assert.ok(truncated.includes('line-300'));
+    assert.equal(truncated.includes('line-301'), false);
+    assert.ok(truncated.includes('showing lines 1-300 of 350'));
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });

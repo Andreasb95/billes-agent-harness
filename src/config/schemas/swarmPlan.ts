@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { DesignDecisionSchema, OpenQuestionSchema } from './designDecisions';
 
 export const DeveloperSpecialtySchema = z.enum([
   'apex-backend',
@@ -45,6 +46,8 @@ export const SwarmPlanSchema = z
       .min(3),
     detectedMockingPattern: z.string().min(3),
     existingFilesToRetrieve: z.array(ForceAppFilePathSchema).default([]),
+    openQuestions: z.array(OpenQuestionSchema).default([]),
+    designDecisions: z.array(DesignDecisionSchema).default([]),
     developerPackages: z.array(WorkPackageSchema).min(1).max(8),
     testPackages: z.array(TestPackageSchema).min(1).max(4),
   })

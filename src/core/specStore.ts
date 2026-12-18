@@ -1,9 +1,19 @@
+import * as crypto from 'node:crypto';
+import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { ArchitectBrief } from '../config/schemas/architectBrief';
+import { DeveloperHandover } from '../config/schemas/developerHandover';
 import { ReviewVerdict } from '../config/schemas/reviewVerdict';
 import { SwarmPlan } from '../config/schemas/swarmPlan';
 import { TesterReport } from '../config/schemas/testerReport';
+import { WorkflowUsageSummary } from './usageTracker';
+
+export interface ReviewOverrideRecord {
+  reason: string;
+  overriddenAt: string;
+  overriddenIssuesCount: number;
+}
 
 export interface QualityToolResultSummary {
   id: string;
@@ -44,9 +54,13 @@ export interface SpecSession {
   briefApproved?: boolean;
   plan?: SwarmPlan;
   planApproved?: boolean;
+  skipTests?: boolean;
+  developerHandovers?: DeveloperHandover[];
   testerReports?: TesterReport[];
   qualityResults?: QualityToolResultSummary[];
   reviewVerdict?: ReviewVerdict;
+  reviewOverride?: ReviewOverrideRecord;
+  usageSummary?: WorkflowUsageSummary;
   lastPrFeedbackAt?: string;
   transcript: string;
   lastError?: string;
@@ -59,17 +73,81 @@ export type SpecSummary = Omit<
   | 'attachedFiles'
   | 'brief'
   | 'plan'
+  | 'developerHandovers'
   | 'testerReports'
   | 'qualityResults'
   | 'reviewVerdict'
+  | 'reviewOverride'
+  | 'usageSummary'
   | 'lastPrFeedbackAt'
   | 'transcript'
 >;
 
-const SPECS_DIR_NAME = path.join('.sf-sdd', 'specs');
+const LEGACY_SPECS_DIR_NAME = path.join('.sf-sdd', 'specs');
 
-function getSpecsDir(workspaceRoot: string): string {
-  return path.join(workspaceRoot, SPECS_DIR_NAME);
+function resolveHarnessRoot(): string {
+  let dir = __dirname;
+  for (let i = 0; i < 6; i++) {
+    const pkgPath = path.join(dir, 'package.json');
+    if (fsSync.existsSync(pkgPath)) {
+      try {
+        const pkg = JSON.parse(fsSync.readFileSync(pkgPath, 'utf-8')) as { name?: string };
+        if (pkg.name === 'sf-sdd-agent-harness') {
+          return dir;
+        }
+      } catch {}
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return process.cwd();
+}
+
+export function getSpecsRoot(): string {
+  const envRoot = process.env.SF_SDD_SPECS_ROOT?.trim();
+  if (envRoot) return path.resolve(envRoot);
+  return path.join(resolveHarnessRoot(), 'specs');
+}
+
+export function getProjectKey(workspaceRoot: string): string {
+  const resolved = path.resolve(workspaceRoot);
+  const base = path
+    .basename(resolved)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'project';
+  const hash = crypto.createHash('sha1').update(resolved).digest('hex').slice(0, 8);
+  return `${base}-${hash}`;
+}
+
+export function getSpecsDir(workspaceRoot: string): string {
+  return path.join(getSpecsRoot(), getProjectKey(workspaceRoot));
+}
+
+async function migrateLegacySpecsIfNeeded(workspaceRoot: string): Promise<void> {
+  const legacyDir = path.join(workspaceRoot, LEGACY_SPECS_DIR_NAME);
+  let entries: string[];
+  try {
+    entries = await fs.readdir(legacyDir);
+  } catch {
+    return;
+  }
+  const jsonFiles = entries.filter((f) => f.endsWith('.json'));
+  if (jsonFiles.length === 0) return;
+
+  const targetDir = getSpecsDir(workspaceRoot);
+  await fs.mkdir(targetDir, { recursive: true });
+  for (const file of jsonFiles) {
+    const targetPath = path.join(targetDir, file);
+    try {
+      await fs.access(targetPath);
+    } catch {
+      try {
+        await fs.copyFile(path.join(legacyDir, file), targetPath);
+      } catch {}
+    }
+  }
 }
 
 function sanitizeSpecId(specId: string): string {
@@ -98,6 +176,7 @@ export async function saveSpecSession(workspaceRoot: string, session: SpecSessio
 }
 
 export async function loadSpecSession(workspaceRoot: string, specId: string): Promise<SpecSession> {
+  await migrateLegacySpecsIfNeeded(workspaceRoot);
   const filePath = path.join(getSpecsDir(workspaceRoot), `${sanitizeSpecId(specId)}.json`);
   const raw = await fs.readFile(filePath, 'utf-8');
   return JSON.parse(raw) as SpecSession;
@@ -116,6 +195,7 @@ export async function deleteSpecSession(workspaceRoot: string, specId: string): 
 }
 
 export async function listSpecSessions(workspaceRoot: string): Promise<SpecSummary[]> {
+  await migrateLegacySpecsIfNeeded(workspaceRoot);
   const dir = getSpecsDir(workspaceRoot);
   let entries: string[];
   try {

@@ -35,7 +35,7 @@ export interface PipelineContext {
  */
 export function formatAttachedFilesSection(files: AttachedContextFile[]): string {
   if (files.length === 0) return '';
-  const MAX_CHARS_PER_FILE = 50_000;
+  const MAX_CHARS_PER_FILE = 20_000;
   const parts = files.map((file) => {
     const content =
       file.content.length > MAX_CHARS_PER_FILE
@@ -92,29 +92,41 @@ export async function generateValidatedJson<T>(
   meta?: CompletionMeta
 ): Promise<T> {
   const limit = Math.max(1, maxAttempts);
-  for (let attempt = 1; attempt <= limit; attempt++) {
-    assertNotAborted(adapter);
-    adapter.reportProgress(`${label} (attempt ${attempt}/${limit})...`);
-    const raw = await adapter.generateCompletion(messages, tools, tier, meta);
-    messages.push({ role: 'assistant', content: raw });
+  const sessionKey =
+    limit > 1
+      ? meta?.sessionKey ?? `${meta?.role ?? 'json'}-${meta?.packageId ?? 'main'}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+      : meta?.sessionKey;
+  const callMeta = sessionKey ? { ...meta, sessionKey } : meta;
 
-    try {
-      const parsed = JSON.parse(extractJsonString(raw));
-      const res = schema.safeParse(parsed);
-      if (res.success) {
-        return res.data;
+  try {
+    for (let attempt = 1; attempt <= limit; attempt++) {
+      assertNotAborted(adapter);
+      adapter.reportProgress(`${label} (attempt ${attempt}/${limit})...`);
+      const raw = await adapter.generateCompletion(messages, tools, tier, callMeta);
+      messages.push({ role: 'assistant', content: raw });
+
+      try {
+        const parsed = JSON.parse(extractJsonString(raw));
+        const res = schema.safeParse(parsed);
+        if (res.success) {
+          return res.data;
+        }
+        const errMsg = res.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('\n');
+        messages.push({
+          role: 'user',
+          content: `Fix these JSON validation errors and respond ONLY with valid JSON:\n${errMsg}`,
+        });
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Invalid JSON';
+        messages.push({
+          role: 'user',
+          content: `Invalid JSON (${msg}). Respond ONLY with raw JSON matching the schema.`,
+        });
       }
-      const errMsg = res.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('\n');
-      messages.push({
-        role: 'user',
-        content: `Fix these JSON validation errors and respond ONLY with valid JSON:\n${errMsg}`,
-      });
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Invalid JSON';
-      messages.push({
-        role: 'user',
-        content: `Invalid JSON (${msg}). Respond ONLY with raw JSON matching the schema.`,
-      });
+    }
+  } finally {
+    if (sessionKey) {
+      await adapter.closeSession?.(sessionKey);
     }
   }
 
@@ -153,7 +165,7 @@ export async function runInteractiveJsonStage<T>(opts: InteractiveJsonStageOptio
   }
 
   if (opts.existingValue) {
-    messages.push({ role: 'assistant', content: JSON.stringify(opts.existingValue, null, 2) });
+    messages.push({ role: 'assistant', content: JSON.stringify(opts.existingValue) });
   }
 
   let current = opts.existingValue;

@@ -1,6 +1,8 @@
-import { SpecSession, SpecSummary } from '../../core/specStore';
-import { SfOrgInfo } from '../../tools/sfCliTool';
 import { HarnessConfig } from '../../config/schemas/qualityConfig';
+import { ContextWindowBreakdown } from '../../core/contextWindow';
+import { SpecSession, SpecSummary } from '../../core/specStore';
+import { WorkflowUsageSummary } from '../../core/usageTracker';
+import { SfOrgInfo } from '../../tools/sfCliTool';
 
 export interface PackageStatusInfo {
   packageId: string;
@@ -60,13 +62,15 @@ export type UiEvent =
   | { type: 'specs_updated'; specs: SpecSummary[] }
   | { type: 'spec_loaded'; spec: SpecSession }
   | { type: 'spec_updated'; spec: SpecSession }
-  | { type: 'run_started'; featureRequest: string; resumeSpecId?: string }
+  | { type: 'run_started'; featureRequest: string; resumeSpecId?: string; skipTests?: boolean }
   | { type: 'status'; message: string; stageIndex: number }
   | { type: 'markdown'; chunk: string }
   | { type: 'cycle_update'; cycle: number; maxCycles: number }
   | ({ type: 'package_status' } & PackageStatusInfo)
   | ({ type: 'tool_activity' } & ToolActivityInfo)
   | ({ type: 'model_used' } & ModelUsageInfo)
+  | { type: 'workflow_usage'; usage: WorkflowUsageSummary }
+  | { type: 'context_window'; breakdown: ContextWindowBreakdown }
   | GateRequestEvent
   | { type: 'gate_resolved'; gateId: string }
   | { type: 'run_finished'; success: boolean; error?: string; aborted?: boolean }
@@ -81,5 +85,7 @@ export type UiEvent =
       packageStatuses: PackageStatusInfo[];
       toolActivities: ToolActivityInfo[];
       modelUsages?: ModelUsageInfo[];
+      usageSummary?: WorkflowUsageSummary;
+      contextWindows?: ContextWindowBreakdown[];
       cycle?: { cycle: number; maxCycles: number };
     };

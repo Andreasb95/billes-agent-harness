@@ -4,7 +4,7 @@ import * as path from 'node:path';
 import { z } from 'zod';
 import { SfCliOperation } from '../config/agentPolicies';
 import { ToolDefinition } from '../core/hostAdapter';
-import { execSf, toSchemaJson } from '../utils/processRunner';
+import { execSf, execSfDeploy, toSchemaJson } from '../utils/processRunner';
 
 const ORG_ALIAS_REGEX = /^[a-zA-Z0-9._@-]+$/;
 const TEST_NAME_REGEX = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)?$/;
@@ -21,6 +21,7 @@ export interface SfCliToolOptions {
   defaultOrg?: string;
   retrievedFiles?: Set<string>;
   allowedValidateFiles?: Set<string>;
+  defaultTestClasses?: string[];
 }
 
 export interface SfDeployToolOptions {
@@ -41,6 +42,7 @@ const SfCliInputSchema = z.object({
   sourceDirs: z.array(z.string()).optional(),
   query: z.string().optional(),
   sobject: z.string().optional(),
+  fieldFilter: z.string().optional(),
   testClasses: z.array(z.string().regex(TEST_NAME_REGEX)).optional(),
 });
 
@@ -221,6 +223,91 @@ function parseJsonOrText(stdout: string, stderr: string, exitCode: number): unkn
   };
 }
 
+export function compressSoqlResult(parsed: unknown, maxRecords = 50): unknown {
+  if (!parsed || typeof parsed !== 'object') return parsed;
+  const obj = parsed as {
+    status?: number;
+    result?: { totalSize?: number; done?: boolean; records?: Array<Record<string, unknown>> };
+  };
+  if (!obj.result?.records || !Array.isArray(obj.result.records)) return parsed;
+
+  const cleaned = obj.result.records.slice(0, maxRecords).map((rec) => {
+    const { attributes: _attr, ...rest } = rec;
+    return rest;
+  });
+  return {
+    status: obj.status ?? 0,
+    totalSize: obj.result.totalSize ?? obj.result.records.length,
+    done: obj.result.done ?? true,
+    truncated: obj.result.records.length > maxRecords,
+    records: cleaned,
+  };
+}
+
+export function compressDeployValidationResult(parsed: unknown): unknown {
+  if (!parsed || typeof parsed !== 'object') return parsed;
+  const obj = parsed as {
+    status?: number;
+    message?: string;
+    result?: {
+      success?: boolean;
+      status?: string;
+      numberComponentErrors?: number;
+      numberTestErrors?: number;
+      details?: {
+        componentFailures?: unknown[];
+        runTestResult?: {
+          numTestsRun?: number;
+          numFailures?: number;
+          failures?: unknown[];
+          codeCoverageWarnings?: unknown[];
+        };
+      };
+    };
+  };
+  if (!obj.result) return parsed;
+  const r = obj.result;
+  return {
+    status: obj.status,
+    message: obj.message,
+    success: r.success,
+    deployStatus: r.status,
+    numberComponentErrors: r.numberComponentErrors ?? 0,
+    numberTestErrors: r.numberTestErrors ?? 0,
+    componentFailures: (r.details?.componentFailures ?? []).slice(0, 30),
+    testSummary: r.details?.runTestResult
+      ? {
+          numTestsRun: r.details.runTestResult.numTestsRun,
+          numFailures: r.details.runTestResult.numFailures,
+          failures: (r.details.runTestResult.failures ?? []).slice(0, 30),
+          codeCoverageWarnings: (r.details.runTestResult.codeCoverageWarnings ?? []).slice(0, 20),
+        }
+      : undefined,
+  };
+}
+
+export function compressApexTestResult(parsed: unknown): unknown {
+  if (!parsed || typeof parsed !== 'object') return parsed;
+  const obj = parsed as {
+    status?: number;
+    message?: string;
+    result?: {
+      summary?: Record<string, unknown>;
+      tests?: Array<{ FullName?: string; Outcome?: string; Message?: string; StackTrace?: string }>;
+    };
+  };
+  if (!obj.result?.tests) return parsed;
+  const failures = obj.result.tests
+    .filter((t) => t.Outcome && t.Outcome !== 'Pass')
+    .slice(0, 30);
+  return {
+    status: obj.status,
+    message: obj.message,
+    summary: obj.result.summary,
+    failedTests: failures,
+  };
+}
+
 export async function listAuthenticatedOrgs(workspaceRoot: string): Promise<SfOrgInfo[]> {
   const res = await execSf(['org', 'list', '--json'], workspaceRoot, 60_000);
   if (!res.stdout.trim()) return [];
@@ -310,7 +397,27 @@ export function createSfCliTool(
           if (res.exitCode === 0) {
             await markPathAsRetrieved(workspaceRoot, sourceDir, options?.retrievedFiles);
           }
-          return parseJsonOrText(res.stdout, res.stderr, res.exitCode);
+          const parsed = parseJsonOrText(res.stdout, res.stderr, res.exitCode) as {
+            status?: number;
+            result?: { files?: Array<{ fullName?: string; type?: string; filePath?: string; state?: string }> };
+          };
+          if (parsed && typeof parsed === 'object' && parsed.result?.files) {
+            const MAX_RETRIEVE_FILES = 100;
+            const allFiles = parsed.result.files;
+            const truncated = allFiles.length > MAX_RETRIEVE_FILES;
+            return {
+              status: parsed.status ?? res.exitCode,
+              totalFiles: allFiles.length,
+              ...(truncated ? { truncated: true } : {}),
+              files: allFiles.slice(0, MAX_RETRIEVE_FILES).map((f) => ({
+                fullName: f.fullName,
+                type: f.type,
+                filePath: f.filePath,
+                state: f.state,
+              })),
+            };
+          }
+          return parsed;
         }
 
         case 'soql_query': {
@@ -323,7 +430,7 @@ export function createSfCliTool(
             workspaceRoot,
             90_000
           );
-          return parseJsonOrText(res.stdout, res.stderr, res.exitCode);
+          return compressSoqlResult(parseJsonOrText(res.stdout, res.stderr, res.exitCode));
         }
 
         case 'describe_sobject': {
@@ -336,7 +443,58 @@ export function createSfCliTool(
             workspaceRoot,
             90_000
           );
-          return parseJsonOrText(res.stdout, res.stderr, res.exitCode);
+          const parsed = parseJsonOrText(res.stdout, res.stderr, res.exitCode) as {
+            result?: {
+              name?: string;
+              label?: string;
+              custom?: boolean;
+              fields?: Array<{
+                name?: string;
+                label?: string;
+                type?: string;
+                nillable?: boolean;
+                custom?: boolean;
+                referenceTo?: string[];
+              }>;
+            };
+          };
+          if (parsed?.result?.fields) {
+            const MAX_DESCRIBE_FIELDS = 80;
+            const filterLower = args.fieldFilter?.trim().toLowerCase();
+            const filteredFields = filterLower
+              ? parsed.result.fields.filter(
+                  (f) =>
+                    (f.name ?? '').toLowerCase().includes(filterLower) ||
+                    (f.label ?? '').toLowerCase().includes(filterLower)
+                )
+              : parsed.result.fields;
+            const truncated = filteredFields.length > MAX_DESCRIBE_FIELDS;
+            const orderedFields = truncated
+              ? [
+                  ...filteredFields.filter((f) => f.custom || f.nillable === false),
+                  ...filteredFields.filter((f) => !f.custom && f.nillable !== false),
+                ].slice(0, MAX_DESCRIBE_FIELDS)
+              : filteredFields;
+            return {
+              name: parsed.result.name ?? sobject,
+              label: parsed.result.label,
+              custom: parsed.result.custom,
+              totalFieldCount: parsed.result.fields.length,
+              returnedFieldCount: orderedFields.length,
+              ...(truncated
+                ? { truncated: true, hint: 'Pass fieldFilter to inspect specific fields.' }
+                : {}),
+              fields: orderedFields.map((f) => ({
+                name: f.name,
+                label: f.label,
+                type: f.type,
+                ...(f.referenceTo?.length ? { referenceTo: f.referenceTo } : {}),
+                ...(f.nillable === false ? { required: true } : {}),
+                ...(f.custom ? { custom: true } : {}),
+              })),
+            };
+          }
+          return parsed;
         }
 
         case 'validate': {
@@ -350,8 +508,8 @@ export function createSfCliTool(
             targetOrg,
           });
           cliArgs.push('--json');
-          const res = await execSf(cliArgs, workspaceRoot, 180_000);
-          return parseJsonOrText(res.stdout, res.stderr, res.exitCode);
+          const res = await execSfDeploy(cliArgs, workspaceRoot, { targetOrg, waitMinutes: 30 });
+          return compressDeployValidationResult(parseJsonOrText(res.stdout, res.stderr, res.exitCode));
         }
 
         case 'validate_with_tests': {
@@ -364,14 +522,19 @@ export function createSfCliTool(
             actionLabel: 'VALIDATION',
             targetOrg,
           });
-          if (args.testClasses && args.testClasses.length > 0) {
-            cliArgs.push('--test-level', 'RunSpecifiedTests', '--tests', ...args.testClasses);
-          } else {
-            cliArgs.push('--test-level', 'RunLocalTests');
+          const testsToRun =
+            args.testClasses && args.testClasses.length > 0
+              ? args.testClasses
+              : options?.defaultTestClasses ?? [];
+          if (testsToRun.length === 0) {
+            throw new Error(
+              'validate_with_tests requires testClasses (or package testClassNames) and never falls back to RunLocalTests.'
+            );
           }
+          cliArgs.push('--test-level', 'RunSpecifiedTests', '--tests', ...testsToRun);
           cliArgs.push('--json');
-          const res = await execSf(cliArgs, workspaceRoot, 240_000);
-          return parseJsonOrText(res.stdout, res.stderr, res.exitCode);
+          const res = await execSfDeploy(cliArgs, workspaceRoot, { targetOrg, waitMinutes: 45 });
+          return compressDeployValidationResult(parseJsonOrText(res.stdout, res.stderr, res.exitCode));
         }
 
         case 'run_apex_tests': {
@@ -397,7 +560,7 @@ export function createSfCliTool(
             workspaceRoot,
             240_000
           );
-          return parseJsonOrText(res.stdout, res.stderr, res.exitCode);
+          return compressApexTestResult(parseJsonOrText(res.stdout, res.stderr, res.exitCode));
         }
       }
     },
@@ -440,7 +603,7 @@ export function createSfDeployTool(
       }
 
       cliArgs.push('--json');
-      const res = await execSf(cliArgs, workspaceRoot, 300_000);
+      const res = await execSfDeploy(cliArgs, workspaceRoot, { targetOrg: approvedTargetOrg, waitMinutes: 45 });
       return parseJsonOrText(res.stdout, res.stderr, res.exitCode);
     },
   };

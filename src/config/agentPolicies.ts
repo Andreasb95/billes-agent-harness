@@ -20,6 +20,7 @@ export interface RolePolicy {
   requiredSkills: string[];
   allowedOptionalSkills: string[];
   references: string[];
+  inlineReferences?: string[];
   allowedTools: string[];
   allowedSfOperations: SfCliOperation[];
   tier: ModelTier;
@@ -51,8 +52,10 @@ export const ROLE_POLICIES: Record<SddRole, RolePolicy> = {
       'platform-apex-test-generate',
     ],
     references: ['shared-sandbox'],
+    inlineReferences: ['shared-sandbox'],
     allowedTools: [
       'load_skill',
+      'load_reference',
       'list_project_files',
       'read_project_file',
       'sf_cli',
@@ -80,15 +83,17 @@ export const ROLE_POLICIES: Record<SddRole, RolePolicy> = {
       'platform-metadata-retrieve',
     ],
     references: ['shared-sandbox'],
-    allowedTools: ['load_skill', 'list_project_files', 'read_project_file', 'write_project_file', 'sf_cli'],
-    allowedSfOperations: ['retrieve', 'soql_query', 'describe_sobject', 'validate'],
+    inlineReferences: ['shared-sandbox'],
+    allowedTools: ['load_skill', 'load_reference', 'list_project_files', 'read_project_file', 'write_project_file', 'sf_cli'],
+    allowedSfOperations: ['retrieve', 'soql_query', 'describe_sobject', 'validate', 'validate_with_tests'],
     tier: 'standard',
   },
   tester: {
     requiredSkills: ['platform-apex-test-generate', 'platform-apex-test-run'],
     allowedOptionalSkills: ['platform-apex-generate', 'platform-soql-query', 'platform-metadata-retrieve'],
     references: ['shared-sandbox'],
-    allowedTools: ['load_skill', 'list_project_files', 'read_project_file', 'write_project_file', 'sf_cli'],
+    inlineReferences: ['shared-sandbox'],
+    allowedTools: ['load_skill', 'load_reference', 'list_project_files', 'read_project_file', 'write_project_file', 'sf_cli', 'run_lwc_jest'],
     allowedSfOperations: ['retrieve', 'soql_query', 'describe_sobject', 'validate_with_tests', 'run_apex_tests'],
     tier: 'standard',
   },
@@ -134,11 +139,16 @@ export interface TierResolutionOptions {
 export function resolveEffectiveTier(role: SddRole, options?: TierResolutionOptions): ModelTier {
   const baseTier = ROLE_POLICIES[role].tier;
   if (role === 'deploy-manager') return 'fast';
-  if (role === 'business-developer') return 'standard';
-  if (role === 'architect') return 'reasoning';
 
   const complexity = options?.complexity ?? 'medium';
   const isRetry = Boolean(options?.hasRetryFeedback) || (options?.cycle !== undefined && options.cycle > 1);
+
+  if (role === 'business-developer') {
+    return complexity === 'low' && !isRetry ? 'fast' : 'standard';
+  }
+  if (role === 'architect') {
+    return complexity === 'low' && !isRetry ? 'standard' : 'reasoning';
+  }
 
   if (role === 'reviewer') {
     if (complexity === 'low' && !isRetry) return 'standard';

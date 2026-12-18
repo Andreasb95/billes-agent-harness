@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { DesignDecisionSchema, OpenQuestionSchema } from './designDecisions';
 
 export const SalesforceDomainSchema = z.enum([
   'apex',
@@ -20,6 +21,8 @@ export const ArchitectBriefSchema = z.object({
   affectedDomains: z.array(SalesforceDomainSchema).min(1),
   edgeCases: z.array(z.string()).default([]),
   assumptions: z.array(z.string()).default([]),
+  openQuestions: z.array(OpenQuestionSchema).default([]),
+  designDecisions: z.array(DesignDecisionSchema).default([]),
   architectPrompt: z.string().min(20),
 });
 

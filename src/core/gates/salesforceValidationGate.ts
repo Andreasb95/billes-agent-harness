@@ -1,5 +1,5 @@
 import * as path from 'node:path';
-import { execSf } from '../../utils/processRunner';
+import { execSfDeploy } from '../../utils/processRunner';
 
 export interface ComponentFailure {
   filePath: string;
@@ -49,7 +49,7 @@ export async function runSalesforceValidationGate(
 
   cliArgs.push('--json');
 
-  const res = await execSf(cliArgs, workspaceRoot, 240_000);
+  const res = await execSfDeploy(cliArgs, workspaceRoot, { targetOrg, waitMinutes: 45 });
   const stdout = res.stdout.trim();
 
   if (!stdout) {

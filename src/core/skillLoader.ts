@@ -150,3 +150,44 @@ export async function loadSkillContent(
     ...resources.map((r) => `- ${r}`),
   ].join('\n');
 }
+
+/**
+ * Preloads SKILL.md + bundled file manifest for a list of skills,
+ * avoiding eager loading of bundled sub-files until requested via `load_skill`.
+ */
+export async function preloadRoleSkills(workspaceRoot: string, skillNames: string[]): Promise<string> {
+  if (skillNames.length === 0) return '';
+  const loaded: string[] = [];
+  for (const name of skillNames) {
+    try {
+      const content = await loadSkillContent(workspaceRoot, name);
+      loaded.push(`### Skill: ${name}\n\n${content}`);
+    } catch {
+      // Skip missing skills gracefully
+    }
+  }
+  if (loaded.length === 0) return '';
+  return `## Preloaded Skills\n\n${loaded.join('\n\n---\n\n')}`;
+}
+
+/**
+ * Returns a compact index (name + description) for a role's skills so the agent
+ * can lazy-load full SKILL.md instructions on demand via `load_skill`.
+ */
+export async function indexRoleSkills(workspaceRoot: string, skillNames: string[]): Promise<string> {
+  if (skillNames.length === 0) return '';
+  const discovered = await discoverSkills(workspaceRoot);
+  const byName = new Map(discovered.map((s) => [s.name, s]));
+  const lines: string[] = [];
+  for (const name of skillNames) {
+    const meta = byName.get(name);
+    if (meta) {
+      lines.push(`- ${meta.name}: ${meta.description}`);
+    }
+  }
+  if (lines.length === 0) return '';
+  return [
+    '## Available Skills (lazy-load via load_skill only when needed)',
+    ...lines,
+  ].join('\n');
+}

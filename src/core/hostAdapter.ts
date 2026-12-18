@@ -1,3 +1,6 @@
+import type { ContextWindowBreakdown } from './contextWindow';
+import type { WorkflowUsageSummary } from './usageTracker';
+
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant';
   content: string;
@@ -60,6 +63,7 @@ export interface ToolActivityUpdate {
 export interface CompletionMeta {
   role?: string;
   packageId?: string;
+  sessionKey?: string;
 }
 
 export interface ModelUsageUpdate {
@@ -74,6 +78,7 @@ export interface IdeHostAdapter {
   workspaceRoot: string;
   devOrg?: string;
   baseBranch?: string;
+  skipTests?: boolean;
   signal?: AbortSignal;
   streamText(markdown: string): void;
   reportProgress(status: string): void;
@@ -81,6 +86,8 @@ export interface IdeHostAdapter {
   onPackageStatus?(update: PackageStatusUpdate): void;
   onToolActivity?(activity: ToolActivityUpdate): void;
   onModelUsed?(usage: ModelUsageUpdate): void;
+  onUsageUpdated?(usage: WorkflowUsageSummary): void;
+  onContextWindow?(breakdown: ContextWindowBreakdown): void;
   onCycleUpdate?(cycle: number, maxCycles: number): void;
   requestApproval(title: string, description: string, options?: ApprovalOptions): Promise<boolean>;
   requestReviewGate?(title: string, description: string, options?: ApprovalOptions): Promise<ReviewGateResult>;
@@ -91,5 +98,6 @@ export interface IdeHostAdapter {
     tier: 'fast' | 'standard' | 'reasoning',
     meta?: CompletionMeta
   ): Promise<string>;
+  closeSession?(sessionKey: string): Promise<void>;
   getExternalTools?(): ToolDefinition[];
 }

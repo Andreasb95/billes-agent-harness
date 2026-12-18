@@ -22,7 +22,8 @@ export class CliHostAdapter implements IdeHostAdapter {
       tools: ToolDefinition[],
       tier: 'fast' | 'standard' | 'reasoning',
       meta?: CompletionMeta
-    ) => Promise<string>
+    ) => Promise<string>,
+    public readonly skipTests?: boolean
   ) {}
 
   streamText(markdown: string): void {

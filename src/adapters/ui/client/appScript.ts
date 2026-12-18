@@ -61,6 +61,12 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
   const retryDevTestInput = document.getElementById('retryDevTestInput');
   const retryReviewRoundsInput = document.getElementById('retryReviewRoundsInput');
   const retryReviewRepairInput = document.getElementById('retryReviewRepairInput');
+  const budgetToolCallsInput = document.getElementById('budgetToolCallsInput');
+  const budgetCreditsInput = document.getElementById('budgetCreditsInput');
+  const skipTestsCheckbox = document.getElementById('skipTestsCheckbox');
+  const startupOverlay = document.getElementById('startupOverlay');
+  const usageBar = document.getElementById('usageBar');
+  const contextPanel = document.getElementById('contextPanel');
 
   let currentStep = -1;
   let feedStarted = false;
@@ -73,6 +79,8 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
   let packageStatuses = new Map();
   let toolActivities = [];
   let modelUsages = new Map();
+  let usageSummary = null;
+  let contextWindows = new Map();
   let currentCycle = null;
   let currentConfig = { reviewer: { qualityTools: [] } };
   let currentReviewFilter = 'all';
@@ -387,6 +395,10 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
       html += '<div style="font-size:0.83rem;"><strong>Acceptance Criteria (' + (brief.acceptanceCriteria || []).length + '):</strong><ul>' +
         (brief.acceptanceCriteria || []).map((c) => '<li>' + escapeHtml(c) + '</li>').join('') + '</ul></div>';
       html += '<div class="pkg-files">' + (brief.affectedDomains || []).map((d) => '<span class="file-tag">' + escapeHtml(d) + '</span>').join('') + '</div>';
+      if (brief.openQuestions && brief.openQuestions.length > 0) {
+        html += '<div style="margin-top:10px;font-size:0.82rem;"><strong>Open Questions:</strong><ul>' +
+          brief.openQuestions.map((q) => '<li><strong>' + escapeHtml(q.question) + '</strong> → ' + escapeHtml(q.selectedAnswer || q.recommendedAnswer) + '</li>').join('') + '</ul></div>';
+      }
     } else {
       html += '<p class="empty-feed">Waiting for Business Developer...</p>';
     }
@@ -398,6 +410,14 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
       html += '<p style="font-size:0.82rem;"><strong>Complexity:</strong> <span class="pill pill-open">' + escapeHtml(plan.complexity) + '</span> ' + escapeHtml(plan.complexityRationale) + '</p>';
       html += '<p style="font-size:0.82rem;"><strong>Mocking Pattern:</strong> <code>' + escapeHtml(plan.detectedMockingPattern) + '</code></p>';
       html += '<p style="font-size:0.82rem;"><strong>Branch:</strong> <code>' + escapeHtml(activeSpec.featureBranch || plan.suggestedBranchName) + '</code></p>';
+      if (plan.openQuestions && plan.openQuestions.length > 0) {
+        html += '<div style="margin-top:8px;font-size:0.82rem;"><strong>Plan Open Questions:</strong><ul>' +
+          plan.openQuestions.map((q) => '<li><strong>' + escapeHtml(q.question) + '</strong> → ' + escapeHtml(q.selectedAnswer || q.recommendedAnswer) + '</li>').join('') + '</ul></div>';
+      }
+      if (plan.developerPackages && plan.developerPackages.length > 0) {
+        html += '<div style="margin-top:8px;font-size:0.82rem;"><strong>Package Instructions:</strong><ul>' +
+          plan.developerPackages.map((p) => '<li><code>' + escapeHtml(p.id) + '</code>: ' + escapeHtml(p.instructions) + '</li>').join('') + '</ul></div>';
+      }
     } else {
       html += '<p class="empty-feed">Waiting for Solution Architect...</p>';
     }
@@ -955,6 +975,65 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
     gateBackdrop.classList.remove('hidden');
   });
 
+  function renderUsageBar() {
+    if (!usageBar) return;
+    if (!usageSummary || usageSummary.totalCalls === 0) {
+      usageBar.classList.add('hidden');
+      return;
+    }
+    usageBar.classList.remove('hidden');
+    const rows = Object.values(usageSummary.byAgent || {}).map((a) =>
+      '<tr><td>' + escapeHtml(a.key) + '</td><td>' + escapeHtml(a.model || '-') + '</td><td>' +
+      a.inputTokens.toLocaleString() + '</td><td>' + a.cacheReadTokens.toLocaleString() + '</td><td>' +
+      a.outputTokens.toLocaleString() + '</td><td>' + a.aiCredits.toFixed(4) + '</td></tr>'
+    ).join('');
+    usageBar.innerHTML =
+      '<div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;">' +
+      '<span><strong>Usage:</strong> ' + usageSummary.totalInputTokens.toLocaleString() + ' in · ' +
+      usageSummary.totalCacheReadTokens.toLocaleString() + ' cached · ' +
+      usageSummary.totalOutputTokens.toLocaleString() + ' out · <strong>' +
+      usageSummary.totalAiCredits.toFixed(4) + ' credits</strong>' +
+      (usageSummary.maxCreditsPerRun !== undefined ? ' / ' + usageSummary.maxCreditsPerRun : '') +
+      '</span></div>' +
+      (rows ? '<details style="margin-top:6px;"><summary style="cursor:pointer;color:var(--muted);">Per-Agent Usage</summary>' +
+        '<table class="usage-table"><thead><tr><th>Agent</th><th>Model</th><th>Input</th><th>Cache</th><th>Output</th><th>Credits</th></tr></thead><tbody>' +
+        rows + '</tbody></table></details>' : '');
+  }
+
+  function renderContextWindowPanel() {
+    if (!contextPanel) return;
+    const list = Array.from(contextWindows.values());
+    const countEl = document.getElementById('tabCountContext');
+    if (countEl) countEl.textContent = String(list.length);
+    if (list.length === 0) {
+      contextPanel.innerHTML = '<span class="empty-feed">No context window metrics yet.</span>';
+      return;
+    }
+    contextPanel.innerHTML = list.map((cw) => {
+      const total = Math.max(1, cw.totalTokens);
+      const s = cw.segments || {};
+      const pct = (n) => ((n || 0) / total * 100).toFixed(1) + '%';
+      return '<div class="cw-card">' +
+        '<div style="display:flex;justify-content:space-between;"><strong>' + escapeHtml(cw.role + (cw.packageId ? ':' + cw.packageId : '')) +
+        '</strong><span>' + total.toLocaleString() + ' tokens' + (cw.maxPromptTokens ? ' / ' + cw.maxPromptTokens.toLocaleString() : '') +
+        (cw.calibrated ? ' (calibrated)' : ' (estimated)') + '</span></div>' +
+        '<div class="cw-bar">' +
+        '<div class="cw-seg-system" style="width:' + pct(s.system) + '" title="System: ' + (s.system || 0) + '"></div>' +
+        '<div class="cw-seg-tools" style="width:' + pct(s.tools) + '" title="Tools: ' + (s.tools || 0) + '"></div>' +
+        '<div class="cw-seg-user" style="width:' + pct(s.user) + '" title="User: ' + (s.user || 0) + '"></div>' +
+        '<div class="cw-seg-assistant" style="width:' + pct(s.assistant) + '" title="Assistant: ' + (s.assistant || 0) + '"></div>' +
+        '<div class="cw-seg-toolResults" style="width:' + pct(s.toolResults) + '" title="Tool Results: ' + (s.toolResults || 0) + '"></div>' +
+        '</div>' +
+        '<div class="cw-legend">' +
+        '<span>■ System: ' + (s.system || 0) + '</span>' +
+        '<span>■ Tools: ' + (s.tools || 0) + '</span>' +
+        '<span>■ User: ' + (s.user || 0) + '</span>' +
+        '<span>■ Assistant: ' + (s.assistant || 0) + '</span>' +
+        '<span>■ Tool Results: ' + (s.toolResults || 0) + '</span>' +
+        '</div></div>';
+    }).join('');
+  }
+
   function renderSettingsModal(cfg, modelOverride) {
     currentConfig = cfg || { reviewer: { qualityTools: [] } };
     const retries = currentConfig.retries || {};
@@ -962,6 +1041,9 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
     retryDevTestInput.value = String(retries.devTestCycles ?? 3);
     retryReviewRoundsInput.value = String(retries.reviewRounds ?? 2);
     retryReviewRepairInput.value = String(retries.reviewRepairCycles ?? 2);
+    const budgets = currentConfig.budgets || {};
+    if (budgetToolCallsInput) budgetToolCallsInput.value = String(budgets.maxToolCallsPerAgent ?? 80);
+    if (budgetCreditsInput) budgetCreditsInput.value = budgets.maxCreditsPerRun !== undefined ? String(budgets.maxCreditsPerRun) : '';
     modelOverrideInput.value = modelOverride || '';
     const tools = currentConfig.reviewer?.qualityTools || [];
     settingsToolsList.innerHTML = '';
@@ -1009,6 +1091,11 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
       reviewRounds: Math.max(1, Math.min(5, Number(retryReviewRoundsInput.value) || 2)),
       reviewRepairCycles: Math.max(1, Math.min(10, Number(retryReviewRepairInput.value) || 2)),
     };
+    const maxCreditsRaw = budgetCreditsInput ? budgetCreditsInput.value.trim() : '';
+    currentConfig.budgets = {
+      maxToolCallsPerAgent: Math.max(1, Math.min(1000, Number(budgetToolCallsInput?.value) || 80)),
+      ...(maxCreditsRaw !== '' ? { maxCreditsPerRun: Math.max(0, Number(maxCreditsRaw) || 0) } : {}),
+    };
     const tools = currentConfig.reviewer?.qualityTools || [];
     settingsToolsList.querySelectorAll('.cfg-tool-enabled').forEach((cb) => {
       const idx = Number(cb.dataset.idx);
@@ -1039,6 +1126,7 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
   function handleEvent(ev) {
     switch (ev.type) {
       case 'context':
+        if (startupOverlay) startupOverlay.classList.add('hidden');
         workspaceLabel.textContent = 'Project: ' + (ev.workspaceRoot || 'No folder');
         workspacePathInput.value = ev.workspaceRoot || '';
         projectWarning.classList.toggle('hidden', ev.isSalesforceProject !== false);
@@ -1098,6 +1186,7 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
         }
         break;
       case 'snapshot':
+        if (startupOverlay) startupOverlay.classList.add('hidden');
         if (ev.rawFeed) {
           feedStarted = true;
           rawFeed = ev.rawFeed;
@@ -1179,6 +1268,14 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
         modelUsages.set(ev.role + ':' + (ev.packageId || ''), ev);
         renderToolsPanel();
         if (ev.packageId) renderDag();
+        break;
+      case 'workflow_usage':
+        usageSummary = ev.usage;
+        renderUsageBar();
+        break;
+      case 'context_window':
+        contextWindows.set(ev.breakdown.role + ':' + (ev.breakdown.packageId || ''), ev.breakdown);
+        renderContextWindowPanel();
         break;
       case 'markdown':
         appendFeed(ev.chunk);
@@ -1280,6 +1377,7 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
       attachedFiles,
       devOrg: orgSelect.value || undefined,
       baseBranch: branchSelect.value || undefined,
+      skipTests: Boolean(skipTestsCheckbox && skipTestsCheckbox.checked),
     });
   };
 

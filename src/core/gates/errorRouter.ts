@@ -22,24 +22,31 @@ export function routeFailuresToPackages(
   developerPackages: WorkPackage[],
   testPackages: TestPackage[],
   validationResult?: ValidationGateResult,
-  testerDefects: TesterDefect[] = []
+  testerDefects: TesterDefect[] = [],
+  workedFilesByPackage?: Map<string, Set<string>>
 ): RoutedRepairPlan {
   const brokenDeveloperPackages = new Map<string, string[]>();
   const brokenTestPackages = new Map<string, string[]>();
   const unmappedErrors: string[] = [];
+
+  const packageOwnsFile = (pkgId: string, allowedFiles: string[], filePath: string): boolean => {
+    if (allowedFiles.includes(filePath)) return true;
+    const worked = workedFilesByPackage?.get(pkgId);
+    return worked ? worked.has(filePath) : false;
+  };
 
   // 1. Route component compilation failures
   for (const failure of validationResult?.componentFailures ?? []) {
     const lineInfo = failure.lineNumber ? ` (line ${failure.lineNumber})` : '';
     const msg = `${failure.filePath}${lineInfo}: ${failure.problem}`;
 
-    const devOwner = developerPackages.find((pkg) => pkg.allowedFiles.includes(failure.filePath));
+    const devOwner = developerPackages.find((pkg) => packageOwnsFile(pkg.id, pkg.allowedFiles, failure.filePath));
     if (devOwner) {
       appendError(brokenDeveloperPackages, devOwner.id, msg);
       continue;
     }
 
-    const testOwner = testPackages.find((pkg) => pkg.allowedFiles.includes(failure.filePath));
+    const testOwner = testPackages.find((pkg) => packageOwnsFile(pkg.id, pkg.allowedFiles, failure.filePath));
     if (testOwner) {
       appendError(brokenTestPackages, testOwner.id, msg);
       continue;
@@ -48,7 +55,7 @@ export function routeFailuresToPackages(
     unmappedErrors.push(msg);
   }
 
-  // 2. Route Apex test failures back to responsible Developer packages (and Tester package for re-verification)
+  // 2. Route Apex test failures: to Developer ONLY if a production class/trigger is in the stacktrace, otherwise to Tester first
   for (const testFailure of validationResult?.testFailures ?? []) {
     const stackText = testFailure.stackTrace ? ` | Stack: ${testFailure.stackTrace}` : '';
     const msg = `Apex test failure in ${testFailure.className}.${testFailure.methodName}: ${testFailure.message}${stackText}`;
@@ -56,24 +63,23 @@ export function routeFailuresToPackages(
     const matchingTestPkg = testPackages.find((tp) => tp.testClassNames.includes(testFailure.className));
     let mappedToDev = false;
 
-    // Try matching specific class names mentioned in stack trace to developer allowedFiles
     if (testFailure.stackTrace) {
       for (const devPkg of developerPackages) {
-        const hit = devPkg.allowedFiles.some((file) => {
+        const candidateFiles = new Set<string>([
+          ...devPkg.allowedFiles,
+          ...(workedFilesByPackage?.get(devPkg.id) ?? []),
+        ]);
+        const hit = Array.from(candidateFiles).some((file) => {
           const match = file.match(/\/([A-Za-z0-9_]+)\.(cls|trigger)$/);
-          return match ? testFailure.stackTrace!.includes(`Class.${match[1]}.`) || testFailure.stackTrace!.includes(`Trigger.${match[1]}`) : false;
+          return match
+            ? testFailure.stackTrace!.includes(`Class.${match[1]}.`) ||
+                testFailure.stackTrace!.includes(`Trigger.${match[1]}`)
+            : false;
         });
         if (hit) {
           appendError(brokenDeveloperPackages, devPkg.id, msg);
           mappedToDev = true;
         }
-      }
-    }
-
-    if (!mappedToDev && matchingTestPkg) {
-      for (const targetDevId of matchingTestPkg.targetDeveloperPackages) {
-        appendError(brokenDeveloperPackages, targetDevId, msg);
-        mappedToDev = true;
       }
     }
 
