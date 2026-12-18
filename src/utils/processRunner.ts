@@ -20,13 +20,27 @@ export function toSchemaJson(schema: z.ZodType): Record<string, unknown> {
   return z.toJSONSchema(schema, { unrepresentable: 'any' }) as Record<string, unknown>;
 }
 
+function stripPromptSchemaNoise(node: unknown): unknown {
+  if (Array.isArray(node)) {
+    return node.map(stripPromptSchemaNoise);
+  }
+  if (!node || typeof node !== 'object') {
+    return node;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+    if (k === '$schema' || k === 'additionalProperties') continue;
+    out[k] = stripPromptSchemaNoise(v);
+  }
+  return out;
+}
+
 /**
- * Produces a compact JSON schema string for LLM prompts by stripping `$schema` metadata.
+ * Produces a compact JSON schema string for LLM prompts by stripping `$schema`
+ * and `additionalProperties` metadata recursively.
  */
 export function toCompactPromptSchemaJson(schema: z.ZodType): string {
-  const json = toSchemaJson(schema);
-  const { $schema: _ignored, ...rest } = json;
-  return JSON.stringify(rest);
+  return JSON.stringify(stripPromptSchemaNoise(toSchemaJson(schema)));
 }
 
 /**

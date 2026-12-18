@@ -179,6 +179,7 @@ async function runReviewerRoundLoop(
 
   let cachedQualityKey: string | undefined;
   let cachedQualitySection: string | undefined;
+  let previousVerdict: ReviewVerdict | undefined;
 
   for (let reviewCycle = 1; reviewCycle <= retryLimits.reviewRounds; reviewCycle++) {
     assertNotAborted(adapter);
@@ -199,6 +200,13 @@ async function runReviewerRoundLoop(
       state.handoverWarnings.length > 0
         ? `HANDOVER VERIFICATION WARNINGS:\n${state.handoverWarnings.map((w) => `- ${w}`).join('\n')}`
         : '';
+    const priorIssuesSection =
+      previousVerdict && previousVerdict.issues.length > 0
+        ? `PRIOR REVIEW ROUND FINDINGS (focus on verifying these fixes and their changed files first):\n${previousVerdict.issues
+            .filter((i) => i.severity !== 'minor')
+            .map((i) => `- [${i.severity.toUpperCase()}] ${i.filePath}: ${i.description}`)
+            .join('\n')}`
+        : '';
 
     const verdict = await generateValidatedJson(
       adapter,
@@ -211,10 +219,11 @@ async function runReviewerRoundLoop(
             `ACCEPTANCE CRITERIA:\n${brief.acceptanceCriteria.map((c) => `- ${c}`).join('\n')}`,
             designSection,
             handoverWarningSection,
+            priorIssuesSection,
             `DETECTED CODEBASE MOCKING PATTERN: ${plan.detectedMockingPattern}`,
             `MODIFIED / CREATED FILES:\n${allModifiedFiles.map((f) => `- ${f}`).join('\n')}`,
             qualitySection,
-            'Use read_project_file, git_diff, and run_quality_tool (if configured) to inspect every file thoroughly.',
+            'Use git_diff (or read_project_file with startLine/endLine for specific sections) and run_quality_tool (if configured) to inspect changes without duplicating full-file reads.',
             `Respond EXCLUSIVELY with valid JSON matching ReviewVerdict:\n${reviewJsonSchema}`,
           ]
             .filter(Boolean)
@@ -256,6 +265,7 @@ async function runReviewerRoundLoop(
     if (verdict.approved) {
       return verdict;
     }
+    previousVerdict = verdict;
 
     if (reviewCycle === retryLimits.reviewRounds) {
       const gateChoice = await adapter.promptInput(

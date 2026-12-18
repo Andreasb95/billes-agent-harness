@@ -113,10 +113,24 @@ export async function listSkillResources(workspaceRoot: string, skillName: strin
   return files.sort();
 }
 
+function sliceLinesIfRequested(
+  content: string,
+  options?: { startLine?: number; endLine?: number }
+): string {
+  if (options?.startLine === undefined && options?.endLine === undefined) {
+    return content;
+  }
+  const lines = content.split(/\r?\n/);
+  const startIdx = Math.max(0, (options.startLine ?? 1) - 1);
+  const endIdx = options.endLine !== undefined ? Math.min(lines.length, options.endLine) : lines.length;
+  return lines.slice(startIdx, endIdx).join('\n');
+}
+
 export async function loadSkillContent(
   workspaceRoot: string,
   skillName: string,
-  subPath?: string
+  subPath?: string,
+  options?: { startLine?: number; endLine?: number }
 ): Promise<string> {
   if (!/^[a-z0-9-]+$/.test(skillName)) {
     throw new Error(`Invalid skill name: "${skillName}". Expected lowercase alphanumeric with hyphens.`);
@@ -133,10 +147,14 @@ export async function loadSkillContent(
     if (targetPath !== skillRoot && !targetPath.startsWith(skillRoot + path.sep)) {
       throw new Error(`Skill subPath "${subPath}" escapes skill directory.`);
     }
-    return fs.readFile(targetPath, 'utf-8');
+    const content = await fs.readFile(targetPath, 'utf-8');
+    return sliceLinesIfRequested(content, options);
   }
 
   const skillContent = await fs.readFile(path.join(skillRoot, 'SKILL.md'), 'utf-8');
+  if (options?.startLine !== undefined || options?.endLine !== undefined) {
+    return sliceLinesIfRequested(skillContent, options);
+  }
   const resources = await listSkillResources(workspaceRoot, skillName);
 
   if (resources.length === 0) {

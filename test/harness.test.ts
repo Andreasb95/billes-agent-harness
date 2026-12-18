@@ -35,7 +35,7 @@ import {
   resolveScopedSourceDirs,
 } from '../src/tools/sfCliTool.ts';
 import { extractJsonString } from '../src/utils/jsonExtractor.ts';
-import { toSchemaJson } from '../src/utils/processRunner.ts';
+import { toCompactPromptSchemaJson, toSchemaJson } from '../src/utils/processRunner.ts';
 import { BudgetExceededError, UsageTracker } from '../src/core/usageTracker.ts';
 import { computeContextWindowBreakdown } from '../src/core/contextWindow.ts';
 import { wrapToolsWithBudget } from '../src/providers/llmDecorators.ts';
@@ -1542,4 +1542,19 @@ test('indexRoleSkills returns compact index and read_project_file caps oversized
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('toCompactPromptSchemaJson strips schema noise and load_skill supports line slicing', async () => {
+  const compact = toCompactPromptSchemaJson(ReviewVerdictSchema);
+  assert.equal(compact.includes('"$schema"'), false);
+  assert.equal(compact.includes('"additionalProperties"'), false);
+
+  const tools = createScopedTools(process.cwd(), []);
+  const loadSkill = tools.find((t) => t.name === 'load_skill')!;
+  const slice = (await loadSkill.execute({
+    skillName: 'platform-apex-generate',
+    startLine: 1,
+    endLine: 5,
+  })) as string;
+  assert.ok(slice.split(/\r?\n/).length <= 5);
 });

@@ -30,6 +30,7 @@ interface VsCodeAdapterOptions {
   baseBranch?: string;
   skipTests?: boolean;
   maxToolCallsPerAgent?: number;
+  maxAgentTurns?: number;
   toolInvocationToken?: vscode.ChatParticipantToolToken;
   progressReporter?: vscode.Progress<{ message?: string }>;
 }
@@ -134,9 +135,24 @@ function createVsCodeHostAdapter(
         { maxToolCalls: options.maxToolCallsPerAgent }
       ),
     generateCompletion: async (messages: ChatMessage[], tools: ToolDefinition[], tier) => {
-      const family = tier === 'fast' ? 'gpt-4o-mini' : 'claude-sonnet-4';
-      const [model] = await vscode.lm.selectChatModels({ vendor: 'copilot', family });
-      const activeModel = model ?? (await vscode.lm.selectChatModels({ vendor: 'copilot' }))[0];
+      const preferredFamilies =
+        tier === 'fast'
+          ? ['gpt-4o-mini', 'gpt-4.1-mini']
+          : tier === 'reasoning'
+            ? ['claude-opus-4', 'o3', 'claude-sonnet-4']
+            : ['claude-sonnet-4', 'gpt-4.1', 'gpt-4o'];
+
+      let activeModel: vscode.LanguageModelChat | undefined;
+      for (const family of preferredFamilies) {
+        const [candidate] = await vscode.lm.selectChatModels({ vendor: 'copilot', family });
+        if (candidate) {
+          activeModel = candidate;
+          break;
+        }
+      }
+      if (!activeModel) {
+        activeModel = (await vscode.lm.selectChatModels({ vendor: 'copilot' }))[0];
+      }
       if (!activeModel) {
         throw new Error('No Copilot language model available.');
       }
@@ -153,7 +169,33 @@ function createVsCodeHostAdapter(
         inputSchema: t.inputSchema,
       }));
 
+      const maxTurns = options.maxAgentTurns ?? 30;
+      const toolResultMessageIndices: Array<{ index: number; summary: string }> = [];
+      let turnCount = 0;
+
       while (true) {
+        turnCount += 1;
+        if (turnCount > maxTurns) {
+          throw new Error(`Agent turn budget exceeded (${turnCount} > ${maxTurns} turns).`);
+        }
+
+        // Prune large tool outputs older than the most recent 3 tool-result turns to prevent quadratic token growth.
+        if (toolResultMessageIndices.length > 3) {
+          const toPrune = toolResultMessageIndices.splice(0, toolResultMessageIndices.length - 3);
+          for (const item of toPrune) {
+            const msg = lmMessages[item.index];
+            if (!msg) continue;
+            msg.content = msg.content.map((part) => {
+              if (part instanceof vscode.LanguageModelToolResultPart) {
+                return new vscode.LanguageModelToolResultPart(part.callId, [
+                  new vscode.LanguageModelTextPart(item.summary),
+                ]);
+              }
+              return part;
+            });
+          }
+        }
+
         const response = await activeModel.sendRequest(lmMessages, { tools: lmTools }, token);
         let text = '';
         const calls: vscode.LanguageModelToolCallPart[] = [];
@@ -167,17 +209,27 @@ function createVsCodeHostAdapter(
 
         lmMessages.push(vscode.LanguageModelChatMessage.Assistant(calls));
         const results: vscode.LanguageModelToolResultPart[] = [];
+        let totalResultChars = 0;
 
         for (const call of calls) {
           const tool = tools.find((t) => t.name === call.name);
           const out = tool ? await tool.execute(call.input) : { error: `Unknown tool: ${call.name}` };
+          const outText = typeof out === 'string' ? out : JSON.stringify(out);
+          totalResultChars += outText.length;
           results.push(
             new vscode.LanguageModelToolResultPart(call.callId, [
-              new vscode.LanguageModelTextPart(typeof out === 'string' ? out : JSON.stringify(out)),
+              new vscode.LanguageModelTextPart(outText),
             ])
           );
         }
-        lmMessages.push(vscode.LanguageModelChatMessage.User(results));
+        const msgIndex = lmMessages.push(vscode.LanguageModelChatMessage.User(results)) - 1;
+        if (totalResultChars > 1_500) {
+          const callNames = calls.map((c) => c.name).join(', ');
+          toolResultMessageIndices.push({
+            index: msgIndex,
+            summary: `[pruned earlier tool output (${totalResultChars} chars) for: ${callNames}]`,
+          });
+        }
       }
     },
   };
@@ -200,12 +252,15 @@ export function activate(context: vscode.ExtensionContext) {
       outputChannel.appendLine(`\n=== Salesforce SDD Pipeline Started ===`);
       outputChannel.appendLine(`Feature: ${options.input.featureRequest}`);
 
+      const cfg = await loadHarnessConfig(workspaceRoot).catch(() => undefined);
       const adapter = createVsCodeHostAdapter(
         workspaceRoot,
         outputChannel,
         {
           devOrg: options.input.devOrg,
           baseBranch: options.input.baseBranch,
+          maxToolCallsPerAgent: cfg?.budgets?.maxToolCallsPerAgent,
+          maxAgentTurns: cfg?.budgets?.maxAgentTurns,
           toolInvocationToken: options.toolInvocationToken,
         },
         token
@@ -257,6 +312,7 @@ export function activate(context: vscode.ExtensionContext) {
             progressReporter: progress,
             skipTests,
             maxToolCallsPerAgent: cfg?.budgets?.maxToolCallsPerAgent,
+            maxAgentTurns: cfg?.budgets?.maxAgentTurns,
           },
           token
         );

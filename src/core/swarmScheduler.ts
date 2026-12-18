@@ -14,9 +14,10 @@ import { createScopedTools, SharedSandboxWriteGuard } from '../tools/scopedFileT
 import { createSfCliTool } from '../tools/sfCliTool';
 import { extractJsonString } from '../utils/jsonExtractor';
 import { toCompactPromptSchemaJson } from '../utils/processRunner';
-import { ChatMessage, IdeHostAdapter, ToolDefinition } from './hostAdapter';
+import { IdeHostAdapter, ToolDefinition } from './hostAdapter';
 import { createLoadReferenceTool, loadRoleReferences } from './referenceLoader';
 import { indexRoleSkills } from './skillLoader';
+import { generateValidatedJson } from './stages/pipelineHelpers';
 import { assertNotAborted, wrapToolsWithTelemetry } from './telemetry';
 
 export interface DeveloperSwarmOptions {
@@ -152,14 +153,13 @@ async function runSingleDeveloperPackage(params: {
   pkg: WorkPackage;
   brief: ArchitectBrief;
   plan: SwarmPlan;
-  developerRoleMd: string;
-  roleReferences: string;
+  systemPrompt: string;
   adapter: IdeHostAdapter;
   options: DeveloperSwarmOptions;
   completedSummaries: Map<string, string>;
   cycle: number;
 }): Promise<void> {
-  const { pkg, brief, plan, developerRoleMd, roleReferences, adapter, options, completedSummaries, cycle } = params;
+  const { pkg, plan, systemPrompt, adapter, options, completedSummaries, cycle } = params;
   const policy = ROLE_POLICIES.developer;
 
   assertNotAborted(adapter);
@@ -237,14 +237,6 @@ async function runSingleDeveloperPackage(params: {
     : 'Offline Workspace Mode (no org connected; skip sf_cli org calls).';
 
   const skillIndexSection = await indexRoleSkills(adapter.workspaceRoot, suggestedSkills);
-  const systemPrompt = [developerRoleMd, roleReferences].filter(Boolean).join('\n\n');
-
-  const designSection = formatDesignDecisionsSection(
-    brief.designDecisions,
-    plan.designDecisions,
-    [...(brief.openQuestions ?? []), ...(plan.openQuestions ?? [])]
-  );
-  const handoverSchemaJson = toCompactPromptSchemaJson(DeveloperHandoverSchema);
   const isRetry = feedbackList.length > 0 || cycle > 1;
 
   const userPrompt = (
@@ -254,15 +246,9 @@ async function runSingleDeveloperPackage(params: {
           orgContext,
           feedbackSection,
           `ALLOWED FILES:\n${pkg.allowedFiles.map((f) => `- ${f}`).join('\n')}`,
-          'Read the existing files on disk, apply the targeted fix, and respond with JSON matching DeveloperHandover:',
-          handoverSchemaJson,
+          `Read the existing files on disk, apply the targeted fix, and respond with JSON matching DeveloperHandover (packageId="${pkg.id}").`,
         ]
       : [
-          `FEATURE: ${brief.featureTitle}`,
-          `ACCEPTANCE CRITERIA:\n${brief.acceptanceCriteria.map((c) => `- ${c}`).join('\n')}`,
-          `ARCHITECTURE SUMMARY: ${plan.architectureSummary}`,
-          `CODEBASE MOCKING PATTERN (keep code testable for this): ${plan.detectedMockingPattern}`,
-          designSection,
           orgContext,
           upstreamSection,
           feedbackSection,
@@ -273,7 +259,7 @@ async function runSingleDeveloperPackage(params: {
           plan.existingFilesToRetrieve.length > 0
             ? `PRE-EXISTING FILES FLAGGED FOR SHARED SANDBOX RETRIEVAL:\n${plan.existingFilesToRetrieve.join(', ')}`
             : '',
-          `When finished (or if blocked), respond with JSON matching DeveloperHandover (packageId="${pkg.id}"):\n${handoverSchemaJson}`,
+          `When finished (or if blocked), respond with JSON matching DeveloperHandover (packageId="${pkg.id}").`,
         ]
   )
     .filter(Boolean)
@@ -352,6 +338,24 @@ export async function runDeveloperSwarm(
     ROLE_POLICIES.developer.references,
     ROLE_POLICIES.developer.inlineReferences
   );
+  const designSection = formatDesignDecisionsSection(
+    brief.designDecisions,
+    plan.designDecisions,
+    [...(brief.openQuestions ?? []), ...(plan.openQuestions ?? [])]
+  );
+  const handoverSchemaJson = toCompactPromptSchemaJson(DeveloperHandoverSchema);
+  const sharedDeveloperSystemPrompt = [
+    developerRoleMd,
+    roleReferences,
+    `FEATURE: ${brief.featureTitle}`,
+    `ACCEPTANCE CRITERIA:\n${brief.acceptanceCriteria.map((c) => `- ${c}`).join('\n')}`,
+    `ARCHITECTURE SUMMARY: ${plan.architectureSummary}`,
+    `CODEBASE MOCKING PATTERN (keep code testable for this): ${plan.detectedMockingPattern}`,
+    designSection,
+    `OUTPUT SCHEMA (DeveloperHandover):\n${handoverSchemaJson}`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
   const cycle = options.cycle ?? 1;
 
   emitInitialPackageStatuses(adapter, 'developer', activePackages, cycle);
@@ -375,8 +379,7 @@ export async function runDeveloperSwarm(
         pkg,
         brief,
         plan,
-        developerRoleMd,
-        roleReferences,
+        systemPrompt: sharedDeveloperSystemPrompt,
         adapter,
         options,
         completedSummaries,
@@ -394,68 +397,15 @@ export async function runDeveloperSwarm(
   return completedSummaries;
 }
 
-async function generateTesterReportWithRetry(
-  adapter: IdeHostAdapter,
-  messages: ChatMessage[],
-  tools: ToolDefinition[],
-  tier: 'fast' | 'standard' | 'reasoning',
-  packageId: string,
-  maxAttempts: number
-): Promise<TesterReport | null> {
-  const sessionKey =
-    maxAttempts > 1
-      ? `tester-${packageId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-      : undefined;
-
-  try {
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      assertNotAborted(adapter);
-      const raw = await adapter.generateCompletion(messages, tools, tier, {
-        role: 'tester',
-        packageId,
-        ...(sessionKey ? { sessionKey } : {}),
-      });
-      messages.push({ role: 'assistant', content: raw });
-
-      try {
-        const candidate = JSON.parse(extractJsonString(raw));
-        const parsed = TesterReportSchema.safeParse(candidate);
-        if (parsed.success) {
-          return parsed.data;
-        }
-        const errMsg = parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('\n');
-        messages.push({
-          role: 'user',
-          content: `Fix these JSON schema errors and respond ONLY with valid JSON:\n${errMsg}`,
-        });
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : 'Invalid JSON';
-        messages.push({
-          role: 'user',
-          content: `Invalid JSON (${msg}). Return ONLY raw JSON matching TesterReport.`,
-        });
-      }
-    }
-  } finally {
-    if (sessionKey) {
-      await adapter.closeSession?.(sessionKey);
-    }
-  }
-  return null;
-}
-
 async function runSingleTesterPackage(params: {
   testPkg: TestPackage;
-  brief: ArchitectBrief;
   plan: SwarmPlan;
-  testerRoleMd: string;
-  roleReferences: string;
-  testerReportJsonSchema: string;
+  systemPrompt: string;
   adapter: IdeHostAdapter;
   options: TesterSwarmOptions;
   cycle: number;
 }): Promise<TesterReport> {
-  const { testPkg, brief, plan, testerRoleMd, roleReferences, testerReportJsonSchema, adapter, options, cycle } = params;
+  const { testPkg, plan, systemPrompt, adapter, options, cycle } = params;
   const policy = ROLE_POLICIES.tester;
 
   assertNotAborted(adapter);
@@ -515,36 +465,19 @@ async function runSingleTesterPackage(params: {
 
   const testerSkills = Array.from(new Set([...policy.requiredSkills, ...policy.allowedOptionalSkills]));
   const skillIndexSection = await indexRoleSkills(adapter.workspaceRoot, testerSkills);
-  const systemPrompt = [testerRoleMd, roleReferences].filter(Boolean).join('\n\n');
-
-  const designSection = formatDesignDecisionsSection(
-    brief.designDecisions,
-    plan.designDecisions,
-    [...(brief.openQuestions ?? []), ...(plan.openQuestions ?? [])]
-  );
 
   const isRetry = feedbackList.length > 0 || cycle > 1;
   const userPrompt = (
     isRetry
       ? [
           `RETRY / FIX FOR TEST PACKAGE (${testPkg.id}): ${testPkg.title}`,
-          `DETECTED CODEBASE MOCKING PATTERN: ${plan.detectedMockingPattern}`,
           orgContext,
-          handoverSections.join('\n\n'),
           feedbackSection,
           `TEST CLASSES: ${testPkg.testClassNames.join(', ')}`,
           `ALLOWED FILES:\n${testPkg.allowedFiles.map((f) => `- ${f}`).join('\n')}`,
-          `Read existing test/production files, fix the issues, and respond EXCLUSIVELY with valid JSON matching TesterReport (packageId="${testPkg.id}"):\n${testerReportJsonSchema}`,
+          `Read existing test/production files, fix the issues, and respond EXCLUSIVELY with valid JSON matching TesterReport (packageId="${testPkg.id}").`,
         ]
       : [
-          '=== AUTHORITATIVE SPECIFICATION (FROM BUSINESS DEVELOPER — SOLE SOURCE OF TRUTH) ===',
-          `FEATURE: ${brief.featureTitle}`,
-          `ACCEPTANCE CRITERIA:\n${brief.acceptanceCriteria.map((c) => `- ${c}`).join('\n')}`,
-          `FUNCTIONAL REQUIREMENTS:\n${brief.functionalRequirements.map((r) => `- ${r}`).join('\n')}`,
-          brief.edgeCases.length > 0 ? `EDGE CASES:\n${brief.edgeCases.map((e) => `- ${e}`).join('\n')}` : '',
-          `ARCHITECTURE SUMMARY: ${plan.architectureSummary}`,
-          `DETECTED CODEBASE MOCKING PATTERN (MUST FOLLOW): ${plan.detectedMockingPattern}`,
-          designSection,
           orgContext,
           '=== TECHNICAL IMPLEMENTATION HANDOVER (FROM DEVELOPER — ORIENTATION ONLY, NOT REQUIREMENTS) ===',
           handoverSections.join('\n\n'),
@@ -554,7 +487,7 @@ async function runSingleTesterPackage(params: {
           `TEST CLASSES: ${testPkg.testClassNames.join(', ')}`,
           `INSTRUCTIONS:\n${testPkg.instructions}`,
           `ALLOWED FILES:\n${testPkg.allowedFiles.map((f) => `- ${f}`).join('\n')}`,
-          `Respond EXCLUSIVELY with valid JSON matching this TesterReport schema (with packageId="${testPkg.id}"):\n${testerReportJsonSchema}`,
+          `Respond EXCLUSIVELY with valid JSON matching TesterReport (with packageId="${testPkg.id}").`,
         ]
   )
     .filter(Boolean)
@@ -566,19 +499,22 @@ async function runSingleTesterPackage(params: {
     cycle,
   });
 
-  const parsedReport = await generateTesterReportWithRetry(
-    adapter,
-    [
-      { role: 'system', content: systemPrompt },
-      { role: 'user', content: userPrompt },
-    ],
-    trackedTools,
-    effectiveTier,
-    testPkg.id,
-    Math.max(1, options.maxJsonAttempts ?? 3)
-  );
-
-  if (!parsedReport) {
+  let parsedReport: TesterReport;
+  try {
+    parsedReport = await generateValidatedJson(
+      adapter,
+      [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+      trackedTools,
+      TesterReportSchema,
+      effectiveTier,
+      `Tester verifying ${testPkg.title} (${testPkg.id})`,
+      Math.max(1, options.maxJsonAttempts ?? 3),
+      { role: 'tester', packageId: testPkg.id }
+    );
+  } catch {
     adapter.onPackageStatus?.({
       packageId: testPkg.id,
       kind: 'tester',
@@ -622,6 +558,26 @@ export async function runTesterSwarm(
   const running = new Set<Promise<void>>();
   const roleReferences = await loadRoleReferences(adapter.workspaceRoot, ROLE_POLICIES.tester.references);
   const testerReportJsonSchema = toCompactPromptSchemaJson(TesterReportSchema);
+  const designSection = formatDesignDecisionsSection(
+    brief.designDecisions,
+    plan.designDecisions,
+    [...(brief.openQuestions ?? []), ...(plan.openQuestions ?? [])]
+  );
+  const sharedTesterSystemPrompt = [
+    testerRoleMd,
+    roleReferences,
+    '=== AUTHORITATIVE SPECIFICATION (FROM BUSINESS DEVELOPER — SOLE SOURCE OF TRUTH) ===',
+    `FEATURE: ${brief.featureTitle}`,
+    `ACCEPTANCE CRITERIA:\n${brief.acceptanceCriteria.map((c) => `- ${c}`).join('\n')}`,
+    `FUNCTIONAL REQUIREMENTS:\n${brief.functionalRequirements.map((r) => `- ${r}`).join('\n')}`,
+    brief.edgeCases.length > 0 ? `EDGE CASES:\n${brief.edgeCases.map((e) => `- ${e}`).join('\n')}` : '',
+    `ARCHITECTURE SUMMARY: ${plan.architectureSummary}`,
+    `DETECTED CODEBASE MOCKING PATTERN (MUST FOLLOW): ${plan.detectedMockingPattern}`,
+    designSection,
+    `OUTPUT SCHEMA (TesterReport):\n${testerReportJsonSchema}`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
   const cycle = options.cycle ?? 1;
 
   emitInitialPackageStatuses(adapter, 'tester', testPackages, cycle);
@@ -632,11 +588,8 @@ export async function runTesterSwarm(
       const testPkg = queue.shift()!;
       const task = runSingleTesterPackage({
         testPkg,
-        brief,
         plan,
-        testerRoleMd,
-        roleReferences,
-        testerReportJsonSchema,
+        systemPrompt: sharedTesterSystemPrompt,
         adapter,
         options,
         cycle,

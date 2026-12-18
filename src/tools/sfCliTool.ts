@@ -368,6 +368,7 @@ export function createSfCliTool(
   options?: SfCliToolOptions
 ): ToolDefinition {
   const allowedSet = new Set(allowedOperations);
+  const describeCache = new Map<string, unknown>();
 
   return {
     name: 'sf_cli',
@@ -438,6 +439,10 @@ export function createSfCliTool(
           if (!SOBJECT_REGEX.test(sobject)) {
             throw new Error(`Invalid SObject API name: "${sobject}".`);
           }
+          const cacheKey = `${targetOrg}::${sobject}::${args.fieldFilter?.trim().toLowerCase() ?? ''}`;
+          if (describeCache.has(cacheKey)) {
+            return describeCache.get(cacheKey);
+          }
           const res = await execSf(
             ['sobject', 'describe', '--sobject', sobject, '--target-org', targetOrg, '--json'],
             workspaceRoot,
@@ -475,7 +480,7 @@ export function createSfCliTool(
                   ...filteredFields.filter((f) => !f.custom && f.nillable !== false),
                 ].slice(0, MAX_DESCRIBE_FIELDS)
               : filteredFields;
-            return {
+            const resultPayload = {
               name: parsed.result.name ?? sobject,
               label: parsed.result.label,
               custom: parsed.result.custom,
@@ -493,6 +498,8 @@ export function createSfCliTool(
                 ...(f.custom ? { custom: true } : {}),
               })),
             };
+            describeCache.set(cacheKey, resultPayload);
+            return resultPayload;
           }
           return parsed;
         }

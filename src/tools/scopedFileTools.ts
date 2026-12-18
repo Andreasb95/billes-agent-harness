@@ -30,6 +30,8 @@ export interface ScopedFileToolOptions {
 const LoadSkillSchema = z.object({
   skillName: z.string().min(1),
   subPath: z.string().min(1).optional(),
+  startLine: z.number().int().min(1).optional(),
+  endLine: z.number().int().min(1).optional(),
 });
 
 const ListFilesSchema = z.object({
@@ -49,7 +51,7 @@ const WriteInputSchema = z.object({
 });
 
 const MAX_FULL_READ_LINES = 300;
-const MAX_FULL_READ_CHARS = 24_000;
+const MAX_FULL_READ_CHARS = 12_000;
 
 function resolveSafeWorkspacePath(workspaceRoot: string, relPath: string): { cleanRel: string; fullPath: string } {
   const cleanRel = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
@@ -119,11 +121,11 @@ export function createScopedTools(
     {
       name: 'load_skill',
       description:
-        'Load a SKILL.md (or a bundled sub-file via subPath, e.g. references/mocking-patterns.md) from .agent/skills/.',
+        'Load a SKILL.md (or a bundled sub-file via subPath, e.g. references/mocking-patterns.md) from .agent/skills/. Optionally pass startLine/endLine to read a slice and save context tokens.',
       inputSchema: toSchemaJson(LoadSkillSchema),
       execute: async (rawArgs) => {
-        const { skillName, subPath } = LoadSkillSchema.parse(rawArgs);
-        const content = await loadSkillContent(workspaceRoot, skillName, subPath);
+        const { skillName, subPath, startLine, endLine } = LoadSkillSchema.parse(rawArgs);
+        const content = await loadSkillContent(workspaceRoot, skillName, subPath, { startLine, endLine });
         writePrerequisites?.loadedSkills.add(skillName);
         return content;
       },
