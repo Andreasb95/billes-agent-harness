@@ -56,13 +56,25 @@ export function buildDockerRunArgs(
  * Checks whether the `docker` CLI and daemon are available on the host machine.
  */
 export async function checkDockerAvailability(timeoutMs = 5000): Promise<DockerAvailabilityResult> {
+  const versionRes = await execLocalCommand('docker', ['--version'], process.cwd(), timeoutMs);
+  if (versionRes.exitCode !== 0) {
+    return {
+      available: false,
+      error: 'Docker CLI not installed or not in PATH. Install Docker Desktop (or use Copilot SDK Sandbox).',
+    };
+  }
+
   const res = await execLocalCommand('docker', ['info', '--format', '{{.ServerVersion}}'], process.cwd(), timeoutMs);
   if (res.exitCode === 0) {
     const version = res.stdout.trim();
     return { available: true, version: version || 'unknown' };
   }
-  const errMsg = (res.stderr || res.stdout || 'Docker daemon not reachable').trim();
-  return { available: false, error: errMsg };
+  const rawErr = (res.stderr || res.stdout || '').trim();
+  const detail = rawErr ? ` (${rawErr.split(/\r?\n/)[0]})` : '';
+  return {
+    available: false,
+    error: `Docker CLI is installed, but the Docker daemon is not running. Start Docker Desktop and try again.${detail}`,
+  };
 }
 
 /**
