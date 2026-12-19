@@ -1,0 +1,156 @@
+import type { SddRole } from '../../../config/agentPolicies';
+import type { HarnessConfig } from '../../../config/schemas/qualityConfig';
+import type { ContextWindowBreakdown } from '../../../core/contextWindow';
+import type { ImprovementProposal } from '../../../core/improvementStore';
+import type { FlowMode, SpecSession, SpecSummary } from '../../../core/specStore';
+import type { WorkflowUsageSummary } from '../../../core/usageTracker';
+import type { EvalSuiteReport } from '../../../evals/evalRunner';
+import type { ProviderModelOption } from '../../../providers/providerFactory';
+import type { SfOrgInfo } from '../../../tools/sfOrgUtils';
+import type {
+  AgentActivityItem,
+  EvalScenarioMeta,
+  GateRequestEvent,
+  ModelUsageInfo,
+  PackageStatusInfo,
+  ToolActivityInfo,
+  UiEvent,
+} from '../uiEvents';
+
+export type NavKey = 'launcher' | 'history' | 'run' | 'sandbox' | 'improvements' | 'evals';
+export type RunTabKey = 'feed' | 'tools' | 'overview' | 'dag' | 'tests' | 'review' | 'context' | 'evals';
+export type SettingsTabKey = 'provider' | 'budgets' | 'quality' | 'onepassword';
+
+export interface ToastItem {
+  id: string;
+  message: string;
+  variant: 'info' | 'success' | 'error';
+}
+
+export interface AttachedFileItem {
+  name: string;
+  content: string;
+}
+
+export interface FlowModeConfig {
+  id: FlowMode;
+  name: string;
+  subtitle: string;
+  buttonLabel: string;
+  cardTitle: string;
+  promptLabel: string;
+  promptPlaceholder: string;
+  endpointTag: string;
+  showOrgBranch: boolean;
+  showSkipTests: boolean;
+}
+
+export const FLOW_MODES: Record<FlowMode, FlowModeConfig> = {
+  sdd: {
+    id: 'sdd',
+    name: 'SDD Flow',
+    subtitle: 'Spec-Driven Development',
+    buttonLabel: 'Start SDD Flow',
+    cardTitle: 'SDD Flow — Configuration',
+    promptLabel: 'What would you like to build or change in Salesforce?',
+    promptPlaceholder:
+      "Example: When an Account's AnnualRevenue is updated to >= 1,000,000, automatically set Customer_Tier__c to Gold and notify the Account Owner.",
+    endpointTag: '6-Agent Pipeline',
+    showOrgBranch: true,
+    showSkipTests: true,
+  },
+  'system-design': {
+    id: 'system-design',
+    name: 'System Design',
+    subtitle: 'Architect Sparring',
+    buttonLabel: 'Start System Design',
+    cardTitle: 'System Design — Architect Sparring',
+    promptLabel: 'Describe the architecture challenge, data model, or trade-offs you want to discuss',
+    promptPlaceholder:
+      'Example: Design a scalable integration between Salesforce Order and ERP using Platform Events vs. Change Data Capture...',
+    endpointTag: 'Architect Chat',
+    showOrgBranch: false,
+    showSkipTests: false,
+  },
+  'build-on-the-go': {
+    id: 'build-on-the-go',
+    name: 'Build on the Go',
+    subtitle: 'Prototyping',
+    buttonLabel: 'Start Build on the Go',
+    cardTitle: 'Build on the Go — Rapid Prototype',
+    promptLabel: 'Describe what you want to quickly prototype or test',
+    promptPlaceholder:
+      'Example: Build a quick LWC component showing open Cases for an Account with inline status updates...',
+    endpointTag: 'Rapid Prototype',
+    showOrgBranch: true,
+    showSkipTests: true,
+  },
+};
+
+export interface AppState {
+  initialized: boolean;
+  theme: 'light' | 'dark';
+  sidebarCollapsed: boolean;
+  mobileMenuOpen: boolean;
+  activeNav: NavKey;
+  activeRunTab: RunTabKey;
+  selectedFlowMode: FlowMode;
+  activeRunFlowMode: FlowMode;
+  workspaceRoot: string;
+  isSalesforceProject: boolean;
+  orgs: SfOrgInfo[];
+  branches: string[];
+  currentBranch?: string;
+  specs: SpecSummary[];
+  activeSpecId: string | null;
+  activeSpec: SpecSession | null;
+  qualityConfig: HarnessConfig | undefined;
+  modelOverride?: string;
+  availableModels: ProviderModelOption[];
+  evalScenarios: EvalScenarioMeta[];
+  latestEvalReport?: EvalSuiteReport;
+  isEvalRunning: boolean;
+  evalProgressMsg: string;
+  improvements: ImprovementProposal[];
+  isRunning: boolean;
+  badgeState: '' | 'running' | 'waiting' | 'done' | 'error';
+  badgeText: string;
+  liveStatus: string;
+  stageIndex: number;
+  cycle: { cycle: number; maxCycles: number } | null;
+  rawFeed: string;
+  packageStatuses: PackageStatusInfo[];
+  toolActivities: ToolActivityInfo[];
+  agentActivities: AgentActivityItem[];
+  modelUsages: ModelUsageInfo[];
+  usageSummary: WorkflowUsageSummary | null;
+  contextWindows: ContextWindowBreakdown[];
+  activeGate: GateRequestEvent | null;
+  gateMinimized: boolean;
+  settingsOpen: boolean;
+  activeSettingsTab: SettingsTabKey;
+  dockerStatus: { available: boolean; detail?: string } | null;
+  onePasswordStatus: { available: boolean; signedIn?: boolean; detail?: string } | null;
+  toasts: ToastItem[];
+}
+
+export type {
+  AgentActivityItem,
+  ContextWindowBreakdown,
+  EvalScenarioMeta,
+  EvalSuiteReport,
+  FlowMode,
+  GateRequestEvent,
+  HarnessConfig,
+  ImprovementProposal,
+  ModelUsageInfo,
+  PackageStatusInfo,
+  ProviderModelOption,
+  SddRole,
+  SfOrgInfo,
+  SpecSession,
+  SpecSummary,
+  ToolActivityInfo,
+  UiEvent,
+  WorkflowUsageSummary,
+};

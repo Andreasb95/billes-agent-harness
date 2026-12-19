@@ -151,7 +151,7 @@ export function formatEvalScorecardMarkdown(report: EvalSuiteReport): string {
   });
 
   return [
-    `# Salesforce SDD Harness Evaluation Scorecard`,
+    `# Billes Agent Harness Evaluation Scorecard`,
     '',
     `- **Timestamp:** ${report.timestamp}`,
     `- **Provider:** \`${report.provider}\`${report.modelOverride ? ` (model: \`${report.modelOverride}\`)` : ''}`,

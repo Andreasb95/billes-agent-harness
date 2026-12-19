@@ -702,7 +702,7 @@ export function getRunInspectorsScript(): string {
     const activeProv = currentConfig.provider || 'copilot';
     let html = '<div class="subcard" style="margin-bottom:14px;">' +
       '<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">' +
-      '<div><h3 style="margin:0;">Salesforce SDD Benchmark Suite (100-Point Rubric)</h3>' +
+      '<div><h3 style="margin:0;">Billes Agent Harness Benchmark Suite (100-Point Rubric)</h3>' +
       '<div style="font-size:0.8rem;color:var(--muted);margin-top:2px;">Runs isolated SFDX workspaces headlessly and scores Pipeline/Review (30p), Metadata XML Pre-Flight (25p), Best Practices (25p), and Domain Checks (20p).</div></div>' +
       '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">' +
       '<button type="button" class="btn-primary btn-sm" id="runAllEvalsBtn" ' + (isEvalRunning ? 'disabled' : '') + '>' +
@@ -1133,13 +1133,47 @@ export function getRunInspectorsScript(): string {
     });
   }
 
+  function renderChatOrMarkdown(md) {
+    const isChat = activeRunFlowMode === 'system-design' || activeRunFlowMode === 'build-on-the-go';
+    if (!isChat) {
+      return renderMarkdown(md);
+    }
+    const text = String(md || '');
+    const parts = text.split(/(?:^|\\n)\\*\\*You:\\*\\*\\s*/);
+    if (parts.length <= 1 && !text.startsWith('**You:**')) {
+      return '<div class="chat-msg chat-msg-assistant"><div class="chat-msg-role">Agent</div><div class="chat-msg-body">' +
+        renderMarkdown(text) + '</div></div>';
+    }
+    const htmlParts = [];
+    if (parts[0] && parts[0].trim()) {
+      htmlParts.push('<div class="chat-msg chat-msg-assistant"><div class="chat-msg-role">System</div><div class="chat-msg-body">' +
+        renderMarkdown(parts[0].trim()) + '</div></div>');
+    }
+    for (let i = 1; i < parts.length; i++) {
+      const seg = parts[i];
+      const splitIdx = seg.indexOf('\\n\\n');
+      const userText = splitIdx === -1 ? seg.trim() : seg.slice(0, splitIdx).trim();
+      const assistantText = splitIdx === -1 ? '' : seg.slice(splitIdx + 2).trim();
+      if (userText) {
+        htmlParts.push('<div class="chat-msg chat-msg-user"><div class="chat-msg-role">You</div><div class="chat-msg-body">' +
+          renderMarkdown(userText) + '</div></div>');
+      }
+      if (assistantText) {
+        htmlParts.push('<div class="chat-msg chat-msg-assistant"><div class="chat-msg-role">Agent</div><div class="chat-msg-body">' +
+          renderMarkdown(assistantText) + '</div></div>');
+      }
+    }
+    return htmlParts.join('');
+  }
+
   function appendFeed(text) {
     if (!feedStarted) {
       rawFeed = '';
       feedStarted = true;
     }
     rawFeed += text;
-    feed.innerHTML = renderMarkdown(rawFeed);
+    feed.innerHTML = renderChatOrMarkdown(rawFeed);
+    renderMermaidDiagrams(feed);
     feed.scrollTop = feed.scrollHeight;
   }
 `;

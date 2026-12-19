@@ -16,6 +16,7 @@ export interface ToolDefinition {
 export interface GateMeta {
   isDeployGate?: boolean;
   isOrgSelectionGate?: boolean;
+  isInteractiveChat?: boolean;
   prUrl?: string;
 }
 

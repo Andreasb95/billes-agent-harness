@@ -304,6 +304,7 @@ class UiSnapshotState {
 export async function startWebUiServer(
   initialWorkspaceRoot: string,
   options?: {
+    port?: number;
     providerOverride?: string;
     modelOverride?: string;
     openBrowser?: boolean;
@@ -773,7 +774,8 @@ export async function startWebUiServer(
     }
   });
 
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const listenPort = options?.port && options.port > 0 ? options.port : 0;
+  await new Promise<void>((resolve) => server.listen(listenPort, '127.0.0.1', () => resolve()));
   const address = server.address();
   const port = typeof address === 'object' && address ? address.port : 3000;
   const url = `http://127.0.0.1:${port}`;

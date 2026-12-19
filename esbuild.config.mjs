@@ -27,6 +27,17 @@ const targets = [
     outfile: 'dist/cli.js',
     banner: { js: '#!/usr/bin/env node' },
   },
+  {
+    bundle: true,
+    platform: 'browser',
+    target: 'es2022',
+    format: 'iife',
+    sourcemap: false,
+    minify: isProduction,
+    entryPoints: ['src/adapters/ui/react/main.tsx'],
+    outfile: 'dist/ui-client.js',
+    logLevel: 'info',
+  },
 ];
 
 async function build() {
@@ -39,7 +50,7 @@ async function build() {
     try {
       await fs.chmod('dist/cli.js', 0o755);
     } catch {}
-    console.log('Build complete: dist/extension.js & dist/cli.js');
+    console.log('Build complete: dist/extension.js, dist/cli.js & dist/ui-client.js');
   }
 }
 

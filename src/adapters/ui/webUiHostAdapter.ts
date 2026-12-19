@@ -133,6 +133,7 @@ export class WebUiHostAdapter implements IdeHostAdapter {
         title,
         description,
         isDeployGate,
+        isInteractiveChat: options?.gateMeta?.isInteractiveChat,
         prUrl: options?.gateMeta?.prUrl,
       });
     });

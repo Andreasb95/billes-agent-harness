@@ -67,6 +67,7 @@ export type GateRequestEvent = {
   allowCustom?: boolean;
   isDeployGate?: boolean;
   isOrgSelectionGate?: boolean;
+  isInteractiveChat?: boolean;
   prUrl?: string;
 };
 

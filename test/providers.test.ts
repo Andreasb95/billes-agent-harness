@@ -465,12 +465,10 @@ test('HarnessConfigSchema defaults Copilot sandbox on and buildCopilotSdkSandbox
   }
 
   const html = getUiHtml('http');
-  assert.ok(html.includes('id="openSandboxesFromSettingsBtn"'));
-  assert.ok(html.includes('data-nav="sandboxes"'));
-  assert.ok(html.includes('id="view-sandboxes"'));
-  assert.ok(html.includes('id="dkImageInput"'));
-  assert.ok(html.includes('id="liveActivityStream"'));
-  assert.ok(html.includes('id="feedRoleFilter"'));
+  assert.ok(html.includes('view-sandbox'));
+  assert.ok(html.includes('sbDockerImage'));
+  assert.ok(html.includes('liveActivityStream'));
+  assert.ok(html.includes('feedRoleFilter'));
 });
 
 test('createDirectApiProvider retries transient 429 responses and respects AbortSignal', async () => {

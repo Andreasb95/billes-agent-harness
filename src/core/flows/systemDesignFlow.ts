@@ -1,79 +1,24 @@
 import { ROLE_POLICIES, SddRole, isToolAllowed, resolveEffectiveTier } from '../../config/agentPolicies';
-import {
-  SystemDesignProposal,
-  SystemDesignProposalSchema,
-} from '../../config/schemas/systemDesignProposal';
 import { wrapToolsWithBudget } from '../../providers/llmDecorators';
 import { createGitInspectTool } from '../../tools/gitTools';
 import { createScopedTools } from '../../tools/scopedFileTools';
 import { createSfCliTool, createSfOrgListTool } from '../../tools/sfCliTool';
-import { toCompactPromptSchemaJson } from '../../utils/processRunner';
 import { loadSfdxProjectInfo } from '../../utils/sfdxProject';
 import { ChatMessage, IdeHostAdapter } from '../hostAdapter';
 import { loadRoleReferences } from '../referenceLoader';
 import type { RunPipelineOptions } from '../sfSddOrchestrator';
 import {
+  askReviewGate,
   filterSkillIndexForRole,
   initPipelineContext,
   persistSession,
-  runInteractiveJsonStage,
 } from '../stages/pipelineHelpers';
-import { resolveUnansweredOpenQuestions } from '../stages/specAndPlanStages';
-import { PipelineAbortedError, wrapToolsWithTelemetry } from '../telemetry';
-
-function formatDesignProposalMarkdown(proposal: SystemDesignProposal): string {
-  const lines: string[] = [
-    `\n### System Design Proposal: ${proposal.title}\n`,
-    `**Problem Statement:** ${proposal.problemStatement}\n`,
-    `**Recommended Approach:**\n${proposal.recommendedApproach}\n`,
-  ];
-
-  if (proposal.dataModelChanges.length > 0) {
-    lines.push('**Data Model Changes:**');
-    for (const dm of proposal.dataModelChanges) {
-      lines.push(`- \`${dm.objectName}\` (${dm.changeType}): ${dm.details}`);
-    }
-    lines.push('');
-  }
-
-  if (proposal.interfacesAndIntegration.length > 0) {
-    lines.push('**Interfaces & Integrations:**');
-    for (const iface of proposal.interfacesAndIntegration) {
-      lines.push(`- **${iface.name}** (${iface.pattern}, ${iface.direction}): ${iface.details}`);
-    }
-    lines.push('');
-  }
-
-  lines.push('**Trade-Off Evaluation:**');
-  for (const t of proposal.tradeOffs) {
-    lines.push(`- **${t.option}** — *${t.recommendation}*`);
-    lines.push(`  - Pros: ${t.pros.join('; ')}`);
-    lines.push(`  - Cons: ${t.cons.join('; ')}`);
-  }
-  lines.push('');
-
-  lines.push('**Risks & Governor Limits:**');
-  for (const r of proposal.risksAndGovernorLimits) {
-    lines.push(`- ${r}`);
-  }
-  lines.push('');
-
-  if (proposal.openQuestions.length > 0) {
-    lines.push('**Open Questions:**');
-    for (const q of proposal.openQuestions) {
-      lines.push(`- \`${q.id}\`: ${q.question} *(Recommended: ${q.recommendedAnswer})*`);
-    }
-    lines.push('');
-  }
-
-  lines.push(`**Suggested Next Step:** ${proposal.nextStepSuggestion}\n`);
-  return lines.join('\n');
-}
+import { PipelineAbortedError, assertNotAborted, wrapToolsWithTelemetry } from '../telemetry';
 
 /**
- * Executes the interactive System Design (Architect Sparring) flow.
- * Strictly read-only: evaluates architecture, data model, interfaces, and trade-offs
- * without making code changes before design sign-off.
+ * Executes the interactive System Design (Architect Sparring) flow as a natural
+ * conversational chat in Markdown. Strictly read-only: no code changes, branch
+ * mutations, or deployments are performed.
  */
 export async function runSystemDesignFlow(
   userRequest: string,
@@ -89,6 +34,7 @@ export async function runSystemDesignFlow(
   });
 
   const { session, rolePrompts, harnessConfig, skillIndex, attachedSection, projectFingerprint, emitText } = ctx;
+  const sessionKey = `sysdesign-${session.id}`;
 
   try {
     const selectedRole: SddRole | undefined = options?.agentRole ?? session.agentRole;
@@ -118,20 +64,20 @@ export async function runSystemDesignFlow(
     );
 
     const filteredSkillIndex = filterSkillIndexForRole(skillIndex, selectedRole);
-
     const sfdxInfo = await loadSfdxProjectInfo(adapter.workspaceRoot);
-    const schemaJson = toCompactPromptSchemaJson(SystemDesignProposalSchema);
     const sfdxDirsLine = `SFDX Package Directories: ${sfdxInfo.packagePrefixes.join(', ')} (sourceApiVersion: ${sfdxInfo.sourceApiVersion})`;
 
     const systemPrompt = [
       rolePrompts[effectiveRole],
       [
-        'MODE: SYSTEM DESIGN — ARCHITECT SPARRING (READ-ONLY).',
+        'MODE: SYSTEM DESIGN — INTERACTIVE ARCHITECT SPARRING (READ-ONLY CHAT).',
         selectedRole
           ? `Selected Agent Persona: ${selectedRole}.`
           : 'No specific agent selected — running with all available project skills.',
-        'You are sparring interactively with the user on Salesforce architecture, data model, interfaces, and trade-offs.',
-        'Do NOT propose or perform file edits, branch creation, or deployments. Focus on clear options, pros/cons, governor limits, and concrete recommendations.',
+        'You are having a direct, natural, interactive chat conversation with the user about their Salesforce codebase and architecture.',
+        'Respond in clear, well-structured Markdown directly addressing what the user asked.',
+        'Do NOT wrap your reply in JSON or force a fixed template on every turn. If the user asks a specific question, wants a Mermaid diagram, wants a trade-off comparison, or asks about existing code, answer that directly and concisely.',
+        'NEVER modify files, create branches, or deploy anything.',
       ].join('\n'),
       archReferences,
       projectFingerprint ?? sfdxDirsLine,
@@ -144,64 +90,64 @@ export async function runSystemDesignFlow(
       { role: 'system', content: systemPrompt },
       {
         role: 'user',
-        content: [
-          'Analyze the architecture challenge below, inspect the existing codebase as needed, and produce a structured SystemDesignProposal.',
-          `Respond EXCLUSIVELY with valid JSON matching this schema:\n${schemaJson}`,
-          `ARCHITECTURE CHALLENGE:\n${effectiveRequest}`,
-          attachedSection,
-        ]
-          .filter(Boolean)
-          .join('\n\n'),
+        content: [effectiveRequest, attachedSection].filter(Boolean).join('\n\n'),
       },
     ];
 
-    const complexity = effectiveRequest.length < 400 && attachedSection.length === 0 ? 'medium' : 'high';
+    if (!options?.resumeSpecId) {
+      emitText(`**You:** ${effectiveRequest}\n\n`);
+    }
 
-    const approvedProposal = await runInteractiveJsonStage({
-      ctx,
-      role: effectiveRole,
-      messages,
-      tools: archTools,
-      schema: SystemDesignProposalSchema,
-      tier: resolveEffectiveTier(effectiveRole, { complexity }),
-      generationLabel: 'Solution Architect evaluating system design & trade-offs',
-      gateTitle: 'Sign Off System Design',
-      gateDescription:
-        'Approve to sign off on this architecture design, or provide sparring feedback/questions to revise it (no code changes will be made):',
-      existingValue: session.designProposal,
-      isAlreadyApproved: session.designApproved,
-      onGenerated: async (proposal) => {
-        session.designProposal = proposal;
-        session.featureTitle = proposal.title;
-        await persistSession(adapter, session);
-        emitText(formatDesignProposalMarkdown(proposal));
-      },
-      onApproved: async () => {
-        if (session.designProposal?.openQuestions?.length) {
-          await resolveUnansweredOpenQuestions(ctx, 'System Design', session.designProposal.openQuestions);
-        }
+    const complexity = effectiveRequest.length < 400 && attachedSection.length === 0 ? 'medium' : 'high';
+    const tier = resolveEffectiveTier(effectiveRole, { complexity });
+
+    while (true) {
+      assertNotAborted(adapter);
+      adapter.reportProgress('Solution Architect thinking...');
+      const reply = await adapter.generateCompletion(messages, archTools, tier, {
+        role: effectiveRole,
+        sessionKey,
+      });
+      messages.push({ role: 'assistant', content: reply });
+
+      emitText(`${reply.trim()}\n\n`);
+      await persistSession(adapter, session);
+
+      const decision = await askReviewGate(
+        adapter,
+        'Sign Off System Design',
+        'Reply in the chat to continue sparring with the Architect, or click Sign Off Design when ready (no code changes will be made):',
+        { isInteractiveChat: true }
+      );
+
+      if (decision.action === 'approve') {
         session.designApproved = true;
         session.currentStage = 'completed';
         session.status = 'completed';
         await persistSession(adapter, session);
         emitText('\n**System Design signed off.** No code changes were made.\n');
-      },
-      onCancelledMessage: '\nSystem Design sparring cancelled by user. No code changes were made.\n',
-      feedbackLogPrefix: 'Architect Sparring Feedback',
-      buildRevisionPrompt: (feedback) =>
-        [
-          'Update the SystemDesignProposal based on the stakeholder sparring feedback/questions below. Respond ONLY with valid JSON matching the same schema.',
-          `SPARRING FEEDBACK:\n${feedback}`,
-        ].join('\n\n'),
-    });
+        adapter.reportProgress('System Design signed off.');
+        return;
+      }
 
-    if (!approvedProposal) return;
-    adapter.reportProgress('System Design signed off.');
+      if (decision.action === 'cancel') {
+        session.status = 'aborted';
+        await persistSession(adapter, session);
+        emitText('\nSystem Design sparring cancelled by user. No code changes were made.\n');
+        return;
+      }
+
+      const feedback = decision.feedback?.trim() || 'Continue.';
+      emitText(`\n**You:** ${feedback}\n\n`);
+      messages.push({ role: 'user', content: feedback });
+    }
   } catch (err: unknown) {
     const isAborted = adapter.signal?.aborted || err instanceof PipelineAbortedError;
     session.status = isAborted ? 'aborted' : 'failed';
     session.lastError = err instanceof Error ? err.message : String(err);
     await persistSession(adapter, session);
     throw err;
+  } finally {
+    await adapter.closeSession?.(sessionKey).catch(() => {});
   }
 }

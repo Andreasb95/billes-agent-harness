@@ -83,6 +83,13 @@ export function getEventsAndActionsScript(): string {
         if (ev.spec) {
           activeSpecId = ev.spec.id;
           activeSpec = ev.spec;
+          activeRunFlowMode = ev.spec.flowMode || 'sdd';
+          if (stepperEl) {
+            stepperEl.classList.toggle('hidden', activeRunFlowMode === 'system-design' || activeRunFlowMode === 'build-on-the-go');
+          }
+          if (feedSplitGridEl) {
+            feedSplitGridEl.classList.toggle('chat-mode', activeRunFlowMode === 'system-design' || activeRunFlowMode === 'build-on-the-go');
+          }
           renderSpecHistory(currentSpecs);
           syncStructuredViews();
           const stageToStep = {
@@ -100,7 +107,8 @@ export function getEventsAndActionsScript(): string {
           if (ev.type === 'spec_loaded') {
             feedStarted = true;
             rawFeed = ev.spec.transcript || ('### ' + ev.spec.featureTitle + '\\n\\n' + ev.spec.featureRequest);
-            feed.innerHTML = renderMarkdown(rawFeed);
+            feed.innerHTML = renderChatOrMarkdown(rawFeed);
+            renderMermaidDiagrams(feed);
             liveStatus.textContent = 'Viewing spec: ' + ev.spec.featureTitle + ' (' + ev.spec.status + ')';
             navigateTo('run');
             activateRunTab('feed');
@@ -112,11 +120,19 @@ export function getEventsAndActionsScript(): string {
         if (ev.rawFeed) {
           feedStarted = true;
           rawFeed = ev.rawFeed;
-          feed.innerHTML = renderMarkdown(rawFeed);
+          feed.innerHTML = renderChatOrMarkdown(rawFeed);
+          renderMermaidDiagrams(feed);
         }
         if (ev.activeSpec) {
           activeSpec = ev.activeSpec;
           activeSpecId = ev.activeSpec.id;
+          if (ev.activeSpec.flowMode) activeRunFlowMode = ev.activeSpec.flowMode;
+        }
+        if (stepperEl) {
+          stepperEl.classList.toggle('hidden', activeRunFlowMode === 'system-design' || activeRunFlowMode === 'build-on-the-go');
+        }
+        if (feedSplitGridEl) {
+          feedSplitGridEl.classList.toggle('chat-mode', activeRunFlowMode === 'system-design' || activeRunFlowMode === 'build-on-the-go');
         }
         (ev.packageStatuses || []).forEach((ps) => packageStatuses.set(ps.packageId, ps));
         toolActivities = ev.toolActivities || [];
@@ -136,13 +152,28 @@ export function getEventsAndActionsScript(): string {
           setBadge('running', 'Running');
           if (ev.stageIndex >= 0) updateStepper(ev.stageIndex);
           if (ev.liveStatus) liveStatus.textContent = ev.liveStatus;
+          if (activeRunFlowMode === 'system-design' || activeRunFlowMode === 'build-on-the-go') {
+            setInteractiveChatState('thinking');
+          }
         }
         if (ev.activeGate) showGate(ev.activeGate);
         syncStructuredViews();
         break;
       case 'run_started':
-        if (ev.flowMode && FLOW_MODES[ev.flowMode] && activeFlowPill) {
-          activeFlowPill.textContent = FLOW_MODES[ev.flowMode].name;
+        activeRunFlowMode = ev.flowMode || 'sdd';
+        if (stepperEl) {
+          stepperEl.classList.toggle('hidden', activeRunFlowMode === 'system-design' || activeRunFlowMode === 'build-on-the-go');
+        }
+        if (feedSplitGridEl) {
+          feedSplitGridEl.classList.toggle('chat-mode', activeRunFlowMode === 'system-design' || activeRunFlowMode === 'build-on-the-go');
+        }
+        if (FLOW_MODES[activeRunFlowMode] && activeFlowPill) {
+          activeFlowPill.textContent = FLOW_MODES[activeRunFlowMode].name;
+        }
+        if (activeRunFlowMode === 'system-design' || activeRunFlowMode === 'build-on-the-go') {
+          setInteractiveChatState('thinking');
+        } else {
+          setInteractiveChatState('hidden');
         }
         if (ev.resumeSpecId) {
           activeSpecId = ev.resumeSpecId;
@@ -211,6 +242,15 @@ export function getEventsAndActionsScript(): string {
         if (idx !== -1) toolActivities[idx] = ev;
         else toolActivities.push(ev);
         renderToolsPanel();
+        if (
+          (activeRunFlowMode === 'system-design' || activeRunFlowMode === 'build-on-the-go') &&
+          chatStatusHint &&
+          !activeChatGateId
+        ) {
+          chatStatusHint.textContent = ev.status === 'running'
+            ? 'Running ' + ev.toolName + (ev.summary ? ': ' + ev.summary : '...')
+            : 'Finished ' + ev.toolName + ' — thinking...';
+        }
         pushAgentActivity({
           id: 'tool-' + ev.id,
           timestamp: ev.timestamp,
@@ -259,6 +299,9 @@ export function getEventsAndActionsScript(): string {
         clearGateNotification();
         gateBackdrop.classList.add('hidden');
         gateMinimizedBar.classList.add('hidden');
+        if (activeRunFlowMode === 'system-design' || activeRunFlowMode === 'build-on-the-go') {
+          setInteractiveChatState('thinking');
+        }
         setBadge('running', 'Running');
         break;
       case 'eval_started':
@@ -291,6 +334,7 @@ export function getEventsAndActionsScript(): string {
         break;
       case 'run_finished':
         clearGateNotification();
+        setInteractiveChatState('hidden');
         gateBackdrop.classList.add('hidden');
         gateMinimizedBar.classList.add('hidden');
         startBtn.disabled = false;

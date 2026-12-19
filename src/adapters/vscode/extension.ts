@@ -277,7 +277,7 @@ export function activate(context: vscode.ExtensionContext) {
 
   const lmTool = vscode.lm.registerTool<RunPipelineToolInput>(PIPELINE_TOOL_NAME, {
     prepareInvocation: async (options) => ({
-      invocationMessage: `Running Salesforce SDD pipeline: ${options.input.featureRequest.slice(0, 80)}`,
+      invocationMessage: `Running Billes Agent Harness pipeline: ${options.input.featureRequest.slice(0, 80)}`,
     }),
     invoke: async (options, token) => {
       const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
@@ -286,7 +286,7 @@ export function activate(context: vscode.ExtensionContext) {
       }
 
       outputChannel.show(true);
-      outputChannel.appendLine(`\n=== Salesforce SDD Pipeline Started ===`);
+      outputChannel.appendLine(`\n=== Billes Agent Harness Pipeline Started ===`);
       outputChannel.appendLine(`Feature: ${options.input.featureRequest}`);
 
       const cfg = await loadHarnessConfig(workspaceRoot).catch(() => undefined);
@@ -305,7 +305,7 @@ export function activate(context: vscode.ExtensionContext) {
 
       await runSalesforceSddPipeline(options.input.featureRequest, adapter);
       return new vscode.LanguageModelToolResult([
-        new vscode.LanguageModelTextPart(adapter.getTranscript() || 'Salesforce SDD pipeline completed.'),
+        new vscode.LanguageModelTextPart(adapter.getTranscript() || 'Billes Agent Harness pipeline completed.'),
       ]);
     },
   });

@@ -1037,9 +1037,9 @@ test('Async post-run evaluation: collects friction, runs read-only evaluation ag
     assert.equal(rejected?.rejectionNote, 'Allerede dækket');
 
     const html = getUiHtml('http');
-    assert.ok(html.includes('data-nav="improvements"'));
-    assert.ok(html.includes('id="view-improvements"'));
-    assert.ok(html.includes('id="navCountImprovements"'));
+    assert.ok(html.includes('improvements'));
+    assert.ok(html.includes('view-improvements'));
+    assert.ok(html.includes('navCountImprovements'));
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }

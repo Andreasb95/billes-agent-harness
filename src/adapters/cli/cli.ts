@@ -46,7 +46,7 @@ async function main() {
         '  sf-sdd ui                 Open the visual browser UI widget',
         '  sf-sdd mcp                Start stdio MCP server for Antigravity / external AI hosts',
         '  sf-sdd specs              List open and completed specs in this project',
-        '  sf-sdd eval               Run the 6-scenario Salesforce SDD benchmark evaluation suite',
+        '  sf-sdd eval               Run the 6-scenario Billes Agent Harness benchmark evaluation suite',
         '  sf-sdd eval --list        List all available Salesforce benchmark scenarios',
         '  sf-sdd                    Start in interactive terminal mode',
       ].join('\n')
@@ -76,7 +76,7 @@ async function main() {
 
   if (args[0] === 'eval') {
     if (args.includes('--list')) {
-      console.log('Available Salesforce SDD Benchmark Scenarios:\n');
+      console.log('Available Billes Agent Harness Benchmark Scenarios:\n');
       for (const s of EVAL_SCENARIOS) {
         console.log(`  - ${s.id} [${s.domain}]: ${s.title}`);
         console.log(`      ${s.featureRequest}\n`);
@@ -143,12 +143,15 @@ async function main() {
       }
     }
 
+    const portFlag = Number(getFlagValue(args, '--port') || '0') || undefined;
+    const noOpen = args.includes('--no-open');
     const { url, close } = await startWebUiServer(uiWorkspaceRoot, {
+      port: portFlag,
       providerOverride: providerFlag,
       modelOverride,
-      openBrowser: true,
+      openBrowser: !noOpen,
     });
-    console.log(`\nSalesforce SDD Visual UI running at ${url}`);
+    console.log(`\nBilles Agent Harness Visual UI running at ${url}`);
     console.log('Press Ctrl+C to stop the server.\n');
     await new Promise<void>((resolve) => {
       const shutdown = () => {

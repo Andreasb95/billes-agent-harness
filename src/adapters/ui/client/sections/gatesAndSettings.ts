@@ -40,9 +40,92 @@ export function getGatesAndSettingsScript(): string {
     return raw;
   }
 
+  function setInteractiveChatState(state, gateEv) {
+    if (!interactiveChatBar) return;
+    if (state === 'hidden') {
+      activeChatGateId = null;
+      interactiveChatBar.classList.add('hidden');
+      interactiveChatBar.classList.remove('waiting-user');
+      return;
+    }
+    interactiveChatBar.classList.remove('hidden');
+    if (state === 'waiting' && gateEv) {
+      activeChatGateId = gateEv.gateId;
+      interactiveChatBar.classList.add('waiting-user');
+      if (chatStatusHint) {
+        chatStatusHint.textContent = gateEv.description || 'Your turn — reply below to continue chatting.';
+      }
+      if (chatApproveBtn) {
+        chatApproveBtn.textContent = activeRunFlowMode === 'system-design' ? 'Sign Off Design' : 'Finish Prototype';
+      }
+      [chatInput, chatSendBtn, chatApproveBtn, chatCancelBtn].forEach((el) => {
+        if (el) el.disabled = false;
+      });
+      if (chatInput) chatInput.focus();
+      return;
+    }
+    activeChatGateId = null;
+    interactiveChatBar.classList.remove('waiting-user');
+    if (chatStatusHint) {
+      chatStatusHint.textContent = activeRunFlowMode === 'system-design'
+        ? 'Architect is thinking...'
+        : 'Building prototype iteration...';
+    }
+    [chatInput, chatSendBtn, chatApproveBtn, chatCancelBtn].forEach((el) => {
+      if (el) el.disabled = true;
+    });
+  }
+
+  function submitChatReply() {
+    if (!activeChatGateId || !chatInput) return;
+    const feedback = chatInput.value.trim();
+    if (!feedback) {
+      chatInput.focus();
+      return;
+    }
+    const gateId = activeChatGateId;
+    chatInput.value = '';
+    setInteractiveChatState('thinking');
+    sendToHost('gate', { gateId, value: { action: 'revise', feedback } });
+  }
+
+  if (chatSendBtn) {
+    chatSendBtn.addEventListener('click', submitChatReply);
+  }
+  if (chatInput) {
+    chatInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        submitChatReply();
+      }
+    });
+  }
+  if (chatApproveBtn) {
+    chatApproveBtn.addEventListener('click', () => {
+      if (!activeChatGateId) return;
+      const gateId = activeChatGateId;
+      setInteractiveChatState('thinking');
+      sendToHost('gate', { gateId, value: { action: 'approve' } });
+    });
+  }
+  if (chatCancelBtn) {
+    chatCancelBtn.addEventListener('click', () => {
+      if (!activeChatGateId) return;
+      const gateId = activeChatGateId;
+      setInteractiveChatState('hidden');
+      sendToHost('gate', { gateId, value: { action: 'cancel' } });
+    });
+  }
+
   function showGate(ev) {
     setBadge('waiting', 'Waiting for your input');
     notifyHumanGate(ev.title);
+    if (ev.isInteractiveChat && ev.kind === 'review') {
+      gateBackdrop.classList.add('hidden');
+      gateMinimizedBar.classList.add('hidden');
+      setInteractiveChatState('waiting', ev);
+      return;
+    }
     gateTitle.textContent = ev.title;
     gateMinimizedTitle.textContent = ev.title;
     gateDescription.innerHTML = renderMarkdown(formatReadableGateDescription(ev.description || ''));

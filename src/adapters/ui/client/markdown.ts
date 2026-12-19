@@ -33,6 +33,10 @@ export function getMarkdownScript(): string {
 
   function renderCodeBlock(lang, codeLines) {
     const raw = codeLines.join('\\n');
+    const l = (lang || '').trim().toLowerCase();
+    if (l === 'mermaid' && typeof window !== 'undefined' && window.mermaid) {
+      return '<div class="mermaid-wrap"><div class="mermaid">' + raw + '</div></div>';
+    }
     const highlighted = highlightCode(raw, lang);
     const label = escapeHtml(lang || 'code');
     const encoded = encodeURIComponent(raw.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&'));
@@ -148,6 +152,17 @@ export function getMarkdownScript(): string {
       out.push(renderCodeBlock(codeLang, codeLines));
     }
     return out.join('');
+  }
+
+  function renderMermaidDiagrams(container) {
+    if (!container || typeof window === 'undefined' || !window.mermaid) return;
+    const nodes = container.querySelectorAll('.mermaid:not([data-processed="true"])');
+    if (!nodes || nodes.length === 0) return;
+    try {
+      const theme = document.documentElement.getAttribute('data-theme') === 'light' ? 'default' : 'dark';
+      window.mermaid.initialize({ startOnLoad: false, theme, securityLevel: 'loose' });
+      Promise.resolve(window.mermaid.run({ nodes })).catch(() => {});
+    } catch {}
   }
   `;
 }

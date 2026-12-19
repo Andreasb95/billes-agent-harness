@@ -155,6 +155,17 @@ export function getCoreAndNavScript(transport: 'http' | 'vscode'): string {
   let evalProgressMsg = '';
   let baseTitle = 'Billes Agent Harness';
   let selectedFlowMode = 'sdd';
+  let activeRunFlowMode = 'sdd';
+  let activeChatGateId = null;
+
+  const interactiveChatBar = document.getElementById('interactiveChatBar');
+  const feedSplitGridEl = document.getElementById('feedSplitGrid');
+  const stepperEl = document.getElementById('stepper');
+  const chatStatusHint = document.getElementById('chatStatusHint');
+  const chatInput = document.getElementById('chatInput');
+  const chatSendBtn = document.getElementById('chatSendBtn');
+  const chatApproveBtn = document.getElementById('chatApproveBtn');
+  const chatCancelBtn = document.getElementById('chatCancelBtn');
 
   const FLOW_MODES = {
     'sdd': {
@@ -301,7 +312,7 @@ export function getCoreAndNavScript(transport: 'http' | 'vscode'): string {
       viewRun.classList.toggle('evals-standalone', navKey === 'evals');
     }
 
-    if (pageTitle) pageTitle.textContent = NAV_TITLES[navKey] || 'Salesforce SDD Harness';
+    if (pageTitle) pageTitle.textContent = NAV_TITLES[navKey] || 'Billes Agent Harness';
     if (activeFlowPill) activeFlowPill.classList.toggle('hidden', navKey !== 'launcher' && navKey !== 'run');
     if (isSandboxes) {
       renderSandboxPage(currentConfig?.sandbox);
@@ -599,7 +610,7 @@ export function getCoreAndNavScript(transport: 'http' | 'vscode'): string {
   function notifyHumanGate(title) {
     document.title = '[Action Required] ' + title;
     if (typeof Notification !== 'undefined' && Notification.permission === 'granted' && document.hidden) {
-      try { new Notification('Salesforce SDD: Action Required', { body: title }); } catch {}
+      try { new Notification('Billes Agent Harness: Action Required', { body: title }); } catch {}
     }
   }
 
