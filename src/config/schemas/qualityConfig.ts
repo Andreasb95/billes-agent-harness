@@ -108,6 +108,7 @@ export const TierModelsConfigSchema = z.object({
   fast: z.string().min(1).optional(),
   standard: z.string().min(1).optional(),
   reasoning: z.string().min(1).optional(),
+  roles: z.record(z.string(), z.string().min(1)).optional(),
 });
 
 export const OnePasswordSecretRefSchema = z.object({
@@ -117,14 +118,15 @@ export const OnePasswordSecretRefSchema = z.object({
   ref: z
     .string()
     .regex(
-      /^op:\/\/[a-zA-Z0-9._ -]+\/[a-zA-Z0-9._ -]+(\/[a-zA-Z0-9._ -]+)+$/,
-      'ref must be a valid op://vault/item/field secret reference'
+      /^(op:\/\/[a-zA-Z0-9._ -]+\/[a-zA-Z0-9._ -]+(\/[a-zA-Z0-9._ -]+)+|[a-zA-Z0-9._ -]+(\/[a-zA-Z0-9._ -]+)+)$/,
+      'ref must be op://vault/item/field or item/field (when default vault is set)'
     ),
 });
 
 export const OnePasswordConfigSchema = z.object({
   enabled: z.boolean().default(false),
   account: z.string().min(1).optional(),
+  vault: z.string().min(1).optional(),
   secrets: z.array(OnePasswordSecretRefSchema).default([]),
 });
 
@@ -263,9 +265,13 @@ export type DockerSandboxConfig = z.infer<typeof DockerSandboxConfigSchema>;
 export type CopilotSandboxConfig = z.infer<typeof CopilotSandboxConfigSchema>;
 export type HarnessConfig = z.infer<typeof HarnessConfigSchema>;
 
-export const CONFIG_FILE_NAME = 'harness.config.json';
-export const ALLOWED_HOSTS_FILE_NAME = 'allowed-hosts.json';
-export const WRITE_PATHS_FILE_NAME = 'allowed-paths.json';
+export const CONFIG_DIR_NAME = '.harness';
+export const CONFIG_FILE_NAME = path.join(CONFIG_DIR_NAME, 'harness.config.json');
+export const ALLOWED_HOSTS_FILE_NAME = path.join(CONFIG_DIR_NAME, 'allowed-hosts.json');
+export const WRITE_PATHS_FILE_NAME = path.join(CONFIG_DIR_NAME, 'allowed-paths.json');
+const LEGACY_CONFIG_FILE_NAME = 'harness.config.json';
+const LEGACY_ALLOWED_HOSTS_FILE_NAME = 'allowed-hosts.json';
+const LEGACY_WRITE_PATHS_FILE_NAME = 'allowed-paths.json';
 
 export const AllowedHostsFileSchema = z.object({
   allowedHosts: z.array(z.string().min(1)).default([]),
@@ -305,13 +311,22 @@ async function readOptionalJsonFile<T>(
 
 export async function loadHarnessConfig(workspaceRoot: string): Promise<HarnessConfig> {
   const configPath = path.join(workspaceRoot, CONFIG_FILE_NAME);
+  const legacyConfigPath = path.join(workspaceRoot, LEGACY_CONFIG_FILE_NAME);
   let baseConfig: HarnessConfig;
   let raw: string | undefined;
+  let loadedName = CONFIG_FILE_NAME;
   try {
     raw = await fs.readFile(configPath, 'utf-8');
   } catch (err: unknown) {
     const nodeErr = err as { code?: string };
     if (nodeErr.code !== 'ENOENT') throw err;
+    try {
+      raw = await fs.readFile(legacyConfigPath, 'utf-8');
+      loadedName = LEGACY_CONFIG_FILE_NAME;
+    } catch (legacyErr: unknown) {
+      const legacyNodeErr = legacyErr as { code?: string };
+      if (legacyNodeErr.code !== 'ENOENT') throw legacyErr;
+    }
   }
 
   if (raw === undefined) {
@@ -331,27 +346,39 @@ export async function loadHarnessConfig(workspaceRoot: string): Promise<HarnessC
       parsed = JSON.parse(raw);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Invalid JSON';
-      throw new Error(`Failed to parse ${CONFIG_FILE_NAME}: ${msg}`);
+      throw new Error(`Failed to parse ${loadedName}: ${msg}`);
     }
 
     const validated = HarnessConfigSchema.safeParse(parsed);
     if (!validated.success) {
       const details = validated.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ');
-      throw new Error(`Invalid ${CONFIG_FILE_NAME}: ${details}`);
+      throw new Error(`Invalid ${loadedName}: ${details}`);
     }
     baseConfig = validated.data;
   }
 
-  const hostsFile = await readOptionalJsonFile(
-    path.join(workspaceRoot, ALLOWED_HOSTS_FILE_NAME),
-    ALLOWED_HOSTS_FILE_NAME,
-    AllowedHostsFileSchema
-  );
-  const pathsFile = await readOptionalJsonFile(
-    path.join(workspaceRoot, WRITE_PATHS_FILE_NAME),
-    WRITE_PATHS_FILE_NAME,
-    WritePathsFileSchema
-  );
+  const hostsFile =
+    (await readOptionalJsonFile(
+      path.join(workspaceRoot, ALLOWED_HOSTS_FILE_NAME),
+      ALLOWED_HOSTS_FILE_NAME,
+      AllowedHostsFileSchema
+    )) ??
+    (await readOptionalJsonFile(
+      path.join(workspaceRoot, LEGACY_ALLOWED_HOSTS_FILE_NAME),
+      LEGACY_ALLOWED_HOSTS_FILE_NAME,
+      AllowedHostsFileSchema
+    ));
+  const pathsFile =
+    (await readOptionalJsonFile(
+      path.join(workspaceRoot, WRITE_PATHS_FILE_NAME),
+      WRITE_PATHS_FILE_NAME,
+      WritePathsFileSchema
+    )) ??
+    (await readOptionalJsonFile(
+      path.join(workspaceRoot, LEGACY_WRITE_PATHS_FILE_NAME),
+      LEGACY_WRITE_PATHS_FILE_NAME,
+      WritePathsFileSchema
+    ));
 
   if (hostsFile || pathsFile) {
     baseConfig = {
@@ -400,6 +427,7 @@ export async function saveHarnessConfig(workspaceRoot: string, rawConfig: unknow
     throw new Error(`Invalid ${CONFIG_FILE_NAME}: ${details}`);
   }
   const configPath = path.join(workspaceRoot, CONFIG_FILE_NAME);
+  await fs.mkdir(path.dirname(configPath), { recursive: true });
   await fs.writeFile(configPath, JSON.stringify(validated.data, null, 2) + '\n', 'utf-8');
   return validated.data;
 }
@@ -411,6 +439,7 @@ export async function saveAllowedHostsConfig(workspaceRoot: string, allowedHosts
     throw new Error(`Invalid ${ALLOWED_HOSTS_FILE_NAME}: ${details}`);
   }
   const filePath = path.join(workspaceRoot, ALLOWED_HOSTS_FILE_NAME);
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
   await fs.writeFile(filePath, JSON.stringify(validated.data, null, 2) + '\n', 'utf-8');
   return validated.data.allowedHosts;
 }
@@ -422,6 +451,7 @@ export async function saveWritePathsConfig(workspaceRoot: string, readwritePaths
     throw new Error(`Invalid ${WRITE_PATHS_FILE_NAME}: ${details}`);
   }
   const filePath = path.join(workspaceRoot, WRITE_PATHS_FILE_NAME);
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
   await fs.writeFile(filePath, JSON.stringify(validated.data, null, 2) + '\n', 'utf-8');
   return validated.data.readwritePaths;
 }

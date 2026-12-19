@@ -5,7 +5,7 @@ import { ImprovementProposal } from '../../core/improvementStore';
 import { FlowMode, SpecSession, SpecSummary } from '../../core/specStore';
 import { WorkflowUsageSummary } from '../../core/usageTracker';
 import { EvalSuiteReport } from '../../evals/evalRunner';
-import { ProviderModelOption } from '../../providers/providerFactory';
+import { ConfiguredProviderOption, ProviderModelOption } from '../../providers/providerFactory';
 import { SfOrgInfo } from '../../tools/sfCliTool';
 
 export interface EvalScenarioMeta {
@@ -82,6 +82,7 @@ export type UiEvent =
       specs: SpecSummary[];
       qualityConfig?: HarnessConfig;
       modelOverride?: string;
+      availableProviders?: ConfiguredProviderOption[];
       availableModels?: ProviderModelOption[];
       evalScenarios?: EvalScenarioMeta[];
       latestEvalReport?: EvalSuiteReport;

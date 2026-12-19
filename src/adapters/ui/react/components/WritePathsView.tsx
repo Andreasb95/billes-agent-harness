@@ -59,12 +59,12 @@ export const WritePathsView: React.FC<WritePathsViewProps> = ({ qualityConfig, o
           <div className="launcher-header" style={{ marginBottom: 0 }}>
             <h2>Allowed Paths</h2>
             <p>
-              Manage extra filesystem paths beyond the working directory that agents may read and modify inside the Copilot OS Sandbox.
+              Manage extra filesystem paths beyond the working directory for Copilot OS Sandbox and extra <code>:rw</code> mounts in Docker Container mode.
             </p>
           </div>
-          <span className="pill btn-with-icon" title="Saved to allowed-paths.json in your project root for Git">
+          <span className="pill btn-with-icon" title="Saved to .harness/allowed-paths.json in your project for Git">
             <GitCommitHorizontal size={12} strokeWidth={2} aria-hidden="true" />
-            <span>allowed-paths.json</span>
+            <span>.harness/allowed-paths.json</span>
           </span>
         </div>
 

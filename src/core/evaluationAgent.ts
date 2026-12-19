@@ -118,8 +118,9 @@ export async function evaluateRunFriction(
     '2. Every proposal MUST have `targetType: "skill"`, a valid `skillAction` (`"create"` or `"update"`), and a kebab-case `targetName`.',
     '3. For `skillAction: "create"`, `proposedChange` MUST be a complete, ready-to-save `SKILL.md` file starting with YAML frontmatter (`---\\nname: <targetName>\\ndescription: <concise description>\\n---`).',
     '4. For `skillAction: "update"`, `proposedChange` MUST be a clean, self-contained Markdown section (e.g. `## Learned Rule: ...`) ready to append to the existing `SKILL.md`.',
-    '5. If a friction moment is trivial or one-off, do not create noise proposals.',
-    '6. Respond ONLY with valid JSON matching: { "proposals": [ { "title", "summary", "targetType": "skill", "skillAction": "create" | "update", "targetName", "stage", "problemDescription", "proposedChange", "priority", "relatedMomentIndices" } ] }.',
+    '5. GENERALIZE FOR REUSABILITY: Skills apply to ALL future features and repositories. NEVER include feature-specific domain values (e.g., specific picklist values like "Gold" or "Standard"), specific ticket class/field/object/branch names from this run, or one-off business requirements in `title`, `summary`, or `proposedChange`. Always abstract the lesson into a general, reusable Salesforce engineering rule (e.g., "verify all requested `<valueSet>` entries and `<required>` attributes in `.field-meta.xml`").',
+    '6. If a friction moment is trivial, one-off, or has no generalizable lesson for future runs, omit it (return `"proposals": []` if none generalize cleanly) — do not create noise.',
+    '7. Respond ONLY with valid JSON matching: { "proposals": [ { "title", "summary", "targetType": "skill", "skillAction": "create" | "update", "targetName", "stage", "problemDescription", "proposedChange", "priority", "relatedMomentIndices" } ] }.',
   ].join('\n');
 
   const userPrompt = [

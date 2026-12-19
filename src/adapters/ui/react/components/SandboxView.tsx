@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { ArrowRight, Ban, Box, Folder, Globe, Shield } from 'lucide-react';
 import { HarnessConfig } from '../types';
+import { Select } from './Select';
+import { ToggleSwitch } from './ToggleSwitch';
 
 interface SandboxViewProps {
   qualityConfig?: HarnessConfig;
@@ -138,10 +140,14 @@ export const SandboxView: React.FC<SandboxViewProps> = ({
         {mode === 'copilot' && (
           <div id="sandboxConfigCopilot" className="sandbox-config-panel">
             <h3>Copilot SDK OS Sandbox Policy</h3>
-            <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12, fontWeight: 500, cursor: 'pointer' }}>
-              <input type="checkbox" style={{ width: 'auto' }} checked={copilotEnabled} onChange={(e) => setCopilotEnabled(e.target.checked)} />
-              <span>Enable Copilot OS Sandbox</span>
-            </label>
+            <div style={{ marginBottom: 12 }}>
+              <ToggleSwitch
+                id="sbCopilotEnabledSwitch"
+                checked={copilotEnabled}
+                onCheckedChange={setCopilotEnabled}
+                label="Enable Copilot OS Sandbox"
+              />
+            </div>
             <div className="subcard" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
               <div style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
                 <strong>{(sb?.allowedHosts || []).length}</strong> allowed hosts &middot;{' '}
@@ -183,11 +189,16 @@ export const SandboxView: React.FC<SandboxViewProps> = ({
               </div>
               <div>
                 <label htmlFor="sbDockerNetwork">Container Network</label>
-                <select id="sbDockerNetwork" value={dockerNetwork} onChange={(e) => setDockerNetwork(e.target.value as 'none' | 'bridge' | 'host')}>
-                  <option value="none">none (Air-gapped — no internet)</option>
-                  <option value="bridge">bridge (Allow outbound CLI/API calls)</option>
-                  <option value="host">host</option>
-                </select>
+                <Select
+                  id="sbDockerNetwork"
+                  value={dockerNetwork}
+                  onValueChange={(v) => setDockerNetwork(v as 'none' | 'bridge' | 'host')}
+                  options={[
+                    { value: 'none', label: 'none (Air-gapped — no internet)' },
+                    { value: 'bridge', label: 'bridge (Allow outbound CLI/API calls)' },
+                    { value: 'host', label: 'host' },
+                  ]}
+                />
               </div>
             </div>
             <div className="row" style={{ marginTop: 10 }}>
@@ -202,10 +213,15 @@ export const SandboxView: React.FC<SandboxViewProps> = ({
             </div>
             <div style={{ marginTop: 10 }}>
               <label htmlFor="sbDockerMountMode">Workspace Mount Mode</label>
-              <select id="sbDockerMountMode" value={dockerMountMode} onChange={(e) => setDockerMountMode(e.target.value as 'rw' | 'ro')}>
-                <option value="rw">rw (Read-Write)</option>
-                <option value="ro">ro (Read-Only)</option>
-              </select>
+              <Select
+                id="sbDockerMountMode"
+                value={dockerMountMode}
+                onValueChange={(v) => setDockerMountMode(v as 'rw' | 'ro')}
+                options={[
+                  { value: 'rw', label: 'rw (Read-Write)' },
+                  { value: 'ro', label: 'ro (Read-Only)' },
+                ]}
+              />
             </div>
           </div>
         )}

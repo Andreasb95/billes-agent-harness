@@ -5,7 +5,7 @@ import type { ImprovementProposal } from '../../../core/improvementStore';
 import type { FlowMode, SpecSession, SpecSummary } from '../../../core/specStore';
 import type { WorkflowUsageSummary } from '../../../core/usageTracker';
 import type { EvalSuiteReport } from '../../../evals/evalRunner';
-import type { ProviderModelOption } from '../../../providers/providerFactory';
+import type { ConfiguredProviderOption, ProviderModelOption } from '../../../providers/providerFactory';
 import type { SfOrgInfo } from '../../../tools/sfOrgUtils';
 import type {
   AgentActivityItem,
@@ -106,6 +106,7 @@ export interface AppState {
   activeSpec: SpecSession | null;
   qualityConfig: HarnessConfig | undefined;
   modelOverride?: string;
+  availableProviders: ConfiguredProviderOption[];
   availableModels: ProviderModelOption[];
   evalScenarios: EvalScenarioMeta[];
   latestEvalReport?: EvalSuiteReport;
@@ -137,6 +138,7 @@ export interface AppState {
 export type {
   AgentActivityItem,
   ContextWindowBreakdown,
+  ConfiguredProviderOption,
   EvalScenarioMeta,
   EvalSuiteReport,
   FlowMode,

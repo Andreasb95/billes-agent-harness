@@ -9,7 +9,12 @@ export interface DirectApiProviderOptions {
   apiKey?: string;
   baseUrl?: string;
   modelOverride?: string;
-  tierModels?: Partial<Record<'fast' | 'standard' | 'reasoning', string>>;
+  tierModels?: {
+    fast?: string;
+    standard?: string;
+    reasoning?: string;
+    roles?: Record<string, string>;
+  };
   timeoutMs?: number;
   maxAgentTurns?: number;
   maxHttpRetries?: number;

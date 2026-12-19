@@ -41,8 +41,10 @@ import { UsageTracker, WorkflowUsageSummary } from '../../core/usageTracker';
 import { EvalSuiteReport, getEvalScenariosMeta, loadLatestEvalReport, runEvalSuite } from '../../evals/evalRunner';
 import { EVAL_SCENARIOS } from '../../evals/scenarios';
 import {
+  ConfiguredProviderOption,
   createUnifiedLlmProvider,
   listAvailableModelsForProvider,
+  listConfiguredProviders,
   resolveProviderName,
 } from '../../providers/providerFactory';
 import { getCurrentBranch, isGitRepo, listGitBranches } from '../../tools/gitTools';
@@ -137,6 +139,9 @@ async function buildWorkspaceContext(
     : [[], undefined];
 
   const activeProvider = resolveProviderName(undefined, (qualityConfig as { provider?: any })?.provider);
+  const availableProviders: ConfiguredProviderOption[] = listConfiguredProviders(
+    qualityConfig as Parameters<typeof listConfiguredProviders>[0]
+  );
   const availableModels = await listAvailableModelsForProvider(
     activeProvider,
     (qualityConfig as { models?: any })?.models
@@ -151,6 +156,7 @@ async function buildWorkspaceContext(
     specs,
     qualityConfig,
     modelOverride,
+    availableProviders,
     availableModels,
     evalScenarios: getEvalScenariosMeta(),
     latestEvalReport,

@@ -7,8 +7,10 @@ import {
   Maximize2,
   Menu,
   RefreshCw,
+  Search,
   Square,
 } from 'lucide-react';
+import { CommandPalette } from './components/CommandPalette';
 import { GateModal, SettingsModal } from './components/Modals';
 import { AllowlistView } from './components/AllowlistView';
 import { WritePathsView } from './components/WritePathsView';
@@ -57,6 +59,7 @@ function createInitialState(): AppState {
     activeSpecId: null,
     activeSpec: null,
     qualityConfig: undefined,
+    availableProviders: [{ id: 'copilot', label: 'GitHub Copilot CLI' }],
     availableModels: [],
     evalScenarios: [],
     isEvalRunning: false,
@@ -89,6 +92,7 @@ export const App: React.FC = () => {
   const [state, setState] = useState<AppState>(createInitialState);
   const [projectBarOpen, setProjectBarOpen] = useState(false);
   const [isStopping, setIsStopping] = useState(false);
+  const [cmdkOpen, setCmdkOpen] = useState(false);
 
   const showToast = useCallback((message: string, variant: ToastItem['variant'] = 'info') => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -128,7 +132,17 @@ export const App: React.FC = () => {
       }
     };
     document.addEventListener('click', handleCopyClick);
-    return () => document.removeEventListener('click', handleCopyClick);
+    const handleCmdK = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCmdkOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', handleCmdK);
+    return () => {
+      document.removeEventListener('click', handleCopyClick);
+      window.removeEventListener('keydown', handleCmdK);
+    };
   }, []);
 
   const handleHostEvent = useCallback((raw: UiEvent | Record<string, unknown>) => {
@@ -147,6 +161,7 @@ export const App: React.FC = () => {
             specs: ev.specs || [],
             qualityConfig: ev.qualityConfig || prev.qualityConfig,
             modelOverride: ev.modelOverride,
+            availableProviders: ev.availableProviders || prev.availableProviders,
             availableModels: ev.availableModels || prev.availableModels,
             evalScenarios: ev.evalScenarios || prev.evalScenarios,
             latestEvalReport: ev.latestEvalReport ?? prev.latestEvalReport,
@@ -612,6 +627,16 @@ export const App: React.FC = () => {
             </div>
             <div className="header-actions">
               <button
+                type="button"
+                className="cmdk-trigger-btn"
+                title="Open Command Palette (Ctrl+K)"
+                onClick={() => setCmdkOpen(true)}
+              >
+                <Search size={13} strokeWidth={2} aria-hidden="true" />
+                <span>Quick Jump</span>
+                <kbd className="cmdk-kbd">Ctrl+K</kbd>
+              </button>
+              <button
                 id="refreshContextBtn"
                 className="btn-secondary btn-sm btn-with-icon"
                 type="button"
@@ -781,7 +806,7 @@ export const App: React.FC = () => {
                   );
                   if (res?.config) {
                     setState((p) => ({ ...p, qualityConfig: res.config }));
-                    showToast('Saved allowed-hosts.json', 'success');
+                    showToast('Saved .harness/allowed-hosts.json', 'success');
                   }
                 }}
               />
@@ -801,7 +826,7 @@ export const App: React.FC = () => {
                   );
                   if (res?.config) {
                     setState((p) => ({ ...p, qualityConfig: res.config }));
-                    showToast('Saved allowed-paths.json', 'success');
+                    showToast('Saved .harness/allowed-paths.json', 'success');
                   }
                 }}
               />
@@ -836,10 +861,24 @@ export const App: React.FC = () => {
         open={state.settingsOpen}
         qualityConfig={state.qualityConfig}
         modelOverride={state.modelOverride}
+        availableProviders={state.availableProviders}
         availableModels={state.availableModels}
         onePasswordStatus={state.onePasswordStatus}
         onClose={() => setState((p) => ({ ...p, settingsOpen: false }))}
         onSaveConfig={handleSaveConfig}
+      />
+
+      <CommandPalette
+        open={cmdkOpen}
+        onOpenChange={setCmdkOpen}
+        theme={state.theme}
+        specs={state.specs}
+        onNavigate={navigateTo}
+        onNewFlow={handleNewFlow}
+        onOpenSettings={handleOpenSettings}
+        onToggleTheme={toggleTheme}
+        onToggleSidebar={toggleSidebarCollapse}
+        onViewSpec={(id) => void handleViewSpec(id)}
       />
     </>
   );

@@ -20,7 +20,8 @@ export function buildDockerRunArgs(
   dockerCfg: DockerSandboxConfig,
   workspaceRoot: string,
   command: string,
-  args: string[]
+  args: string[],
+  extraReadwritePaths?: string[]
 ): string[] {
   const resolvedRoot = path.resolve(workspaceRoot);
   const workdir = dockerCfg.workdir || '/workspace';
@@ -39,6 +40,21 @@ export function buildDockerRunArgs(
   }
   dockerArgs.push('-w', workdir);
   dockerArgs.push('-v', `${resolvedRoot}:${workdir}:${mountMode}`);
+
+  if (Array.isArray(extraReadwritePaths)) {
+    for (const rawPath of extraReadwritePaths) {
+      const trimmed = rawPath?.trim();
+      if (!trimmed) continue;
+      const hostPath = path.resolve(resolvedRoot, trimmed);
+      const rel = path.relative(resolvedRoot, hostPath);
+      const isInsideRoot = rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+      if (rel === '') continue;
+      const containerPath = isInsideRoot
+        ? path.posix.join(workdir, rel.replace(/\\/g, '/'))
+        : hostPath.replace(/\\/g, '/');
+      dockerArgs.push('-v', `${hostPath}:${containerPath}:rw`);
+    }
+  }
 
   if (Array.isArray(dockerCfg.extraArgs)) {
     for (const extra of dockerCfg.extraArgs) {
@@ -85,9 +101,10 @@ export async function execInDockerSandbox(
   workspaceRoot: string,
   command: string,
   args: string[],
-  timeoutMs = 120_000
+  timeoutMs = 120_000,
+  extraReadwritePaths?: string[]
 ): Promise<CommandResult> {
-  const dockerArgs = buildDockerRunArgs(dockerCfg, workspaceRoot, command, args);
+  const dockerArgs = buildDockerRunArgs(dockerCfg, workspaceRoot, command, args, extraReadwritePaths);
   return execLocalCommand('docker', dockerArgs, workspaceRoot, timeoutMs);
 }
 
@@ -108,7 +125,8 @@ export async function execCommandWithSandbox(
       workspaceRoot,
       command,
       args,
-      timeoutMs
+      timeoutMs,
+      sandboxCfg.readwritePaths
     );
   }
   return execLocalCommand(command, args, workspaceRoot, timeoutMs);

@@ -24,7 +24,12 @@ export interface UsageReportedEvent {
 
 export interface CopilotCliProviderOptions {
   modelOverride?: string;
-  tierModels?: Partial<Record<'fast' | 'standard' | 'reasoning', string>>;
+  tierModels?: {
+    fast?: string;
+    standard?: string;
+    reasoning?: string;
+    roles?: Record<string, string>;
+  };
   timeoutMs?: number;
   maxAgentTurns?: number;
   sandbox?: CopilotSandboxConfig;
@@ -154,7 +159,12 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
     return cachedModels;
   }
 
-  async function resolveModel(tier: 'fast' | 'standard' | 'reasoning'): Promise<string | undefined> {
+  async function resolveModel(tier: 'fast' | 'standard' | 'reasoning', role?: string): Promise<string | undefined> {
+    const configuredRole = role ? options?.tierModels?.roles?.[role]?.trim() : undefined;
+    if (configuredRole) {
+      return configuredRole;
+    }
+
     const perTierEnv = process.env[`BILLES_MODEL_${tier.toUpperCase()}`];
     if (perTierEnv?.trim()) {
       return perTierEnv.trim();
@@ -197,7 +207,7 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
       throw new PipelineAbortedError('Workflow aborted by user.');
     }
 
-    const chosenModel = await resolveModel(tier);
+    const chosenModel = await resolveModel(tier, meta?.role);
     if (effectiveSignal?.aborted) {
       throw new PipelineAbortedError('Workflow aborted by user.');
     }

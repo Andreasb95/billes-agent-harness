@@ -59,12 +59,12 @@ export const AllowlistView: React.FC<AllowlistViewProps> = ({ qualityConfig, onS
           <div className="launcher-header" style={{ marginBottom: 0 }}>
             <h2>Allowed Hosts</h2>
             <p>
-              Manage outbound network domains permitted for tools and CLIs inside the Copilot OS Sandbox.
+              Manage outbound network domains permitted for Copilot OS Sandbox. (Docker uses its own Container Network setting.)
             </p>
           </div>
-          <span className="pill btn-with-icon" title="Saved to allowed-hosts.json in your project root for Git">
+          <span className="pill btn-with-icon" title="Saved to .harness/allowed-hosts.json in your project for Git">
             <GitCommitHorizontal size={12} strokeWidth={2} aria-hidden="true" />
-            <span>allowed-hosts.json</span>
+            <span>.harness/allowed-hosts.json</span>
           </span>
         </div>
 

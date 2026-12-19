@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { Eye, History, Play, Plus, Search, Trash2, X } from 'lucide-react';
 import { FLOW_MODES, SpecSummary } from '../types';
+import { Select } from './Select';
 
 interface HistoryViewProps {
   specs: SpecSummary[];
@@ -60,13 +61,20 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
               onChange={(e) => setSearch(e.target.value)}
             />
           </div>
-          <select id="specStatusFilter" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
-            <option value="all">All Statuses</option>
-            <option value="open">Open</option>
-            <option value="completed">Completed</option>
-            <option value="failed">Failed</option>
-            <option value="aborted">Aborted</option>
-          </select>
+          <Select
+            id="specStatusFilter"
+            className="radix-select-compact"
+            value={statusFilter}
+            onValueChange={setStatusFilter}
+            ariaLabel="Filter specs by status"
+            options={[
+              { value: 'all', label: 'All Statuses' },
+              { value: 'open', label: 'Open' },
+              { value: 'completed', label: 'Completed' },
+              { value: 'failed', label: 'Failed' },
+              { value: 'aborted', label: 'Aborted' },
+            ]}
+          />
         </div>
         <div id="specList" className="spec-list">
           {filtered.length === 0 ? (
@@ -135,20 +143,22 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
       <Dialog.Root open={Boolean(specToDelete)} onOpenChange={(open) => { if (!open) setConfirmDeleteId(null); }}>
         <Dialog.Portal>
           <Dialog.Overlay className="imp-radix-overlay" />
-          <Dialog.Content className="card gate-card gate-modal confirm-modal radix-modal-centered" aria-describedby={undefined}>
-            <div className="gate-modal-header">
-              <Dialog.Title>Delete Spec?</Dialog.Title>
+          <Dialog.Content className="app-modal app-modal-sm" aria-describedby={undefined}>
+            <div className="app-modal-header">
+              <Dialog.Title className="app-modal-title">Delete Spec?</Dialog.Title>
               <Dialog.Close asChild>
-                <button className="btn-secondary btn-sm btn-with-icon" type="button" aria-label="Close">
-                  <X size={14} strokeWidth={2} aria-hidden="true" />
+                <button className="icon-btn" type="button" aria-label="Close">
+                  <X size={16} strokeWidth={2} aria-hidden="true" />
                 </button>
               </Dialog.Close>
             </div>
-            <p style={{ margin: '12px 0', color: 'var(--text-secondary)', fontSize: '0.9rem', lineHeight: 1.5 }}>
-              Are you sure you want to permanently delete{' '}
-              <strong>{specToDelete?.featureTitle || specToDelete?.id}</strong>? This action cannot be undone.
-            </p>
-            <div className="actions" style={{ justifyContent: 'flex-end', marginTop: 8 }}>
+            <div className="app-modal-body">
+              <p style={{ margin: 0, color: 'var(--text-secondary)', fontSize: '0.9rem', lineHeight: 1.5 }}>
+                Are you sure you want to permanently delete{' '}
+                <strong>{specToDelete?.featureTitle || specToDelete?.id}</strong>? This action cannot be undone.
+              </p>
+            </div>
+            <div className="app-modal-footer">
               <Dialog.Close asChild>
                 <button type="button" className="btn-secondary btn-sm">
                   Cancel

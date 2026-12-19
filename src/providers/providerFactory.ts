@@ -85,14 +85,58 @@ export async function listAvailableModelsForProvider(
   const seen = new Set(base.map((m) => m.id));
   if (tierModels) {
     for (const [tier, id] of Object.entries(tierModels)) {
-      if (id && !seen.has(id)) {
+      if (typeof id === 'string' && id && !seen.has(id)) {
         seen.add(id);
         base.push({ id, label: `${id} (${tier} tier)` });
+      }
+    }
+    if (tierModels.roles) {
+      for (const [role, id] of Object.entries(tierModels.roles)) {
+        if (id && !seen.has(id)) {
+          seen.add(id);
+          base.push({ id, label: `${id} (${role})` });
+        }
       }
     }
   }
 
   return base;
+}
+
+export interface ConfiguredProviderOption {
+  id: LlmProviderName;
+  label: string;
+}
+
+const PROVIDER_LABELS: Record<LlmProviderName, string> = {
+  copilot: 'GitHub Copilot CLI',
+  anthropic: 'Anthropic Direct API',
+  openai: 'OpenAI Direct API',
+  gemini: 'Google Gemini Direct API',
+};
+
+/**
+ * Returns only the LLM providers that are actually set up (via environment API keys,
+ * 1Password secret mappings, or the built-in Copilot SDK), plus the currently active provider.
+ */
+export function listConfiguredProviders(config?: {
+  provider?: LlmProviderName;
+  onePassword?: { enabled?: boolean; secrets?: { envVar: string }[] };
+}): ConfiguredProviderOption[] {
+  const opVars = new Set(
+    config?.onePassword?.enabled ? (config.onePassword.secrets || []).map((s) => s.envVar) : []
+  );
+  const hasEnvOrOp = (vars: string[]) =>
+    vars.some((v) => Boolean(process.env[v]?.trim()) || opVars.has(v));
+
+  const configured = new Set<LlmProviderName>(['copilot']);
+  if (hasEnvOrOp(['ANTHROPIC_API_KEY'])) configured.add('anthropic');
+  if (hasEnvOrOp(['OPENAI_API_KEY'])) configured.add('openai');
+  if (hasEnvOrOp(['GEMINI_API_KEY', 'GOOGLE_API_KEY'])) configured.add('gemini');
+  if (config?.provider) configured.add(config.provider);
+
+  const order: LlmProviderName[] = ['copilot', 'anthropic', 'openai', 'gemini'];
+  return order.filter((id) => configured.has(id)).map((id) => ({ id, label: PROVIDER_LABELS[id] }));
 }
 
 export interface UnifiedProviderOptions extends CopilotCliProviderOptions {

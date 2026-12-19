@@ -7,13 +7,20 @@ import {
   CheckCircle2,
   ChevronDown,
   Copy,
+  FileCode2,
+  FileJson,
+  FileSpreadsheet,
+  FileText,
   Loader2,
+  Paperclip,
   Square,
   User,
   Wrench,
+  X,
 } from 'lucide-react';
 import {
   AgentActivityItem,
+  AttachedFileItem,
   ContextWindowBreakdown,
   FlowMode,
   GateRequestEvent,
@@ -128,6 +135,8 @@ export const RunView: React.FC<RunViewProps> = ({
   const [autoScroll, setAutoScroll] = useState(true);
   const [expandTools, setExpandTools] = useState(false);
   const [chatText, setChatText] = useState('');
+  const [chatFiles, setChatFiles] = useState<AttachedFileItem[]>([]);
+  const [chatDragOver, setChatDragOver] = useState(false);
   const [copiedTurnIdx, setCopiedTurnIdx] = useState<number | null>(null);
   const [reviewFilter, setReviewFilter] = useState<'all' | 'critical' | 'major' | 'minor'>('all');
   const [selectedDagPkgId, setSelectedDagPkgId] = useState<string | null>(null);
@@ -135,6 +144,7 @@ export const RunView: React.FC<RunViewProps> = ({
   const feedRef = useRef<HTMLDivElement>(null);
   const streamRef = useRef<HTMLDivElement>(null);
   const chatInputRef = useRef<HTMLTextAreaElement>(null);
+  const chatFileInputRef = useRef<HTMLInputElement>(null);
 
   const isChatMode = activeRunFlowMode === 'system-design' || activeRunFlowMode === 'build-on-the-go';
   const isWaitingChat = Boolean(isChatMode && activeGate?.isInteractiveChat && activeGate.kind === 'review');
@@ -199,15 +209,46 @@ export const RunView: React.FC<RunViewProps> = ({
 
   const errorCount = agentActivities.filter((a) => a.status === 'error').length;
 
+  const handleAddChatFiles = async (fileList: FileList | null) => {
+    if (!fileList) return;
+    const next: AttachedFileItem[] = [...chatFiles];
+    for (const f of Array.from(fileList)) {
+      if (f.size > 2 * 1024 * 1024) {
+        onToast(`File "${f.name}" exceeds 2 MB limit.`, 'error');
+        continue;
+      }
+      const content = await f.text();
+      if (!next.some((x) => x.name === f.name)) next.push({ name: f.name, content });
+    }
+    setChatFiles(next);
+  };
+
+  const getChatFileIcon = (name: string) => {
+    const ext = name.split('.').pop()?.toLowerCase();
+    if (ext === 'json') return <FileJson size={13} strokeWidth={2} aria-hidden="true" />;
+    if (ext === 'csv' || ext === 'tsv') return <FileSpreadsheet size={13} strokeWidth={2} aria-hidden="true" />;
+    if (ext === 'xml') return <FileCode2 size={13} strokeWidth={2} aria-hidden="true" />;
+    return <FileText size={13} strokeWidth={2} aria-hidden="true" />;
+  };
+
   const submitChat = () => {
     if (!isWaitingChat || !activeGate) return;
     const trimmed = chatText.trim();
-    if (!trimmed) {
+    if (!trimmed && chatFiles.length === 0) {
       chatInputRef.current?.focus();
       return;
     }
+    const filesSection =
+      chatFiles.length > 0
+        ? [
+            '[Attached Reference Files]',
+            ...chatFiles.map((f) => `--- ${f.name} ---\n${f.content}`),
+          ].join('\n\n')
+        : '';
+    const composed = [trimmed, filesSection].filter(Boolean).join('\n\n');
     setChatText('');
-    onChatReply(activeGate.gateId, trimmed);
+    setChatFiles([]);
+    onChatReply(activeGate.gateId, composed);
   };
 
   const plan = activeSpec?.plan;
@@ -591,32 +632,89 @@ export const RunView: React.FC<RunViewProps> = ({
                       </div>
                     </div>
 
-                    <div className="chat-composer-box">
-                      <textarea
-                        ref={chatInputRef}
-                        id="chatInput"
-                        rows={1}
-                        placeholder={isWaitingChat ? 'Ask a follow-up, request changes, or give feedback...' : 'Waiting for agent response...'}
-                        disabled={!isWaitingChat}
-                        value={chatText}
+                    <div
+                      className={`chat-composer-box${chatDragOver ? ' drag-over' : ''}`}
+                      onDragOver={(e) => {
+                        if (!isWaitingChat) return;
+                        e.preventDefault();
+                        setChatDragOver(true);
+                      }}
+                      onDragLeave={() => setChatDragOver(false)}
+                      onDrop={(e) => {
+                        if (!isWaitingChat) return;
+                        e.preventDefault();
+                        setChatDragOver(false);
+                        void handleAddChatFiles(e.dataTransfer?.files ?? null);
+                      }}
+                    >
+                      <input
+                        ref={chatFileInputRef}
+                        type="file"
+                        multiple
+                        accept=".csv,.json,.txt,.md,.xml,.tsv"
+                        className="sr-only"
                         onChange={(e) => {
-                          setChatText(e.target.value);
-                          e.target.style.height = 'auto';
-                          e.target.style.height = `${Math.min(e.target.scrollHeight, 160)}px`;
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' && !e.shiftKey) {
-                            e.preventDefault();
-                            submitChat();
-                            if (chatInputRef.current) chatInputRef.current.style.height = 'auto';
-                          }
+                          void handleAddChatFiles(e.target.files);
+                          e.target.value = '';
                         }}
                       />
+                      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 }}>
+                        {chatFiles.length > 0 && (
+                          <div className="chat-files-bar">
+                            {chatFiles.map((f) => (
+                              <span key={f.name} className="attached-file-pill">
+                                <span className="attached-file-icon">{getChatFileIcon(f.name)}</span>
+                                <span className="attached-file-name">{f.name}</span>
+                                <span className="attached-file-size">{Math.max(1, Math.round(f.content.length / 1024))} KB</span>
+                                <button
+                                  type="button"
+                                  className="sandbox-chip-remove"
+                                  aria-label={`Remove ${f.name}`}
+                                  onClick={() => setChatFiles((prev) => prev.filter((x) => x.name !== f.name))}
+                                >
+                                  <X size={11} strokeWidth={2.2} aria-hidden="true" />
+                                </button>
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        <textarea
+                          ref={chatInputRef}
+                          id="chatInput"
+                          rows={1}
+                          placeholder={isWaitingChat ? 'Ask a follow-up, drop files, or give feedback...' : 'Waiting for agent response...'}
+                          disabled={!isWaitingChat}
+                          value={chatText}
+                          onChange={(e) => {
+                            setChatText(e.target.value);
+                            e.target.style.height = 'auto';
+                            e.target.style.height = `${Math.min(e.target.scrollHeight, 160)}px`;
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && !e.shiftKey) {
+                              e.preventDefault();
+                              submitChat();
+                              if (chatInputRef.current) chatInputRef.current.style.height = 'auto';
+                            }
+                          }}
+                        />
+                      </div>
+                      <button
+                        id="chatAttachBtn"
+                        className="icon-btn chat-attach-btn"
+                        type="button"
+                        disabled={!isWaitingChat}
+                        title="Attach reference files"
+                        aria-label="Attach reference files"
+                        onClick={() => chatFileInputRef.current?.click()}
+                      >
+                        <Paperclip size={16} strokeWidth={2} aria-hidden="true" />
+                      </button>
                       <button
                         id="chatSendBtn"
                         className="chat-send-circle"
                         type="button"
-                        disabled={!isWaitingChat || !chatText.trim()}
+                        disabled={!isWaitingChat || (!chatText.trim() && chatFiles.length === 0)}
                         title="Send message (Enter)"
                         aria-label="Send message"
                         onClick={() => {

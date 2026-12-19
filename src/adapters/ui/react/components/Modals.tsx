@@ -2,12 +2,15 @@ import React, { useEffect, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { Check, MessageSquare, Minimize2, Plus, Trash2, X, XCircle } from 'lucide-react';
 import {
+  ConfiguredProviderOption,
   GateRequestEvent,
   HarnessConfig,
   ProviderModelOption,
   SettingsTabKey,
 } from '../types';
 import { MarkdownView } from './MarkdownView';
+import { Select } from './Select';
+import { ToggleSwitch } from './ToggleSwitch';
 
 interface GateModalProps {
   gate: GateRequestEvent | null;
@@ -42,81 +45,83 @@ export const GateModal: React.FC<GateModalProps> = ({ gate, minimized, onMinimiz
       <Dialog.Portal>
         <Dialog.Overlay className="imp-radix-overlay" id="gateBackdrop" />
         <Dialog.Content
-          className="card gate-card gate-modal radix-modal-centered"
+          className="app-modal"
           id="gateCard"
           aria-describedby={undefined}
         >
-          <div className="gate-modal-header">
-            <Dialog.Title id="gateTitle">{gate.title}</Dialog.Title>
+          <div className="app-modal-header">
+            <Dialog.Title id="gateTitle" className="app-modal-title">{gate.title}</Dialog.Title>
             <button id="minimizeGateBtn" className="btn-secondary btn-sm btn-with-icon" type="button" onClick={onMinimize}>
               <Minimize2 size={14} strokeWidth={2} aria-hidden="true" />
               <span>Minimize to Inspect</span>
             </button>
           </div>
-          <MarkdownView content={gate.description || ''} className="gate-description" />
+          <div className="app-modal-body">
+            <MarkdownView content={gate.description || ''} className="gate-description" />
 
-          {gate.kind === 'review' && (
-            <div id="gateFeedbackWrap" style={{ marginTop: 10 }}>
-              <label htmlFor="gateFeedbackInput">Revision Feedback</label>
-              <textarea
-                id="gateFeedbackInput"
-                value={feedback}
-                onChange={(e) => setFeedback(e.target.value)}
-                placeholder={
-                  gate.isDeployGate
-                    ? 'Optional extra instructions (leave blank to read PR comments)...'
-                    : 'Describe what should be changed, added, or clarified...'
-                }
-              />
-            </div>
-          )}
+            {gate.kind === 'review' && (
+              <div id="gateFeedbackWrap">
+                <label htmlFor="gateFeedbackInput">Revision Feedback</label>
+                <textarea
+                  id="gateFeedbackInput"
+                  value={feedback}
+                  onChange={(e) => setFeedback(e.target.value)}
+                  placeholder={
+                    gate.isDeployGate
+                      ? 'Optional extra instructions (leave blank to read PR comments)...'
+                      : 'Describe what should be changed, added, or clarified...'
+                  }
+                />
+              </div>
+            )}
 
-          {gate.kind === 'input' && (
-            <>
-              {gate.choices && gate.choices.length > 0 && (
-                <div id="gateChoices" className="choice-list">
-                  {gate.choices.map((c) => (
-                    <button
-                      key={c}
-                      type="button"
-                      className={`choice-btn${selectedChoice === c ? ' selected' : ''}`}
-                      onClick={() => {
-                        setSelectedChoice(c);
-                        setCustomInput(c);
-                      }}
-                    >
-                      {c}
-                    </button>
-                  ))}
-                </div>
-              )}
-              {(!gate.choices || gate.choices.length === 0 || gate.allowCustom) && (
-                <div id="gateCustomWrap" style={{ marginTop: 8 }}>
-                  <label htmlFor="gateCustomInput">Custom / Value</label>
-                  <input id="gateCustomInput" type="text" value={customInput} onChange={(e) => setCustomInput(e.target.value)} />
-                </div>
-              )}
-            </>
-          )}
+            {gate.kind === 'input' && (
+              <>
+                {gate.choices && gate.choices.length > 0 && (
+                  <div id="gateChoices" className="choice-list">
+                    {gate.choices.map((c) => (
+                      <button
+                        key={c}
+                        type="button"
+                        className={`choice-btn${selectedChoice === c ? ' selected' : ''}`}
+                        onClick={() => {
+                          setSelectedChoice(c);
+                          setCustomInput(c);
+                        }}
+                      >
+                        {c}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {(!gate.choices || gate.choices.length === 0 || gate.allowCustom) && (
+                  <div id="gateCustomWrap">
+                    <label htmlFor="gateCustomInput">Custom / Value</label>
+                    <input id="gateCustomInput" type="text" value={customInput} onChange={(e) => setCustomInput(e.target.value)} />
+                  </div>
+                )}
+              </>
+            )}
+          </div>
 
-          <div className="actions" id="gateActions" style={{ marginTop: 14 }}>
+          <div className="app-modal-footer" id="gateActions">
             {gate.kind === 'approval' && (
               <>
-                <button type="button" className="btn-success btn-with-icon" onClick={() => onResolve(gate.gateId, true)}>
-                  <Check size={15} strokeWidth={2.2} aria-hidden="true" />
-                  <span>{gate.isDeployGate ? 'Approve & Select Target Org' : 'Approve & Continue'}</span>
-                </button>
                 <button type="button" className="btn-danger btn-with-icon" onClick={() => onResolve(gate.gateId, false)}>
                   <XCircle size={15} strokeWidth={2} aria-hidden="true" />
                   <span>{gate.isDeployGate ? 'Skip Deployment' : 'Cancel'}</span>
+                </button>
+                <button type="button" className="btn-success btn-with-icon" onClick={() => onResolve(gate.gateId, true)}>
+                  <Check size={15} strokeWidth={2.2} aria-hidden="true" />
+                  <span>{gate.isDeployGate ? 'Approve & Select Target Org' : 'Approve & Continue'}</span>
                 </button>
               </>
             )}
             {gate.kind === 'review' && (
               <>
-                <button type="button" className="btn-success btn-with-icon" onClick={() => onResolve(gate.gateId, { action: 'approve' })}>
-                  <Check size={15} strokeWidth={2.2} aria-hidden="true" />
-                  <span>{gate.isDeployGate ? 'Approve & Select Target Org' : 'Approve & Continue'}</span>
+                <button type="button" className="btn-danger btn-with-icon" onClick={() => onResolve(gate.gateId, { action: 'cancel' })}>
+                  <XCircle size={15} strokeWidth={2} aria-hidden="true" />
+                  <span>{gate.isDeployGate ? 'Skip Deployment' : 'Cancel'}</span>
                 </button>
                 <button
                   type="button"
@@ -126,9 +131,9 @@ export const GateModal: React.FC<GateModalProps> = ({ gate, minimized, onMinimiz
                   <MessageSquare size={15} strokeWidth={2} aria-hidden="true" />
                   <span>{gate.isDeployGate ? 'Request Changes (Read PR Comments)' : 'Request Changes'}</span>
                 </button>
-                <button type="button" className="btn-danger btn-with-icon" onClick={() => onResolve(gate.gateId, { action: 'cancel' })}>
-                  <XCircle size={15} strokeWidth={2} aria-hidden="true" />
-                  <span>{gate.isDeployGate ? 'Skip Deployment' : 'Cancel'}</span>
+                <button type="button" className="btn-success btn-with-icon" onClick={() => onResolve(gate.gateId, { action: 'approve' })}>
+                  <Check size={15} strokeWidth={2.2} aria-hidden="true" />
+                  <span>{gate.isDeployGate ? 'Approve & Select Target Org' : 'Approve & Continue'}</span>
                 </button>
               </>
             )}
@@ -153,16 +158,27 @@ interface SettingsModalProps {
   open: boolean;
   qualityConfig?: HarnessConfig;
   modelOverride?: string;
+  availableProviders: ConfiguredProviderOption[];
   availableModels: ProviderModelOption[];
   onePasswordStatus: { available: boolean; signedIn?: boolean; detail?: string } | null;
   onClose: () => void;
   onSaveConfig: (config: HarnessConfig, modelOverride?: string) => Promise<void>;
 }
 
+const AGENT_MODEL_ROLES: { id: string; label: string; defaultTier: string }[] = [
+  { id: 'business-developer', label: 'Business Developer', defaultTier: 'Standard' },
+  { id: 'architect', label: 'Solution Architect', defaultTier: 'Reasoning' },
+  { id: 'developer', label: 'Developer Swarm', defaultTier: 'Standard' },
+  { id: 'tester', label: 'Tester Swarm', defaultTier: 'Standard' },
+  { id: 'reviewer', label: 'Critical Reviewer', defaultTier: 'Reasoning' },
+  { id: 'deploy-manager', label: 'Deploy Manager', defaultTier: 'Fast' },
+];
+
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   qualityConfig,
   modelOverride,
+  availableProviders,
   availableModels,
   onePasswordStatus,
   onClose,
@@ -171,34 +187,61 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [tab, setTab] = useState<SettingsTabKey>('provider');
   const [provider, setProvider] = useState<string>(qualityConfig?.provider || 'copilot');
   const [model, setModel] = useState<string>(modelOverride || '');
+  const [tierFast, setTierFast] = useState<string>(qualityConfig?.models?.fast || '');
+  const [tierStandard, setTierStandard] = useState<string>(qualityConfig?.models?.standard || '');
+  const [tierReasoning, setTierReasoning] = useState<string>(qualityConfig?.models?.reasoning || '');
+  const [roleModels, setRoleModels] = useState<Record<string, string>>(qualityConfig?.models?.roles || {});
   const [maxToolCalls, setMaxToolCalls] = useState(qualityConfig?.budgets?.maxToolCallsPerAgent ?? 30);
   const [maxAgentTurns, setMaxAgentTurns] = useState(qualityConfig?.budgets?.maxAgentTurns ?? 25);
   const [maxCredits, setMaxCredits] = useState(qualityConfig?.budgets?.maxCreditsPerRun ?? 10);
   const [qualityTools, setQualityTools] = useState(qualityConfig?.reviewer?.qualityTools || []);
   const [opEnabled, setOpEnabled] = useState(Boolean(qualityConfig?.onePassword?.enabled));
   const [opAccount, setOpAccount] = useState(qualityConfig?.onePassword?.account || '');
+  const [opVault, setOpVault] = useState(qualityConfig?.onePassword?.vault || '');
   const [opSecrets, setOpSecrets] = useState(qualityConfig?.onePassword?.secrets || []);
+  const [newOpEnvVar, setNewOpEnvVar] = useState('');
+  const [newOpRef, setNewOpRef] = useState('');
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     if (!qualityConfig) return;
     setProvider(qualityConfig.provider || 'copilot');
     setModel(modelOverride || '');
+    setTierFast(qualityConfig.models?.fast || '');
+    setTierStandard(qualityConfig.models?.standard || '');
+    setTierReasoning(qualityConfig.models?.reasoning || '');
+    setRoleModels(qualityConfig.models?.roles || {});
     setMaxToolCalls(qualityConfig.budgets?.maxToolCallsPerAgent ?? 30);
     setMaxAgentTurns(qualityConfig.budgets?.maxAgentTurns ?? 25);
     setMaxCredits(qualityConfig.budgets?.maxCreditsPerRun ?? 10);
     setQualityTools(qualityConfig.reviewer?.qualityTools || []);
     setOpEnabled(Boolean(qualityConfig.onePassword?.enabled));
     setOpAccount(qualityConfig.onePassword?.account || '');
+    setOpVault(qualityConfig.onePassword?.vault || '');
     setOpSecrets(qualityConfig.onePassword?.secrets || []);
   }, [qualityConfig, modelOverride]);
 
   const handleSave = async () => {
     setSaving(true);
     try {
+      const cleanedRoles: Record<string, string> = {};
+      for (const [k, v] of Object.entries(roleModels)) {
+        if (v && v.trim()) cleanedRoles[k] = v.trim();
+      }
+      const nextModels =
+        tierFast.trim() || tierStandard.trim() || tierReasoning.trim() || Object.keys(cleanedRoles).length > 0
+          ? {
+              ...(tierFast.trim() ? { fast: tierFast.trim() } : {}),
+              ...(tierStandard.trim() ? { standard: tierStandard.trim() } : {}),
+              ...(tierReasoning.trim() ? { reasoning: tierReasoning.trim() } : {}),
+              ...(Object.keys(cleanedRoles).length > 0 ? { roles: cleanedRoles } : {}),
+            }
+          : undefined;
+
       const nextConfig: HarnessConfig = {
         ...(qualityConfig || ({} as HarnessConfig)),
         provider: provider as HarnessConfig['provider'],
+        models: nextModels,
         budgets: {
           ...(qualityConfig?.budgets || {
             maxToolCallsPerAgent: 30,
@@ -216,6 +259,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         onePassword: {
           enabled: opEnabled,
           account: opAccount.trim() || undefined,
+          vault: opVault.trim() || undefined,
           secrets: opSecrets,
         },
       };
@@ -238,7 +282,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       <Dialog.Portal>
         <Dialog.Overlay className="imp-radix-overlay" id="settingsBackdrop" />
         <Dialog.Content
-          className="card gate-card gate-modal settings-modal radix-modal-centered"
+          className="app-modal app-modal-md"
           aria-describedby={undefined}
           onEscapeKeyDown={(e) => {
             if (saving) e.preventDefault();
@@ -247,51 +291,142 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             if (saving) e.preventDefault();
           }}
         >
-          <div className="gate-modal-header">
-            <Dialog.Title>Harness Settings</Dialog.Title>
+          <div className="app-modal-header">
+            <Dialog.Title className="app-modal-title">Harness Settings</Dialog.Title>
             <Dialog.Close asChild>
-              <button id="closeSettingsBtn" className="btn-secondary btn-sm btn-with-icon" type="button" disabled={saving}>
-                <X size={14} strokeWidth={2} aria-hidden="true" />
-                <span>Close</span>
+              <button id="closeSettingsBtn" className="icon-btn" type="button" disabled={saving} aria-label="Close">
+                <X size={16} strokeWidth={2} aria-hidden="true" />
               </button>
             </Dialog.Close>
           </div>
 
-          <div className="settings-tabs-bar" role="tablist" aria-label="Settings sections">
-            {(['provider', 'budgets', 'quality', 'onepassword'] as const).map((t) => (
-              <button
-                key={t}
-                type="button"
-                role="tab"
-                aria-selected={tab === t}
-                className={`settings-tab-btn${tab === t ? ' active' : ''}`}
-                onClick={() => setTab(t)}
-              >
-                {t === 'provider' ? 'Provider & Models' : t === 'budgets' ? 'Budgets' : t === 'quality' ? 'Quality Tools' : '1Password'}
-              </button>
-            ))}
+          <div className="app-modal-tabs">
+            <div className="settings-tabs-bar" role="tablist" aria-label="Settings sections">
+              {(['provider', 'budgets', 'quality', 'onepassword'] as const).map((t) => (
+                <button
+                  key={t}
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === t}
+                  className={`settings-tab-btn${tab === t ? ' active' : ''}`}
+                  onClick={() => setTab(t)}
+                >
+                  {t === 'provider' ? 'Provider & Models' : t === 'budgets' ? 'Budgets' : t === 'quality' ? 'Quality Tools' : '1Password'}
+                </button>
+              ))}
+            </div>
           </div>
 
+          <div className="app-modal-body">
           {tab === 'provider' && (
             <div className="settings-tab-panel active" role="tabpanel">
             <div className="row">
               <div>
                 <label htmlFor="providerSelect">LLM Provider</label>
-                <select id="providerSelect" value={provider} onChange={(e) => setProvider(e.target.value)}>
-                  <option value="copilot">GitHub Copilot CLI</option>
-                  <option value="anthropic">Anthropic Direct API</option>
-                  <option value="openai">OpenAI Direct API</option>
-                  <option value="gemini">Google Gemini Direct API</option>
-                </select>
+                <Select
+                  id="providerSelect"
+                  value={provider}
+                  onValueChange={setProvider}
+                  options={
+                    availableProviders.length > 0
+                      ? availableProviders.map((p) => ({ value: p.id, label: p.label }))
+                      : [{ value: 'copilot', label: 'GitHub Copilot CLI' }]
+                  }
+                />
+                {availableProviders.length < 4 && (
+                  <div style={{ fontSize: '0.73rem', color: 'var(--text-muted)', marginTop: 4 }}>
+                    Showing configured providers. Add <code>ANTHROPIC_API_KEY</code>, <code>OPENAI_API_KEY</code>, or{' '}
+                    <code>GEMINI_API_KEY</code> to enable more.
+                  </div>
+                )}
               </div>
               <div>
-                <label htmlFor="modelOverrideSelect">Model Override (optional)</label>
-                <select id="modelOverrideSelect" value={model} onChange={(e) => setModel(e.target.value)}>
-                  <option value="">Default (Tier Routing)</option>
-                  {availableModels.map((m) => (
-                    <option key={m.id} value={m.id}>{m.label || m.id}</option>
-                  ))}
-                </select>
+                <label htmlFor="modelOverrideSelect">Global Model Override (optional)</label>
+                <Select
+                  id="modelOverrideSelect"
+                  value={model}
+                  onValueChange={setModel}
+                  options={[
+                    { value: '', label: 'Default (Use Routing Below)' },
+                    ...availableModels.map((m) => ({ value: m.id, label: m.label || m.id })),
+                  ]}
+                />
+              </div>
+            </div>
+
+            <div className="subcard" style={{ marginTop: 14 }}>
+              <div style={{ marginBottom: 8 }}>
+                <strong>Tier Routing</strong>
+                <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                  Choose default models per complexity tier (saved in <code>.harness/harness.config.json</code>).
+                </div>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 10 }}>
+                <div>
+                  <label htmlFor="tierFastSelect">Fast Tier</label>
+                  <Select
+                    id="tierFastSelect"
+                    value={tierFast}
+                    onValueChange={setTierFast}
+                    options={[
+                      { value: '', label: 'Provider Default' },
+                      ...availableModels.map((m) => ({ value: m.id, label: m.label || m.id })),
+                    ]}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="tierStandardSelect">Standard Tier</label>
+                  <Select
+                    id="tierStandardSelect"
+                    value={tierStandard}
+                    onValueChange={setTierStandard}
+                    options={[
+                      { value: '', label: 'Provider Default' },
+                      ...availableModels.map((m) => ({ value: m.id, label: m.label || m.id })),
+                    ]}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="tierReasoningSelect">Reasoning Tier</label>
+                  <Select
+                    id="tierReasoningSelect"
+                    value={tierReasoning}
+                    onValueChange={setTierReasoning}
+                    options={[
+                      { value: '', label: 'Provider Default' },
+                      ...availableModels.map((m) => ({ value: m.id, label: m.label || m.id })),
+                    ]}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="subcard" style={{ marginTop: 12 }}>
+              <div style={{ marginBottom: 8 }}>
+                <strong>Per-Agent Model Routing</strong>
+                <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                  Override the model for specific agent roles (overrides Tier Routing).
+                </div>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 }}>
+                {AGENT_MODEL_ROLES.map((r) => (
+                  <div key={r.id}>
+                    <label htmlFor={`roleModel-${r.id}`}>
+                      {r.label} <span style={{ color: 'var(--text-muted)', fontWeight: 400 }}>({r.defaultTier})</span>
+                    </label>
+                    <Select
+                      id={`roleModel-${r.id}`}
+                      value={roleModels[r.id] || ''}
+                      onValueChange={(val) => {
+                        setRoleModels((prev) => ({ ...prev, [r.id]: val }));
+                      }}
+                      options={[
+                        { value: '', label: `Use Tier Default (${r.defaultTier})` },
+                        ...availableModels.map((m) => ({ value: m.id, label: m.label || m.id })),
+                      ]}
+                    />
+                  </div>
+                ))}
               </div>
             </div>
           </div>
@@ -364,30 +499,108 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
         {tab === 'onepassword' && (
           <div className="settings-tab-panel active">
-            <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', marginBottom: 10 }}>
-              <input type="checkbox" style={{ width: 'auto' }} checked={opEnabled} onChange={(e) => setOpEnabled(e.target.checked)} />
-              <span>Enable 1Password CLI secret hydration (<code>op://Vault/Item/field</code>)</span>
-            </label>
+            <div style={{ marginBottom: 10 }}>
+              <ToggleSwitch
+                id="opEnabledSwitch"
+                checked={opEnabled}
+                onCheckedChange={setOpEnabled}
+                label={<span>Enable 1Password CLI secret hydration (<code>op://Vault/Item/field</code>)</span>}
+              />
+            </div>
             {onePasswordStatus && (
               <div style={{ fontSize: '0.82rem', marginBottom: 8 }}>
                 Status: {onePasswordStatus.available ? 'CLI available' : onePasswordStatus.detail || 'Not detected'}
               </div>
             )}
-            <label htmlFor="opAccountInput">1Password Account (optional)</label>
-            <input id="opAccountInput" type="text" value={opAccount} onChange={(e) => setOpAccount(e.target.value)} />
+            <div className="row">
+              <div>
+                <label htmlFor="opAccountInput">1Password Account (optional)</label>
+                <input
+                  id="opAccountInput"
+                  type="text"
+                  placeholder="e.g. my.1password.com"
+                  value={opAccount}
+                  onChange={(e) => setOpAccount(e.target.value)}
+                />
+              </div>
+              <div>
+                <label htmlFor="opVaultInput">Default Vault (optional)</label>
+                <input
+                  id="opVaultInput"
+                  type="text"
+                  placeholder="e.g. Engineering or Salesforce-Dev"
+                  value={opVault}
+                  onChange={(e) => setOpVault(e.target.value)}
+                />
+              </div>
+            </div>
+            <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)', marginTop: 6 }}>
+              When a Default Vault is set, you can use shorthand <code>Item/field</code> instead of <code>op://Vault/Item/field</code>.
+            </div>
+            <div style={{ display: 'flex', gap: 8, marginTop: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+              <input
+                id="opNewEnvVarInput"
+                type="text"
+                placeholder="ENV_VAR (e.g. ANTHROPIC_API_KEY)"
+                style={{ flex: '1 1 160px' }}
+                value={newOpEnvVar}
+                onChange={(e) => setNewOpEnvVar(e.target.value.toUpperCase())}
+              />
+              <input
+                id="opNewRefInput"
+                type="text"
+                placeholder={opVault.trim() ? 'Item/field or op://Vault/Item/field' : 'op://Vault/Item/field'}
+                style={{ flex: '2 1 220px' }}
+                value={newOpRef}
+                onChange={(e) => setNewOpRef(e.target.value)}
+              />
+              <button
+                type="button"
+                className="btn-secondary btn-sm btn-with-icon"
+                disabled={!newOpEnvVar.trim() || !newOpRef.trim()}
+                onClick={() => {
+                  const envVar = newOpEnvVar.trim();
+                  const ref = newOpRef.trim();
+                  if (!envVar || !ref) return;
+                  setOpSecrets((prev) => [...prev.filter((s) => s.envVar !== envVar), { envVar, ref }]);
+                  setNewOpEnvVar('');
+                  setNewOpRef('');
+                }}
+              >
+                <Plus size={14} strokeWidth={2} aria-hidden="true" />
+                <span>Add</span>
+              </button>
+            </div>
             <div id="opSecretsList" style={{ marginTop: 10 }}>
               {opSecrets.map((s, idx) => (
-                <div key={idx} className="subcard" style={{ marginBottom: 6 }}>
-                  <code>{s.envVar}</code> &larr; <code>{s.ref}</code>
+                <div key={s.envVar} className="subcard" style={{ marginBottom: 6, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                  <div>
+                    <code>{s.envVar}</code> &larr; <code>{s.ref}</code>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-danger btn-xs btn-with-icon"
+                    onClick={() => setOpSecrets((prev) => prev.filter((_, i) => i !== idx))}
+                  >
+                    <Trash2 size={12} strokeWidth={2} aria-hidden="true" />
+                    <span>Remove</span>
+                  </button>
                 </div>
               ))}
             </div>
           </div>
         )}
 
-          <div className="actions" style={{ marginTop: 16 }}>
-            <button id="saveSettingsBtn" className="btn-primary btn-with-icon" type="button" disabled={saving} onClick={() => void handleSave()}>
-              <Check size={15} strokeWidth={2.2} aria-hidden="true" />
+            </div>
+
+          <div className="app-modal-footer">
+            <Dialog.Close asChild>
+              <button type="button" className="btn-secondary btn-sm" disabled={saving}>
+                Cancel
+              </button>
+            </Dialog.Close>
+            <button id="saveSettingsBtn" className="btn-primary btn-sm btn-with-icon" type="button" disabled={saving} onClick={() => void handleSave()}>
+              <Check size={14} strokeWidth={2.2} aria-hidden="true" />
               <span>{saving ? 'Saving...' : 'Save Settings'}</span>
             </button>
           </div>

@@ -187,12 +187,6 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
       </nav>
 
       <div className="sidebar-footer">
-        <div className="sidebar-status-row" title="System status">
-          <span id="sidebarStatusDot" className={`dot${isRunning ? ' active' : ''}`}></span>
-          <span className="sidebar-footer-text" id="sidebarSystemStatus">
-            {isRunning ? liveStatus || 'Running...' : 'System Ready'}
-          </span>
-        </div>
         <button id="settingsBtn" className="sidebar-footer-btn" type="button" title="Settings" onClick={onOpenSettings}>
           <Settings size={16} strokeWidth={1.8} aria-hidden="true" />
           <span className="sidebar-footer-text">Settings</span>

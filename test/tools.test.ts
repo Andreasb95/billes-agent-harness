@@ -570,8 +570,9 @@ test('Docker sandbox mode configures docker run args and disables Copilot OS san
   assert.equal(dockerCfg.sandbox.mode, 'docker');
   assert.deepEqual(buildCopilotSdkSandboxConfig(dockerCfg.sandbox), { enabled: false });
 
-  const args = buildDockerRunArgs(dockerCfg.sandbox.docker, '/tmp/my-sf-repo', 'sf', ['org', 'list']);
+  const args = buildDockerRunArgs(dockerCfg.sandbox.docker, '/tmp/my-sf-repo', 'sf', ['org', 'list'], ['./force-app']);
   assert.ok(args.includes('--rm'));
+  assert.ok(args.some((a) => a.endsWith(':/app/force-app:rw')));
   assert.ok(args.includes('bridge'));
   assert.ok(args.includes('4g'));
   assert.ok(args.includes('--pids-limit=128'));

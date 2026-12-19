@@ -9,9 +9,28 @@ export interface OnePasswordStatus {
 }
 
 const OP_REF_REGEX = /^op:\/\/[a-zA-Z0-9._ -]+\/[a-zA-Z0-9._ -]+(\/[a-zA-Z0-9._ -]+)+$/;
+const SHORT_REF_REGEX = /^[a-zA-Z0-9._ -]+(\/[a-zA-Z0-9._ -]+)+$/;
 
 export function isValidOnePasswordRef(ref: string): boolean {
-  return OP_REF_REGEX.test(ref.trim());
+  const trimmed = ref.trim();
+  return OP_REF_REGEX.test(trimmed) || SHORT_REF_REGEX.test(trimmed);
+}
+
+export function normalizeOnePasswordRef(ref: string, defaultVault?: string): { opRef?: string; error?: string } {
+  const clean = ref.trim();
+  if (OP_REF_REGEX.test(clean)) {
+    return { opRef: clean };
+  }
+  if (SHORT_REF_REGEX.test(clean)) {
+    const vault = defaultVault?.trim();
+    if (!vault) {
+      return {
+        error: `Secret reference "${ref}" omits the vault, and no default 1Password vault is configured. Set onePassword.vault or use op://Vault/Item/field.`,
+      };
+    }
+    return { opRef: `op://${vault}/${clean}` };
+  }
+  return { error: `Invalid 1Password reference "${ref}". Expected op://Vault/Item/field or Item/field.` };
 }
 
 /**
@@ -57,17 +76,20 @@ export async function checkOnePasswordStatus(workspaceRoot: string): Promise<One
 }
 
 /**
- * Resolves a single `op://vault/item/field` secret reference using the 1Password CLI.
+ * Resolves a single `op://vault/item/field` (or `item/field` when `defaultVault` is set)
+ * secret reference using the 1Password CLI.
  */
 export async function resolveOnePasswordRef(
   ref: string,
   workspaceRoot: string,
-  account?: string
+  account?: string,
+  defaultVault?: string
 ): Promise<{ value?: string; error?: string }> {
-  const cleanRef = ref.trim();
-  if (!isValidOnePasswordRef(cleanRef)) {
-    return { error: `Invalid 1Password reference "${ref}". Expected format: op://Vault/Item/field` };
+  const normalized = normalizeOnePasswordRef(ref, defaultVault);
+  if (!normalized.opRef) {
+    return { error: normalized.error };
   }
+  const cleanRef = normalized.opRef;
 
   const args = ['read', '--no-newline', cleanRef];
   if (account?.trim()) {
@@ -101,7 +123,7 @@ export async function hydrateOnePasswordSecrets(
     if (process.env[item.envVar]?.trim()) {
       continue;
     }
-    const res = await resolveOnePasswordRef(item.ref, workspaceRoot, config.account);
+    const res = await resolveOnePasswordRef(item.ref, workspaceRoot, config.account, config.vault);
     if (res.value) {
       process.env[item.envVar] = res.value;
       loaded.push(item.envVar);

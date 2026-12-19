@@ -9,5 +9,7 @@ bootstrap.mjs.txt
 .vscode/mcp.json
 .vscode/sf-intelligence-index.json
 *.vsix
-.harness/
+.harness/specs/
+.harness/evals/
+.harness/improvements/
 specs/

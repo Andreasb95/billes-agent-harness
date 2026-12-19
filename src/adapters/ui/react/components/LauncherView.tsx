@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { FileText, LayoutGrid, Zap } from 'lucide-react';
+import { FileCode2, FileJson, FileSpreadsheet, FileText, LayoutGrid, Play, UploadCloud, X, Zap } from 'lucide-react';
 import { AttachedFileItem, FLOW_MODES, FlowMode, ProviderModelOption, SddRole, SfOrgInfo } from '../types';
+import { Select } from './Select';
 
 interface LauncherViewProps {
   selectedFlowMode: FlowMode;
@@ -58,6 +59,7 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
   const branchTouchedRef = useRef(false);
   const modelTouchedRef = useRef(false);
   const promptRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!branchTouchedRef.current && currentBranch) {
@@ -118,6 +120,14 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
       baseBranch: selectedBranch || undefined,
       skipTests,
     });
+  };
+
+  const getFileIcon = (name: string) => {
+    const ext = name.split('.').pop()?.toLowerCase();
+    if (ext === 'json') return <FileJson size={15} strokeWidth={1.9} aria-hidden="true" />;
+    if (ext === 'csv' || ext === 'tsv') return <FileSpreadsheet size={15} strokeWidth={1.9} aria-hidden="true" />;
+    if (ext === 'xml') return <FileCode2 size={15} strokeWidth={1.9} aria-hidden="true" />;
+    return <FileText size={15} strokeWidth={1.9} aria-hidden="true" />;
   };
 
   return (
@@ -220,21 +230,33 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
           <div className="row" id="flowOrgBranchRow">
             <div>
               <label htmlFor="orgSelect">Development Sandbox (optional)</label>
-              <select id="orgSelect" value={selectedOrg} onChange={(e) => setSelectedOrg(e.target.value)}>
-                <option value="">Ask during workflow / Offline mode</option>
-                {nonProdOrgs.map((o) => {
-                  const key = o.alias || o.username;
-                  return (
-                    <option key={key} value={key}>
-                      {o.alias ? `${o.alias} (${o.type}: ${o.username})` : o.username}
-                    </option>
-                  );
-                })}
-              </select>
+              <Select
+                id="orgSelect"
+                value={selectedOrg}
+                onValueChange={setSelectedOrg}
+                options={[
+                  { value: '', label: 'Ask during workflow / Offline mode' },
+                  ...nonProdOrgs.map((o) => {
+                    const key = o.alias || o.username;
+                    return {
+                      value: key,
+                      label: o.alias ? `${o.alias} (${o.type}: ${o.username})` : o.username,
+                    };
+                  }),
+                ]}
+              />
               <div id="orgPills" className="org-pills">
                 {nonProdOrgs.slice(0, 6).map((o) => {
                   const key = o.alias || o.username;
-                  return (
+                  const getFileIcon = (name: string) => {
+    const ext = name.split('.').pop()?.toLowerCase();
+    if (ext === 'json') return <FileJson size={15} strokeWidth={1.9} aria-hidden="true" />;
+    if (ext === 'csv' || ext === 'tsv') return <FileSpreadsheet size={15} strokeWidth={1.9} aria-hidden="true" />;
+    if (ext === 'xml') return <FileCode2 size={15} strokeWidth={1.9} aria-hidden="true" />;
+    return <FileText size={15} strokeWidth={1.9} aria-hidden="true" />;
+  };
+
+  return (
                     <button
                       key={key}
                       type="button"
@@ -249,28 +271,49 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
             </div>
             <div>
               <label htmlFor="branchSelect">Base Git Branch (optional)</label>
-              <select
+              <Select
                 id="branchSelect"
                 value={selectedBranch}
-                onChange={(e) => {
+                onValueChange={(val) => {
                   branchTouchedRef.current = true;
-                  setSelectedBranch(e.target.value);
+                  setSelectedBranch(val);
                 }}
-              >
-                <option value="">Ask during workflow</option>
-                {branches.map((b) => (
-                  <option key={b} value={b}>{b}</option>
-                ))}
-              </select>
+                options={[
+                  { value: '', label: 'Ask during workflow' },
+                  ...branches.map((b) => ({ value: b, label: b })),
+                ]}
+              />
             </div>
           </div>
         )}
 
-        <div style={{ marginTop: 12 }}>
-          <label htmlFor="contextFilesInput">Attach Reference Files (drag &amp; drop or browse — CSV, JSON, MD, TXT, XML)</label>
+        <div style={{ marginTop: 14 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+            <label htmlFor="contextFilesInput" style={{ margin: 0 }}>
+              Reference Files <span style={{ color: 'var(--text-muted)', fontWeight: 400 }}>(optional)</span>
+            </label>
+            {attachedFiles.length > 1 && (
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                onClick={() => setAttachedFiles([])}
+              >
+                Clear all ({attachedFiles.length})
+              </button>
+            )}
+          </div>
           <div
             id="dropZone"
-            className={`drop-zone${dragOver ? ' drag-over' : ''}`}
+            role="button"
+            tabIndex={0}
+            className={`drop-zone-modern${dragOver ? ' drag-over' : ''}`}
+            onClick={() => fileInputRef.current?.click()}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                fileInputRef.current?.click();
+              }
+            }}
             onDragOver={(e) => {
               e.preventDefault();
               setDragOver(true);
@@ -283,92 +326,124 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
             }}
           >
             <input
+              ref={fileInputRef}
               id="contextFilesInput"
               type="file"
               multiple
               accept=".csv,.json,.txt,.md,.xml,.tsv"
-              onChange={(e) => void handleAddFiles(e.target.files)}
+              className="sr-only"
+              onChange={(e) => {
+                void handleAddFiles(e.target.files);
+                e.target.value = '';
+              }}
             />
-            <div id="attachedFilesList" className="file-chips">
-              {attachedFiles.length === 0 ? (
-                <span className="drop-zone-hint">Drop files here or click to attach context (max 2 MB each)</span>
-              ) : (
-                attachedFiles.map((f) => (
-                  <span key={f.name} className="file-chip">
-                    {f.name} ({Math.max(1, Math.round(f.content.length / 1024))}KB)
+            <div className="drop-zone-empty">
+              <div className="drop-zone-icon-badge">
+                <UploadCloud size={18} strokeWidth={1.9} aria-hidden="true" />
+              </div>
+              <div className="drop-zone-text">
+                <strong>Drop files here</strong> or <span className="drop-zone-link">browse</span>
+                <div className="drop-zone-sub">
+                  CSV, JSON, MD, TXT, XML &middot; max 2 MB each
+                </div>
+              </div>
+            </div>
+
+            {attachedFiles.length > 0 && (
+              <div id="attachedFilesList" className="drop-zone-files" onClick={(e) => e.stopPropagation()}>
+                {attachedFiles.map((f) => (
+                  <div key={f.name} className="attached-file-pill">
+                    <span className="attached-file-icon">{getFileIcon(f.name)}</span>
+                    <span className="attached-file-name">{f.name}</span>
+                    <span className="attached-file-size">{Math.max(1, Math.round(f.content.length / 1024))} KB</span>
                     <button
                       type="button"
+                      className="sandbox-chip-remove"
                       aria-label={`Remove ${f.name}`}
-                      onClick={() => setAttachedFiles((prev) => prev.filter((x) => x.name !== f.name))}
+                      title={`Remove ${f.name}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setAttachedFiles((prev) => prev.filter((x) => x.name !== f.name));
+                      }}
                     >
-                      &times;
+                      <X size={12} strokeWidth={2.2} aria-hidden="true" />
                     </button>
-                  </span>
-                ))
-              )}
-            </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
 
-        <div className="actions">
-          <button id="startBtn" className="btn-primary" type="button" disabled={isRunning} title="Launch workflow (Ctrl+Enter)" onClick={handleStart}>
-            {cfg.buttonLabel}
-          </button>
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <label htmlFor="quickAgentSelect" style={{ margin: 0, fontSize: '0.8rem' }}>Agent:</label>
-            <select
-              id="quickAgentSelect"
-              style={{ width: 'auto', padding: '6px 10px', fontSize: '0.82rem' }}
-              value={agentRole}
-              onChange={(e) => setAgentRole(e.target.value)}
+        <div className="actions" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <label htmlFor="quickAgentSelect" style={{ margin: 0, fontSize: '0.8rem' }}>Agent:</label>
+              <Select
+                id="quickAgentSelect"
+                className="radix-select-compact"
+                value={agentRole}
+                onValueChange={setAgentRole}
+                options={[
+                  { value: '', label: 'Auto (Optional)' },
+                  { value: 'business-developer', label: 'Business Developer' },
+                  { value: 'architect', label: 'Solution Architect' },
+                  { value: 'developer', label: 'Developer' },
+                  { value: 'tester', label: 'Tester' },
+                  { value: 'reviewer', label: 'Critical Reviewer' },
+                  { value: 'deploy-manager', label: 'Deploy Manager' },
+                ]}
+              />
+            </div>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <label htmlFor="quickModelSelect" style={{ margin: 0, fontSize: '0.8rem' }}>Model:</label>
+              <Select
+                id="quickModelSelect"
+                className="radix-select-compact"
+                value={selectedModel}
+                onValueChange={(val) => {
+                  modelTouchedRef.current = true;
+                  setSelectedModel(val);
+                }}
+                options={[
+                  { value: '', label: 'Default (Tier Routing)' },
+                  ...availableModels.map((m) => ({ value: m.id, label: m.label || m.id })),
+                ]}
+              />
+            </div>
+            <button
+              id="activeProviderPill"
+              type="button"
+              className="btn-secondary btn-sm"
+              title="Provider is configured in Settings"
+              onClick={onOpenSettings}
             >
-              <option value="">Auto (Optional)</option>
-              <option value="business-developer">Business Developer</option>
-              <option value="architect">Solution Architect</option>
-              <option value="developer">Developer</option>
-              <option value="tester">Tester</option>
-              <option value="reviewer">Critical Reviewer</option>
-              <option value="deploy-manager">Deploy Manager</option>
-            </select>
-          </div>
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <label htmlFor="quickModelSelect" style={{ margin: 0, fontSize: '0.8rem' }}>Model:</label>
-            <select
-              id="quickModelSelect"
-              style={{ width: 'auto', padding: '6px 10px', fontSize: '0.82rem' }}
-              value={selectedModel}
-              onChange={(e) => {
-                modelTouchedRef.current = true;
-                setSelectedModel(e.target.value);
-              }}
-            >
-              <option value="">Default (Tier Routing)</option>
-              {availableModels.map((m) => (
-                <option key={m.id} value={m.id}>{m.label || m.id}</option>
-              ))}
-            </select>
+              Provider: <strong id="activeProviderLabel">{PROVIDER_DISPLAY[activeProvider] || activeProvider}</strong>
+            </button>
+            {cfg.showSkipTests && (
+              <label id="skipTestsWrap" className="checkbox-inline" style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                <input
+                  id="skipTestsCheckbox"
+                  type="checkbox"
+                  style={{ width: 'auto' }}
+                  checked={skipTests}
+                  onChange={(e) => setSkipTests(e.target.checked)}
+                />
+                <span>Skip Tests (<code>--skip-tests</code>)</span>
+              </label>
+            )}
           </div>
           <button
-            id="activeProviderPill"
+            id="startBtn"
+            className="btn-primary btn-with-icon"
             type="button"
-            className="btn-secondary btn-sm"
-            title="Provider is configured in Settings"
-            onClick={onOpenSettings}
+            disabled={isRunning}
+            title="Launch workflow (Ctrl+Enter)"
+            onClick={handleStart}
           >
-            Provider: <strong id="activeProviderLabel">{PROVIDER_DISPLAY[activeProvider] || activeProvider}</strong>
+            <Play size={14} strokeWidth={2.2} aria-hidden="true" />
+            <span>Start</span>
           </button>
-          {cfg.showSkipTests && (
-            <label id="skipTestsWrap" className="checkbox-inline" style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
-              <input
-                id="skipTestsCheckbox"
-                type="checkbox"
-                style={{ width: 'auto' }}
-                checked={skipTests}
-                onChange={(e) => setSkipTests(e.target.checked)}
-              />
-              <span>Skip Tests (<code>--skip-tests</code>)</span>
-            </label>
-          )}
         </div>
       </div>
     </section>

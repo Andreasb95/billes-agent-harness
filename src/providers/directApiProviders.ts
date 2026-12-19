@@ -45,8 +45,11 @@ function resolveApiKey(provider: DirectApiProviderKind, explicit?: string): stri
 function resolveDirectModel(
   provider: DirectApiProviderKind,
   tier: 'fast' | 'standard' | 'reasoning',
-  options: DirectApiProviderOptions
+  options: DirectApiProviderOptions,
+  role?: string
 ): string {
+  const cfgRole = role ? options.tierModels?.roles?.[role]?.trim() : undefined;
+  if (cfgRole) return cfgRole;
   const envTier = process.env[`BILLES_MODEL_${tier.toUpperCase()}`]?.trim();
   if (envTier) return envTier;
   const cfgTier = options.tierModels?.[tier]?.trim();
@@ -73,7 +76,7 @@ export function createDirectApiProvider(options: DirectApiProviderOptions): Copi
     meta?: CompletionMeta
   ): Promise<string> {
     const apiKey = resolveApiKey(options.provider, options.apiKey);
-    const model = resolveDirectModel(options.provider, tier, options);
+    const model = resolveDirectModel(options.provider, tier, options, meta?.role);
     const role = meta?.role ?? 'unknown';
 
     options.onModelSelected?.({ tier, model, meta });
