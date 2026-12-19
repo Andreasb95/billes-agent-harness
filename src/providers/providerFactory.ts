@@ -10,7 +10,10 @@ export interface UnifiedProviderOptions extends CopilotCliProviderOptions {
   provider?: LlmProviderName;
   apiKey?: string;
   baseUrl?: string;
+  maxHttpRetries?: number;
+  retryBaseDelayMs?: number;
   enablePromptCaching?: boolean;
+  signal?: AbortSignal;
   fetchImpl?: typeof fetch;
 }
 
@@ -48,7 +51,10 @@ export function createUnifiedLlmProvider(options?: UnifiedProviderOptions): Copi
     tierModels: options?.tierModels,
     timeoutMs: options?.timeoutMs,
     maxAgentTurns: options?.maxAgentTurns,
+    maxHttpRetries: options?.maxHttpRetries,
+    retryBaseDelayMs: options?.retryBaseDelayMs,
     enablePromptCaching: options?.enablePromptCaching,
+    signal: options?.signal,
     fetchImpl: options?.fetchImpl,
     onModelSelected: options?.onModelSelected,
     onUsage: options?.onUsage,

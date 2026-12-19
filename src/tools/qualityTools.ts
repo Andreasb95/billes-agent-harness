@@ -3,6 +3,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { z } from 'zod';
 import {
+  CopilotSandboxConfig,
   CustomQualityToolConfig,
   EslintToolConfig,
   PmdToolConfig,
@@ -10,12 +11,14 @@ import {
   SfCodeAnalyzerToolConfig,
   SonarQubeToolConfig,
 } from '../config/schemas/qualityConfig';
+import { execCommandWithSandbox } from '../core/dockerSandbox';
 import { ToolDefinition } from '../core/hostAdapter';
 import { CommandResult, execLocalCommand, execSf, toSchemaJson } from '../utils/processRunner';
 
 export interface QualityToolContext {
   targetFiles: string[];
   branch?: string;
+  sandbox?: CopilotSandboxConfig;
 }
 
 export interface QualityToolRunResult {
@@ -325,15 +328,17 @@ async function runSfCodeAnalyzer(
 async function runPmdTool(
   workspaceRoot: string,
   tool: PmdToolConfig,
-  targetFiles: string[]
+  targetFiles: string[],
+  sandbox?: CopilotSandboxConfig
 ): Promise<QualityToolRunResult> {
   const apexFiles = targetFiles.filter((f) => /\.(cls|trigger)$/i.test(f));
   const scanTarget = apexFiles.length > 0 ? apexFiles.join(',') : 'force-app';
 
-  const res = await execLocalCommand(
+  const res = await execCommandWithSandbox(
+    sandbox,
+    workspaceRoot,
     tool.command,
     ['check', '-d', scanTarget, '-R', tool.ruleset, '-f', 'json', '--no-cache'],
-    workspaceRoot,
     tool.timeoutMs
   );
 
@@ -376,7 +381,8 @@ async function runPmdTool(
 async function runEslintTool(
   workspaceRoot: string,
   tool: EslintToolConfig,
-  targetFiles: string[]
+  targetFiles: string[],
+  sandbox?: CopilotSandboxConfig
 ): Promise<QualityToolRunResult> {
   const jsFiles = targetFiles.filter((f) => /\.(js|ts|mjs|cjs)$/i.test(f));
   if (jsFiles.length === 0) {
@@ -392,7 +398,7 @@ async function runEslintTool(
     tool.command === 'npx'
       ? ['eslint', '--format', 'json', ...tool.extraArgs, ...jsFiles]
       : ['--format', 'json', ...tool.extraArgs, ...jsFiles];
-  const res = await execLocalCommand(tool.command, baseArgs, workspaceRoot, tool.timeoutMs);
+  const res = await execCommandWithSandbox(sandbox, workspaceRoot, tool.command, baseArgs, tool.timeoutMs);
 
   if (res.exitCode !== 0 && isMissingBinaryOutput(res.stderr) && !res.stdout.trim()) {
     return buildResult(tool, {
@@ -461,7 +467,7 @@ async function runCustomQualityTool(
     }
   }
 
-  const res = await execLocalCommand(tool.command, expandedArgs, cwd, tool.timeoutMs);
+  const res = await execCommandWithSandbox(context.sandbox, cwd, tool.command, expandedArgs, tool.timeoutMs);
   if (res.exitCode !== 0 && isMissingBinaryOutput(res.stderr) && !res.stdout.trim()) {
     return buildResult(tool, {
       status: 'unavailable',
@@ -498,11 +504,15 @@ export async function runConfiguredQualityTool(
     case 'sf-code-analyzer':
       return runSfCodeAnalyzer(workspaceRoot, tool, safeFiles);
     case 'pmd':
-      return runPmdTool(workspaceRoot, tool, safeFiles);
+      return runPmdTool(workspaceRoot, tool, safeFiles, context.sandbox);
     case 'eslint':
-      return runEslintTool(workspaceRoot, tool, safeFiles);
+      return runEslintTool(workspaceRoot, tool, safeFiles, context.sandbox);
     case 'custom':
-      return runCustomQualityTool(workspaceRoot, tool, { targetFiles: safeFiles, branch: context.branch });
+      return runCustomQualityTool(workspaceRoot, tool, {
+        targetFiles: safeFiles,
+        branch: context.branch,
+        sandbox: context.sandbox,
+      });
   }
 }
 

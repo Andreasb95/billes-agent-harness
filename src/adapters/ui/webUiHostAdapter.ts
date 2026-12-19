@@ -186,7 +186,8 @@ export class WebUiHostAdapter implements IdeHostAdapter {
     tier: 'fast' | 'standard' | 'reasoning',
     meta?: CompletionMeta
   ): Promise<string> {
-    return this.llmClient(messages, tools, tier, meta);
+    const effectiveMeta = this.signal && !meta?.signal ? { ...meta, signal: this.signal } : meta;
+    return this.llmClient(messages, tools, tier, effectiveMeta);
   }
 
   getExternalTools(): ToolDefinition[] {

@@ -182,6 +182,7 @@ export async function runDevTestValidationCycle(
           maxToolCallsPerAgent: harnessConfig.budgets.maxToolCallsPerAgent,
           maxJsonAttempts: harnessConfig.retries.jsonSchemaAttempts,
           projectFingerprint: ctx.projectFingerprint,
+          orgStrategy: harnessConfig.orgStrategy,
           cycle,
         }
       );
@@ -325,6 +326,8 @@ export async function runDevTestValidationCycle(
           cycle,
           maxJsonAttempts: harnessConfig.retries.jsonSchemaAttempts,
           projectFingerprint: ctx.projectFingerprint,
+          sandbox: harnessConfig.sandbox,
+          orgStrategy: harnessConfig.orgStrategy,
         }
       );
       session.testerReports = state.latestTesterReports;
@@ -367,7 +370,7 @@ export async function runDevTestValidationCycle(
         )
       );
       adapter.reportProgress(`Running deterministic LWC Jest tests (${lwcNames.join(', ')})...`);
-      const jestTool = createLwcJestTool(adapter.workspaceRoot);
+      const jestTool = createLwcJestTool(adapter.workspaceRoot, harnessConfig.sandbox);
       const jestRes = (await jestTool.execute({
         testPathPattern: lwcNames.join('|'),
         coverage: false,
@@ -393,6 +396,11 @@ export async function runDevTestValidationCycle(
       );
       const requiredApexClasses = extractProductionApexNames(devOnlyFiles);
 
+      const requiredTriggerNames = harnessConfig.validation.requireTriggerCoverage
+        ? allWorkedFiles
+            .map((f) => f.match(/\/([A-Za-z0-9_]+)\.trigger$/)?.[1])
+            .filter((n): n is string => Boolean(n))
+        : [];
       adapter.reportProgress(
         `Running deterministic Salesforce validation & Apex tests (${allTestClasses.join(', ')}) on "${state.devOrg}"...`
       );
@@ -401,6 +409,7 @@ export async function runDevTestValidationCycle(
         testClasses: allTestClasses,
         minCoveragePct: harnessConfig.validation.minApexCoveragePct,
         requiredApexClasses,
+        requiredTriggerNames,
       });
 
       if (state.latestValidationResult.success && state.latestValidationResult.jobId) {

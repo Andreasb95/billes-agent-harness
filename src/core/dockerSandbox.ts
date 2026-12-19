@@ -1,5 +1,9 @@
 import * as path from 'node:path';
-import { DockerSandboxConfig } from '../config/schemas/qualityConfig';
+import {
+  CopilotSandboxConfig,
+  DEFAULT_DOCKER_SANDBOX_CONFIG,
+  DockerSandboxConfig,
+} from '../config/schemas/qualityConfig';
 import { CommandResult, execLocalCommand } from '../utils/processRunner';
 
 export interface DockerAvailabilityResult {
@@ -73,4 +77,27 @@ export async function execInDockerSandbox(
 ): Promise<CommandResult> {
   const dockerArgs = buildDockerRunArgs(dockerCfg, workspaceRoot, command, args);
   return execLocalCommand('docker', dockerArgs, workspaceRoot, timeoutMs);
+}
+
+/**
+ * Executes a workspace command inside a Docker sandbox when `sandboxCfg.mode === 'docker'`,
+ * otherwise runs directly on the host via `execLocalCommand`.
+ */
+export async function execCommandWithSandbox(
+  sandboxCfg: CopilotSandboxConfig | undefined,
+  workspaceRoot: string,
+  command: string,
+  args: string[],
+  timeoutMs = 120_000
+): Promise<CommandResult> {
+  if (sandboxCfg?.mode === 'docker' && sandboxCfg.enabled !== false) {
+    return execInDockerSandbox(
+      sandboxCfg.docker ?? DEFAULT_DOCKER_SANDBOX_CONFIG,
+      workspaceRoot,
+      command,
+      args,
+      timeoutMs
+    );
+  }
+  return execLocalCommand(command, args, workspaceRoot, timeoutMs);
 }

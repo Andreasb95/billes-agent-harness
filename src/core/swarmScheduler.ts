@@ -6,6 +6,7 @@ import {
   DeveloperHandoverSchema,
   verifyDeveloperHandover,
 } from '../config/schemas/developerHandover';
+import { CopilotSandboxConfig, OrgEnvironmentMode } from '../config/schemas/qualityConfig';
 import { SwarmPlan, TestPackage, WorkPackage } from '../config/schemas/swarmPlan';
 import { TesterReport, TesterReportSchema } from '../config/schemas/testerReport';
 import { wrapToolsWithBudget } from '../providers/llmDecorators';
@@ -34,6 +35,8 @@ export interface DeveloperSwarmOptions {
   cycle?: number;
   maxJsonAttempts?: number;
   projectFingerprint?: string;
+  sandbox?: CopilotSandboxConfig;
+  orgStrategy?: OrgEnvironmentMode;
 }
 
 export interface TesterSwarmOptions {
@@ -48,6 +51,8 @@ export interface TesterSwarmOptions {
   cycle?: number;
   maxJsonAttempts?: number;
   projectFingerprint?: string;
+  sandbox?: CopilotSandboxConfig;
+  orgStrategy?: OrgEnvironmentMode;
 }
 
 const SPECIALTY_DEFAULT_SKILLS: Record<WorkPackage['specialty'], string[]> = {
@@ -94,6 +99,8 @@ function buildPackageTools(params: {
   retrievedFiles: Set<string>;
   packagePrefixes?: string[];
   maxToolCallsPerAgent?: number;
+  sandbox?: CopilotSandboxConfig;
+  orgStrategy?: OrgEnvironmentMode;
 }): ToolDefinition[] {
   const {
     adapter,
@@ -111,7 +118,7 @@ function buildPackageTools(params: {
   } = params;
   const policy = ROLE_POLICIES[role];
   const sandboxGuard: SharedSandboxWriteGuard = {
-    requireRetrieveBeforeModify: Boolean(devOrg),
+    requireRetrieveBeforeModify: Boolean(devOrg) && (params.orgStrategy ?? 'shared-sandbox') === 'shared-sandbox',
     retrievedFiles,
   };
 
@@ -146,7 +153,7 @@ function buildPackageTools(params: {
   ];
 
   if (role === 'tester') {
-    tools.push(createLwcJestTool(adapter.workspaceRoot));
+    tools.push(createLwcJestTool(adapter.workspaceRoot, params.sandbox));
   }
 
   if (devOrg) {
@@ -219,6 +226,8 @@ async function runSingleDeveloperPackage(params: {
     retrievedFiles: options.retrievedFiles,
     packagePrefixes,
     maxToolCallsPerAgent: options.maxToolCallsPerAgent,
+    sandbox: options.sandbox,
+    orgStrategy: options.orgStrategy,
   });
   const trackedTools = rawTools.map((t) =>
     t.name === 'write_project_file' || t.name === 'edit_project_file'
@@ -252,8 +261,11 @@ async function runSingleDeveloperPackage(params: {
       ? `### FAILURES / REVIEW FEEDBACK TO FIX\n${feedbackList.map((f) => `- ${f}`).join('\n')}`
       : '';
 
+  const hasSiblingMetadata = plan.developerPackages.some(
+    (p) => p.id !== pkg.id && p.specialty === 'metadata-config'
+  );
   const orgContext = options.devOrg
-    ? `Shared Development Sandbox Org: ${options.devOrg} (MANDATORY: retrieve existing files via sf_cli before modifying them; use validate for dry-run checks).`
+    ? `${options.orgStrategy === 'scratch-org' ? 'Scratch Org' : options.orgStrategy === 'individual-sandbox' ? 'Individual Sandbox' : 'Shared Development Sandbox Org'}: ${options.devOrg} (${options.orgStrategy === 'shared-sandbox' || !options.orgStrategy ? 'MANDATORY: retrieve existing files via sf_cli before modifying them; ' : ''}use validate for dry-run checks${hasSiblingMetadata ? ' — note: sibling metadata-config packages may not be in the org yet until the combined validation gate runs' : ''}).`
     : 'Offline Workspace Mode (no org connected; skip sf_cli org calls).';
 
   const skillIndexSection = await indexRoleSkills(adapter.workspaceRoot, suggestedSkills);
@@ -479,6 +491,8 @@ async function runSingleTesterPackage(params: {
     retrievedFiles: options.retrievedFiles,
     packagePrefixes,
     maxToolCallsPerAgent: options.maxToolCallsPerAgent,
+    sandbox: options.sandbox,
+    orgStrategy: options.orgStrategy,
   });
 
   const handoverSections = testPkg.targetDeveloperPackages.map((devId) => {

@@ -1,10 +1,15 @@
 import { SwarmPlan } from '../../config/schemas/swarmPlan';
 import { createFeatureBranch, getCurrentBranch, isGitRepo, listGitBranches } from '../../tools/gitTools';
-import { listAuthenticatedOrgs } from '../../tools/sfCliTool';
+import {
+  createEphemeralScratchOrg,
+  isProductionOrg,
+  listAuthenticatedOrgs,
+} from '../../tools/sfCliTool';
 import { retrieveExistingFilesFromSharedSandbox } from '../gates/sharedSandboxRetrieveGate';
 import { PipelineContext, STAGE_ORDER, persistSession } from './pipelineHelpers';
 
 const SKIP_ORG_CHOICE = 'Skip org validation (offline workspace mode)';
+const CREATE_SCRATCH_ORG_CHOICE = 'Create ephemeral Scratch Org (isolated)';
 
 export interface BranchAndSyncResult {
   inGitRepo: boolean;
@@ -75,23 +80,49 @@ export async function runBranchAndSandboxSyncStage(
     adapter.streamText('\nWorkspace is not a Git repository — skipping branch creation.\n');
   }
 
+  const orgStrategy = ctx.harnessConfig.orgStrategy ?? 'shared-sandbox';
   let devOrg = session.devOrg ?? adapter.devOrg;
+  let createdFreshScratchOrg = false;
   if (!resumedPastBranchSync && !devOrg) {
-    const orgs = await listAuthenticatedOrgs(adapter.workspaceRoot);
-    if (orgs.length > 0) {
-      const orgLabels = orgs.map((o) => (o.alias ? `${o.alias} (${o.type}: ${o.username})` : o.username));
+    const allOrgs = await listAuthenticatedOrgs(adapter.workspaceRoot);
+    const nonProdOrgs = allOrgs.filter((o) => !isProductionOrg(o));
+    const orgLabels = nonProdOrgs.map((o) => (o.alias ? `${o.alias} (${o.type}: ${o.username})` : o.username));
+    const choices = [
+      ...(orgStrategy === 'scratch-org' ? [CREATE_SCRATCH_ORG_CHOICE] : []),
+      ...orgLabels,
+      SKIP_ORG_CHOICE,
+    ];
+    if (orgStrategy === 'scratch-org' || nonProdOrgs.length > 0) {
+      const strategyLabel =
+        orgStrategy === 'scratch-org'
+          ? 'scratch org'
+          : orgStrategy === 'individual-sandbox'
+            ? 'individual sandbox'
+            : 'shared development sandbox';
       const selection = await adapter.promptInput(
-        'Select Development Sandbox Org',
-        'Select the shared development sandbox for retrieve/query/validate, or skip for offline mode:',
+        'Select Development Org',
+        `Select the ${strategyLabel} for retrieve/query/validate, or skip for offline mode:`,
         {
-          choices: [...orgLabels, SKIP_ORG_CHOICE],
-          defaultValue: orgLabels[0],
+          choices,
+          defaultValue: orgStrategy === 'scratch-org' ? CREATE_SCRATCH_ORG_CHOICE : orgLabels[0] ?? SKIP_ORG_CHOICE,
           allowCustom: true,
           requireHuman: true,
         }
       );
-      if (selection !== SKIP_ORG_CHOICE) {
-        const matched = orgs.find(
+      if (selection === CREATE_SCRATCH_ORG_CHOICE) {
+        const alias = `sf-sdd-${session.id.slice(0, 12)}`;
+        adapter.reportProgress(`Creating ephemeral Scratch Org "${alias}"...`);
+        const created = await createEphemeralScratchOrg(adapter.workspaceRoot, {
+          alias,
+          definitionFile: ctx.harnessConfig.scratchOrg?.definitionFile,
+          durationDays: ctx.harnessConfig.scratchOrg?.durationDays,
+        });
+        devOrg = created.alias;
+        session.ephemeralScratchOrg = created.alias;
+        createdFreshScratchOrg = true;
+        adapter.streamText(`\nCreated ephemeral Scratch Org \`${created.alias}\`${created.username ? ` (${created.username})` : ''}.\n`);
+      } else if (selection !== SKIP_ORG_CHOICE) {
+        const matched = nonProdOrgs.find(
           (o) => selection === o.alias || selection === o.username || selection.startsWith(`${o.alias} (`)
         );
         devOrg = matched?.alias ?? matched?.username ?? selection.split(' ')[0];
@@ -112,8 +143,18 @@ export async function runBranchAndSandboxSyncStage(
   if (resumedPastBranchSync) {
     const persisted = session.retrievedFiles ?? allPlannedFiles;
     for (const f of persisted) retrievedFiles.add(f);
+  } else if (devOrg && createdFreshScratchOrg) {
+    for (const f of allPlannedFiles) retrievedFiles.add(f);
+    session.retrievedFiles = Array.from(retrievedFiles);
+    adapter.streamText(`\n### 3. Isolated Scratch Org Ready (${devOrg})\n- Fresh scratch org; skipped shared-sandbox drift retrieve.\n`);
   } else if (devOrg) {
-    adapter.reportProgress(`Shared Sandbox Sync: retrieving existing files from "${devOrg}" before coding...`);
+    const modeTitle =
+      orgStrategy === 'individual-sandbox'
+        ? `Individual Sandbox Sync (${devOrg})`
+        : orgStrategy === 'scratch-org'
+          ? `Scratch Org Sync (${devOrg})`
+          : `Shared Sandbox Retrieve (${devOrg})`;
+    adapter.reportProgress(`${modeTitle}: retrieving existing files before coding...`);
     const retrieveRes = await retrieveExistingFilesFromSharedSandbox(
       adapter.workspaceRoot,
       devOrg,
@@ -122,7 +163,7 @@ export async function runBranchAndSandboxSyncStage(
     );
     session.retrievedFiles = Array.from(retrievedFiles);
     adapter.streamText(
-      `\n### 3. Shared Sandbox Retrieve (${devOrg})\n- Retrieved existing files: ${retrieveRes.retrieved.length}\n- New/not-yet-in-org files: ${retrieveRes.skippedNewOrMissing.length}\n`
+      `\n### 3. ${modeTitle}\n- Retrieved existing files: ${retrieveRes.retrieved.length}\n- New/not-yet-in-org files: ${retrieveRes.skippedNewOrMissing.length}\n`
     );
     if (retrieveRes.driftedFiles.length > 0) {
       adapter.streamText(

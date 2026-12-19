@@ -55,6 +55,7 @@ export interface SpecSession {
   status: SpecStatus;
   currentStage: SpecStage;
   devOrg?: string;
+  ephemeralScratchOrg?: string;
   baseBranch?: string;
   featureBranch?: string;
   brief?: ArchitectBrief;

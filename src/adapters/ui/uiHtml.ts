@@ -707,6 +707,14 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
           <label>Salesforce Validation &amp; Local Pre-Flight Gates (<code>sf-sdd.config.json</code>)</label>
           <div class="row" style="margin-top:6px;">
             <div>
+              <label for="orgStrategySelect">Salesforce Org Strategy</label>
+              <select id="orgStrategySelect">
+                <option value="shared-sandbox">Shared Sandbox (retrieve-before-edit &amp; drift sync)</option>
+                <option value="scratch-org">Scratch Org (isolated / ephemeral)</option>
+                <option value="individual-sandbox">Individual Sandboxes (per developer)</option>
+              </select>
+            </div>
+            <div>
               <label for="minCoverageInput">Minimum Apex Code Coverage (%)</label>
               <input id="minCoverageInput" type="number" min="0" max="100" value="75" />
             </div>
@@ -718,6 +726,10 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
               <label style="margin:0;display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
                 <input id="enforceLwcJestCheckbox" type="checkbox" checked style="width:auto;" />
                 <span>Deterministic LWC Jest Gate (<code>sfdx-lwc-jest</code>)</span>
+              </label>
+              <label style="margin:0;display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+                <input id="runLocalTestsCheckbox" type="checkbox" style="width:auto;" />
+                <span>RunLocalTests on Trigger/Flow/Rule changes</span>
               </label>
             </div>
           </div>

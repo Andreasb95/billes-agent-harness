@@ -12,7 +12,10 @@ export interface DirectApiProviderOptions {
   tierModels?: Partial<Record<'fast' | 'standard' | 'reasoning', string>>;
   timeoutMs?: number;
   maxAgentTurns?: number;
+  maxHttpRetries?: number;
+  retryBaseDelayMs?: number;
   enablePromptCaching?: boolean;
+  signal?: AbortSignal;
   fetchImpl?: typeof fetch;
   onModelSelected?: (event: ModelSelectionEvent) => void;
   onUsage?: (event: UsageReportedEvent) => void;
@@ -204,6 +207,97 @@ interface LoopParams {
   options: DirectApiProviderOptions;
 }
 
+const RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 504, 529]);
+
+function parseRetryAfterMs(headerVal: string | null): number | undefined {
+  if (!headerVal) return undefined;
+  const seconds = Number(headerVal);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(30_000, Math.round(seconds * 1000));
+  }
+  const dateMs = Date.parse(headerVal);
+  if (Number.isFinite(dateMs)) {
+    return Math.min(30_000, Math.max(0, dateMs - Date.now()));
+  }
+  return undefined;
+}
+
+async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return;
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new Error('Request aborted.');
+  }
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason instanceof Error ? signal.reason : new Error('Request aborted.'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function fetchJsonWithRetry<T>(params: {
+  providerLabel: string;
+  url: string;
+  init: Omit<RequestInit, 'signal'>;
+  timeoutMs: number;
+  externalSignal?: AbortSignal;
+  maxRetries?: number;
+  baseDelayMs?: number;
+  fetchFn: typeof fetch;
+}): Promise<T> {
+  const maxRetries = Math.max(0, params.maxRetries ?? 3);
+  const baseDelayMs = Math.max(0, params.baseDelayMs ?? 1000);
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (params.externalSignal?.aborted) {
+      throw params.externalSignal.reason instanceof Error
+        ? params.externalSignal.reason
+        : new Error('Request aborted.');
+    }
+
+    const timeoutSignal = AbortSignal.timeout(params.timeoutMs);
+    const signal = params.externalSignal
+      ? AbortSignal.any([timeoutSignal, params.externalSignal])
+      : timeoutSignal;
+
+    try {
+      const res = await params.fetchFn(params.url, { ...params.init, signal });
+      if (res.ok) {
+        return (await res.json()) as T;
+      }
+
+      const errBody = await res.text();
+      if (attempt < maxRetries && RETRYABLE_HTTP_STATUSES.has(res.status)) {
+        const retryAfter = parseRetryAfterMs(res.headers.get('retry-after'));
+        const jitter = baseDelayMs > 0 ? Math.floor(Math.random() * Math.min(250, baseDelayMs)) : 0;
+        const delayMs = retryAfter ?? Math.min(30_000, baseDelayMs * 2 ** attempt) + jitter;
+        await sleepWithAbort(delayMs, params.externalSignal);
+        continue;
+      }
+
+      throw new Error(`${params.providerLabel} API HTTP ${res.status}: ${errBody.slice(0, 800)}`);
+    } catch (err: unknown) {
+      if (params.externalSignal?.aborted) {
+        throw err;
+      }
+      const isHttpError = err instanceof Error && err.message.startsWith(`${params.providerLabel} API HTTP `);
+      if (isHttpError || attempt >= maxRetries) {
+        throw err;
+      }
+      const jitter = baseDelayMs > 0 ? Math.floor(Math.random() * Math.min(250, baseDelayMs)) : 0;
+      const delayMs = Math.min(30_000, baseDelayMs * 2 ** attempt) + jitter;
+      await sleepWithAbort(delayMs, params.externalSignal);
+    }
+  }
+
+  throw new Error(`${params.providerLabel} API request failed after retries.`);
+}
+
 function reportTurnTelemetry(params: {
   options: DirectApiProviderOptions;
   provider: DirectApiProviderKind;
@@ -279,29 +373,7 @@ async function runAnthropicLoop(p: LoopParams): Promise<string> {
   let toolResultsTokens = 0;
 
   for (let turn = 1; turn <= p.maxTurns; turn++) {
-    const res = await p.fetchFn(`${p.baseUrl}/v1/messages`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': p.apiKey,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify({
-        model: p.model,
-        max_tokens: 8192,
-        ...(systemBlocks ? { system: systemBlocks } : {}),
-        ...(anthropicTools.length > 0 ? { tools: anthropicTools } : {}),
-        messages: convo,
-      }),
-      signal: AbortSignal.timeout(p.timeoutMs),
-    });
-
-    if (!res.ok) {
-      const errBody = await res.text();
-      throw new Error(`Anthropic API HTTP ${res.status}: ${errBody.slice(0, 800)}`);
-    }
-
-    const data = (await res.json()) as {
+    const data = await fetchJsonWithRetry<{
       content?: Array<{ type: string; text?: string; id?: string; name?: string; input?: unknown }>;
       usage?: {
         input_tokens?: number;
@@ -309,7 +381,30 @@ async function runAnthropicLoop(p: LoopParams): Promise<string> {
         cache_creation_input_tokens?: number;
         output_tokens?: number;
       };
-    };
+    }>({
+      providerLabel: 'Anthropic',
+      url: `${p.baseUrl}/v1/messages`,
+      init: {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': p.apiKey,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify({
+          model: p.model,
+          max_tokens: 8192,
+          ...(systemBlocks ? { system: systemBlocks } : {}),
+          ...(anthropicTools.length > 0 ? { tools: anthropicTools } : {}),
+          messages: convo,
+        }),
+      },
+      timeoutMs: p.timeoutMs,
+      externalSignal: p.meta?.signal ?? p.options.signal,
+      maxRetries: p.options.maxHttpRetries,
+      baseDelayMs: p.options.retryBaseDelayMs,
+      fetchFn: p.fetchFn,
+    });
 
     const rawIn = data.usage?.input_tokens ?? 0;
     const cacheRead = data.usage?.cache_read_input_tokens ?? 0;
@@ -376,26 +471,7 @@ async function runOpenAiLoop(p: LoopParams): Promise<string> {
   let toolResultsTokens = 0;
 
   for (let turn = 1; turn <= p.maxTurns; turn++) {
-    const res = await p.fetchFn(`${p.baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${p.apiKey}`,
-      },
-      body: JSON.stringify({
-        model: p.model,
-        messages: openAiMessages,
-        ...(openAiTools.length > 0 ? { tools: openAiTools } : {}),
-      }),
-      signal: AbortSignal.timeout(p.timeoutMs),
-    });
-
-    if (!res.ok) {
-      const errBody = await res.text();
-      throw new Error(`OpenAI API HTTP ${res.status}: ${errBody.slice(0, 800)}`);
-    }
-
-    const data = (await res.json()) as {
+    const data = await fetchJsonWithRetry<{
       choices?: Array<{
         message?: {
           role?: string;
@@ -408,7 +484,27 @@ async function runOpenAiLoop(p: LoopParams): Promise<string> {
         completion_tokens?: number;
         prompt_tokens_details?: { cached_tokens?: number };
       };
-    };
+    }>({
+      providerLabel: 'OpenAI',
+      url: `${p.baseUrl}/chat/completions`,
+      init: {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${p.apiKey}`,
+        },
+        body: JSON.stringify({
+          model: p.model,
+          messages: openAiMessages,
+          ...(openAiTools.length > 0 ? { tools: openAiTools } : {}),
+        }),
+      },
+      timeoutMs: p.timeoutMs,
+      externalSignal: p.meta?.signal ?? p.options.signal,
+      maxRetries: p.options.maxHttpRetries,
+      baseDelayMs: p.options.retryBaseDelayMs,
+      fetchFn: p.fetchFn,
+    });
 
     const promptTok = data.usage?.prompt_tokens ?? 0;
     const cachedTok = data.usage?.prompt_tokens_details?.cached_tokens ?? 0;
@@ -493,23 +589,7 @@ async function runGeminiLoop(p: LoopParams): Promise<string> {
 
   for (let turn = 1; turn <= p.maxTurns; turn++) {
     const endpoint = `${p.baseUrl}/models/${encodeURIComponent(p.model)}:generateContent?key=${encodeURIComponent(p.apiKey)}`;
-    const res = await p.fetchFn(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        ...(systemText ? { systemInstruction: { parts: [{ text: systemText }] } } : {}),
-        ...(geminiTools ? { tools: geminiTools } : {}),
-        contents,
-      }),
-      signal: AbortSignal.timeout(p.timeoutMs),
-    });
-
-    if (!res.ok) {
-      const errBody = await res.text();
-      throw new Error(`Gemini API HTTP ${res.status}: ${errBody.slice(0, 800)}`);
-    }
-
-    const data = (await res.json()) as {
+    const data = await fetchJsonWithRetry<{
       candidates?: Array<{
         content?: {
           parts?: Array<{
@@ -525,7 +605,24 @@ async function runGeminiLoop(p: LoopParams): Promise<string> {
         cachedContentTokenCount?: number;
         candidatesTokenCount?: number;
       };
-    };
+    }>({
+      providerLabel: 'Gemini',
+      url: endpoint,
+      init: {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...(systemText ? { systemInstruction: { parts: [{ text: systemText }] } } : {}),
+          ...(geminiTools ? { tools: geminiTools } : {}),
+          contents,
+        }),
+      },
+      timeoutMs: p.timeoutMs,
+      externalSignal: p.meta?.signal ?? p.options.signal,
+      maxRetries: p.options.maxHttpRetries,
+      baseDelayMs: p.options.retryBaseDelayMs,
+      fetchFn: p.fetchFn,
+    });
 
     const promptTok = data.usageMetadata?.promptTokenCount ?? 0;
     const cachedTok = data.usageMetadata?.cachedContentTokenCount ?? 0;

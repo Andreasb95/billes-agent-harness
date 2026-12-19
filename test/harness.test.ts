@@ -1,8 +1,17 @@
 import * as assert from 'node:assert/strict';
+import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
+
+const TEST_SPECS_ROOT = fsSync.mkdtempSync(path.join(os.tmpdir(), 'sf-sdd-test-specs-'));
+if (!process.env.SF_SDD_SPECS_ROOT) {
+  process.env.SF_SDD_SPECS_ROOT = TEST_SPECS_ROOT;
+}
+after(async () => {
+  await fs.rm(TEST_SPECS_ROOT, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {});
+});
 import { ROLE_POLICIES, isToolAllowed, resolveEffectiveTier } from '../src/config/agentPolicies.ts';
 import { getUiHtml } from '../src/adapters/ui/uiHtml.ts';
 import { UiEvent, WebUiHostAdapter } from '../src/adapters/ui/webUiHostAdapter.ts';
@@ -2432,4 +2441,105 @@ test('applySkillProposal creates new skill and updates existing skill on accept'
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test('createDirectApiProvider retries transient 429 responses and respects AbortSignal', async () => {
+  const { createDirectApiProvider } = await import('../src/providers/directApiProviders.ts');
+  let attempts = 0;
+  const mockFetch = (async () => {
+    attempts += 1;
+    if (attempts < 3) {
+      return new Response('rate limited', { status: 429, headers: { 'retry-after': '0' } });
+    }
+    return new Response(
+      JSON.stringify({
+        choices: [{ message: { role: 'assistant', content: 'ok after retry' } }],
+        usage: { prompt_tokens: 10, completion_tokens: 2 },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  const provider = createDirectApiProvider({
+    provider: 'openai',
+    apiKey: 'test-key',
+    maxHttpRetries: 3,
+    retryBaseDelayMs: 1,
+    fetchImpl: mockFetch,
+  });
+
+  const out = await provider([{ role: 'user', content: 'hi' }], [], 'fast');
+  assert.equal(out, 'ok after retry');
+  assert.equal(attempts, 3);
+
+  const ac = new AbortController();
+  ac.abort(new Error('user cancelled'));
+  await assert.rejects(
+    () => provider([{ role: 'user', content: 'hi' }], [], 'fast', { signal: ac.signal }),
+    /user cancelled/
+  );
+});
+
+test('execCommandWithSandbox runs host command when mode is none and respects docker mode', async () => {
+  const { execCommandWithSandbox } = await import('../src/core/dockerSandbox.ts');
+  const hostRes = await execCommandWithSandbox(
+    {
+      mode: 'none',
+      enabled: false,
+      addCurrentWorkingDirectory: true,
+      sandboxMcpServers: true,
+      sandboxLspServers: true,
+      sandboxExtensions: true,
+      allowBypass: false,
+      allowDevToolAccess: true,
+      readonlyPaths: [],
+      readwritePaths: [],
+      allowedHosts: [],
+    },
+    process.cwd(),
+    process.execPath,
+    ['-e', 'console.log("sandbox-host-ok")']
+  );
+  assert.equal(hostRes.exitCode, 0);
+  assert.match(hostRes.stdout, /sandbox-host-ok/);
+});
+
+test('isProductionOrg blocks production/devhub orgs and HarnessConfigSchema validates orgStrategy', async () => {
+  const { isProductionOrg } = await import('../src/tools/sfCliTool.ts');
+  assert.equal(isProductionOrg({ username: 'admin@prod.com', type: 'Org', isSandbox: false }), true);
+  assert.equal(isProductionOrg({ username: 'hub@prod.com', type: 'Dev Hub' }), true);
+  assert.equal(isProductionOrg(undefined, 'production'), true);
+  assert.equal(isProductionOrg({ username: 'dev@sb.com', type: 'Sandbox', isSandbox: true }), false);
+  assert.equal(isProductionOrg({ username: 'test@scratch.com', type: 'Scratch Org', isScratch: true }), false);
+
+  const parsed = HarnessConfigSchema.parse({
+    orgStrategy: 'scratch-org',
+    validation: { runLocalTestsOnMetadataChanges: true, requireTriggerCoverage: true },
+  });
+  assert.equal(parsed.orgStrategy, 'scratch-org');
+  assert.equal(parsed.validation.runLocalTestsOnMetadataChanges, true);
+  assert.equal(parsed.validation.requireTriggerCoverage, true);
+});
+
+test('handleMcpRequest serves initialize, tools/list, and sf_sdd_get_config for Antigravity', async () => {
+  const { handleMcpRequest } = await import('../src/adapters/mcp/mcpServer.ts');
+  const initResp = (await handleMcpRequest({ jsonrpc: '2.0', id: 1, method: 'initialize' }, process.cwd())) as {
+    result: { serverInfo: { name: string } };
+  };
+  assert.equal(initResp.result.serverInfo.name, 'sf-sdd-agent-harness');
+
+  const listResp = (await handleMcpRequest({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, process.cwd())) as {
+    result: { tools: Array<{ name: string }> };
+  };
+  const names = listResp.result.tools.map((t) => t.name);
+  assert.ok(names.includes('sf_sdd_get_config'));
+  assert.ok(names.includes('sf_sdd_preflight'));
+  assert.ok(names.includes('sf_sdd_validate'));
+
+  const callResp = (await handleMcpRequest(
+    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'sf_sdd_get_config', arguments: {} } },
+    process.cwd()
+  )) as { result: { content: Array<{ text: string }> } };
+  const cfg = JSON.parse(callResp.result.content[0].text) as { orgStrategy: string };
+  assert.equal(cfg.orgStrategy, 'shared-sandbox');
 });

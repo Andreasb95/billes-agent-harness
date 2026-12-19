@@ -13,8 +13,9 @@ import {
 } from '../../tools/gitTools';
 import { createQualityToolsTool, runConfiguredQualityTool } from '../../tools/qualityTools';
 import { createScopedTools } from '../../tools/scopedFileTools';
-import { createSfDeployTool, listAuthenticatedOrgs } from '../../tools/sfCliTool';
+import { createSfDeployTool, isProductionOrg, listAuthenticatedOrgs } from '../../tools/sfCliTool';
 import { toCompactPromptSchemaJson } from '../../utils/processRunner';
+import { runSalesforceValidationGate } from '../gates/salesforceValidationGate';
 import { SpecSession } from '../specStore';
 import { assertNotAborted, wrapToolsWithTelemetry } from '../telemetry';
 import { BranchAndSyncResult } from './branchAndSyncStage';
@@ -116,6 +117,7 @@ async function runAutoQualityTools(
       runConfiguredQualityTool(adapter.workspaceRoot, qTool, {
         targetFiles: allModifiedFiles,
         branch: featureBranch,
+        sandbox: ctx.harnessConfig.sandbox,
       })
     )
   );
@@ -173,6 +175,7 @@ async function runReviewerRoundLoop(
               createQualityToolsTool(adapter.workspaceRoot, enabledQualityTools, {
                 targetFiles: allModifiedFiles,
                 branch: branchInfo.featureBranch,
+                sandbox: ctx.harnessConfig.sandbox,
               }),
             ]
           : []),
@@ -494,6 +497,29 @@ export async function runReviewAndDeployStages(
       await persistSession(adapter, session);
     }
 
+    const hasHighRiskMetadata = allModifiedFiles.some((f) =>
+      /\.(trigger|validationRule-meta\.xml|flow-meta\.xml)$/i.test(f)
+    );
+    if (
+      harnessConfig.validation.runLocalTestsOnMetadataChanges &&
+      branchInfo.devOrg &&
+      hasHighRiskMetadata &&
+      !(adapter.skipTests || session.skipTests)
+    ) {
+      adapter.reportProgress(`Running risk-based RunLocalTests regression check on "${branchInfo.devOrg}"...`);
+      const localTestsRes = await runSalesforceValidationGate(adapter.workspaceRoot, branchInfo.devOrg, {
+        sourceDirs: allModifiedFiles,
+        testLevel: 'RunLocalTests',
+      });
+      if (!localTestsRes.success) {
+        emitText(
+          `\n> [!WARNING]\n> **RunLocalTests regression check failed on \`${branchInfo.devOrg}\`:** ${localTestsRes.rawErrorSummary ?? `${localTestsRes.testFailures.length} test failure(s)`}\n`
+        );
+      } else {
+        emitText(`\n- **RunLocalTests Regression Check (\`${branchInfo.devOrg}\`):** Passed\n`);
+      }
+    }
+
     const { prUrl, prCompareUrl } = await pushAndOpenPullRequest(ctx, brief, branchInfo, allModifiedFiles);
     const gateOutcome = await waitForDeployGateOrRevision(ctx, plan, state, branchInfo, prUrl, prCompareUrl);
 
@@ -523,11 +549,12 @@ async function executeDeployManagerStage(
 ): Promise<void> {
   const { adapter, session, rolePrompts, emitText } = ctx;
   const orgs = await listAuthenticatedOrgs(adapter.workspaceRoot);
-  const orgChoices = orgs.map((o) => (o.alias ? `${o.alias} (${o.type}: ${o.username})` : o.username));
+  const nonProdOrgs = orgs.filter((o) => !isProductionOrg(o));
+  const orgChoices = nonProdOrgs.map((o) => (o.alias ? `${o.alias} (${o.type}: ${o.username})` : o.username));
 
   const orgSelection = await adapter.promptInput(
-    'Select Target Deployment Org',
-    'Which Salesforce org should the Deploy Manager deploy to?',
+    'Select Target Deployment Org (Production Blocked)',
+    'Which non-production Salesforce org should the Deploy Manager deploy to?',
     {
       choices: orgChoices.length > 0 ? orgChoices : devOrg ? [devOrg] : undefined,
       defaultValue: devOrg,
@@ -544,6 +571,11 @@ async function executeDeployManagerStage(
 
   if (!targetDeployOrg) {
     throw new Error('No target org provided for deployment.');
+  }
+  if (isProductionOrg(matchedDeployOrg, targetDeployOrg)) {
+    throw new Error(
+      `PRODUCTION DEPLOYMENT BLOCKED: "${targetDeployOrg}" is a Production/Dev Hub org. Deploying to production is disabled in this harness.`
+    );
   }
 
   const testLevelChoice = await adapter.promptInput(
@@ -591,13 +623,19 @@ async function executeDeployManagerStage(
         adapter.reportProgress(
           `Attempting Salesforce Quick-Deploy (validated job ${session.validatedDeployJob.jobId}) on "${targetDeployOrg}"...`
         );
-        const quickRes = (await sfDeployTool.execute({
-          targetOrg: targetDeployOrg,
-          quickDeployJobId: session.validatedDeployJob.jobId,
-        })) as RawDeployPayload;
-        if (quickRes?.result?.success || quickRes?.status === 0) {
-          rawDeployRes = quickRes;
-          usedQuickDeploy = true;
+        try {
+          const quickRes = (await sfDeployTool.execute({
+            targetOrg: targetDeployOrg,
+            quickDeployJobId: session.validatedDeployJob.jobId,
+          })) as RawDeployPayload;
+          if (quickRes?.result?.success || quickRes?.status === 0) {
+            rawDeployRes = quickRes;
+            usedQuickDeploy = true;
+          } else {
+            adapter.reportProgress('Quick-Deploy did not succeed — falling back to full deployment...');
+          }
+        } catch {
+          adapter.reportProgress('Quick-Deploy failed or expired — falling back to full deployment...');
         }
       }
     }

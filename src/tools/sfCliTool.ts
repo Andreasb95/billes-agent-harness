@@ -15,6 +15,90 @@ export interface SfOrgInfo {
   username: string;
   type: string;
   isDefault?: boolean;
+  isSandbox?: boolean;
+  isScratch?: boolean;
+  instanceUrl?: string;
+}
+
+/**
+ * Returns true if the org metadata or identifier indicates a Production / Dev Hub org.
+ * Production deployments are strictly prohibited by the harness.
+ */
+export function isProductionOrg(org: SfOrgInfo | undefined, orgIdentifier?: string): boolean {
+  if (org) {
+    if (org.isScratch || org.type === 'Scratch Org' || org.type === 'Sandbox' || org.isSandbox === true) {
+      return false;
+    }
+    if (org.type === 'Dev Hub' || org.isSandbox === false) {
+      return true;
+    }
+    const url = (org.instanceUrl ?? '').toLowerCase();
+    if (url.includes('login.salesforce.com') || (url.includes('.my.salesforce.com') && !url.includes('.sandbox.'))) {
+      return true;
+    }
+    if (org.type === 'Org') {
+      return true;
+    }
+  }
+  const id = (orgIdentifier ?? org?.alias ?? org?.username ?? '').trim().toLowerCase();
+  if (/^(prod|production|prd)(-org)?$/i.test(id)) {
+    return true;
+  }
+  return false;
+}
+
+export async function assertNotProductionOrg(workspaceRoot: string, targetOrg: string): Promise<void> {
+  const orgs = await listAuthenticatedOrgs(workspaceRoot);
+  const matched = orgs.find((o) => o.alias === targetOrg || o.username === targetOrg);
+  if (isProductionOrg(matched, targetOrg)) {
+    throw new Error(
+      `PRODUCTION DEPLOYMENT BLOCKED: "${targetOrg}" is a Production/Dev Hub org. Deploying to production is disabled in this harness.`
+    );
+  }
+}
+
+export async function createEphemeralScratchOrg(
+  workspaceRoot: string,
+  options: {
+    alias: string;
+    definitionFile?: string;
+    durationDays?: number;
+  }
+): Promise<{ alias: string; username?: string }> {
+  const defFile = sanitizeRelativeSourceDir(workspaceRoot, options.definitionFile ?? 'config/project-scratch-def.json');
+  const duration = Math.max(1, Math.min(30, options.durationDays ?? 7));
+  const res = await execSf(
+    [
+      'org',
+      'create',
+      'scratch',
+      '--definition-file',
+      defFile,
+      '--duration-days',
+      String(duration),
+      '--alias',
+      options.alias,
+      '--json',
+    ],
+    workspaceRoot,
+    240_000
+  );
+  if (res.exitCode !== 0) {
+    throw new Error(`Failed to create scratch org "${options.alias}": ${(res.stderr || res.stdout).slice(0, 600)}`);
+  }
+  try {
+    const parsed = JSON.parse(res.stdout) as { result?: { username?: string } };
+    return { alias: options.alias, username: parsed.result?.username };
+  } catch {
+    return { alias: options.alias };
+  }
+}
+
+export async function deleteEphemeralScratchOrg(workspaceRoot: string, targetOrg: string): Promise<void> {
+  if (!ORG_ALIAS_REGEX.test(targetOrg)) return;
+  await execSf(['org', 'delete', 'scratch', '--target-org', targetOrg, '--no-prompt', '--json'], workspaceRoot, 120_000).catch(
+    () => {}
+  );
 }
 
 export interface SfCliToolOptions {
@@ -26,6 +110,7 @@ export interface SfCliToolOptions {
 
 export interface SfDeployToolOptions {
   allowedDeployFiles?: Iterable<string>;
+  allowDestructiveChanges?: boolean;
 }
 
 const SfCliInputSchema = z.object({
@@ -53,6 +138,7 @@ const SfDeployInputSchema = z.object({
   testLevel: z.enum(['NoTestRun', 'RunSpecifiedTests', 'RunLocalTests', 'RunAllTestsInOrg']).default('RunSpecifiedTests'),
   testClasses: z.array(z.string().regex(TEST_NAME_REGEX)).optional(),
   quickDeployJobId: z.string().regex(/^0Af[a-zA-Z0-9]{12,15}$/).optional(),
+  destructiveManifestPath: z.string().optional(),
 });
 
 function sanitizeRelativeSourceDir(workspaceRoot: string, sourceDir: string): string {
@@ -315,7 +401,17 @@ export async function listAuthenticatedOrgs(workspaceRoot: string): Promise<SfOr
 
   try {
     const parsed = JSON.parse(res.stdout) as {
-      result?: Record<string, Array<{ alias?: string; username?: string; isDefaultUsername?: boolean }>>;
+      result?: Record<
+        string,
+        Array<{
+          alias?: string;
+          username?: string;
+          isDefaultUsername?: boolean;
+          isSandbox?: boolean;
+          isScratch?: boolean;
+          instanceUrl?: string;
+        }>
+      >;
     };
     const result = parsed.result ?? {};
     const buckets: Array<[string, string]> = [
@@ -337,11 +433,17 @@ export async function listAuthenticatedOrgs(workspaceRoot: string): Promise<SfOr
         const dedupKey = `${item.alias ?? ''}::${item.username}`;
         if (seen.has(dedupKey)) continue;
         seen.add(dedupKey);
+        const isScratch = key === 'scratchOrgs' || Boolean(item.isScratch);
+        const isSandbox =
+          key === 'sandboxes' || isScratch ? true : typeof item.isSandbox === 'boolean' ? item.isSandbox : undefined;
         orgs.push({
           alias: item.alias,
           username: item.username,
           type: label,
           isDefault: Boolean(item.isDefaultUsername),
+          isSandbox,
+          isScratch,
+          instanceUrl: item.instanceUrl,
         });
       }
     }
@@ -591,6 +693,7 @@ export function createSfDeployTool(
           `DEPLOYMENT BLOCKED: Target org "${args.targetOrg}" does not match human-approved org "${approvedTargetOrg}".`
         );
       }
+      await assertNotProductionOrg(workspaceRoot, approvedTargetOrg);
 
       if (args.quickDeployJobId) {
         const quickArgs = [
@@ -623,6 +726,16 @@ export function createSfDeployTool(
           throw new Error('RunSpecifiedTests requires non-empty testClasses.');
         }
         cliArgs.push('--tests', ...args.testClasses);
+      }
+
+      if (args.destructiveManifestPath) {
+        if (!options?.allowDestructiveChanges) {
+          throw new Error(
+            'DESTRUCTIVE DEPLOY BLOCKED: destructiveManifestPath requires explicit human approval (allowDestructiveChanges).'
+          );
+        }
+        const safeManifest = sanitizeRelativeSourceDir(workspaceRoot, args.destructiveManifestPath);
+        cliArgs.push('--post-destructive-changes', safeManifest);
       }
 
       cliArgs.push('--json');

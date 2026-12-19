@@ -9,6 +9,7 @@ import { EVAL_SCENARIOS } from '../../evals/scenarios';
 import { formatEvalScorecardMarkdown, runEvalSuite } from '../../evals/evalRunner';
 import { createUnifiedLlmProvider, resolveProviderName } from '../../providers/providerFactory';
 import { loadLastWorkspaceRoot, saveLastWorkspaceRoot, startWebUiServer } from '../ui/webUiServer';
+import { startMcpServer } from '../mcp/mcpServer';
 import { CliHostAdapter } from './cliHostAdapter';
 
 function getFlagValue(args: string[], flag: string): string | undefined {
@@ -42,12 +43,20 @@ async function main() {
         '',
         'Commands:',
         '  sf-sdd ui                 Open the visual browser UI widget',
+        '  sf-sdd mcp                Start stdio MCP server for Antigravity / external AI hosts',
         '  sf-sdd specs              List open and completed specs in this project',
         '  sf-sdd eval               Run the 6-scenario Salesforce SDD benchmark evaluation suite',
         '  sf-sdd eval --list        List all available Salesforce benchmark scenarios',
         '  sf-sdd                    Start in interactive terminal mode',
       ].join('\n')
     );
+    return;
+  }
+
+  if (args[0] === 'mcp') {
+    const targetDir = getFlagValue(args, '--project') ?? getFlagValue(args, '--cwd');
+    const workspaceRoot = targetDir ? path.resolve(process.cwd(), targetDir) : process.cwd();
+    await startMcpServer(workspaceRoot);
     return;
   }
 

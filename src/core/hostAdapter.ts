@@ -64,6 +64,7 @@ export interface CompletionMeta {
   role?: string;
   packageId?: string;
   sessionKey?: string;
+  signal?: AbortSignal;
 }
 
 export interface ModelUsageUpdate {

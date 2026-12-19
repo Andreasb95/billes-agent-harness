@@ -26,8 +26,10 @@ export interface ApexCoverageFailure {
 export interface ValidationGateOptions {
   sourceDirs?: string[];
   testClasses?: string[];
+  testLevel?: 'RunSpecifiedTests' | 'RunLocalTests';
   minCoveragePct?: number;
   requiredApexClasses?: string[];
+  requiredTriggerNames?: string[];
 }
 
 export interface ValidationGateResult {
@@ -54,7 +56,9 @@ export async function runSalesforceValidationGate(
 
   cliArgs.push('--target-org', targetOrg);
 
-  if (options?.testClasses && options.testClasses.length > 0) {
+  if (options?.testLevel === 'RunLocalTests') {
+    cliArgs.push('--test-level', 'RunLocalTests');
+  } else if (options?.testClasses && options.testClasses.length > 0) {
     cliArgs.push('--test-level', 'RunSpecifiedTests', '--tests', ...options.testClasses);
   }
 
@@ -97,18 +101,22 @@ export async function runSalesforceValidationGate(
     const covEntries = Array.isArray(rawCov) ? rawCov : rawCov ? [rawCov] : [];
     const minCov = options?.minCoveragePct ?? 0;
     const targetApexSet = new Set((options?.requiredApexClasses ?? []).map((c) => c.toLowerCase()));
+    const triggerSet = new Set((options?.requiredTriggerNames ?? []).map((t) => t.toLowerCase()));
     const coverageFailures: ApexCoverageFailure[] = [];
 
-    if (minCov > 0 && targetApexSet.size > 0 && covEntries.length > 0) {
+    if ((minCov > 0 && targetApexSet.size > 0 || triggerSet.size > 0) && covEntries.length > 0) {
       for (const rawEntry of covEntries) {
         const entry = rawEntry as Record<string, unknown>;
         const name = String(entry.name ?? '');
-        if (!name || !targetApexSet.has(name.toLowerCase())) continue;
+        const lowerName = name.toLowerCase();
+        const isTrigger = triggerSet.has(lowerName);
+        if (!name || (!targetApexSet.has(lowerName) && !isTrigger)) continue;
         const numLocations = Number(entry.numLocations ?? 0);
         const numNotCovered = Number(entry.numLocationsNotCovered ?? 0);
         if (numLocations <= 0) continue;
         const pct = Math.round(((numLocations - numNotCovered) / numLocations) * 100);
-        if (pct < minCov) {
+        const effectiveReq = isTrigger ? Math.max(1, minCov) : minCov;
+        if (pct < effectiveReq || (isTrigger && pct === 0)) {
           const rawUncovered = entry.locationsNotCovered;
           const uncovList = Array.isArray(rawUncovered)
             ? rawUncovered
@@ -122,7 +130,7 @@ export async function runSalesforceValidationGate(
           coverageFailures.push({
             className: name,
             coveragePct: pct,
-            requiredPct: minCov,
+            requiredPct: effectiveReq,
             uncoveredLines,
           });
         }

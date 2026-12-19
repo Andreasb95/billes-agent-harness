@@ -114,12 +114,30 @@ export const ValidationConfigSchema = z.object({
   minApexCoveragePct: z.number().int().min(0).max(100).default(75),
   enforceLwcJest: z.boolean().default(true),
   enforceLocalMetadataPreflight: z.boolean().default(true),
+  requireTriggerCoverage: z.boolean().default(true),
+  runLocalTestsOnMetadataChanges: z.boolean().default(false),
 });
 
 export const DEFAULT_VALIDATION_CONFIG = {
   minApexCoveragePct: 75,
   enforceLwcJest: true,
   enforceLocalMetadataPreflight: true,
+  requireTriggerCoverage: true,
+  runLocalTestsOnMetadataChanges: false,
+} as const;
+
+export const OrgEnvironmentModeSchema = z.enum(['shared-sandbox', 'scratch-org', 'individual-sandbox']);
+
+export const ScratchOrgConfigSchema = z.object({
+  definitionFile: z.string().min(1).default('config/project-scratch-def.json'),
+  durationDays: z.number().int().min(1).max(30).default(7),
+  deleteOnComplete: z.boolean().default(false),
+});
+
+export const DEFAULT_SCRATCH_ORG_CONFIG = {
+  definitionFile: 'config/project-scratch-def.json',
+  durationDays: 7,
+  deleteOnComplete: false,
 } as const;
 
 export const SandboxModeSchema = z.enum(['copilot', 'docker', 'none']);
@@ -179,6 +197,8 @@ export const DEFAULT_COPILOT_SANDBOX_CONFIG = {
 export const HarnessConfigSchema = z
   .object({
     provider: LlmProviderNameSchema.default('copilot'),
+    orgStrategy: OrgEnvironmentModeSchema.default('shared-sandbox'),
+    scratchOrg: ScratchOrgConfigSchema.default({ ...DEFAULT_SCRATCH_ORG_CONFIG }),
     retries: RetryLimitsSchema.default({ ...DEFAULT_RETRY_LIMITS }),
     budgets: BudgetsConfigSchema.default({ ...DEFAULT_BUDGETS }),
     models: TierModelsConfigSchema.optional(),
@@ -215,6 +235,8 @@ export type BudgetsConfig = z.infer<typeof BudgetsConfigSchema>;
 export type LlmProviderName = z.infer<typeof LlmProviderNameSchema>;
 export type TierModelsConfig = z.infer<typeof TierModelsConfigSchema>;
 export type ValidationConfig = z.infer<typeof ValidationConfigSchema>;
+export type OrgEnvironmentMode = z.infer<typeof OrgEnvironmentModeSchema>;
+export type ScratchOrgConfig = z.infer<typeof ScratchOrgConfigSchema>;
 export type SandboxMode = z.infer<typeof SandboxModeSchema>;
 export type DockerSandboxConfig = z.infer<typeof DockerSandboxConfigSchema>;
 export type CopilotSandboxConfig = z.infer<typeof CopilotSandboxConfigSchema>;
@@ -232,6 +254,8 @@ export async function loadHarnessConfig(workspaceRoot: string): Promise<HarnessC
     if (nodeErr.code === 'ENOENT') {
       return {
         provider: 'copilot',
+        orgStrategy: 'shared-sandbox',
+        scratchOrg: { ...DEFAULT_SCRATCH_ORG_CONFIG },
         retries: { ...DEFAULT_RETRY_LIMITS },
         budgets: { ...DEFAULT_BUDGETS },
         validation: { ...DEFAULT_VALIDATION_CONFIG },
@@ -262,6 +286,8 @@ export async function loadHarnessConfig(workspaceRoot: string): Promise<HarnessC
 export function getDefaultHarnessConfig(): HarnessConfig {
   return {
     provider: 'copilot',
+    orgStrategy: 'shared-sandbox',
+    scratchOrg: { ...DEFAULT_SCRATCH_ORG_CONFIG },
     retries: { ...DEFAULT_RETRY_LIMITS },
     budgets: { ...DEFAULT_BUDGETS },
     validation: { ...DEFAULT_VALIDATION_CONFIG },

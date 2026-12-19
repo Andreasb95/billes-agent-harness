@@ -66,9 +66,11 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
   const tierFastModelInput = document.getElementById('tierFastModelInput');
   const tierStandardModelInput = document.getElementById('tierStandardModelInput');
   const tierReasoningModelInput = document.getElementById('tierReasoningModelInput');
+  const orgStrategySelect = document.getElementById('orgStrategySelect');
   const minCoverageInput = document.getElementById('minCoverageInput');
   const enforcePreflightCheckbox = document.getElementById('enforcePreflightCheckbox');
   const enforceLwcJestCheckbox = document.getElementById('enforceLwcJestCheckbox');
+  const runLocalTestsCheckbox = document.getElementById('runLocalTestsCheckbox');
   const retryJsonInput = document.getElementById('retryJsonInput');
   const retryDevTestInput = document.getElementById('retryDevTestInput');
   const retryReviewRoundsInput = document.getElementById('retryReviewRoundsInput');
@@ -1689,10 +1691,12 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
     if (tierFastModelInput) tierFastModelInput.value = models.fast || '';
     if (tierStandardModelInput) tierStandardModelInput.value = models.standard || '';
     if (tierReasoningModelInput) tierReasoningModelInput.value = models.reasoning || '';
+    if (orgStrategySelect) orgStrategySelect.value = currentConfig.orgStrategy || 'shared-sandbox';
     const validation = currentConfig.validation || {};
     if (minCoverageInput) minCoverageInput.value = String(validation.minApexCoveragePct ?? 75);
     if (enforcePreflightCheckbox) enforcePreflightCheckbox.checked = validation.enforceLocalMetadataPreflight !== false;
     if (enforceLwcJestCheckbox) enforceLwcJestCheckbox.checked = validation.enforceLwcJest !== false;
+    if (runLocalTestsCheckbox) runLocalTestsCheckbox.checked = Boolean(validation.runLocalTestsOnMetadataChanges);
     const retries = currentConfig.retries || {};
     retryJsonInput.value = String(retries.jsonSchemaAttempts ?? 3);
     retryDevTestInput.value = String(retries.devTestCycles ?? 3);
@@ -1809,10 +1813,15 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
     } else {
       delete currentConfig.models;
     }
+    if (orgStrategySelect) {
+      currentConfig.orgStrategy = orgStrategySelect.value || 'shared-sandbox';
+    }
     currentConfig.validation = {
+      ...(currentConfig.validation || {}),
       minApexCoveragePct: Math.max(0, Math.min(100, Number(minCoverageInput?.value ?? 75))),
       enforceLocalMetadataPreflight: enforcePreflightCheckbox ? enforcePreflightCheckbox.checked : true,
       enforceLwcJest: enforceLwcJestCheckbox ? enforceLwcJestCheckbox.checked : true,
+      runLocalTestsOnMetadataChanges: runLocalTestsCheckbox ? runLocalTestsCheckbox.checked : false,
     };
     currentConfig.retries = {
       jsonSchemaAttempts: Math.max(1, Math.min(10, Number(retryJsonInput.value) || 3)),

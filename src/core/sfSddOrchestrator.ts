@@ -1,4 +1,5 @@
 import { loadHarnessConfig } from '../config/schemas/qualityConfig';
+import { deleteEphemeralScratchOrg } from '../tools/sfCliTool';
 import { buildCodebaseFingerprint } from './codebaseFingerprint';
 import { IdeHostAdapter } from './hostAdapter';
 import { discoverSkills } from './skillLoader';
@@ -155,5 +156,12 @@ export async function runSalesforceSddPipeline(
     session.lastError = err instanceof Error ? err.message : String(err);
     await persistSession(adapter, session);
     throw err;
+  } finally {
+    if (session.ephemeralScratchOrg) {
+      const cfg = await loadHarnessConfig(adapter.workspaceRoot).catch(() => undefined);
+      if (cfg?.scratchOrg?.deleteOnComplete) {
+        await deleteEphemeralScratchOrg(adapter.workspaceRoot, session.ephemeralScratchOrg);
+      }
+    }
   }
 }
