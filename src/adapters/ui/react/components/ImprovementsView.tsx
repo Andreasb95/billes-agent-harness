@@ -166,7 +166,10 @@ export const ImprovementsView: React.FC<ImprovementsViewProps> = ({
     setUpdatingId(id);
     try {
       await onUpdateStatus(id, status, note);
-      if (status === 'rejected') setRejectionNote('');
+      if (status === 'rejected') {
+        setRejectionNote('');
+        setModalProposalId(null);
+      }
     } finally {
       setUpdatingId(null);
     }

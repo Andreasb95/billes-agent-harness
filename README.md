@@ -1,5 +1,7 @@
 # Billes Agent Harness (`billes-agent-harness`)
 
+<a href="https://buymeacoffee.com/andreasb95"><img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Donate-yellow.svg?logo=buy-me-a-coffee" alt="Buy Me A Coffee" /></a>
+
 A deterministic multi-agent harness for Salesforce delivery supporting **SDD Flow** (Spec-Driven Development), **System Design** (Architect Sparring), and **Build on the Go** (Rapid Prototyping). It orchestrates up to 6 specialized agents from business requirement intake through architecture, shared-sandbox synchronization, parallel development, Apex unit testing with codebase-native mocking, critical code review, Git branch push, human approval, and Salesforce CLI deployment.
 
 ## 6-Agent Workflow
@@ -73,9 +75,17 @@ Synced via `npm run sync:skills` ([scripts/sync-sf-skills.mjs](scripts/sync-sf-s
 
 - `shared-sandbox.md`: Reference knowledge automatically injected for the Architect, Developer, and Tester describing org drift risks, retrieve-before-edit expectations, and dry-run validation rules in shared development sandboxes.
 
-## Configurable Code Quality Tools (Reviewer)
+## Project Configuration (`.harness/`)
 
-Copy [harness.config.example.json](harness.config.example.json) to `harness.config.json` in your Salesforce project root to enable automated quality checks before and during the **Critical Code Reviewer** stage:
+Project-scoped configuration files live in `.harness/` in your Salesforce project root (safe to commit to Git; runtime state in `.harness/specs/`, `.harness/evals/`, and `.harness/improvements/` is gitignored):
+
+- **`.harness/harness.config.json`** (copy from [harness.config.example.json](harness.config.example.json)): Main harness settings — LLM provider, **Tier & Per-Agent Model Routing** (`fast`, `standard`, `reasoning`, or per-role overrides; defaults to Copilot Fusion), budgets, sandbox mode (`none` by default, `copilot`, or `docker`), quality tools, and 1Password CLI (`account`, `vault`, and `secrets` supporting `Item/field` shorthand when `vault` is set).
+- **`.harness/allowed-hosts.json`**: Outbound network domain allowlist for the Copilot OS Sandbox.
+- **`.harness/allowed-paths.json`**: Extra read/write filesystem paths for Copilot OS Sandbox and extra `:rw` mounts in Docker Container mode.
+
+### Configurable Code Quality Tools (Reviewer)
+
+Configure under `reviewer.qualityTools` in `.harness/harness.config.json` to enable automated quality checks before and during the **Critical Code Reviewer** stage:
 
 - **`sonarqube`**: Queries SonarQube / SonarCloud Quality Gate & open issues via Web API (`mode: "api"`) or runs `sonar-scanner` (`mode: "scanner"`). Reads tokens securely from an environment variable (default `SONAR_TOKEN`) or directly in memory via 1Password CLI (`"onePasswordRef": "op://Vault/Item/field"`, working in both CLI and VS Code). Alternatively, launch the CLI with `op run --env-file=".env.op" -- node dist/cli.js ...`.
 - **`sf-code-analyzer`**: Runs `sf code-analyzer run` against changed files with configurable `ruleSelector` and `severityThreshold`.
@@ -131,11 +141,32 @@ billes-harness eval --list
 billes-harness eval --scenario trigger-handler-one-per-object --provider anthropic
 ```
 
+### Visual Browser UI (`billes-harness ui`)
+
+Launch the React-based Visual UI (`billes-harness ui`) for a full interactive workspace:
+- **3 Themes**: Switch between **Dark**, **Aurora** (multi-color gradient dark mode), and **Light** (`Theme: ...` in the sidebar).
+- **`Ctrl+K` Command Palette**: Quick-jump across views, actions, themes, and recent specs.
+- **Per-Agent & Tier Model Routing**: Configure global override, tier routing, or per-role models in **Settings → Provider & Models** (only shows configured providers).
+- **Sandboxes, Allowed Hosts & Allowed Paths**: Dedicated management views with one-click presets saved directly to `.harness/`.
+- **1Password Default Vault**: Set a default vault in **Settings → 1Password** and add/remove secret mappings (`Item/field` or `op://Vault/Item/field`).
+- **Modern File Attachments**: Drag-and-drop or browse reference files in both **Start Flow** and the interactive **Chat** composer.
+- **Improvements Inbox**: Post-run evaluation agent distills friction and human review feedback into general, reusable skill proposals.
+
 ### VS Code Copilot Chat & Command Palette
 
 The VS Code extension uses the modern **Language Model Tool** (`vscode.lm.registerTool`) and **Custom Agent** APIs (replacing legacy deprecated Chat Participants):
 
-- **Copilot Chat Custom Agent**: Select **Salesforce SDD** from the Copilot Chat Agent Picker (defined in [.github/agents/agent-harness.agent.md](.github/agents/agent-harness.agent.md)) and describe your Salesforce feature.
+- **Copilot Chat Custom Agent**: Select **Billes Agent Harness** from the Copilot Chat Agent Picker (defined in [.github/agents/agent-harness.agent.md](.github/agents/agent-harness.agent.md)) and describe your Salesforce feature.
 - **Copilot Chat Tool Reference**: In Agent Mode, reference `#billesAgentHarness` directly in your prompt.
-- **Command Palette (Visual UI)**: Run `Salesforce SDD: Open Visual UI` (`Ctrl+Shift+P` / `Cmd+Shift+P`) to open the interactive Webview widget with a 7-step visual progress bar and inline approval/selection cards.
-- **Command Palette (Quick Input)**: Run `Salesforce SDD: Run Feature Pipeline` to execute the pipeline with live progress in the `Salesforce SDD Agent Harness` Output Channel.
+- **Command Palette (Visual UI)**: Run `Billes Agent Harness: Open Visual UI` (`Ctrl+Shift+P` / `Cmd+Shift+P`) to open the interactive Webview widget with a 7-step visual progress bar and inline approval/selection cards.
+- **Command Palette (Quick Input)**: Run `Billes Agent Harness: Run Feature Pipeline` to execute the pipeline with live progress in the Output Channel.
+
+---
+
+## Support
+
+If you find **Billes Agent Harness** useful in your Salesforce workflow, consider buying me a coffee:
+
+<a href="https://buymeacoffee.com/andreasb95">
+  <img src="https://img.buymeacoffee.com/button-api/?text=Buy%20me%20a%20coffee&emoji=%E2%98%95&slug=andreasb95&button_colour=FFDD00&font_colour=000000&font_family=Cookie&outline_colour=000000&coffee_colour=ffffff" alt="Buy Me A Coffee" />
+</a>
