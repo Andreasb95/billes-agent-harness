@@ -5,9 +5,9 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { after, test } from 'node:test';
 
-const TEST_SPECS_ROOT = fsSync.mkdtempSync(path.join(os.tmpdir(), 'sf-sdd-test-specs-'));
-if (!process.env.SF_SDD_SPECS_ROOT) {
-  process.env.SF_SDD_SPECS_ROOT = TEST_SPECS_ROOT;
+const TEST_SPECS_ROOT = fsSync.mkdtempSync(path.join(os.tmpdir(), 'billes-harness-test-specs-'));
+if (!process.env.BILLES_SPECS_ROOT) {
+  process.env.BILLES_SPECS_ROOT = TEST_SPECS_ROOT;
 }
 after(async () => {
   await fs.rm(TEST_SPECS_ROOT, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {});
@@ -15,7 +15,7 @@ after(async () => {
 import { ROLE_POLICIES, isToolAllowed, resolveEffectiveTier } from '../src/config/agentPolicies.ts';
 import { getUiHtml } from '../src/adapters/ui/uiHtml.ts';
 import { UiEvent, WebUiHostAdapter } from '../src/adapters/ui/webUiHostAdapter.ts';
-import { runSalesforceSddPipeline } from '../src/core/sfSddOrchestrator.ts';
+import { runHarnessPipeline } from '../src/core/harnessOrchestrator.ts';
 import { saveSpecSession } from '../src/core/specStore.ts';
 import { loadLastWorkspaceRoot, startWebUiServer } from '../src/adapters/ui/webUiServer.ts';
 import { buildComparePrUrl, createFeatureBranch, getCurrentBranch } from '../src/tools/gitTools.ts';
@@ -79,7 +79,7 @@ import { formatEvalScorecardMarkdown, runEvalSuite } from '../src/evals/evalRunn
 
 
 test('scopedFileTools enforces allowedFiles and shared sandbox retrieve-before-edit guard', async () => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-test-'));
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-test-'));
   try {
     const existingRel = 'force-app/main/default/classes/ExistingService.cls';
     const newRel = 'force-app/main/default/classes/NewService.cls';
@@ -168,7 +168,7 @@ test('scopedFileTools enforces allowedFiles and shared sandbox retrieve-before-e
 });
 
 test('createFeatureBranch handles unborn git repositories with no commits yet', async () => {
-  const tmpRepo = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-unborn-git-'));
+  const tmpRepo = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-unborn-git-'));
   try {
     const init = await execGit(['init'], tmpRepo);
     assert.equal(init.exitCode, 0);
@@ -183,12 +183,12 @@ test('createFeatureBranch handles unborn git repositories with no commits yet', 
 
 test('buildComparePrUrl builds GitHub and GitLab PR creation URLs from SSH and HTTPS remotes', () => {
   assert.equal(
-    buildComparePrUrl('git@github.com:Andreasb95/sf-sdd-agent-harness.git', 'main', 'feature/my-pr'),
-    'https://github.com/Andreasb95/sf-sdd-agent-harness/compare/main...feature%2Fmy-pr?expand=1'
+    buildComparePrUrl('git@github.com:Andreasb95/billes-agent-harness.git', 'main', 'feature/my-pr'),
+    'https://github.com/Andreasb95/billes-agent-harness/compare/main...feature%2Fmy-pr?expand=1'
   );
   assert.equal(
-    buildComparePrUrl('https://github.com/Andreasb95/sf-sdd-agent-harness.git', undefined, 'feature/my-pr'),
-    'https://github.com/Andreasb95/sf-sdd-agent-harness/pull/new/feature%2Fmy-pr'
+    buildComparePrUrl('https://github.com/Andreasb95/billes-agent-harness.git', undefined, 'feature/my-pr'),
+    'https://github.com/Andreasb95/billes-agent-harness/pull/new/feature%2Fmy-pr'
   );
   assert.equal(
     buildComparePrUrl('https://gitlab.com/org/repo.git', 'main', 'feature/my-pr'),
@@ -197,7 +197,7 @@ test('buildComparePrUrl builds GitHub and GitLab PR creation URLs from SSH and H
 });
 
 test('resolveScopedSourceDirs restricts validation and deployment strictly to worked-on files', async () => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-scope-'));
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-scope-'));
   try {
     await fs.mkdir(path.join(tmpDir, 'force-app/main/default/classes'), { recursive: true });
     await fs.mkdir(path.join(tmpDir, 'force-app/main/default/lwc/myComp'), { recursive: true });
@@ -258,7 +258,7 @@ test('resolveScopedSourceDirs restricts validation and deployment strictly to wo
 });
 
 test('sf_cli validate and sf_deploy block unworked files and track newly written files', async () => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-sfcli-scope-'));
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-sfcli-scope-'));
   try {
     await fs.mkdir(path.join(tmpDir, 'force-app/main/default/classes'), { recursive: true });
     await fs.writeFile(path.join(tmpDir, 'force-app/main/default/classes/Worked.cls'), 'public class Worked {}');
@@ -307,7 +307,7 @@ test('sf_cli validate and sf_deploy block unworked files and track newly written
 });
 
 test('scopedFileTools enforces forbidTestClasses and writePrerequisites guards', async () => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-guards-'));
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-guards-'));
   try {
     const loadedReferences = new Set<string>();
     const loadedSkills = new Set<string>();
@@ -357,7 +357,7 @@ test('scopedFileTools enforces forbidTestClasses and writePrerequisites guards',
 });
 
 test('read_project_file supports startLine/endLine pagination and preloadRoleSkills loads SKILL.md', async () => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-read-'));
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-read-'));
   try {
     await fs.mkdir(path.join(tmpDir, 'force-app'), { recursive: true });
     await fs.writeFile(path.join(tmpDir, 'force-app', 'Sample.cls'), 'line1\nline2\nline3\nline4', 'utf-8');
@@ -435,7 +435,7 @@ test('indexRoleSkills returns compact index and read_project_file caps oversized
   assert.ok(index.includes('- platform-apex-test-generate:'));
   assert.ok(index.length < 1500);
 
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-cap-'));
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-cap-'));
   try {
     await fs.mkdir(path.join(tmpDir, 'force-app'), { recursive: true });
     const bigContent = Array.from({ length: 350 }, (_, i) => `line-${i + 1}`).join('\n');
@@ -453,7 +453,7 @@ test('indexRoleSkills returns compact index and read_project_file caps oversized
 });
 
 test('edit_project_file, search_project_files, line-shrinkage guard, and Tester quality guards work end-to-end', async () => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-edit-search-'));
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-edit-search-'));
   try {
     const svcRel = 'force-app/main/default/classes/LargeService.cls';
     const testRel = 'force-app/main/default/classes/LargeServiceTest.cls';

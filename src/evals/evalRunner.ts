@@ -4,7 +4,7 @@ import * as path from 'node:path';
 import { LlmProviderName } from '../config/schemas/qualityConfig';
 import { runLocalMetadataPreflightGate } from '../core/gates/localMetadataPreflightGate';
 import { ApprovalOptions, ChatMessage, CompletionMeta, IdeHostAdapter, ToolDefinition } from '../core/hostAdapter';
-import { runSalesforceSddPipeline } from '../core/sfSddOrchestrator';
+import { runHarnessPipeline } from '../core/harnessOrchestrator';
 import { listSpecSessions, loadSpecSession, SpecSession } from '../core/specStore';
 import { UsageTracker, WorkflowUsageSummary } from '../core/usageTracker';
 import { createUnifiedLlmProvider } from '../providers/providerFactory';
@@ -193,10 +193,10 @@ export async function runEvalSuite(options?: RunEvalSuiteOptions): Promise<{
 
   for (const scenario of selected) {
     options?.onProgress?.(`Running eval scenario [${scenario.id}]: ${scenario.title}...`);
-    const tmpWorkspace = await fs.mkdtemp(path.join(os.tmpdir(), `sf-sdd-eval-${scenario.id}-`));
-    const tmpSpecsRoot = await fs.mkdtemp(path.join(os.tmpdir(), `sf-sdd-eval-specs-`));
-    const prevSpecsEnv = process.env.SF_SDD_SPECS_ROOT;
-    process.env.SF_SDD_SPECS_ROOT = tmpSpecsRoot;
+    const tmpWorkspace = await fs.mkdtemp(path.join(os.tmpdir(), `billes-eval-${scenario.id}-`));
+    const tmpSpecsRoot = await fs.mkdtemp(path.join(os.tmpdir(), `billes-eval-specs-`));
+    const prevSpecsEnv = process.env.BILLES_SPECS_ROOT;
+    process.env.BILLES_SPECS_ROOT = tmpSpecsRoot;
 
     const usageTracker = new UsageTracker();
     const start = Date.now();
@@ -262,7 +262,7 @@ export async function runEvalSuite(options?: RunEvalSuiteOptions): Promise<{
 
       let pipelineError: string | undefined;
       try {
-        await runSalesforceSddPipeline(scenario.featureRequest, adapter);
+        await runHarnessPipeline(scenario.featureRequest, adapter);
       } catch (err: unknown) {
         pipelineError = err instanceof Error ? err.message : String(err);
       }
@@ -280,18 +280,22 @@ export async function runEvalSuite(options?: RunEvalSuiteOptions): Promise<{
       });
       const preflightFailures = preflight.failures.map((f) => `${f.filePath}: ${f.problem}`);
       const metadataPreflightPoints =
-        allForceAppFiles.length === 0 ? 0 : Math.max(0, 25 - preflightFailures.length * 10);
+        pipelineError || allForceAppFiles.length === 0 ? 0 : Math.max(0, 25 - preflightFailures.length * 10);
 
       const bp = await auditSalesforceBestPractices(tmpWorkspace, allForceAppFiles, latestSpec);
       const assertions = await scenario.verifyWorkspace(tmpWorkspace);
       const passedAssertions = assertions.filter((a) => a.passed).length;
       const scenarioAssertionsPoints =
-        assertions.length > 0 ? Math.round((passedAssertions / assertions.length) * 20) : 20;
+        pipelineError
+          ? 0
+          : assertions.length > 0
+            ? Math.round((passedAssertions / assertions.length) * 20)
+            : 20;
 
       const rubric: EvalRubricBreakdown = {
         pipelineAndReviewPoints,
         metadataPreflightPoints,
-        bestPracticesPoints: bp.points,
+        bestPracticesPoints: pipelineError ? 0 : bp.points,
         scenarioAssertionsPoints,
       };
       const score =
@@ -320,8 +324,8 @@ export async function runEvalSuite(options?: RunEvalSuiteOptions): Promise<{
       if (sharedProvider) {
         await sharedProvider.dispose().catch(() => {});
       }
-      if (prevSpecsEnv === undefined) delete process.env.SF_SDD_SPECS_ROOT;
-      else process.env.SF_SDD_SPECS_ROOT = prevSpecsEnv;
+      if (prevSpecsEnv === undefined) delete process.env.BILLES_SPECS_ROOT;
+      else process.env.BILLES_SPECS_ROOT = prevSpecsEnv;
       await fs.rm(tmpWorkspace, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
       await fs.rm(tmpSpecsRoot, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
     }
@@ -364,7 +368,7 @@ export async function runEvalSuite(options?: RunEvalSuiteOptions): Promise<{
 }
 
 export async function loadLatestEvalReport(workspaceRoot: string): Promise<EvalSuiteReport | undefined> {
-  const dir = path.join(workspaceRoot, '.sf-sdd', 'evals');
+  const dir = path.join(workspaceRoot, '.harness', 'evals');
   try {
     const files = (await fs.readdir(dir)).filter((f) => f.startsWith('eval-') && f.endsWith('.json')).sort().reverse();
     if (files.length === 0) return undefined;

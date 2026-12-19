@@ -1,7 +1,12 @@
 import * as fs from 'node:fs/promises';
 import * as http from 'node:http';
 import * as path from 'node:path';
-import { loadHarnessConfig, saveHarnessConfig } from '../../config/schemas/qualityConfig';
+import {
+  loadHarnessConfig,
+  saveAllowedHostsConfig,
+  saveHarnessConfig,
+  saveWritePathsConfig,
+} from '../../config/schemas/qualityConfig';
 import { checkDockerAvailability } from '../../core/dockerSandbox';
 import { ContextWindowBreakdown } from '../../core/contextWindow';
 import { evaluateRunFriction } from '../../core/evaluationAgent';
@@ -420,7 +425,8 @@ export async function startWebUiServer(
 
       if (method === 'POST' && urlPath === '/api/theme') {
         const body = await readJsonBody(req);
-        const theme = body.theme === 'light' ? 'light' : body.theme === 'dark' ? 'dark' : undefined;
+        const theme =
+          body.theme === 'light' || body.theme === 'dark' || body.theme === 'cyberpunk' ? body.theme : undefined;
         if (!theme) {
           return sendJson(res, 400, { error: 'theme must be "light" or "dark".' });
         }
@@ -540,6 +546,20 @@ export async function startWebUiServer(
         return sendJson(res, 200, { config: saved, modelOverride: activeModelOverride });
       }
 
+      if (method === 'POST' && urlPath === '/api/sandbox/allowed-hosts') {
+        const body = await readJsonBody(req);
+        const allowedHosts = await saveAllowedHostsConfig(currentWorkspaceRoot, body.allowedHosts);
+        const config = await loadHarnessConfig(currentWorkspaceRoot);
+        return sendJson(res, 200, { allowedHosts, config });
+      }
+
+      if (method === 'POST' && (urlPath === '/api/sandbox/allowed-paths' || urlPath === '/api/sandbox/write-paths')) {
+        const body = await readJsonBody(req);
+        const readwritePaths = await saveWritePathsConfig(currentWorkspaceRoot, body.readwritePaths);
+        const config = await loadHarnessConfig(currentWorkspaceRoot);
+        return sendJson(res, 200, { readwritePaths, config });
+      }
+
       if (method === 'GET' && urlPath === '/api/events') {
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
@@ -592,7 +612,7 @@ export async function startWebUiServer(
           scenarioIds,
           provider: resolvedProvider,
           modelOverride: reqModel,
-          outputDir: path.join(currentWorkspaceRoot, '.sf-sdd', 'evals'),
+          outputDir: path.join(currentWorkspaceRoot, '.harness', 'evals'),
           onProgress: (message) => broadcast({ type: 'eval_progress', message }),
         })
           .then(({ report, markdownPath, jsonPath }) => {
@@ -660,8 +680,17 @@ export async function startWebUiServer(
           maxAgentTurns: harnessConfig?.budgets?.maxAgentTurns,
           sandbox: harnessConfig?.sandbox,
           workingDirectory: currentWorkspaceRoot,
+          signal: activeAbortController.signal,
           ...providerCallbacks,
         });
+
+        if (activeAbortController.signal.aborted) {
+          isRunning = false;
+          activeAbortController = undefined;
+          await provider.dispose().catch(() => {});
+          broadcast({ type: 'run_finished', success: false, aborted: true });
+          return;
+        }
 
         const coordinated = launchCoordinatedRun(
           {
@@ -755,6 +784,7 @@ export async function startWebUiServer(
         if (isRunning && activeAbortController) {
           activeAbortController.abort();
           activeAdapter?.cancelAllGates();
+          broadcast({ type: 'status', message: 'Stopping workflow...', stageIndex: -1 });
           return sendJson(res, 200, { cancelling: true });
         }
         return sendJson(res, 200, { cancelling: false });

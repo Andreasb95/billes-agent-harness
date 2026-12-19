@@ -2,7 +2,7 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
-export type UiTheme = 'light' | 'dark';
+export type UiTheme = 'light' | 'dark' | 'cyberpunk';
 
 export interface UiState {
   lastWorkspaceRoot?: string;
@@ -10,7 +10,7 @@ export interface UiState {
 }
 
 export function getDefaultUiStatePath(): string {
-  return path.join(os.homedir(), '.sf-sdd-harness', 'ui-state.json');
+  return path.join(os.homedir(), '.billes-agent-harness', 'ui-state.json');
 }
 
 export async function loadUiState(stateFilePath = getDefaultUiStatePath()): Promise<UiState> {
@@ -21,7 +21,7 @@ export async function loadUiState(stateFilePath = getDefaultUiStatePath()): Prom
     if (typeof parsed.lastWorkspaceRoot === 'string' && parsed.lastWorkspaceRoot.trim()) {
       state.lastWorkspaceRoot = parsed.lastWorkspaceRoot;
     }
-    if (parsed.theme === 'light' || parsed.theme === 'dark') {
+    if (parsed.theme === 'light' || parsed.theme === 'dark' || parsed.theme === 'cyberpunk') {
       state.theme = parsed.theme;
     }
     return state;

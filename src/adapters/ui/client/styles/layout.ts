@@ -103,6 +103,10 @@ export function getLayoutStyles(): string {
     justify-content: center;
     padding: 9px;
   }
+  body.sidebar-collapsed .nav-submenu {
+    margin-left: 0;
+    padding-left: 0;
+  }
   body.sidebar-collapsed .sidebar-footer-btn {
     justify-content: center;
     padding: 8px;
@@ -218,6 +222,41 @@ export function getLayoutStyles(): string {
     background: var(--accent-soft);
     color: var(--accent-text);
     border-color: var(--accent-border);
+  }
+  .nav-submenu-wrap {
+    display: grid;
+    grid-template-rows: 0fr;
+    opacity: 0;
+    transition: grid-template-rows 0.22s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.18s ease;
+  }
+  .nav-submenu-wrap.open {
+    grid-template-rows: 1fr;
+    opacity: 1;
+  }
+  .nav-submenu-inner {
+    overflow: hidden;
+  }
+  .nav-chevron {
+    transition: transform 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  .nav-chevron.open {
+    transform: rotate(90deg);
+  }
+  .nav-submenu {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-top: 2px;
+    margin-left: 16px;
+    padding-left: 10px;
+  }
+  .nav-subitem {
+    padding: 6px 9px;
+    font-size: 0.82rem;
+  }
+  .nav-subitem svg {
+    width: 15px;
+    height: 15px;
   }
 
   .sidebar-footer {

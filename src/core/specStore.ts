@@ -141,7 +141,7 @@ export type SpecSummary = Omit<
   | 'transcript'
 >;
 
-const LEGACY_SPECS_DIR_NAME = path.join('.sf-sdd', 'specs');
+const LEGACY_SPECS_DIR_NAME = path.join('.harness', 'specs');
 
 function resolveHarnessRoot(): string {
   let dir = __dirname;
@@ -150,7 +150,7 @@ function resolveHarnessRoot(): string {
     if (fsSync.existsSync(pkgPath)) {
       try {
         const pkg = JSON.parse(fsSync.readFileSync(pkgPath, 'utf-8')) as { name?: string };
-        if (pkg.name === 'billes-agent-harness' || pkg.name === 'sf-sdd-agent-harness') {
+        if (pkg.name === 'billes-agent-harness' || pkg.name === 'billes-agent-harness') {
           return dir;
         }
       } catch {}
@@ -163,7 +163,7 @@ function resolveHarnessRoot(): string {
 }
 
 export function getSpecsRoot(): string {
-  const envRoot = process.env.SF_SDD_SPECS_ROOT?.trim();
+  const envRoot = process.env.BILLES_SPECS_ROOT?.trim();
   if (envRoot) return path.resolve(envRoot);
   return path.join(resolveHarnessRoot(), 'specs');
 }

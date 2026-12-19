@@ -226,7 +226,7 @@ export function getCoreAndNavScript(transport: 'http' | 'vscode'): string {
   function applyTheme(theme) {
     const resolved = theme === 'light' ? 'light' : 'dark';
     document.documentElement.setAttribute('data-theme', resolved);
-    try { localStorage.setItem('sf-sdd-theme', resolved); } catch {}
+    try { localStorage.setItem('billes-harness-theme', resolved); } catch {}
     if (themeToggleLabel) themeToggleLabel.textContent = resolved === 'light' ? 'Dark Mode' : 'Light Mode';
     if (themeIconSun) themeIconSun.classList.toggle('hidden', resolved !== 'light');
     if (themeIconMoon) themeIconMoon.classList.toggle('hidden', resolved === 'light');
@@ -259,7 +259,7 @@ export function getCoreAndNavScript(transport: 'http' | 'vscode'): string {
     collapseSidebarBtn.setAttribute('aria-label', collapsed ? 'Expand sidebar' : 'Collapse sidebar');
   }
   try {
-    const savedCollapsed = localStorage.getItem('sf-sdd-sidebar-collapsed') === '1';
+    const savedCollapsed = localStorage.getItem('billes-harness-sidebar-collapsed') === '1';
     if (savedCollapsed) document.body.classList.add('sidebar-collapsed');
     syncSidebarCollapseUi(savedCollapsed);
   } catch {}
@@ -267,7 +267,7 @@ export function getCoreAndNavScript(transport: 'http' | 'vscode'): string {
     collapseSidebarBtn.addEventListener('click', () => {
       const collapsed = document.body.classList.toggle('sidebar-collapsed');
       syncSidebarCollapseUi(collapsed);
-      try { localStorage.setItem('sf-sdd-sidebar-collapsed', collapsed ? '1' : '0'); } catch {}
+      try { localStorage.setItem('billes-harness-sidebar-collapsed', collapsed ? '1' : '0'); } catch {}
     });
   }
 
@@ -486,7 +486,7 @@ export function getCoreAndNavScript(transport: 'http' | 'vscode'): string {
             body: JSON.stringify(payload),
           });
           if (r.ok && sandboxSaveStatus) {
-            sandboxSaveStatus.textContent = 'Saved to sf-sdd.config.json';
+            sandboxSaveStatus.textContent = 'Saved to harness.config.json';
             sandboxSaveStatus.className = 'pill pill-completed';
             sandboxSaveStatus.classList.remove('hidden');
             setTimeout(() => sandboxSaveStatus.classList.add('hidden'), 2500);

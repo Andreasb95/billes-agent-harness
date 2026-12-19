@@ -44,7 +44,7 @@ flowchart TD
 When a shared development sandbox is active:
 1. Before any Developer runs, the orchestrator batch-retrieves pre-existing planned files from the target sandbox in a single `sf project retrieve start` invocation and reports any **Org Drift** (SHA-256 diff vs. Git base).
 2. `write_project_file` and `edit_project_file` enforce a **Shared Sandbox Write Guard** and **Line-Shrinkage Guard**: overwriting an un-retrieved existing file or truncating >35% of a large file is blocked deterministically.
-3. **Local Millisecond Pre-Flight & Coverage Gates**: Missing companion `-meta.xml` files, malformed XML, `@IsTest(SeeAllData=true)`, and deprecated `System.assert*` calls are caught locally in milliseconds before invoking `sf project deploy validate`, alongside deterministic LWC Jest and per-class Apex coverage thresholds (`validation.minApexCoveragePct` in `sf-sdd.config.json`).
+3. **Local Millisecond Pre-Flight & Coverage Gates**: Missing companion `-meta.xml` files, malformed XML, `@IsTest(SeeAllData=true)`, and deprecated `System.assert*` calls are caught locally in milliseconds before invoking `sf project deploy validate`, alongside deterministic LWC Jest and per-class Apex coverage thresholds (`validation.minApexCoveragePct` in `harness.config.json`).
 
 ## Included Salesforce Skills (`.agent/skills/`)
 
@@ -75,7 +75,7 @@ Synced via `npm run sync:skills` ([scripts/sync-sf-skills.mjs](scripts/sync-sf-s
 
 ## Configurable Code Quality Tools (Reviewer)
 
-Copy [sf-sdd.config.example.json](sf-sdd.config.example.json) to `sf-sdd.config.json` in your Salesforce project root to enable automated quality checks before and during the **Critical Code Reviewer** stage:
+Copy [harness.config.example.json](harness.config.example.json) to `harness.config.json` in your Salesforce project root to enable automated quality checks before and during the **Critical Code Reviewer** stage:
 
 - **`sonarqube`**: Queries SonarQube / SonarCloud Quality Gate & open issues via Web API (`mode: "api"`) or runs `sonar-scanner` (`mode: "scanner"`). Reads tokens securely from an environment variable (default `SONAR_TOKEN`) or directly in memory via 1Password CLI (`"onePasswordRef": "op://Vault/Item/field"`, working in both CLI and VS Code). Alternatively, launch the CLI with `op run --env-file=".env.op" -- node dist/cli.js ...`.
 - **`sf-code-analyzer`**: Runs `sf code-analyzer run` against changed files with configurable `ruleSelector` and `severityThreshold`.
@@ -102,17 +102,17 @@ Link the CLI globally once from this repository:
 npm link
 ```
 
-Then run `sf-sdd` from inside any Salesforce DX project (either interactively, via the Visual Browser UI, or with a feature prompt):
+Then run `billes-harness` from inside any Salesforce DX project (either interactively, via the Visual Browser UI, or with a feature prompt):
 
 ```bash
 # Visual Browser UI widget (non-technical friendly)
-sf-sdd ui
+billes-harness ui
 
 # Interactive terminal mode
-sf-sdd
+billes-harness
 
 # Direct prompt and flags
-sf-sdd "Add an Account tier calculation service and trigger with validation rule" --dev-org dev-sandbox --base-branch main
+billes-harness "Add an Account tier calculation service and trigger with validation rule" --dev-org dev-sandbox --base-branch main
 ```
 
 Optional flags:
@@ -121,21 +121,21 @@ Optional flags:
 - `--base-branch <branch>`: Base Git branch to create the new feature branch from (if omitted, the CLI prompts the human).
 - `--yes` / `-y`: Auto-approve intermediate specification/plan gates (never bypasses human branch choice when unset, human deployment confirmation, or target deployment org selection).
 
-### Benchmark Evaluation Suite (`sf-sdd eval`)
+### Benchmark Evaluation Suite (`billes-harness eval`)
 
 ```bash
 # List the 6 built-in Salesforce SDD benchmark scenarios
-sf-sdd eval --list
+billes-harness eval --list
 
-# Run full evaluation suite or a specific scenario (writes Markdown + JSON scorecards to .sf-sdd/evals/)
-sf-sdd eval --scenario trigger-handler-one-per-object --provider anthropic
+# Run full evaluation suite or a specific scenario (writes Markdown + JSON scorecards to .harness/evals/)
+billes-harness eval --scenario trigger-handler-one-per-object --provider anthropic
 ```
 
 ### VS Code Copilot Chat & Command Palette
 
 The VS Code extension uses the modern **Language Model Tool** (`vscode.lm.registerTool`) and **Custom Agent** APIs (replacing legacy deprecated Chat Participants):
 
-- **Copilot Chat Custom Agent**: Select **Salesforce SDD** from the Copilot Chat Agent Picker (defined in [.github/agents/sf-sdd.agent.md](.github/agents/sf-sdd.agent.md)) and describe your Salesforce feature.
-- **Copilot Chat Tool Reference**: In Agent Mode, reference `#sfSddPipeline` directly in your prompt.
+- **Copilot Chat Custom Agent**: Select **Salesforce SDD** from the Copilot Chat Agent Picker (defined in [.github/agents/agent-harness.agent.md](.github/agents/agent-harness.agent.md)) and describe your Salesforce feature.
+- **Copilot Chat Tool Reference**: In Agent Mode, reference `#billesAgentHarness` directly in your prompt.
 - **Command Palette (Visual UI)**: Run `Salesforce SDD: Open Visual UI` (`Ctrl+Shift+P` / `Cmd+Shift+P`) to open the interactive Webview widget with a 7-step visual progress bar and inline approval/selection cards.
 - **Command Palette (Quick Input)**: Run `Salesforce SDD: Run Feature Pipeline` to execute the pipeline with live progress in the `Salesforce SDD Agent Harness` Output Channel.

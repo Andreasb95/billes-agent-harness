@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { FileText, LayoutGrid, Zap } from 'lucide-react';
 import { AttachedFileItem, FLOW_MODES, FlowMode, ProviderModelOption, SddRole, SfOrgInfo } from '../types';
 
 interface LauncherViewProps {
@@ -135,9 +136,8 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
         >
           <div className="flow-card-top">
             <div className="flow-card-icon">
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><polyline points="14 2 14 8 20 8" /><line x1="16" x2="8" y1="13" y2="13" /><line x1="16" x2="8" y1="17" y2="17" /></svg>
+              <FileText size={18} strokeWidth={1.9} aria-hidden="true" />
             </div>
-            <span className="pill pill-completed">Live</span>
           </div>
           <div>
             <h3 className="flow-card-title">SDD Flow</h3>
@@ -158,9 +158,8 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
         >
           <div className="flow-card-top">
             <div className="flow-card-icon">
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><rect width="7" height="7" x="3" y="3" rx="1" /><rect width="7" height="7" x="14" y="3" rx="1" /><rect width="7" height="7" x="14" y="14" rx="1" /><rect width="7" height="7" x="3" y="14" rx="1" /></svg>
+              <LayoutGrid size={18} strokeWidth={1.9} aria-hidden="true" />
             </div>
-            <span className="pill pill-completed">Live</span>
           </div>
           <div>
             <h3 className="flow-card-title">System Design</h3>
@@ -181,9 +180,8 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
         >
           <div className="flow-card-top">
             <div className="flow-card-icon">
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" /></svg>
+              <Zap size={18} strokeWidth={1.9} aria-hidden="true" />
             </div>
-            <span className="pill pill-completed">Live</span>
           </div>
           <div>
             <h3 className="flow-card-title">Build on the Go</h3>

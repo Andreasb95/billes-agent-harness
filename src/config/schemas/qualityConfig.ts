@@ -183,8 +183,8 @@ export const DEFAULT_DOCKER_SANDBOX_CONFIG = {
 };
 
 export const CopilotSandboxConfigSchema = z.object({
-  mode: SandboxModeSchema.default('copilot'),
-  enabled: z.boolean().default(true),
+  mode: SandboxModeSchema.default('none'),
+  enabled: z.boolean().default(false),
   addCurrentWorkingDirectory: z.boolean().default(true),
   sandboxMcpServers: z.boolean().default(true),
   sandboxLspServers: z.boolean().default(true),
@@ -198,8 +198,8 @@ export const CopilotSandboxConfigSchema = z.object({
 });
 
 export const DEFAULT_COPILOT_SANDBOX_CONFIG = {
-  mode: 'copilot' as const,
-  enabled: true,
+  mode: 'none' as const,
+  enabled: false,
   addCurrentWorkingDirectory: true,
   sandboxMcpServers: true,
   sandboxLspServers: true,
@@ -263,45 +263,108 @@ export type DockerSandboxConfig = z.infer<typeof DockerSandboxConfigSchema>;
 export type CopilotSandboxConfig = z.infer<typeof CopilotSandboxConfigSchema>;
 export type HarnessConfig = z.infer<typeof HarnessConfigSchema>;
 
-export const CONFIG_FILE_NAME = 'sf-sdd.config.json';
+export const CONFIG_FILE_NAME = 'harness.config.json';
+export const ALLOWED_HOSTS_FILE_NAME = 'allowed-hosts.json';
+export const WRITE_PATHS_FILE_NAME = 'allowed-paths.json';
 
-export async function loadHarnessConfig(workspaceRoot: string): Promise<HarnessConfig> {
-  const configPath = path.join(workspaceRoot, CONFIG_FILE_NAME);
+export const AllowedHostsFileSchema = z.object({
+  allowedHosts: z.array(z.string().min(1)).default([]),
+});
+
+export const WritePathsFileSchema = z.object({
+  readwritePaths: z.array(z.string().min(1)).default([]),
+});
+
+async function readOptionalJsonFile<T>(
+  filePath: string,
+  fileName: string,
+  schema: z.ZodType<T>
+): Promise<T | undefined> {
   let raw: string;
   try {
-    raw = await fs.readFile(configPath, 'utf-8');
+    raw = await fs.readFile(filePath, 'utf-8');
   } catch (err: unknown) {
     const nodeErr = err as { code?: string };
-    if (nodeErr.code === 'ENOENT') {
-      return {
-        provider: 'copilot',
-        orgStrategy: 'shared-sandbox',
-        scratchOrg: { ...DEFAULT_SCRATCH_ORG_CONFIG },
-        retries: { ...DEFAULT_RETRY_LIMITS },
-        budgets: { ...DEFAULT_BUDGETS },
-        validation: { ...DEFAULT_VALIDATION_CONFIG },
-        sandbox: { ...DEFAULT_COPILOT_SANDBOX_CONFIG },
-        reviewer: { qualityTools: [] },
-      };
-    }
+    if (nodeErr.code === 'ENOENT') return undefined;
     throw err;
   }
-
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'Invalid JSON';
-    throw new Error(`Failed to parse ${CONFIG_FILE_NAME}: ${msg}`);
+    throw new Error(`Failed to parse ${fileName}: ${msg}`);
   }
-
-  const validated = HarnessConfigSchema.safeParse(parsed);
+  const validated = schema.safeParse(parsed);
   if (!validated.success) {
     const details = validated.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ');
-    throw new Error(`Invalid ${CONFIG_FILE_NAME}: ${details}`);
+    throw new Error(`Invalid ${fileName}: ${details}`);
+  }
+  return validated.data;
+}
+
+export async function loadHarnessConfig(workspaceRoot: string): Promise<HarnessConfig> {
+  const configPath = path.join(workspaceRoot, CONFIG_FILE_NAME);
+  let baseConfig: HarnessConfig;
+  let raw: string | undefined;
+  try {
+    raw = await fs.readFile(configPath, 'utf-8');
+  } catch (err: unknown) {
+    const nodeErr = err as { code?: string };
+    if (nodeErr.code !== 'ENOENT') throw err;
   }
 
-  return validated.data;
+  if (raw === undefined) {
+    baseConfig = {
+      provider: 'copilot',
+      orgStrategy: 'shared-sandbox',
+      scratchOrg: { ...DEFAULT_SCRATCH_ORG_CONFIG },
+      retries: { ...DEFAULT_RETRY_LIMITS },
+      budgets: { ...DEFAULT_BUDGETS },
+      validation: { ...DEFAULT_VALIDATION_CONFIG },
+      sandbox: { ...DEFAULT_COPILOT_SANDBOX_CONFIG },
+      reviewer: { qualityTools: [] },
+    };
+  } else {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Invalid JSON';
+      throw new Error(`Failed to parse ${CONFIG_FILE_NAME}: ${msg}`);
+    }
+
+    const validated = HarnessConfigSchema.safeParse(parsed);
+    if (!validated.success) {
+      const details = validated.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ');
+      throw new Error(`Invalid ${CONFIG_FILE_NAME}: ${details}`);
+    }
+    baseConfig = validated.data;
+  }
+
+  const hostsFile = await readOptionalJsonFile(
+    path.join(workspaceRoot, ALLOWED_HOSTS_FILE_NAME),
+    ALLOWED_HOSTS_FILE_NAME,
+    AllowedHostsFileSchema
+  );
+  const pathsFile = await readOptionalJsonFile(
+    path.join(workspaceRoot, WRITE_PATHS_FILE_NAME),
+    WRITE_PATHS_FILE_NAME,
+    WritePathsFileSchema
+  );
+
+  if (hostsFile || pathsFile) {
+    baseConfig = {
+      ...baseConfig,
+      sandbox: {
+        ...baseConfig.sandbox,
+        ...(hostsFile ? { allowedHosts: hostsFile.allowedHosts } : {}),
+        ...(pathsFile ? { readwritePaths: pathsFile.readwritePaths } : {}),
+      },
+    };
+  }
+
+  return baseConfig;
 }
 
 export function getDefaultHarnessConfig(): HarnessConfig {
@@ -339,4 +402,26 @@ export async function saveHarnessConfig(workspaceRoot: string, rawConfig: unknow
   const configPath = path.join(workspaceRoot, CONFIG_FILE_NAME);
   await fs.writeFile(configPath, JSON.stringify(validated.data, null, 2) + '\n', 'utf-8');
   return validated.data;
+}
+
+export async function saveAllowedHostsConfig(workspaceRoot: string, allowedHosts: unknown): Promise<string[]> {
+  const validated = AllowedHostsFileSchema.safeParse({ allowedHosts });
+  if (!validated.success) {
+    const details = validated.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ');
+    throw new Error(`Invalid ${ALLOWED_HOSTS_FILE_NAME}: ${details}`);
+  }
+  const filePath = path.join(workspaceRoot, ALLOWED_HOSTS_FILE_NAME);
+  await fs.writeFile(filePath, JSON.stringify(validated.data, null, 2) + '\n', 'utf-8');
+  return validated.data.allowedHosts;
+}
+
+export async function saveWritePathsConfig(workspaceRoot: string, readwritePaths: unknown): Promise<string[]> {
+  const validated = WritePathsFileSchema.safeParse({ readwritePaths });
+  if (!validated.success) {
+    const details = validated.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ');
+    throw new Error(`Invalid ${WRITE_PATHS_FILE_NAME}: ${details}`);
+  }
+  const filePath = path.join(workspaceRoot, WRITE_PATHS_FILE_NAME);
+  await fs.writeFile(filePath, JSON.stringify(validated.data, null, 2) + '\n', 'utf-8');
+  return validated.data.readwritePaths;
 }

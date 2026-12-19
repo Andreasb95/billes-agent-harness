@@ -235,7 +235,7 @@ export async function runDevTestValidationCycle(
       );
       const checkpoint = await commitBranchChanges(
         adapter.workspaceRoot,
-        `chore(sf-sdd): developer checkpoint cycle ${cycle}`,
+        `chore(billes-harness): developer checkpoint cycle ${cycle}`,
         devFiles
       );
       if (checkpoint.committed) {

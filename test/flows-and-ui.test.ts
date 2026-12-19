@@ -5,9 +5,9 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { after, test } from 'node:test';
 
-const TEST_SPECS_ROOT = fsSync.mkdtempSync(path.join(os.tmpdir(), 'sf-sdd-test-specs-'));
-if (!process.env.SF_SDD_SPECS_ROOT) {
-  process.env.SF_SDD_SPECS_ROOT = TEST_SPECS_ROOT;
+const TEST_SPECS_ROOT = fsSync.mkdtempSync(path.join(os.tmpdir(), 'billes-harness-test-specs-'));
+if (!process.env.BILLES_SPECS_ROOT) {
+  process.env.BILLES_SPECS_ROOT = TEST_SPECS_ROOT;
 }
 after(async () => {
   await fs.rm(TEST_SPECS_ROOT, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {});
@@ -15,7 +15,7 @@ after(async () => {
 import { ROLE_POLICIES, isToolAllowed, resolveEffectiveTier } from '../src/config/agentPolicies.ts';
 import { getUiHtml } from '../src/adapters/ui/uiHtml.ts';
 import { UiEvent, WebUiHostAdapter } from '../src/adapters/ui/webUiHostAdapter.ts';
-import { runSalesforceSddPipeline } from '../src/core/sfSddOrchestrator.ts';
+import { runHarnessPipeline } from '../src/core/harnessOrchestrator.ts';
 import { saveSpecSession } from '../src/core/specStore.ts';
 import { loadLastWorkspaceRoot, startWebUiServer } from '../src/adapters/ui/webUiServer.ts';
 import { buildComparePrUrl, createFeatureBranch, getCurrentBranch } from '../src/tools/gitTools.ts';
@@ -95,8 +95,8 @@ test('VS Code extension manifest uses modern Language Model Tool and Custom Agen
   assert.ok(pkg.contributes?.commands?.some((c) => c.command === 'billes-agent-harness.openUi'));
   assert.ok(!pkg.activationEvents?.some((e) => e.startsWith('onChatParticipant:')));
 
-  const agentMd = await fs.readFile(path.join(process.cwd(), '.github', 'agents', 'sf-sdd.agent.md'), 'utf-8');
-  assert.match(agentMd, /sfSddPipeline/);
+  const agentMd = await fs.readFile(path.join(process.cwd(), '.github', 'agents', 'agent-harness.agent.md'), 'utf-8');
+  assert.match(agentMd, /billesAgentHarness/);
 });
 
 test('WebUiHostAdapter resolves approval/input gates and getUiHtml renders both transports', async () => {
@@ -148,8 +148,8 @@ test('WebUiHostAdapter resolves approval/input gates and getUiHtml renders both 
 });
 
 test('startWebUiServer reports isSalesforceProject and allows switching workspaceRoot', async () => {
-  const tmpDir1 = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-ws1-'));
-  const tmpDir2 = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-ws2-'));
+  const tmpDir1 = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-ws1-'));
+  const tmpDir2 = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-ws2-'));
   const stateFilePath = path.join(tmpDir1, 'ui-state.json');
   await fs.writeFile(path.join(tmpDir2, 'sfdx-project.json'), '{"packageDirectories":[]}', 'utf8');
 
@@ -197,7 +197,7 @@ test('getUiHtml renders upgraded tabs, settings modal, and stop button', () => {
 });
 
 test('startWebUiServer serves /api/config, /api/cancel, and DELETE /api/spec', async () => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-ui-api-'));
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-ui-api-'));
   const server = await startWebUiServer(tmpDir, { openBrowser: false, persistWorkspace: false });
   try {
     const cfgRes = await fetch(`${server.url}/api/config`, {
@@ -282,11 +282,11 @@ test('WebUiHostAdapter allows revise with empty feedback on PR deploy gate', asy
   assert.equal(result.feedback, '');
 });
 
-test('runSalesforceSddPipeline persists spec and emits spec_updated without stack overflow', async () => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-orch-'));
+test('runHarnessPipeline persists spec and emits spec_updated without stack overflow', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-orch-'));
   let updatedCount = 0;
   try {
-    await runSalesforceSddPipeline('Add a simple Account field', {
+    await runHarnessPipeline('Add a simple Account field', {
       workspaceRoot: tmpDir,
       streamText: () => {},
       reportProgress: () => {},
@@ -314,8 +314,8 @@ test('runSalesforceSddPipeline persists spec and emits spec_updated without stac
   }
 });
 
-test('runSalesforceSddPipeline skips branch, sandbox, and dev/test when resuming from review stage', async () => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-resume-rev-'));
+test('runHarnessPipeline skips branch, sandbox, and dev/test when resuming from review stage', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-resume-rev-'));
   let promptInputCalled = false;
   let completionCalls = 0;
   try {
@@ -376,7 +376,7 @@ test('runSalesforceSddPipeline skips branch, sandbox, and dev/test when resuming
       updatedAt: new Date().toISOString(),
     });
 
-    await runSalesforceSddPipeline(
+    await runHarnessPipeline(
       '',
       {
         workspaceRoot: tmpDir,
@@ -462,12 +462,11 @@ test('getUiHtml renders Context Window tab, usage bar, startup overlay, skipTest
   assert.ok(html.includes('budgetCreditsInput'));
   assert.ok(html.includes('quickModelSelect'));
   assert.ok(html.includes('providerSelect'));
-  assert.ok(html.includes('Evals &'));
-  assert.ok(html.includes('evalsPanel'));
+  assert.ok(!html.includes('data-nav="evals"'));
 });
 
 test('startWebUiServer exposes evalScenarios in /api/context and serves /api/evals', async () => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-ui-evals-'));
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-ui-evals-'));
   const server = await startWebUiServer(tmpDir, { openBrowser: false, persistWorkspace: false, skipOrgLookup: true });
   try {
     const ctxRes = await fetch(`${server.url}/api/context`);
@@ -546,12 +545,12 @@ test('shouldAutoResolveBlockers auto-resolves technical/file-scope/dependency bl
 });
 
 test('runFlowPipeline executes System Design (Architect Sparring) with revision loop and zero code changes', async () => {
-  const { runFlowPipeline } = await import('../src/core/sfSddOrchestrator.ts');
+  const { runFlowPipeline } = await import('../src/core/harnessOrchestrator.ts');
   const { listSpecSessions, loadSpecSession } = await import('../src/core/specStore.ts');
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-sysdesign-'));
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-sysdesign-'));
   const specsRoot = path.join(tmpDir, 'specs');
-  const prevSpecsRoot = process.env.SF_SDD_SPECS_ROOT;
-  process.env.SF_SDD_SPECS_ROOT = specsRoot;
+  const prevSpecsRoot = process.env.BILLES_SPECS_ROOT;
+  process.env.BILLES_SPECS_ROOT = specsRoot;
 
   try {
     await fs.writeFile(
@@ -630,19 +629,19 @@ test('runFlowPipeline executes System Design (Architect Sparring) with revision 
     assert.ok(full.transcript.includes('**You:** Design Order to ERP integration'));
     assert.ok(full.transcript.includes('**You:** Compare Platform Events vs CDC more explicitly.'));
   } finally {
-    if (prevSpecsRoot === undefined) delete process.env.SF_SDD_SPECS_ROOT;
-    else process.env.SF_SDD_SPECS_ROOT = prevSpecsRoot;
+    if (prevSpecsRoot === undefined) delete process.env.BILLES_SPECS_ROOT;
+    else process.env.BILLES_SPECS_ROOT = prevSpecsRoot;
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
 
 test('runFlowPipeline executes Build on the Go rapid prototyping with iterative revisions', async () => {
-  const { runFlowPipeline } = await import('../src/core/sfSddOrchestrator.ts');
+  const { runFlowPipeline } = await import('../src/core/harnessOrchestrator.ts');
   const { listSpecSessions, loadSpecSession } = await import('../src/core/specStore.ts');
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-botg-'));
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-botg-'));
   const specsRoot = path.join(tmpDir, 'specs');
-  const prevSpecsRoot = process.env.SF_SDD_SPECS_ROOT;
-  process.env.SF_SDD_SPECS_ROOT = specsRoot;
+  const prevSpecsRoot = process.env.BILLES_SPECS_ROOT;
+  process.env.BILLES_SPECS_ROOT = specsRoot;
 
   try {
     await fs.writeFile(
@@ -709,8 +708,8 @@ test('runFlowPipeline executes Build on the Go rapid prototyping with iterative 
     const written = await fs.readFile(path.join(tmpDir, 'force-app/main/default/classes/QuickProto.cls'), 'utf-8');
     assert.ok(written.includes('count()'));
   } finally {
-    if (prevSpecsRoot === undefined) delete process.env.SF_SDD_SPECS_ROOT;
-    else process.env.SF_SDD_SPECS_ROOT = prevSpecsRoot;
+    if (prevSpecsRoot === undefined) delete process.env.BILLES_SPECS_ROOT;
+    else process.env.BILLES_SPECS_ROOT = prevSpecsRoot;
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
@@ -725,12 +724,12 @@ test('getUiHtml renders System Design and Build on the Go as live flows without 
 });
 
 test('runFlowPipeline supports optional agentRole and runs without requiring all skills', async () => {
-  const { runFlowPipeline } = await import('../src/core/sfSddOrchestrator.ts');
+  const { runFlowPipeline } = await import('../src/core/harnessOrchestrator.ts');
   const { loadSpecSession, listSpecSessions } = await import('../src/core/specStore.ts');
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-agent-opt-'));
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-agent-opt-'));
   const specsRoot = path.join(tmpDir, 'specs');
-  const prevSpecsRoot = process.env.SF_SDD_SPECS_ROOT;
-  process.env.SF_SDD_SPECS_ROOT = specsRoot;
+  const prevSpecsRoot = process.env.BILLES_SPECS_ROOT;
+  process.env.BILLES_SPECS_ROOT = specsRoot;
 
   try {
     await fs.writeFile(
@@ -783,15 +782,15 @@ test('runFlowPipeline supports optional agentRole and runs without requiring all
     const latest = await loadSpecSession(tmpDir, summaries[0].id);
     assert.equal(latest.agentRole, 'reviewer');
   } finally {
-    if (prevSpecsRoot === undefined) delete process.env.SF_SDD_SPECS_ROOT;
-    else process.env.SF_SDD_SPECS_ROOT = prevSpecsRoot;
+    if (prevSpecsRoot === undefined) delete process.env.BILLES_SPECS_ROOT;
+    else process.env.BILLES_SPECS_ROOT = prevSpecsRoot;
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
 
 test('startWebUiServer persists Light/Dark theme locally in ui-state.json across server restarts', async () => {
   const { startWebUiServer, saveLastWorkspaceRoot, loadUiState } = await import('../src/adapters/ui/webUiServer.ts');
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-theme-'));
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-theme-'));
   const stateFilePath = path.join(tmpDir, 'ui-state.json');
 
   try {

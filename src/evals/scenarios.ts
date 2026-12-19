@@ -19,7 +19,7 @@ export interface EvalScenario {
 const BASE_SFDX_PROJECT_JSON = JSON.stringify(
   {
     packageDirectories: [{ path: 'force-app', default: true }],
-    name: 'sf-sdd-eval-fixture',
+    name: 'billes-eval-fixture',
     namespace: '',
     sfdcLoginUrl: 'https://login.salesforce.com',
     sourceApiVersion: '62.0',

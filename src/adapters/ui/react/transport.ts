@@ -2,7 +2,7 @@ import type { UiEvent } from '../uiEvents';
 
 declare global {
   interface Window {
-    __SF_SDD_TRANSPORT__?: 'http' | 'vscode';
+    __BILLES_HARNESS_TRANSPORT__?: 'http' | 'vscode';
     acquireVsCodeApi?: () => { postMessage: (msg: unknown) => void };
     mermaid?: {
       initialize: (cfg: Record<string, unknown>) => void;
@@ -14,7 +14,7 @@ declare global {
 let cachedVscodeApi: { postMessage: (msg: unknown) => void } | null = null;
 
 export function getTransport(): 'http' | 'vscode' {
-  return typeof window !== 'undefined' && window.__SF_SDD_TRANSPORT__ === 'vscode' ? 'vscode' : 'http';
+  return typeof window !== 'undefined' && window.__BILLES_HARNESS_TRANSPORT__ === 'vscode' ? 'vscode' : 'http';
 }
 
 function getVscodeApi() {

@@ -22,8 +22,8 @@ interface McpToolDef {
 
 const MCP_TOOLS: McpToolDef[] = [
   {
-    name: 'sf_sdd_get_config',
-    description: 'Read the active sf-sdd.config.json (orgStrategy, provider, validation, sandbox, budgets).',
+    name: 'billes_get_config',
+    description: 'Read the active harness.config.json (orgStrategy, provider, validation, sandbox, budgets).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -36,7 +36,7 @@ const MCP_TOOLS: McpToolDef[] = [
     },
   },
   {
-    name: 'sf_sdd_fingerprint',
+    name: 'billes_fingerprint',
     description: 'Inspect the Salesforce codebase fingerprint (mocking framework, triggers, SObjects, conventions).',
     inputSchema: {
       type: 'object',
@@ -50,7 +50,7 @@ const MCP_TOOLS: McpToolDef[] = [
     },
   },
   {
-    name: 'sf_sdd_preflight',
+    name: 'billes_preflight',
     description: 'Run fast local XML & companion -meta.xml pre-flight checks on Salesforce files.',
     inputSchema: {
       type: 'object',
@@ -74,7 +74,7 @@ const MCP_TOOLS: McpToolDef[] = [
     },
   },
   {
-    name: 'sf_sdd_list_orgs',
+    name: 'billes_list_orgs',
     description: 'List authenticated Salesforce orgs and mark which ones are blocked Production/Dev Hub orgs.',
     inputSchema: {
       type: 'object',
@@ -95,7 +95,7 @@ const MCP_TOOLS: McpToolDef[] = [
     },
   },
   {
-    name: 'sf_sdd_validate',
+    name: 'billes_validate',
     description:
       'Run scoped Salesforce CLI dry-run validation (sf project deploy validate) against a non-production org.',
     inputSchema: {
@@ -127,7 +127,7 @@ const MCP_TOOLS: McpToolDef[] = [
     },
   },
   {
-    name: 'sf_sdd_list_specs',
+    name: 'billes_list_specs',
     description: 'List saved SDD specification sessions and their current stage/status.',
     inputSchema: {
       type: 'object',

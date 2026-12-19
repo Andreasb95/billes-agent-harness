@@ -2,6 +2,7 @@ import { CopilotClient, ModelInfo, SandboxConfig, ToolResultObject, approveAll }
 import { CopilotSandboxConfig, DEFAULT_COPILOT_SANDBOX_CONFIG } from '../config/schemas/qualityConfig';
 import { ContextWindowBreakdown, computeContextWindowBreakdown, estimateTokens } from '../core/contextWindow';
 import { ChatMessage, CompletionMeta, ToolDefinition } from '../core/hostAdapter';
+import { PipelineAbortedError } from '../core/telemetry';
 
 export interface ModelSelectionEvent {
   tier: 'fast' | 'standard' | 'reasoning';
@@ -28,17 +29,18 @@ export interface CopilotCliProviderOptions {
   maxAgentTurns?: number;
   sandbox?: CopilotSandboxConfig;
   workingDirectory?: string;
+  signal?: AbortSignal;
   onModelSelected?: (event: ModelSelectionEvent) => void;
   onUsage?: (event: UsageReportedEvent) => void;
   onContextWindow?: (breakdown: ContextWindowBreakdown) => void;
 }
 
 /**
- * Converts harness sandbox settings (plus optional `SF_SDD_SANDBOX` env override)
+ * Converts harness sandbox settings (plus optional `BILLES_SANDBOX` env override)
  * into `@github/copilot-sdk`'s `SandboxConfig`.
  */
 export function buildCopilotSdkSandboxConfig(cfg?: CopilotSandboxConfig): SandboxConfig {
-  const envFlag = process.env.SF_SDD_SANDBOX?.trim().toLowerCase();
+  const envFlag = process.env.BILLES_SANDBOX?.trim().toLowerCase();
   const resolved = cfg ?? DEFAULT_COPILOT_SANDBOX_CONFIG;
   const modeEnabled = resolved.mode ? resolved.mode === 'copilot' && resolved.enabled : resolved.enabled;
   const enabled =
@@ -153,7 +155,7 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
   }
 
   async function resolveModel(tier: 'fast' | 'standard' | 'reasoning'): Promise<string | undefined> {
-    const perTierEnv = process.env[`SF_SDD_MODEL_${tier.toUpperCase()}`];
+    const perTierEnv = process.env[`BILLES_MODEL_${tier.toUpperCase()}`];
     if (perTierEnv?.trim()) {
       return perTierEnv.trim();
     }
@@ -163,7 +165,7 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
       return configuredTier.trim();
     }
 
-    const explicit = options?.modelOverride || process.env.SF_SDD_MODEL || process.env.COPILOT_MODEL;
+    const explicit = options?.modelOverride || process.env.BILLES_MODEL || process.env.COPILOT_MODEL;
     if (explicit?.trim()) {
       return explicit.trim();
     }
@@ -176,7 +178,7 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
     }
 
     // Default standard/reasoning to Copilot Fusion unless disabled
-    if (!process.env.SF_SDD_DISABLE_FUSION) {
+    if (!process.env.BILLES_DISABLE_FUSION) {
       return 'fusion';
     }
 
@@ -190,7 +192,15 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
     tier: 'fast' | 'standard' | 'reasoning',
     meta?: CompletionMeta
   ): Promise<string> {
+    const effectiveSignal = meta?.signal ?? options?.signal;
+    if (effectiveSignal?.aborted) {
+      throw new PipelineAbortedError('Workflow aborted by user.');
+    }
+
     const chosenModel = await resolveModel(tier);
+    if (effectiveSignal?.aborted) {
+      throw new PipelineAbortedError('Workflow aborted by user.');
+    }
     options?.onModelSelected?.({
       tier,
       model: chosenModel ?? 'fusion',
@@ -329,17 +339,41 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
         ? [...messages].reverse().find((m) => m.role === 'user')?.content ?? prompt
         : prompt;
 
+      let onSignalAbort: (() => void) | undefined;
+      const signalAbortPromise = effectiveSignal
+        ? new Promise<never>((_, reject) => {
+            onSignalAbort = () => {
+              const err = new PipelineAbortedError('Workflow aborted by user.');
+              abortReasonError = err;
+              void session?.abort().catch(() => {});
+              reject(err);
+            };
+            if (effectiveSignal.aborted) {
+              onSignalAbort();
+            } else {
+              effectiveSignal.addEventListener('abort', onSignalAbort, { once: true });
+            }
+          })
+        : undefined;
+
       try {
-        const result = await session.sendAndWait({ prompt: turnPrompt }, options?.timeoutMs ?? 3_600_000);
+        const sendPromise = session.sendAndWait({ prompt: turnPrompt }, options?.timeoutMs ?? 3_600_000);
+        const result = signalAbortPromise
+          ? await Promise.race([sendPromise, signalAbortPromise])
+          : await sendPromise;
         if (abortReasonError) {
           throw abortReasonError;
         }
         return result?.data.content ?? '';
       } finally {
+        if (effectiveSignal && onSignalAbort) {
+          effectiveSignal.removeEventListener('abort', onSignalAbort);
+        }
         unsubscribeTurn();
         unsubscribeUsage();
-        if (!sessionKey) {
-          await session.disconnect();
+        if (!sessionKey || effectiveSignal?.aborted) {
+          if (sessionKey) activeSessions.delete(sessionKey);
+          await session.disconnect().catch(() => {});
         }
       }
     };
@@ -347,6 +381,9 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
     try {
       return await runWithModel(chosenModel);
     } catch (err: unknown) {
+      if (err instanceof PipelineAbortedError || effectiveSignal?.aborted) {
+        throw err instanceof PipelineAbortedError ? err : new PipelineAbortedError('Workflow aborted by user.');
+      }
       const msg = err instanceof Error ? err.message : String(err);
       if (chosenModel && /Model .* is not available/i.test(msg)) {
         // Retry once letting Copilot CLI select its default available model

@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { ArrowRight, Ban, Box, Folder, Globe, Shield } from 'lucide-react';
 import { HarnessConfig } from '../types';
 
 interface SandboxViewProps {
@@ -6,6 +7,8 @@ interface SandboxViewProps {
   dockerStatus: { available: boolean; detail?: string } | null;
   onSaveSandbox: (sandbox: NonNullable<HarnessConfig['sandbox']>) => Promise<void>;
   onCheckDocker: () => Promise<void>;
+  onOpenAllowlist: () => void;
+  onOpenWritePaths: () => void;
 }
 
 export const SandboxView: React.FC<SandboxViewProps> = ({
@@ -13,12 +16,12 @@ export const SandboxView: React.FC<SandboxViewProps> = ({
   dockerStatus,
   onSaveSandbox,
   onCheckDocker,
+  onOpenAllowlist,
+  onOpenWritePaths,
 }) => {
   const sb = qualityConfig?.sandbox;
-  const [mode, setMode] = useState<'copilot' | 'docker' | 'none'>(sb?.mode || 'copilot');
-  const [copilotEnabled, setCopilotEnabled] = useState<boolean>(sb?.enabled ?? true);
-  const [copilotWritePaths, setCopilotWritePaths] = useState((sb?.readwritePaths || []).join(', '));
-  const [copilotNetDomains, setCopilotNetDomains] = useState((sb?.allowedHosts || []).join(', '));
+  const [mode, setMode] = useState<'copilot' | 'docker' | 'none'>(sb?.mode || 'none');
+  const [copilotEnabled, setCopilotEnabled] = useState<boolean>(sb?.enabled ?? false);
   const [dockerImage, setDockerImage] = useState(sb?.docker?.image || 'node:20-bookworm-slim');
   const [dockerNetwork, setDockerNetwork] = useState<'none' | 'bridge' | 'host'>(sb?.docker?.networkMode || 'none');
   const [dockerMemory, setDockerMemory] = useState(sb?.docker?.memoryLimit || '2g');
@@ -28,10 +31,8 @@ export const SandboxView: React.FC<SandboxViewProps> = ({
 
   useEffect(() => {
     if (!sb) return;
-    setMode(sb.mode || 'copilot');
-    setCopilotEnabled(sb.enabled ?? true);
-    setCopilotWritePaths((sb.readwritePaths || []).join(', '));
-    setCopilotNetDomains((sb.allowedHosts || []).join(', '));
+    setMode(sb.mode || 'none');
+    setCopilotEnabled(sb.enabled ?? false);
     if (sb.docker) {
       setDockerImage(sb.docker.image || 'node:20-bookworm-slim');
       setDockerNetwork(sb.docker.networkMode || 'none');
@@ -40,8 +41,6 @@ export const SandboxView: React.FC<SandboxViewProps> = ({
       setDockerMountMode(sb.docker.mountMode || 'rw');
     }
   }, [sb]);
-
-  const parseCsv = (v: string) => v.split(',').map((x) => x.trim()).filter(Boolean);
 
   const handleSave = async () => {
     setSaving(true);
@@ -56,8 +55,8 @@ export const SandboxView: React.FC<SandboxViewProps> = ({
         allowBypass: sb?.allowBypass ?? false,
         allowDevToolAccess: sb?.allowDevToolAccess ?? true,
         readonlyPaths: sb?.readonlyPaths || [],
-        readwritePaths: parseCsv(copilotWritePaths),
-        allowedHosts: parseCsv(copilotNetDomains),
+        readwritePaths: sb?.readwritePaths || [],
+        allowedHosts: sb?.allowedHosts || [],
         docker: {
           image: dockerImage.trim() || 'node:20-bookworm-slim',
           networkMode: dockerNetwork,
@@ -86,9 +85,9 @@ export const SandboxView: React.FC<SandboxViewProps> = ({
           <button type="button" className={`flow-mode-card${mode === 'copilot' ? ' active' : ''}`} data-sandbox-mode="copilot" onClick={() => setMode('copilot')}>
             <div className="flow-card-top">
               <div className="flow-card-icon">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" /></svg>
+                <Shield size={18} strokeWidth={1.9} aria-hidden="true" />
               </div>
-              <span className="pill pill-completed">Default</span>
+              <span className="pill pill-open">OS Sandbox</span>
             </div>
             <div>
               <h3 className="flow-card-title">Copilot SDK Sandbox</h3>
@@ -103,7 +102,7 @@ export const SandboxView: React.FC<SandboxViewProps> = ({
           <button type="button" className={`flow-mode-card${mode === 'docker' ? ' active' : ''}`} data-sandbox-mode="docker" onClick={() => setMode('docker')}>
             <div className="flow-card-top">
               <div className="flow-card-icon">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z" /></svg>
+                <Box size={18} strokeWidth={1.9} aria-hidden="true" />
               </div>
               <span className="pill pill-open">Container</span>
             </div>
@@ -120,9 +119,9 @@ export const SandboxView: React.FC<SandboxViewProps> = ({
           <button type="button" className={`flow-mode-card${mode === 'none' ? ' active' : ''}`} data-sandbox-mode="none" onClick={() => setMode('none')}>
             <div className="flow-card-top">
               <div className="flow-card-icon">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10" /><line x1="4.93" x2="19.07" y1="4.93" y2="19.07" /></svg>
+                <Ban size={18} strokeWidth={1.9} aria-hidden="true" />
               </div>
-              <span className="pill pill-minor">Unisolated</span>
+              <span className="pill pill-completed">Default</span>
             </div>
             <div>
               <h3 className="flow-card-title">None (Host)</h3>
@@ -139,18 +138,26 @@ export const SandboxView: React.FC<SandboxViewProps> = ({
         {mode === 'copilot' && (
           <div id="sandboxConfigCopilot" className="sandbox-config-panel">
             <h3>Copilot SDK OS Sandbox Policy</h3>
-            <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10, fontWeight: 500, cursor: 'pointer' }}>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12, fontWeight: 500, cursor: 'pointer' }}>
               <input type="checkbox" style={{ width: 'auto' }} checked={copilotEnabled} onChange={(e) => setCopilotEnabled(e.target.checked)} />
               <span>Enable Copilot OS Sandbox</span>
             </label>
-            <div className="row">
-              <div>
-                <label htmlFor="sbCopilotWritePaths">Read/Write Paths (comma-separated)</label>
-                <input id="sbCopilotWritePaths" type="text" value={copilotWritePaths} onChange={(e) => setCopilotWritePaths(e.target.value)} />
+            <div className="subcard" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+              <div style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
+                <strong>{(sb?.allowedHosts || []).length}</strong> allowed hosts &middot;{' '}
+                <strong>{(sb?.readwritePaths || []).length}</strong> extra allowed paths configured
               </div>
-              <div>
-                <label htmlFor="sbCopilotNetDomains">Allowed Hosts (comma-separated)</label>
-                <input id="sbCopilotNetDomains" type="text" value={copilotNetDomains} onChange={(e) => setCopilotNetDomains(e.target.value)} />
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button type="button" className="btn-secondary btn-sm btn-with-icon" onClick={onOpenAllowlist}>
+                  <Globe size={14} strokeWidth={2} aria-hidden="true" />
+                  <span>Allowed Hosts</span>
+                  <ArrowRight size={13} strokeWidth={2} aria-hidden="true" />
+                </button>
+                <button type="button" className="btn-secondary btn-sm btn-with-icon" onClick={onOpenWritePaths}>
+                  <Folder size={14} strokeWidth={2} aria-hidden="true" />
+                  <span>Allowed Paths</span>
+                  <ArrowRight size={13} strokeWidth={2} aria-hidden="true" />
+                </button>
               </div>
             </div>
           </div>

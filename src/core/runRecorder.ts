@@ -33,12 +33,12 @@ export interface RunRecording {
 
 /**
  * Wraps an IdeHostAdapter so every `generateCompletion` response and any
- * `write_project_file` calls executed during it are recorded to `.sf-sdd/recordings/`.
+ * `write_project_file` calls executed during it are recorded to `.harness/recordings/`.
  */
 export function createRunRecorder(
   adapter: IdeHostAdapter,
   featureRequest: string,
-  recordingsDir = path.join(adapter.workspaceRoot, '.sf-sdd', 'recordings')
+  recordingsDir = path.join(adapter.workspaceRoot, '.harness', 'recordings')
 ): { adapter: IdeHostAdapter; save: () => Promise<string>; getRecording: () => RunRecording } {
   const completions: RecordedCompletion[] = [];
   const startedAt = new Date().toISOString();

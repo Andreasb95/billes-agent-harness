@@ -1,4 +1,6 @@
 import React, { useState } from 'react';
+import * as Dialog from '@radix-ui/react-dialog';
+import { Eye, History, Play, Plus, Search, Trash2, X } from 'lucide-react';
 import { FLOW_MODES, SpecSummary } from '../types';
 
 interface HistoryViewProps {
@@ -35,23 +37,29 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     return matchesStatus && matchesSearch;
   });
 
+  const specToDelete = confirmDeleteId ? specs.find((s) => s.id === confirmDeleteId) || null : null;
+
   return (
     <section id="view-history" className="view-section active">
       <div className="card" id="historyCard">
         <div className="card-header-row">
           <h2>Spec History</h2>
-          <button id="newSpecBtn" className="btn-primary btn-sm" type="button" onClick={onNewSpec}>
-            + New Spec
+          <button id="newSpecBtn" className="btn-primary btn-sm btn-with-icon" type="button" onClick={onNewSpec}>
+            <Plus size={14} strokeWidth={2.2} aria-hidden="true" />
+            <span>New Spec</span>
           </button>
         </div>
         <div className="history-filters">
-          <input
-            id="specSearchInput"
-            type="search"
-            placeholder="Search specs by title, branch, or stage..."
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-          />
+          <div className="search-input-wrap">
+            <Search size={14} strokeWidth={2} className="search-input-icon" aria-hidden="true" />
+            <input
+              id="specSearchInput"
+              type="search"
+              placeholder="Search specs by title, branch, or stage..."
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+          </div>
           <select id="specStatusFilter" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
             <option value="all">All Statuses</option>
             <option value="open">Open</option>
@@ -62,9 +70,17 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
         </div>
         <div id="specList" className="spec-list">
           {filtered.length === 0 ? (
-            <span className="empty-feed">
-              {specs.length === 0 ? 'No specs recorded yet.' : 'No matching specs found.'}
-            </span>
+            <div className="empty-state-box">
+              <History size={28} strokeWidth={1.6} className="empty-state-icon" aria-hidden="true" />
+              <div className="empty-state-title">
+                {specs.length === 0 ? 'No Specs Recorded Yet' : 'No Matching Specs Found'}
+              </div>
+              <div className="empty-state-desc">
+                {specs.length === 0
+                  ? 'Start a new SDD, System Design, or Prototyping flow to see your spec history here.'
+                  : 'Try clearing or adjusting your search query or status filter.'}
+              </div>
+            </div>
           ) : (
             filtered.map((s) => {
               const flowLabel = FLOW_MODES[s.flowMode || 'sdd']?.name || 'SDD Flow';
@@ -84,50 +100,30 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                     </div>
                   </div>
                   <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
-                    <button type="button" className="btn-secondary btn-sm" onClick={() => onViewSpec(s.id)}>
-                      View
+                    <button type="button" className="btn-secondary btn-sm btn-with-icon" onClick={() => onViewSpec(s.id)}>
+                      <Eye size={13} strokeWidth={2} aria-hidden="true" />
+                      <span>View</span>
                     </button>
                     {s.status !== 'completed' && (
                       <button
                         type="button"
-                        className="btn-primary btn-sm"
+                        className="btn-primary btn-sm btn-with-icon"
                         disabled={isRunning}
                         onClick={() => onResumeSpec(s.id)}
                       >
-                        Resume
+                        <Play size={13} strokeWidth={2} aria-hidden="true" />
+                        <span>Resume</span>
                       </button>
                     )}
-                    {confirmDeleteId === s.id ? (
-                      <>
-                        <button
-                          type="button"
-                          className="btn-danger btn-sm"
-                          disabled={isRunning}
-                          onClick={() => {
-                            setConfirmDeleteId(null);
-                            onDeleteSpec(s.id);
-                          }}
-                        >
-                          Confirm Delete
-                        </button>
-                        <button
-                          type="button"
-                          className="btn-secondary btn-sm"
-                          onClick={() => setConfirmDeleteId(null)}
-                        >
-                          Cancel
-                        </button>
-                      </>
-                    ) : (
-                      <button
-                        type="button"
-                        className="btn-danger btn-sm"
-                        disabled={isRunning}
-                        onClick={() => setConfirmDeleteId(s.id)}
-                      >
-                        Delete
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      className="btn-danger btn-sm btn-with-icon"
+                      disabled={isRunning}
+                      onClick={() => setConfirmDeleteId(s.id)}
+                    >
+                      <Trash2 size={13} strokeWidth={2} aria-hidden="true" />
+                      <span>Delete</span>
+                    </button>
                   </div>
                 </div>
               );
@@ -135,6 +131,48 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
           )}
         </div>
       </div>
+
+      <Dialog.Root open={Boolean(specToDelete)} onOpenChange={(open) => { if (!open) setConfirmDeleteId(null); }}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="imp-radix-overlay" />
+          <Dialog.Content className="card gate-card gate-modal confirm-modal radix-modal-centered" aria-describedby={undefined}>
+            <div className="gate-modal-header">
+              <Dialog.Title>Delete Spec?</Dialog.Title>
+              <Dialog.Close asChild>
+                <button className="btn-secondary btn-sm btn-with-icon" type="button" aria-label="Close">
+                  <X size={14} strokeWidth={2} aria-hidden="true" />
+                </button>
+              </Dialog.Close>
+            </div>
+            <p style={{ margin: '12px 0', color: 'var(--text-secondary)', fontSize: '0.9rem', lineHeight: 1.5 }}>
+              Are you sure you want to permanently delete{' '}
+              <strong>{specToDelete?.featureTitle || specToDelete?.id}</strong>? This action cannot be undone.
+            </p>
+            <div className="actions" style={{ justifyContent: 'flex-end', marginTop: 8 }}>
+              <Dialog.Close asChild>
+                <button type="button" className="btn-secondary btn-sm">
+                  Cancel
+                </button>
+              </Dialog.Close>
+              <button
+                type="button"
+                className="btn-danger btn-sm btn-with-icon"
+                disabled={isRunning}
+                onClick={() => {
+                  if (specToDelete) {
+                    const id = specToDelete.id;
+                    setConfirmDeleteId(null);
+                    onDeleteSpec(id);
+                  }
+                }}
+              >
+                <Trash2 size={13} strokeWidth={2} aria-hidden="true" />
+                <span>Confirm Delete</span>
+              </button>
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
     </section>
   );
 };

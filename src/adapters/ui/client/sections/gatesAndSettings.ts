@@ -830,7 +830,7 @@ export function getGatesAndSettingsScript(): string {
       });
       if (r.ok) {
         settingsBackdrop.classList.add('hidden');
-        showToast('Settings saved to sf-sdd.config.json', 'success');
+        showToast('Settings saved to harness.config.json', 'success');
         void refreshAvailableModels(currentConfig.provider);
         renderEvalsPanel();
       } else {

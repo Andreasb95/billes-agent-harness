@@ -6,7 +6,7 @@ import { createSfCliTool, createSfOrgListTool } from '../../tools/sfCliTool';
 import { loadSfdxProjectInfo } from '../../utils/sfdxProject';
 import { ChatMessage, IdeHostAdapter } from '../hostAdapter';
 import { loadRoleReferences } from '../referenceLoader';
-import type { RunPipelineOptions } from '../sfSddOrchestrator';
+import type { RunPipelineOptions } from '../harnessOrchestrator';
 import {
   askReviewGate,
   filterSkillIndexForRole,

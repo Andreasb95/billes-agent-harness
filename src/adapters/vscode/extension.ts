@@ -3,7 +3,7 @@ import * as vscode from 'vscode';
 import { loadHarnessConfig, saveHarnessConfig } from '../../config/schemas/qualityConfig';
 import { ContextWindowBreakdown, computeContextWindowBreakdown, estimateTokens } from '../../core/contextWindow';
 import { ChatMessage, CompletionMeta, IdeHostAdapter, ModelUsageUpdate, ToolDefinition } from '../../core/hostAdapter';
-import { runSalesforceSddPipeline } from '../../core/sfSddOrchestrator';
+import { runHarnessPipeline } from '../../core/harnessOrchestrator';
 import { createRunTelemetryWiring, launchCoordinatedRun } from '../shared/runSessionCoordinator';
 import {
   AttachedContextFile,
@@ -303,7 +303,7 @@ export function activate(context: vscode.ExtensionContext) {
         token
       );
 
-      await runSalesforceSddPipeline(options.input.featureRequest, adapter);
+      await runHarnessPipeline(options.input.featureRequest, adapter);
       return new vscode.LanguageModelToolResult([
         new vscode.LanguageModelTextPart(adapter.getTranscript() || 'Billes Agent Harness pipeline completed.'),
       ]);
@@ -353,7 +353,7 @@ export function activate(context: vscode.ExtensionContext) {
           },
           token
         );
-        await runSalesforceSddPipeline(featureRequest.trim(), adapter);
+        await runHarnessPipeline(featureRequest.trim(), adapter);
       }
     );
   });
@@ -366,7 +366,7 @@ export function activate(context: vscode.ExtensionContext) {
     }
 
     const panel = vscode.window.createWebviewPanel(
-      'sfSddVisualUi',
+      'billesVisualUi',
       'Billes Agent Harness',
       vscode.ViewColumn.One,
       { enableScripts: true, retainContextWhenHidden: true }
@@ -488,7 +488,7 @@ export function activate(context: vscode.ExtensionContext) {
           scenarioIds,
           provider: resolvedProvider,
           modelOverride: reqModel,
-          outputDir: path.join(workspaceRoot, '.sf-sdd', 'evals'),
+          outputDir: path.join(workspaceRoot, '.harness', 'evals'),
           ...(resolvedProvider === 'copilot'
             ? {
                 completionDriverFactory: () => (messages, tools, tier, meta) =>

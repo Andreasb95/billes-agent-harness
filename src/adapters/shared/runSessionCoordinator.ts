@@ -4,7 +4,7 @@ import { ContextWindowBreakdown } from '../../core/contextWindow';
 import { createLiveFrictionTracker } from '../../core/frictionCollector';
 import { ChatMessage, CompletionMeta, ToolDefinition } from '../../core/hostAdapter';
 import { FrictionMoment } from '../../core/improvementStore';
-import { runFlowPipeline } from '../../core/sfSddOrchestrator';
+import { runFlowPipeline } from '../../core/harnessOrchestrator';
 import { AttachedContextFile, FlowMode, listSpecSessions } from '../../core/specStore';
 import { PipelineAbortedError } from '../../core/telemetry';
 import { UsageEventInput, UsageTracker } from '../../core/usageTracker';

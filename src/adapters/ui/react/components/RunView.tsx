@@ -15,8 +15,6 @@ import {
 import {
   AgentActivityItem,
   ContextWindowBreakdown,
-  EvalScenarioMeta,
-  EvalSuiteReport,
   FlowMode,
   GateRequestEvent,
   ModelUsageInfo,
@@ -27,7 +25,6 @@ import {
   ToolActivityInfo,
   WorkflowUsageSummary,
 } from '../types';
-import { EvalsView } from './EvalsView';
 import { MarkdownView } from './MarkdownView';
 
 interface RunViewProps {
@@ -46,16 +43,11 @@ interface RunViewProps {
   modelUsages: ModelUsageInfo[];
   contextWindows: ContextWindowBreakdown[];
   activeGate: GateRequestEvent | null;
-  evalScenarios: EvalScenarioMeta[];
-  latestEvalReport?: EvalSuiteReport;
-  isEvalRunning: boolean;
-  evalProgressMsg: string;
   onSelectTab: (tab: RunTabKey) => void;
   onChatReply: (gateId: string, feedback: string) => void;
   onChatApprove: (gateId: string) => void;
   onChatCancel: (gateId: string) => void;
   onStopRun: () => void;
-  onRunEval: (scenarioIds: string[]) => void;
   onNavigate: (nav: NavKey, tab?: RunTabKey) => void;
   onToast: (msg: string, variant?: 'info' | 'success' | 'error') => void;
 }
@@ -122,16 +114,11 @@ export const RunView: React.FC<RunViewProps> = ({
   modelUsages,
   contextWindows,
   activeGate,
-  evalScenarios,
-  latestEvalReport,
-  isEvalRunning,
-  evalProgressMsg,
   onSelectTab,
   onChatReply,
   onChatApprove,
   onChatCancel,
   onStopRun,
-  onRunEval,
   onNavigate,
   onToast,
 }) => {
@@ -326,9 +313,6 @@ export const RunView: React.FC<RunViewProps> = ({
           )}
           <button type="button" className={`tab-btn${activeRunTab === 'context' ? ' active' : ''}`} data-tab="context" onClick={() => onSelectTab('context')}>
             Context Window <span id="tabCountContext" className="tab-count">{contextWindows.length}</span>
-          </button>
-          <button type="button" className={`tab-btn${activeRunTab === 'evals' ? ' active' : ''}`} data-tab="evals" onClick={() => onSelectTab('evals')}>
-            Evals &amp; Benchmarks <span id="tabCountEvals" className="tab-count">{evalScenarios.length}</span>
           </button>
         </div>
 
@@ -937,20 +921,6 @@ export const RunView: React.FC<RunViewProps> = ({
           </div>
         )}
 
-        {/* TAB: EVALS & BENCHMARKS */}
-        {activeRunTab === 'evals' && (
-          <div id="tab-evals" className="tab-panel active">
-            <EvalsView
-              embedded
-              evalScenarios={evalScenarios}
-              latestEvalReport={latestEvalReport}
-              isEvalRunning={isEvalRunning}
-              isRunning={isRunning}
-              evalProgressMsg={evalProgressMsg}
-              onRunEval={onRunEval}
-            />
-          </div>
-        )}
       </div>
     </section>
   );

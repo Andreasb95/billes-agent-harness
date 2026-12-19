@@ -19,8 +19,11 @@ function resolveUiClientScript(): string {
   throw new Error('React UI client bundle (dist/ui-client.js) not found. Run "npm run build" first.');
 }
 
-export function getUiHtml(transport: 'http' | 'vscode', initialTheme?: 'light' | 'dark'): string {
-  const serverThemeLiteral = initialTheme === 'light' || initialTheme === 'dark' ? JSON.stringify(initialTheme) : 'null';
+export function getUiHtml(transport: 'http' | 'vscode', initialTheme?: 'light' | 'dark' | 'cyberpunk'): string {
+  const serverThemeLiteral =
+    initialTheme === 'light' || initialTheme === 'dark' || initialTheme === 'cyberpunk'
+      ? JSON.stringify(initialTheme)
+      : 'null';
   const clientScript = resolveUiClientScript().replace(/<\/script>/gi, '<\\/script>');
 
   return `<!DOCTYPE html>
@@ -34,8 +37,8 @@ export function getUiHtml(transport: 'http' | 'vscode', initialTheme?: 'light' |
 (function() {
   try {
     var serverTheme = ${serverThemeLiteral};
-    var t = (serverTheme === 'light' || serverTheme === 'dark') ? serverTheme : localStorage.getItem('sf-sdd-theme');
-    if (t !== 'light' && t !== 'dark') {
+    var t = (serverTheme === 'light' || serverTheme === 'dark' || serverTheme === 'cyberpunk') ? serverTheme : localStorage.getItem('billes-harness-theme');
+    if (t !== 'light' && t !== 'dark' && t !== 'cyberpunk') {
       t = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
     }
     document.documentElement.setAttribute('data-theme', t);
@@ -55,7 +58,7 @@ ${transport === 'http' ? '<script src="https://cdn.jsdelivr.net/npm/mermaid@11/d
   </div>
 </div>
 <div id="root"></div>
-<script>window.__SF_SDD_TRANSPORT__ = '${transport}';</script>
+<script>window.__BILLES_HARNESS_TRANSPORT__ = '${transport}';</script>
 <script>${clientScript}</script>
 </body>
 </html>`;

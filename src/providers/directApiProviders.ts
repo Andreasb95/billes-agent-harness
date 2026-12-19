@@ -47,11 +47,11 @@ function resolveDirectModel(
   tier: 'fast' | 'standard' | 'reasoning',
   options: DirectApiProviderOptions
 ): string {
-  const envTier = process.env[`SF_SDD_MODEL_${tier.toUpperCase()}`]?.trim();
+  const envTier = process.env[`BILLES_MODEL_${tier.toUpperCase()}`]?.trim();
   if (envTier) return envTier;
   const cfgTier = options.tierModels?.[tier]?.trim();
   if (cfgTier) return cfgTier;
-  const explicit = (options.modelOverride ?? process.env.SF_SDD_MODEL)?.trim();
+  const explicit = (options.modelOverride ?? process.env.BILLES_MODEL)?.trim();
   if (explicit) return explicit;
   return DEFAULT_TIER_MODELS[provider][tier];
 }

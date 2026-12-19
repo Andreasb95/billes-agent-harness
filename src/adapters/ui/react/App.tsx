@@ -1,6 +1,17 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Folder,
+  Info,
+  Maximize2,
+  Menu,
+  RefreshCw,
+  Square,
+} from 'lucide-react';
 import { GateModal, SettingsModal } from './components/Modals';
-import { EvalsView } from './components/EvalsView';
+import { AllowlistView } from './components/AllowlistView';
+import { WritePathsView } from './components/WritePathsView';
 import { HistoryView } from './components/HistoryView';
 import { ImprovementsView } from './components/ImprovementsView';
 import { LauncherView } from './components/LauncherView';
@@ -21,13 +32,12 @@ import {
 } from './types';
 
 function createInitialState(): AppState {
-  const initialTheme =
-    typeof document !== 'undefined' && document.documentElement.getAttribute('data-theme') === 'light'
-      ? 'light'
-      : 'dark';
+  const attrTheme = typeof document !== 'undefined' ? document.documentElement.getAttribute('data-theme') : null;
+  const initialTheme: 'light' | 'dark' | 'cyberpunk' =
+    attrTheme === 'light' || attrTheme === 'cyberpunk' ? attrTheme : 'dark';
   let collapsed = false;
   try {
-    collapsed = localStorage.getItem('sf-sdd-sidebar-collapsed') === '1';
+    collapsed = localStorage.getItem('billes-harness-sidebar-collapsed') === '1';
   } catch {}
 
   return {
@@ -78,6 +88,7 @@ function createInitialState(): AppState {
 export const App: React.FC = () => {
   const [state, setState] = useState<AppState>(createInitialState);
   const [projectBarOpen, setProjectBarOpen] = useState(false);
+  const [isStopping, setIsStopping] = useState(false);
 
   const showToast = useCallback((message: string, variant: ToastItem['variant'] = 'info') => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -207,6 +218,7 @@ export const App: React.FC = () => {
           };
         }
         case 'run_started':
+          setIsStopping(false);
           return {
             ...prev,
             isRunning: true,
@@ -324,6 +336,7 @@ export const App: React.FC = () => {
             badgeText: ev.report ? 'Evals Done' : 'Eval Failed',
           };
         case 'run_finished':
+          setIsStopping(false);
           return {
             ...prev,
             isRunning: false,
@@ -354,10 +367,11 @@ export const App: React.FC = () => {
 
   const toggleTheme = useCallback(() => {
     setState((prev) => {
-      const next = prev.theme === 'light' ? 'dark' : 'light';
+      const next: 'light' | 'dark' | 'cyberpunk' =
+        prev.theme === 'dark' ? 'cyberpunk' : prev.theme === 'cyberpunk' ? 'light' : 'dark';
       document.documentElement.setAttribute('data-theme', next);
       try {
-        localStorage.setItem('sf-sdd-theme', next);
+        localStorage.setItem('billes-harness-theme', next);
       } catch {}
       void sendToHost('theme', { theme: next }).catch(() => {});
       return { ...prev, theme: next };
@@ -368,7 +382,7 @@ export const App: React.FC = () => {
     setState((prev) => {
       const next = !prev.sidebarCollapsed;
       try {
-        localStorage.setItem('sf-sdd-sidebar-collapsed', next ? '1' : '0');
+        localStorage.setItem('billes-harness-sidebar-collapsed', next ? '1' : '0');
       } catch {}
       return { ...prev, sidebarCollapsed: next };
     });
@@ -513,17 +527,28 @@ export const App: React.FC = () => {
         ? 'Spec History'
         : state.activeNav === 'sandbox'
           ? 'Agent Sandbox'
+        : state.activeNav === 'allowlist'
+          ? 'Allowed Hosts'
+        : state.activeNav === 'writepaths'
+          ? 'Allowed Paths'
         : state.activeNav === 'improvements'
           ? 'Improvements'
-          : state.activeNav === 'evals' || state.activeRunTab === 'evals'
-            ? 'Evals & Benchmarks'
-            : 'Active Run';
+          : 'Active Run';
 
   return (
     <>
       <div id="toastContainer" className="toast-container" aria-live="polite">
         {state.toasts.map((t) => (
-          <div key={t.id} className={`toast toast-${t.variant}`}>{t.message}</div>
+          <div key={t.id} className={`toast toast-${t.variant}`}>
+            {t.variant === 'success' ? (
+              <CheckCircle2 size={15} strokeWidth={2} aria-hidden="true" />
+            ) : t.variant === 'error' ? (
+              <AlertCircle size={15} strokeWidth={2} aria-hidden="true" />
+            ) : (
+              <Info size={15} strokeWidth={2} aria-hidden="true" />
+            )}
+            <span>{t.message}</span>
+          </div>
         ))}
       </div>
 
@@ -534,7 +559,9 @@ export const App: React.FC = () => {
           activeNav={state.activeNav}
           theme={state.theme}
           sidebarCollapsed={state.sidebarCollapsed}
-          sandboxMode={state.qualityConfig?.sandbox?.mode || 'copilot'}
+          sandboxMode={state.qualityConfig?.sandbox?.mode || 'none'}
+          allowedHostsCount={(state.qualityConfig?.sandbox?.allowedHosts || []).length}
+          writePathsCount={(state.qualityConfig?.sandbox?.readwritePaths || []).length}
           activeProvider={state.qualityConfig?.provider || 'copilot'}
           historyCount={state.specs.length}
           newImprovementsCount={newImpCount}
@@ -557,7 +584,7 @@ export const App: React.FC = () => {
                 aria-label="Open menu"
                 onClick={() => setState((p) => ({ ...p, mobileMenuOpen: !p.mobileMenuOpen }))}
               >
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><line x1="3" x2="21" y1="6" y2="6" /><line x1="3" x2="21" y1="12" y2="12" /><line x1="3" x2="21" y1="18" y2="18" /></svg>
+                <Menu size={18} strokeWidth={2} aria-hidden="true" />
               </button>
               <div className="topbar-breadcrumb">
                 <div className="topbar-title-row">
@@ -575,7 +602,7 @@ export const App: React.FC = () => {
                   title="Switch Salesforce DX workspace folder"
                   onClick={() => setProjectBarOpen((v) => !v)}
                 >
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" /></svg>
+                  <Folder size={12} strokeWidth={2} aria-hidden="true" />
                   <span className="topbar-sub" id="workspaceLabel">
                     {state.workspaceRoot || 'Loading project context...'}
                   </span>
@@ -586,7 +613,7 @@ export const App: React.FC = () => {
             <div className="header-actions">
               <button
                 id="refreshContextBtn"
-                className="btn-secondary btn-sm"
+                className="btn-secondary btn-sm btn-with-icon"
                 type="button"
                 title="Refresh workspace context"
                 onClick={() => {
@@ -597,16 +624,23 @@ export const App: React.FC = () => {
                   }
                 }}
               >
+                <RefreshCw size={13} strokeWidth={2} aria-hidden="true" />
                 <span>Refresh</span>
               </button>
               {state.isRunning && (
                 <button
                   id="stopBtn"
-                  className="btn-danger btn-sm"
+                  className="btn-danger btn-sm btn-with-icon"
                   type="button"
-                  onClick={() => void sendToHost('cancel', {})}
+                  disabled={isStopping}
+                  onClick={() => {
+                    setIsStopping(true);
+                    showToast('Stopping workflow...', 'info');
+                    void sendToHost('cancel', {});
+                  }}
                 >
-                  Stop Workflow
+                  <Square size={12} strokeWidth={2.2} aria-hidden="true" />
+                  <span>{isStopping ? 'Stopping...' : 'Stop Workflow'}</span>
                 </button>
               )}
               <div className="badge">
@@ -649,11 +683,12 @@ export const App: React.FC = () => {
                   </div>
                   <button
                     id="reopenGateBtn"
-                    className="btn-primary btn-sm"
+                    className="btn-primary btn-sm btn-with-icon"
                     type="button"
                     onClick={() => setState((p) => ({ ...p, gateMinimized: false }))}
                   >
-                    Open Review Window
+                    <Maximize2 size={13} strokeWidth={2} aria-hidden="true" />
+                    <span>Open Review Window</span>
                   </button>
                 </div>
               </div>
@@ -705,16 +740,11 @@ export const App: React.FC = () => {
                 modelUsages={state.modelUsages}
                 contextWindows={state.contextWindows}
                 activeGate={state.activeGate}
-                evalScenarios={state.evalScenarios}
-                latestEvalReport={state.latestEvalReport}
-                isEvalRunning={state.isEvalRunning}
-                evalProgressMsg={state.evalProgressMsg}
                 onSelectTab={(tab) => setState((p) => ({ ...p, activeRunTab: tab }))}
                 onChatReply={(gateId, feedback) => runActionSafe('gate', { gateId, value: { action: 'revise', feedback } })}
                 onChatApprove={(gateId) => runActionSafe('gate', { gateId, value: { action: 'approve' } })}
                 onChatCancel={(gateId) => runActionSafe('gate', { gateId, value: { action: 'cancel' } })}
                 onStopRun={() => runActionSafe('cancel', {})}
-                onRunEval={(scenarioIds) => runActionSafe('run_eval', { scenarioIds })}
                 onNavigate={navigateTo}
                 onToast={showToast}
               />
@@ -724,6 +754,8 @@ export const App: React.FC = () => {
               <SandboxView
                 qualityConfig={state.qualityConfig}
                 dockerStatus={state.dockerStatus}
+                onOpenAllowlist={() => navigateTo('allowlist')}
+                onOpenWritePaths={() => navigateTo('writepaths')}
                 onCheckDocker={async () => {
                   const st = await fetchFromHost<{ available: boolean; detail?: string }>('/api/sandbox/docker-check');
                   if (st) setState((p) => ({ ...p, dockerStatus: st }));
@@ -735,14 +767,43 @@ export const App: React.FC = () => {
               />
             )}
 
-            {state.activeNav === 'evals' && (
-              <EvalsView
-                evalScenarios={state.evalScenarios}
-                latestEvalReport={state.latestEvalReport}
-                isEvalRunning={state.isEvalRunning}
-                isRunning={state.isRunning}
-                evalProgressMsg={state.evalProgressMsg}
-                onRunEval={(scenarioIds) => runActionSafe('run_eval', { scenarioIds })}
+            {state.activeNav === 'allowlist' && (
+              <AllowlistView
+                qualityConfig={state.qualityConfig}
+                onSaveAllowedHosts={async (allowedHosts) => {
+                  const res = await fetchFromHost<{ allowedHosts: string[]; config: HarnessConfig }>(
+                    '/api/sandbox/allowed-hosts',
+                    {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ allowedHosts }),
+                    }
+                  );
+                  if (res?.config) {
+                    setState((p) => ({ ...p, qualityConfig: res.config }));
+                    showToast('Saved allowed-hosts.json', 'success');
+                  }
+                }}
+              />
+            )}
+
+            {state.activeNav === 'writepaths' && (
+              <WritePathsView
+                qualityConfig={state.qualityConfig}
+                onSaveWritePaths={async (readwritePaths) => {
+                  const res = await fetchFromHost<{ readwritePaths: string[]; config: HarnessConfig }>(
+                    '/api/sandbox/allowed-paths',
+                    {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ readwritePaths }),
+                    }
+                  );
+                  if (res?.config) {
+                    setState((p) => ({ ...p, qualityConfig: res.config }));
+                    showToast('Saved allowed-paths.json', 'success');
+                  }
+                }}
               />
             )}
 

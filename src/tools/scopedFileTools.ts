@@ -78,7 +78,7 @@ const EditInputSchema = z.object({
 const MAX_FULL_READ_LINES = 300;
 const MAX_FULL_READ_CHARS = 12_000;
 const MAX_SEARCH_FILE_BYTES = 1_500_000;
-const IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', '.sf-sdd', '.sfdx', 'coverage']);
+const IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', '.harness', '.sfdx', 'coverage']);
 
 function resolveSafeWorkspacePath(workspaceRoot: string, relPath: string): { cleanRel: string; fullPath: string } {
   const trimmed = relPath.trim();

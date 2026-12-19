@@ -5,9 +5,9 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { after, test } from 'node:test';
 
-const TEST_SPECS_ROOT = fsSync.mkdtempSync(path.join(os.tmpdir(), 'sf-sdd-test-specs-'));
-if (!process.env.SF_SDD_SPECS_ROOT) {
-  process.env.SF_SDD_SPECS_ROOT = TEST_SPECS_ROOT;
+const TEST_SPECS_ROOT = fsSync.mkdtempSync(path.join(os.tmpdir(), 'billes-harness-test-specs-'));
+if (!process.env.BILLES_SPECS_ROOT) {
+  process.env.BILLES_SPECS_ROOT = TEST_SPECS_ROOT;
 }
 after(async () => {
   await fs.rm(TEST_SPECS_ROOT, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {});
@@ -15,7 +15,7 @@ after(async () => {
 import { ROLE_POLICIES, isToolAllowed, resolveEffectiveTier } from '../src/config/agentPolicies.ts';
 import { getUiHtml } from '../src/adapters/ui/uiHtml.ts';
 import { UiEvent, WebUiHostAdapter } from '../src/adapters/ui/webUiHostAdapter.ts';
-import { runSalesforceSddPipeline } from '../src/core/sfSddOrchestrator.ts';
+import { runHarnessPipeline } from '../src/core/harnessOrchestrator.ts';
 import { saveSpecSession } from '../src/core/specStore.ts';
 import { loadLastWorkspaceRoot, startWebUiServer } from '../src/adapters/ui/webUiServer.ts';
 import { buildComparePrUrl, createFeatureBranch, getCurrentBranch } from '../src/tools/gitTools.ts';
@@ -101,10 +101,10 @@ test('resolveEffectiveTier routes cheap models for low complexity and escalates 
 });
 
 test('runRecorder records completions and createReplayAdapter replays fixture deterministically', async () => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-replay-'));
-  const tmpSpecsRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-replay-specs-'));
-  const prevEnv = process.env.SF_SDD_SPECS_ROOT;
-  process.env.SF_SDD_SPECS_ROOT = tmpSpecsRoot;
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-replay-'));
+  const tmpSpecsRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-replay-specs-'));
+  const prevEnv = process.env.BILLES_SPECS_ROOT;
+  process.env.BILLES_SPECS_ROOT = tmpSpecsRoot;
 
   try {
     const fixtureRaw = await fs.readFile(path.join(process.cwd(), 'test', 'fixtures', 'sample-recording.json'), 'utf-8');
@@ -125,7 +125,7 @@ test('runRecorder records completions and createReplayAdapter replays fixture de
     const replayAdapter = createReplayAdapter(baseAdapter, recording);
     const recorder = createRunRecorder(replayAdapter, recording.featureRequest);
 
-    await runSalesforceSddPipeline(recording.featureRequest, recorder.adapter);
+    await runHarnessPipeline(recording.featureRequest, recorder.adapter);
 
     const writtenCls = await fs.readFile(
       path.join(tmpDir, 'force-app/main/default/classes/AccountHelper.cls'),
@@ -135,8 +135,8 @@ test('runRecorder records completions and createReplayAdapter replays fixture de
     const savedRecording = recorder.getRecording();
     assert.equal(savedRecording.completions.length, 5);
   } finally {
-    if (prevEnv === undefined) delete process.env.SF_SDD_SPECS_ROOT;
-    else process.env.SF_SDD_SPECS_ROOT = prevEnv;
+    if (prevEnv === undefined) delete process.env.BILLES_SPECS_ROOT;
+    else process.env.BILLES_SPECS_ROOT = prevEnv;
     await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {});
     await fs.rm(tmpSpecsRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {});
   }
@@ -285,7 +285,7 @@ test('createDirectApiProvider executes tool loops and reports cached tokens for 
 
 test('runEvalSuite scores 100/100 on trigger-handler-one-per-object and writes Markdown + JSON scorecards', async () => {
   assert.equal(EVAL_SCENARIOS.length, 6);
-  const tmpOut = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-eval-out-'));
+  const tmpOut = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-eval-out-'));
 
   try {
     const { report, jsonPath, markdownPath } = await runEvalSuite({
@@ -425,19 +425,27 @@ test('runEvalSuite scores 100/100 on trigger-handler-one-per-object and writes M
   }
 });
 
-test('HarnessConfigSchema defaults Copilot sandbox on and buildCopilotSdkSandboxConfig maps policies', () => {
+test('HarnessConfigSchema defaults sandbox to none and buildCopilotSdkSandboxConfig maps policies', () => {
   const defaultCfg = HarnessConfigSchema.parse({});
-  assert.equal(defaultCfg.sandbox.enabled, true);
+  assert.equal(defaultCfg.sandbox.mode, 'none');
+  assert.equal(defaultCfg.sandbox.enabled, false);
   assert.equal(defaultCfg.sandbox.sandboxMcpServers, true);
   assert.equal(defaultCfg.sandbox.allowBypass, false);
 
   const sdkDefault = buildCopilotSdkSandboxConfig(defaultCfg.sandbox);
-  assert.equal(sdkDefault.enabled, true);
-  assert.equal(sdkDefault.addCurrentWorkingDirectory, true);
-  assert.equal(sdkDefault.userPolicy, undefined);
+  assert.deepEqual(sdkDefault, { enabled: false });
+
+  const copilotOnCfg = HarnessConfigSchema.parse({
+    sandbox: { mode: 'copilot', enabled: true },
+  });
+  const sdkCopilotOn = buildCopilotSdkSandboxConfig(copilotOnCfg.sandbox);
+  assert.equal(sdkCopilotOn.enabled, true);
+  assert.equal(sdkCopilotOn.addCurrentWorkingDirectory, true);
+  assert.equal(sdkCopilotOn.userPolicy, undefined);
 
   const customCfg = HarnessConfigSchema.parse({
     sandbox: {
+      mode: 'copilot',
       enabled: true,
       allowBypass: true,
       readonlyPaths: ['/etc/ssl'],
@@ -452,16 +460,16 @@ test('HarnessConfigSchema defaults Copilot sandbox on and buildCopilotSdkSandbox
   assert.deepEqual(sdkCustom.userPolicy?.filesystem?.readwritePaths, ['./force-app']);
   assert.deepEqual(sdkCustom.userPolicy?.network?.allowedHosts, ['login.salesforce.com']);
 
-  const disabledSdk = buildCopilotSdkSandboxConfig({ ...defaultCfg.sandbox, enabled: false });
+  const disabledSdk = buildCopilotSdkSandboxConfig({ ...copilotOnCfg.sandbox, enabled: false });
   assert.deepEqual(disabledSdk, { enabled: false });
 
-  const prevEnv = process.env.SF_SDD_SANDBOX;
+  const prevEnv = process.env.BILLES_SANDBOX;
   try {
-    process.env.SF_SDD_SANDBOX = 'false';
-    assert.deepEqual(buildCopilotSdkSandboxConfig(defaultCfg.sandbox), { enabled: false });
+    process.env.BILLES_SANDBOX = 'false';
+    assert.deepEqual(buildCopilotSdkSandboxConfig(copilotOnCfg.sandbox), { enabled: false });
   } finally {
-    if (prevEnv === undefined) delete process.env.SF_SDD_SANDBOX;
-    else process.env.SF_SDD_SANDBOX = prevEnv;
+    if (prevEnv === undefined) delete process.env.BILLES_SANDBOX;
+    else process.env.BILLES_SANDBOX = prevEnv;
   }
 
   const html = getUiHtml('http');

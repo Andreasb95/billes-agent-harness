@@ -20,7 +20,7 @@
   "main": "./dist/extension.js",
   "bin": {
     "billes-agent-harness": "./dist/cli.js",
-    "sf-sdd": "./dist/cli.js"
+    "billes-harness": "./dist/cli.js"
   },
   "activationEvents": [
     "onLanguageModelTool:billes-agent-harness_runPipeline",
@@ -82,7 +82,7 @@
     "ui": "node dist/cli.js ui",
     "eval": "node dist/cli.js eval",
     "eval:list": "node dist/cli.js eval --list",
-    "sf-sdd": "node dist/cli.js"
+    "billes-harness": "node dist/cli.js"
   },
   "dependencies": {
     "@github/copilot-sdk": "^1.0.0",

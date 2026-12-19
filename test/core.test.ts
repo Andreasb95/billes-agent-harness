@@ -5,9 +5,9 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { after, test } from 'node:test';
 
-const TEST_SPECS_ROOT = fsSync.mkdtempSync(path.join(os.tmpdir(), 'sf-sdd-test-specs-'));
-if (!process.env.SF_SDD_SPECS_ROOT) {
-  process.env.SF_SDD_SPECS_ROOT = TEST_SPECS_ROOT;
+const TEST_SPECS_ROOT = fsSync.mkdtempSync(path.join(os.tmpdir(), 'billes-harness-test-specs-'));
+if (!process.env.BILLES_SPECS_ROOT) {
+  process.env.BILLES_SPECS_ROOT = TEST_SPECS_ROOT;
 }
 after(async () => {
   await fs.rm(TEST_SPECS_ROOT, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {});
@@ -15,7 +15,7 @@ after(async () => {
 import { ROLE_POLICIES, isToolAllowed, resolveEffectiveTier } from '../src/config/agentPolicies.ts';
 import { getUiHtml } from '../src/adapters/ui/uiHtml.ts';
 import { UiEvent, WebUiHostAdapter } from '../src/adapters/ui/webUiHostAdapter.ts';
-import { runSalesforceSddPipeline } from '../src/core/sfSddOrchestrator.ts';
+import { runHarnessPipeline } from '../src/core/harnessOrchestrator.ts';
 import { saveSpecSession } from '../src/core/specStore.ts';
 import { loadLastWorkspaceRoot, startWebUiServer } from '../src/adapters/ui/webUiServer.ts';
 import { buildComparePrUrl, createFeatureBranch, getCurrentBranch } from '../src/tools/gitTools.ts';
@@ -372,7 +372,7 @@ test('HarnessConfigSchema, loadHarnessConfig, and Reviewer quality tools work en
   };
   assert.equal(HarnessConfigSchema.safeParse(dupConfig).success, false);
 
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-quality-'));
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-quality-'));
   try {
     // Missing config returns empty qualityTools cleanly
     const defaultCfg = await loadHarnessConfig(tmpDir);
@@ -402,7 +402,7 @@ test('HarnessConfigSchema, loadHarnessConfig, and Reviewer quality tools work en
       },
     });
 
-    await fs.writeFile(path.join(tmpDir, 'sf-sdd.config.json'), JSON.stringify(cfg), 'utf-8');
+    await fs.writeFile(path.join(tmpDir, 'harness.config.json'), JSON.stringify(cfg), 'utf-8');
     const loaded = await loadHarnessConfig(tmpDir);
     assert.equal(loaded.reviewer.qualityTools.length, 2);
 
@@ -488,7 +488,7 @@ test('agentAssets resolves bundled .agent/ skills and references when run from a
 });
 
 test('specStore persists open/completed specs with attached files for history and resume', async () => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-specstore-'));
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-specstore-'));
   try {
     const id = createSpecId('Account Tier Pricing');
     const now = new Date().toISOString();
@@ -718,14 +718,14 @@ test('findOwningPackages locates owning developer and test packages', () => {
   assert.deepEqual(devOwners.testPackages.map((p) => p.id), []);
 });
 
-test('specStore stores specs under SF_SDD_SPECS_ROOT/<project-key> and migrates legacy .sf-sdd/specs', async () => {
-  const tmpProject = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-proj-'));
-  const tmpSpecsRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-specs-root-'));
-  const prevEnv = process.env.SF_SDD_SPECS_ROOT;
-  process.env.SF_SDD_SPECS_ROOT = tmpSpecsRoot;
+test('specStore stores specs under BILLES_SPECS_ROOT/<project-key> and migrates legacy .harness/specs', async () => {
+  const tmpProject = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-proj-'));
+  const tmpSpecsRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-specs-root-'));
+  const prevEnv = process.env.BILLES_SPECS_ROOT;
+  process.env.BILLES_SPECS_ROOT = tmpSpecsRoot;
 
   try {
-    const legacyDir = path.join(tmpProject, '.sf-sdd', 'specs');
+    const legacyDir = path.join(tmpProject, '.harness', 'specs');
     await fs.mkdir(legacyDir, { recursive: true });
     const legacySpec = {
       id: 'spec-legacy-1',
@@ -746,8 +746,8 @@ test('specStore stores specs under SF_SDD_SPECS_ROOT/<project-key> and migrates 
     assert.ok(getSpecsDir(tmpProject).startsWith(tmpSpecsRoot));
     assert.ok(getSpecsDir(tmpProject).includes(getProjectKey(tmpProject)));
   } finally {
-    if (prevEnv === undefined) delete process.env.SF_SDD_SPECS_ROOT;
-    else process.env.SF_SDD_SPECS_ROOT = prevEnv;
+    if (prevEnv === undefined) delete process.env.BILLES_SPECS_ROOT;
+    else process.env.BILLES_SPECS_ROOT = prevEnv;
     await fs.rm(tmpProject, { recursive: true, force: true });
     await fs.rm(tmpSpecsRoot, { recursive: true, force: true });
   }
@@ -769,7 +769,7 @@ test('toCompactPromptSchemaJson strips schema noise and load_skill supports line
 });
 
 test('loadSfdxProjectInfo and createSwarmPlanSchema support multi-package enterprise SFDX repositories', async () => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-multipkg-'));
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-multipkg-'));
   try {
     await fs.writeFile(
       path.join(tmpDir, 'sfdx-project.json'),
@@ -837,7 +837,7 @@ test('localMetadataPreflightGate catches missing companion -meta.xml, unescaped 
     undefined
   );
 
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-preflight-'));
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-preflight-'));
   try {
     const clsRel = 'force-app/main/default/classes/MissingMeta.cls';
     const badXmlRel = 'force-app/main/default/permissionsets/Bad.permissionset-meta.xml';
@@ -906,7 +906,7 @@ test('buildCodebaseFingerprint detects mocking framework, existing SObject trigg
   assert.equal(inferMetadataComponentSpec('force-app/main/default/triggers/AccTrg.trigger'), 'ApexTrigger:AccTrg');
   assert.equal(inferMetadataComponentSpec('force-app/main/default/lwc/tierBadge/tierBadge.js'), 'LightningComponentBundle:tierBadge');
 
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-fp-'));
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-fp-'));
   try {
     await fs.writeFile(
       path.join(tmpDir, 'sfdx-project.json'),
@@ -944,7 +944,7 @@ test('buildCodebaseFingerprint detects mocking framework, existing SObject trigg
 });
 
 test('Async post-run evaluation: collects friction, runs read-only evaluation agent, and updates proposal status', async () => {
-  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-imp-test-'));
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-imp-test-'));
   try {
     const fakeSession = {
       id: 'spec-test-friction-1',
@@ -1046,7 +1046,7 @@ test('Async post-run evaluation: collects friction, runs read-only evaluation ag
 });
 
 test('applySkillProposal creates new skill and updates existing skill on accept', async () => {
-  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-skill-apply-'));
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-skill-apply-'));
   try {
     const [createdProposal] = await addImprovementProposals(tmpRoot, [
       {
@@ -1138,7 +1138,7 @@ test('applySkillProposal creates new skill and updates existing skill on accept'
   }
 });
 
-test('handleMcpRequest serves initialize, tools/list, and sf_sdd_get_config for Antigravity', async () => {
+test('handleMcpRequest serves initialize, tools/list, and billes_get_config for Antigravity', async () => {
   const { handleMcpRequest } = await import('../src/adapters/mcp/mcpServer.ts');
   const initResp = (await handleMcpRequest({ jsonrpc: '2.0', id: 1, method: 'initialize' }, process.cwd())) as {
     result: { serverInfo: { name: string } };
@@ -1149,12 +1149,12 @@ test('handleMcpRequest serves initialize, tools/list, and sf_sdd_get_config for 
     result: { tools: Array<{ name: string }> };
   };
   const names = listResp.result.tools.map((t) => t.name);
-  assert.ok(names.includes('sf_sdd_get_config'));
-  assert.ok(names.includes('sf_sdd_preflight'));
-  assert.ok(names.includes('sf_sdd_validate'));
+  assert.ok(names.includes('billes_get_config'));
+  assert.ok(names.includes('billes_preflight'));
+  assert.ok(names.includes('billes_validate'));
 
   const callResp = (await handleMcpRequest(
-    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'sf_sdd_get_config', arguments: {} } },
+    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'billes_get_config', arguments: {} } },
     process.cwd()
   )) as { result: { content: Array<{ text: string }> } };
   const cfg = JSON.parse(callResp.result.content[0].text) as { orgStrategy: string };

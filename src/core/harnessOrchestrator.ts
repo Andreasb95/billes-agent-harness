@@ -48,14 +48,14 @@ export async function runFlowPipeline(
   if (mode === 'build-on-the-go') {
     return runBuildOnTheGoFlow(userRequest, adapter, options);
   }
-  return runSalesforceSddPipeline(userRequest, adapter, options);
+  return runHarnessPipeline(userRequest, adapter, options);
 }
 
 /**
  * Executes the end-to-end Salesforce SDD pipeline from stakeholder request through
  * architecture, sandbox sync, parallel development/testing, code review, and deployment.
  */
-export async function runSalesforceSddPipeline(
+export async function runHarnessPipeline(
   userFeatureRequest: string,
   adapter: IdeHostAdapter,
   options?: RunPipelineOptions

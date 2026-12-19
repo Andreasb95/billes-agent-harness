@@ -17,8 +17,8 @@ import type {
   UiEvent,
 } from '../uiEvents';
 
-export type NavKey = 'launcher' | 'history' | 'run' | 'sandbox' | 'improvements' | 'evals';
-export type RunTabKey = 'feed' | 'tools' | 'overview' | 'dag' | 'tests' | 'review' | 'context' | 'evals';
+export type NavKey = 'launcher' | 'history' | 'run' | 'sandbox' | 'allowlist' | 'writepaths' | 'improvements';
+export type RunTabKey = 'feed' | 'tools' | 'overview' | 'dag' | 'tests' | 'review' | 'context';
 export type SettingsTabKey = 'provider' | 'budgets' | 'quality' | 'onepassword';
 
 export interface ToastItem {
@@ -89,7 +89,7 @@ export const FLOW_MODES: Record<FlowMode, FlowModeConfig> = {
 
 export interface AppState {
   initialized: boolean;
-  theme: 'light' | 'dark';
+  theme: 'light' | 'dark' | 'cyberpunk';
   sidebarCollapsed: boolean;
   mobileMenuOpen: boolean;
   activeNav: NavKey;

@@ -110,7 +110,7 @@ export async function runBranchAndSandboxSyncStage(
         }
       );
       if (selection === CREATE_SCRATCH_ORG_CHOICE) {
-        const alias = `sf-sdd-${session.id.slice(0, 12)}`;
+        const alias = `billes-harness-${session.id.slice(0, 12)}`;
         adapter.reportProgress(`Creating ephemeral Scratch Org "${alias}"...`);
         const created = await createEphemeralScratchOrg(adapter.workspaceRoot, {
           alias,

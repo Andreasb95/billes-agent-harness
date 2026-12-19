@@ -1,4 +1,6 @@
 import React, { useEffect, useState } from 'react';
+import * as Dialog from '@radix-ui/react-dialog';
+import { Check, MessageSquare, Minimize2, Plus, Trash2, X, XCircle } from 'lucide-react';
 import {
   GateRequestEvent,
   HarnessConfig,
@@ -27,117 +29,123 @@ export const GateModal: React.FC<GateModalProps> = ({ gate, minimized, onMinimiz
     setCustomInput(def);
   }, [gate?.gateId]);
 
-  useEffect(() => {
-    if (!gate || gate.isInteractiveChat || minimized) return;
-    const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onMinimize();
-      }
-    };
-    window.addEventListener('keydown', handleKey);
-    return () => window.removeEventListener('keydown', handleKey);
-  }, [gate, minimized, onMinimize]);
-
+  const isOpen = Boolean(gate && !gate.isInteractiveChat && !minimized);
   if (!gate || gate.isInteractiveChat) return null;
 
-  if (minimized) return null;
-
   return (
-    <div className="gate-backdrop" id="gateBackdrop" role="dialog" aria-modal="true" aria-labelledby="gateTitle">
-      <div className="card gate-card gate-modal" id="gateCard">
-        <div className="gate-modal-header">
-          <h2 id="gateTitle">{gate.title}</h2>
-          <button id="minimizeGateBtn" className="btn-secondary btn-sm" type="button" onClick={onMinimize}>
-            Minimize to Inspect
-          </button>
-        </div>
-        <MarkdownView content={gate.description || ''} className="gate-description" />
-
-        {gate.kind === 'review' && (
-          <div id="gateFeedbackWrap" style={{ marginTop: 10 }}>
-            <label htmlFor="gateFeedbackInput">Revision Feedback</label>
-            <textarea
-              id="gateFeedbackInput"
-              value={feedback}
-              onChange={(e) => setFeedback(e.target.value)}
-              placeholder={
-                gate.isDeployGate
-                  ? 'Optional extra instructions (leave blank to read PR comments)...'
-                  : 'Describe what should be changed, added, or clarified...'
-              }
-            />
+    <Dialog.Root
+      open={isOpen}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) onMinimize();
+      }}
+    >
+      <Dialog.Portal>
+        <Dialog.Overlay className="imp-radix-overlay" id="gateBackdrop" />
+        <Dialog.Content
+          className="card gate-card gate-modal radix-modal-centered"
+          id="gateCard"
+          aria-describedby={undefined}
+        >
+          <div className="gate-modal-header">
+            <Dialog.Title id="gateTitle">{gate.title}</Dialog.Title>
+            <button id="minimizeGateBtn" className="btn-secondary btn-sm btn-with-icon" type="button" onClick={onMinimize}>
+              <Minimize2 size={14} strokeWidth={2} aria-hidden="true" />
+              <span>Minimize to Inspect</span>
+            </button>
           </div>
-        )}
+          <MarkdownView content={gate.description || ''} className="gate-description" />
 
-        {gate.kind === 'input' && (
-          <>
-            {gate.choices && gate.choices.length > 0 && (
-              <div id="gateChoices" className="choice-list">
-                {gate.choices.map((c) => (
-                  <button
-                    key={c}
-                    type="button"
-                    className={`choice-btn${selectedChoice === c ? ' selected' : ''}`}
-                    onClick={() => {
-                      setSelectedChoice(c);
-                      setCustomInput(c);
-                    }}
-                  >
-                    {c}
-                  </button>
-                ))}
-              </div>
-            )}
-            {(!gate.choices || gate.choices.length === 0 || gate.allowCustom) && (
-              <div id="gateCustomWrap" style={{ marginTop: 8 }}>
-                <label htmlFor="gateCustomInput">Custom / Value</label>
-                <input id="gateCustomInput" type="text" value={customInput} onChange={(e) => setCustomInput(e.target.value)} />
-              </div>
-            )}
-          </>
-        )}
+          {gate.kind === 'review' && (
+            <div id="gateFeedbackWrap" style={{ marginTop: 10 }}>
+              <label htmlFor="gateFeedbackInput">Revision Feedback</label>
+              <textarea
+                id="gateFeedbackInput"
+                value={feedback}
+                onChange={(e) => setFeedback(e.target.value)}
+                placeholder={
+                  gate.isDeployGate
+                    ? 'Optional extra instructions (leave blank to read PR comments)...'
+                    : 'Describe what should be changed, added, or clarified...'
+                }
+              />
+            </div>
+          )}
 
-        <div className="actions" id="gateActions" style={{ marginTop: 14 }}>
-          {gate.kind === 'approval' && (
+          {gate.kind === 'input' && (
             <>
-              <button type="button" className="btn-success" onClick={() => onResolve(gate.gateId, true)}>
-                {gate.isDeployGate ? 'Approve & Select Target Org' : 'Approve & Continue'}
-              </button>
-              <button type="button" className="btn-danger" onClick={() => onResolve(gate.gateId, false)}>
-                {gate.isDeployGate ? 'Skip Deployment' : 'Cancel'}
-              </button>
+              {gate.choices && gate.choices.length > 0 && (
+                <div id="gateChoices" className="choice-list">
+                  {gate.choices.map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      className={`choice-btn${selectedChoice === c ? ' selected' : ''}`}
+                      onClick={() => {
+                        setSelectedChoice(c);
+                        setCustomInput(c);
+                      }}
+                    >
+                      {c}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {(!gate.choices || gate.choices.length === 0 || gate.allowCustom) && (
+                <div id="gateCustomWrap" style={{ marginTop: 8 }}>
+                  <label htmlFor="gateCustomInput">Custom / Value</label>
+                  <input id="gateCustomInput" type="text" value={customInput} onChange={(e) => setCustomInput(e.target.value)} />
+                </div>
+              )}
             </>
           )}
-          {gate.kind === 'review' && (
-            <>
-              <button type="button" className="btn-success" onClick={() => onResolve(gate.gateId, { action: 'approve' })}>
-                {gate.isDeployGate ? 'Approve & Select Target Org' : 'Approve & Continue'}
-              </button>
+
+          <div className="actions" id="gateActions" style={{ marginTop: 14 }}>
+            {gate.kind === 'approval' && (
+              <>
+                <button type="button" className="btn-success btn-with-icon" onClick={() => onResolve(gate.gateId, true)}>
+                  <Check size={15} strokeWidth={2.2} aria-hidden="true" />
+                  <span>{gate.isDeployGate ? 'Approve & Select Target Org' : 'Approve & Continue'}</span>
+                </button>
+                <button type="button" className="btn-danger btn-with-icon" onClick={() => onResolve(gate.gateId, false)}>
+                  <XCircle size={15} strokeWidth={2} aria-hidden="true" />
+                  <span>{gate.isDeployGate ? 'Skip Deployment' : 'Cancel'}</span>
+                </button>
+              </>
+            )}
+            {gate.kind === 'review' && (
+              <>
+                <button type="button" className="btn-success btn-with-icon" onClick={() => onResolve(gate.gateId, { action: 'approve' })}>
+                  <Check size={15} strokeWidth={2.2} aria-hidden="true" />
+                  <span>{gate.isDeployGate ? 'Approve & Select Target Org' : 'Approve & Continue'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary btn-with-icon"
+                  onClick={() => onResolve(gate.gateId, { action: 'revise', feedback: feedback.trim() })}
+                >
+                  <MessageSquare size={15} strokeWidth={2} aria-hidden="true" />
+                  <span>{gate.isDeployGate ? 'Request Changes (Read PR Comments)' : 'Request Changes'}</span>
+                </button>
+                <button type="button" className="btn-danger btn-with-icon" onClick={() => onResolve(gate.gateId, { action: 'cancel' })}>
+                  <XCircle size={15} strokeWidth={2} aria-hidden="true" />
+                  <span>{gate.isDeployGate ? 'Skip Deployment' : 'Cancel'}</span>
+                </button>
+              </>
+            )}
+            {gate.kind === 'input' && (
               <button
                 type="button"
-                className="btn-primary"
-                onClick={() => onResolve(gate.gateId, { action: 'revise', feedback: feedback.trim() })}
+                className="btn-primary btn-with-icon"
+                onClick={() => onResolve(gate.gateId, customInput.trim() || selectedChoice)}
               >
-                {gate.isDeployGate ? 'Request Changes (Read PR Comments)' : 'Request Changes'}
+                <Check size={15} strokeWidth={2.2} aria-hidden="true" />
+                <span>Confirm Selection</span>
               </button>
-              <button type="button" className="btn-danger" onClick={() => onResolve(gate.gateId, { action: 'cancel' })}>
-                {gate.isDeployGate ? 'Skip Deployment' : 'Cancel'}
-              </button>
-            </>
-          )}
-          {gate.kind === 'input' && (
-            <button
-              type="button"
-              className="btn-primary"
-              onClick={() => onResolve(gate.gateId, customInput.trim() || selectedChoice)}
-            >
-              Confirm Selection
-            </button>
-          )}
-        </div>
-      </div>
-    </div>
+            )}
+          </div>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 };
 
@@ -173,18 +181,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    if (!open) return;
-    const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !saving) {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', handleKey);
-    return () => window.removeEventListener('keydown', handleKey);
-  }, [open, saving, onClose]);
-
-  useEffect(() => {
     if (!qualityConfig) return;
     setProvider(qualityConfig.provider || 'copilot');
     setModel(modelOverride || '');
@@ -196,8 +192,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setOpAccount(qualityConfig.onePassword?.account || '');
     setOpSecrets(qualityConfig.onePassword?.secrets || []);
   }, [qualityConfig, modelOverride]);
-
-  if (!open) return null;
 
   const handleSave = async () => {
     setSaving(true);
@@ -235,37 +229,51 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   return (
-    <div
-      className="gate-backdrop"
-      id="settingsBackdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Settings"
-      onClick={(e) => {
-        if (e.target === e.currentTarget && !saving) onClose();
+    <Dialog.Root
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen && !saving) onClose();
       }}
     >
-      <div className="card gate-card gate-modal settings-modal">
-        <div className="gate-modal-header">
-          <h2>Harness Settings</h2>
-          <button id="closeSettingsBtn" className="btn-secondary btn-sm" type="button" onClick={onClose}>Close</button>
-        </div>
+      <Dialog.Portal>
+        <Dialog.Overlay className="imp-radix-overlay" id="settingsBackdrop" />
+        <Dialog.Content
+          className="card gate-card gate-modal settings-modal radix-modal-centered"
+          aria-describedby={undefined}
+          onEscapeKeyDown={(e) => {
+            if (saving) e.preventDefault();
+          }}
+          onPointerDownOutside={(e) => {
+            if (saving) e.preventDefault();
+          }}
+        >
+          <div className="gate-modal-header">
+            <Dialog.Title>Harness Settings</Dialog.Title>
+            <Dialog.Close asChild>
+              <button id="closeSettingsBtn" className="btn-secondary btn-sm btn-with-icon" type="button" disabled={saving}>
+                <X size={14} strokeWidth={2} aria-hidden="true" />
+                <span>Close</span>
+              </button>
+            </Dialog.Close>
+          </div>
 
-        <div className="settings-tabs-bar" role="tablist">
-          {(['provider', 'budgets', 'quality', 'onepassword'] as const).map((t) => (
-            <button
-              key={t}
-              type="button"
-              className={`settings-tab-btn${tab === t ? ' active' : ''}`}
-              onClick={() => setTab(t)}
-            >
-              {t === 'provider' ? 'Provider & Models' : t === 'budgets' ? 'Budgets' : t === 'quality' ? 'Quality Tools' : '1Password'}
-            </button>
-          ))}
-        </div>
+          <div className="settings-tabs-bar" role="tablist" aria-label="Settings sections">
+            {(['provider', 'budgets', 'quality', 'onepassword'] as const).map((t) => (
+              <button
+                key={t}
+                type="button"
+                role="tab"
+                aria-selected={tab === t}
+                className={`settings-tab-btn${tab === t ? ' active' : ''}`}
+                onClick={() => setTab(t)}
+              >
+                {t === 'provider' ? 'Provider & Models' : t === 'budgets' ? 'Budgets' : t === 'quality' ? 'Quality Tools' : '1Password'}
+              </button>
+            ))}
+          </div>
 
-        {tab === 'provider' && (
-          <div className="settings-tab-panel active">
+          {tab === 'provider' && (
+            <div className="settings-tab-panel active" role="tabpanel">
             <div className="row">
               <div>
                 <label htmlFor="providerSelect">LLM Provider</label>
@@ -315,7 +323,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <button
                 id="addQualityToolBtn"
                 type="button"
-                className="btn-secondary btn-sm"
+                className="btn-secondary btn-sm btn-with-icon"
                 onClick={() =>
                   setQualityTools((prev) => [
                     ...prev,
@@ -332,7 +340,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   ])
                 }
               >
-                + Add Quality Tool
+                <Plus size={14} strokeWidth={2} aria-hidden="true" />
+                <span>Add Quality Tool</span>
               </button>
             </div>
             {qualityTools.map((qt, idx) => (
@@ -341,10 +350,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <strong>{qt.name} ({qt.preset})</strong>
                   <button
                     type="button"
-                    className="btn-danger btn-xs"
+                    className="btn-danger btn-xs btn-with-icon"
                     onClick={() => setQualityTools((prev) => prev.filter((_, i) => i !== idx))}
                   >
-                    Remove
+                    <Trash2 size={12} strokeWidth={2} aria-hidden="true" />
+                    <span>Remove</span>
                   </button>
                 </div>
               </div>
@@ -375,12 +385,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
         )}
 
-        <div className="actions" style={{ marginTop: 16 }}>
-          <button id="saveSettingsBtn" className="btn-primary" type="button" disabled={saving} onClick={() => void handleSave()}>
-            {saving ? 'Saving...' : 'Save Settings'}
-          </button>
-        </div>
-      </div>
-    </div>
+          <div className="actions" style={{ marginTop: 16 }}>
+            <button id="saveSettingsBtn" className="btn-primary btn-with-icon" type="button" disabled={saving} onClick={() => void handleSave()}>
+              <Check size={15} strokeWidth={2.2} aria-hidden="true" />
+              <span>{saving ? 'Saving...' : 'Save Settings'}</span>
+            </button>
+          </div>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 };

@@ -107,14 +107,14 @@ export interface UnifiedProviderOptions extends CopilotCliProviderOptions {
 }
 
 /**
- * Resolves the active LLM provider name from explicit flag, `SF_SDD_PROVIDER` env var,
- * `sf-sdd.config.json`, or defaults to `'copilot'`.
+ * Resolves the active LLM provider name from explicit flag, `BILLES_PROVIDER` env var,
+ * `harness.config.json`, or defaults to `'copilot'`.
  */
 export function resolveProviderName(
   explicit?: string,
   configured?: LlmProviderName
 ): LlmProviderName {
-  const candidate = (explicit ?? process.env.SF_SDD_PROVIDER ?? configured ?? 'copilot').trim().toLowerCase();
+  const candidate = (explicit ?? process.env.BILLES_PROVIDER ?? configured ?? 'copilot').trim().toLowerCase();
   if (candidate === 'anthropic' || candidate === 'openai' || candidate === 'gemini' || candidate === 'copilot') {
     return candidate;
   }

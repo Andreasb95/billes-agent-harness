@@ -7,7 +7,7 @@ import { loadSfdxProjectInfo } from '../../utils/sfdxProject';
 import { runLocalMetadataPreflightGate } from '../gates/localMetadataPreflightGate';
 import { ChatMessage, IdeHostAdapter } from '../hostAdapter';
 import { loadRoleReferences } from '../referenceLoader';
-import type { RunPipelineOptions } from '../sfSddOrchestrator';
+import type { RunPipelineOptions } from '../harnessOrchestrator';
 import {
   askReviewGate,
   filterSkillIndexForRole,

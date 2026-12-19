@@ -2,7 +2,7 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { loadHarnessConfig } from '../../config/schemas/qualityConfig';
 import { createRunRecorder } from '../../core/runRecorder';
-import { runSalesforceSddPipeline } from '../../core/sfSddOrchestrator';
+import { runHarnessPipeline } from '../../core/harnessOrchestrator';
 import { AttachedContextFile, listSpecSessions } from '../../core/specStore';
 import { UsageTracker } from '../../core/usageTracker';
 import { EVAL_SCENARIOS } from '../../evals/scenarios';
@@ -26,7 +26,7 @@ async function main() {
   if (args.includes('--help') || args.includes('-h')) {
     console.log(
       [
-        'Usage: sf-sdd ["Describe your Salesforce feature request"] [options]',
+        'Usage: billes-harness ["Describe your Salesforce feature request"] [options]',
         '',
         'Options:',
         '  --ui                      Launch the visual Web UI widget in your browser',
@@ -38,17 +38,17 @@ async function main() {
         '  --provider <name>         LLM provider: copilot (default), anthropic, openai, or gemini',
         '  --model <id>              Override model ID for all agent tiers',
         '  --skip-tests              Skip Tester swarm and Apex test execution',
-        '  --record                  Record LLM responses and file writes to .sf-sdd/recordings',
+        '  --record                  Record LLM responses and file writes to .harness/recordings',
         '  --yes, -y                 Auto-approve intermediate spec/plan gates',
         '  --help, -h                Show this help message',
         '',
         'Commands:',
-        '  sf-sdd ui                 Open the visual browser UI widget',
-        '  sf-sdd mcp                Start stdio MCP server for Antigravity / external AI hosts',
-        '  sf-sdd specs              List open and completed specs in this project',
-        '  sf-sdd eval               Run the 6-scenario Billes Agent Harness benchmark evaluation suite',
-        '  sf-sdd eval --list        List all available Salesforce benchmark scenarios',
-        '  sf-sdd                    Start in interactive terminal mode',
+        '  billes-harness ui                 Open the visual browser UI widget',
+        '  billes-harness mcp                Start stdio MCP server for Antigravity / external AI hosts',
+        '  billes-harness specs              List open and completed specs in this project',
+        '  billes-harness eval               Run the 6-scenario Billes Agent Harness benchmark evaluation suite',
+        '  billes-harness eval --list        List all available Salesforce benchmark scenarios',
+        '  billes-harness                    Start in interactive terminal mode',
       ].join('\n')
     );
     return;
@@ -98,7 +98,7 @@ async function main() {
           .map((s) => s.trim())
           .filter(Boolean)
       : undefined;
-    const outputDir = outArg ? path.resolve(process.cwd(), outArg) : path.join(process.cwd(), '.sf-sdd', 'evals');
+    const outputDir = outArg ? path.resolve(process.cwd(), outArg) : path.join(process.cwd(), '.harness', 'evals');
 
     const { report, jsonPath, markdownPath } = await runEvalSuite({
       scenarioIds,
@@ -251,7 +251,7 @@ async function main() {
   const effectiveAdapter = recorder ? recorder.adapter : adapter;
 
   try {
-    await runSalesforceSddPipeline(featureRequest, effectiveAdapter, {
+    await runHarnessPipeline(featureRequest, effectiveAdapter, {
       attachedFiles: attachedFiles.length > 0 ? attachedFiles : undefined,
       resumeSpecId,
     });
