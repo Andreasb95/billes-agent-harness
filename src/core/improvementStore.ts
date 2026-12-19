@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import { getSpecsDir } from './specStore';
 
 export type ProposalTargetType = 'skill' | 'agent-prompt' | 'guardrail' | 'workflow';
+export type SkillAction = 'create' | 'update';
 export type ProposalStatus = 'new' | 'accepted' | 'rejected' | 'implemented';
 export type ProposalPriority = 'low' | 'medium' | 'high';
 export type FlowType = 'SDD' | 'System Design' | 'Build on the Go';
@@ -49,6 +50,9 @@ export interface ImprovementProposal {
   summary: string;
   targetType: ProposalTargetType;
   targetName?: string;
+  skillAction?: SkillAction;
+  appliedSkillPath?: string;
+  appliedAt?: string;
   source: ImprovementProposalSource;
   problemDescription: string;
   proposedChange: string;
@@ -165,7 +169,8 @@ export async function updateImprovementProposalStatus(
   workspaceRoot: string,
   proposalId: string,
   status: ProposalStatus,
-  rejectionNote?: string
+  rejectionNote?: string,
+  appliedInfo?: { appliedSkillPath?: string; appliedAt?: string }
 ): Promise<ImprovementProposal | undefined> {
   const proposals = await listImprovementProposals(workspaceRoot);
   const idx = proposals.findIndex((p) => p.id === proposalId);
@@ -175,6 +180,12 @@ export async function updateImprovementProposalStatus(
     ...proposals[idx],
     status,
     updatedAt: new Date().toISOString(),
+    ...(appliedInfo?.appliedSkillPath
+      ? {
+          appliedSkillPath: appliedInfo.appliedSkillPath,
+          appliedAt: appliedInfo.appliedAt || new Date().toISOString(),
+        }
+      : {}),
     ...(status === 'rejected'
       ? { rejectionNote: rejectionNote?.trim() || undefined }
       : { rejectionNote: undefined }),

@@ -14,8 +14,9 @@ import { readRoleMd } from './stages/pipelineHelpers';
 export const EvaluationProposalItemSchema = z.object({
   title: z.string().min(4),
   summary: z.string().min(10),
-  targetType: z.enum(['skill', 'agent-prompt', 'guardrail', 'workflow']),
-  targetName: z.string().optional(),
+  targetType: z.enum(['skill', 'agent-prompt', 'guardrail', 'workflow']).default('skill'),
+  skillAction: z.enum(['create', 'update']).optional(),
+  targetName: z.string().min(2).optional(),
   stage: z.string().optional(),
   problemDescription: z.string().min(10),
   proposedChange: z.string().min(10),
@@ -95,6 +96,8 @@ export async function evaluateRunFriction(
     };
   }
 
+  const existingSkills = await discoverSkills(workspaceRoot).catch(() => []);
+  const existingSkillNames = new Set(existingSkills.map((s) => s.name));
   const assetContext = await buildAssetContext(workspaceRoot);
 
   const momentsText = report.moments
@@ -105,18 +108,18 @@ export async function evaluateRunFriction(
     .join('\n\n---\n\n');
 
   const systemPrompt = [
-    'Du er en dedikeret Post-Run Evaluerings-agent for et Salesforce SDD multi-agent harness.',
-    'Dit formål er IKKE at løse brugerens oprindelige opgave, men at analysere hvor agenterne havde brug for ekstra instrukser, afklaring, rettelser eller gentagne forsøg — og udarbejde konkrete, handlingsbare forbedringsforslag til:',
-    '- Nye eller opdaterede skills (`skill`)',
-    '- Præcisering af agent-prompts / roller / instrukser (`agent-prompt`)',
-    '- Bedre guardrails / tjeklister / validering (`guardrail`)',
-    '- Workflow- eller stage-forbedringer (`workflow`)',
+    'You are a dedicated Post-Run Evaluation Agent for a Salesforce SDD multi-agent harness.',
+    'Your purpose is NOT to solve the user\'s original task, but to analyze where agents needed extra instructions, clarification, fixes, or retries — and produce concrete, actionable skill improvements:',
+    '- Either a NEW skill (`targetType: "skill"`, `skillAction: "create"`, `targetName: "<kebab-case-name>"`)',
+    '- Or an ADDITION to an EXISTING skill from the Existing Skills list (`targetType: "skill"`, `skillAction: "update"`, `targetName: "<existing-skill-name>"`)',
     '',
-    'VIGTIGE REGLER:',
-    '1. Du må ALDRIG foreslå automatisk redigering — dine forslag lægges i en indbakke til manuel godkendelse.',
-    '2. Skriv konkrete forslag (`proposedChange`), gerne som færdig tekst, regel eller diff-lignende blok klar til kopiering ind i en skill- eller role-fil.',
-    '3. Hvis et friktionsmoment er trivielt eller engangs-specifikt, så lad være med at oprette støj-forslag.',
-    '4. Svar UDELUKKENDE med valid JSON der matcher schemaet: { "proposals": [ { "title", "summary", "targetType", "targetName", "stage", "problemDescription", "proposedChange", "priority", "relatedMomentIndices" } ] }.',
+    'CRITICAL RULES:',
+    '1. NEVER auto-edit files — your proposals go into an inbox for manual approval. When accepted by the user, the harness will automatically create or update `.agent/skills/<targetName>/SKILL.md`.',
+    '2. Every proposal MUST have `targetType: "skill"`, a valid `skillAction` (`"create"` or `"update"`), and a kebab-case `targetName`.',
+    '3. For `skillAction: "create"`, `proposedChange` MUST be a complete, ready-to-save `SKILL.md` file starting with YAML frontmatter (`---\\nname: <targetName>\\ndescription: <concise description>\\n---`).',
+    '4. For `skillAction: "update"`, `proposedChange` MUST be a clean, self-contained Markdown section (e.g. `## Learned Rule: ...`) ready to append to the existing `SKILL.md`.',
+    '5. If a friction moment is trivial or one-off, do not create noise proposals.',
+    '6. Respond ONLY with valid JSON matching: { "proposals": [ { "title", "summary", "targetType": "skill", "skillAction": "create" | "update", "targetName", "stage", "problemDescription", "proposedChange", "priority", "relatedMomentIndices" } ] }.',
   ].join('\n');
 
   const userPrompt = [
@@ -126,12 +129,12 @@ export async function evaluateRunFriction(
     `- Run Status: ${report.runStatus}`,
     report.featureTitle ? `- Feature: ${report.featureTitle}` : '',
     '',
-    `# Opsamlede friktions-øjelikke (${report.moments.length})`,
+    `# Collected Friction Moments (${report.moments.length})`,
     momentsText,
     '',
     assetContext,
     '',
-    'Returnér JSON med 0-5 velbegrundede forbedringsforslag på dansk (kode/tekniske termer på engelsk).',
+    'Return JSON with 0-5 well-reasoned skill proposals (create new skill or update existing skill).',
   ]
     .filter(Boolean)
     .join('\n');
@@ -163,11 +166,16 @@ export async function evaluateRunFriction(
     const matchedMoments = p.relatedMomentIndices
       .map((i) => report.moments[i])
       .filter((m): m is NonNullable<typeof m> => Boolean(m));
+    const normalizedTargetName = p.targetName?.trim();
+    const resolvedSkillAction =
+      p.skillAction ??
+      (normalizedTargetName && existingSkillNames.has(normalizedTargetName) ? 'update' : 'create');
     return {
       title: p.title,
       summary: p.summary,
-      targetType: p.targetType,
-      targetName: p.targetName,
+      targetType: p.targetType || 'skill',
+      targetName: normalizedTargetName,
+      skillAction: resolvedSkillAction,
       source: {
         runId: report.runId,
         flowType: report.flowType,

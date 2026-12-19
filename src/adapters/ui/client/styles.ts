@@ -243,10 +243,13 @@ export function getUiStyles(): string {
     align-items: center;
   }
   body.sidebar-collapsed .sidebar-brand-row {
+    flex-direction: column;
+    align-items: center;
     justify-content: center;
+    gap: 8px;
   }
-  body.sidebar-collapsed .sidebar-collapse-btn {
-    display: none;
+  body.sidebar-collapsed .sidebar-collapse-btn svg {
+    transform: rotate(180deg);
   }
   body.sidebar-collapsed .btn-new-flow {
     padding: 9px;
@@ -559,6 +562,11 @@ export function getUiStyles(): string {
   }
   .view-section.active {
     display: block;
+    animation: viewFadeSlideIn 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  @keyframes viewFadeSlideIn {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: translateY(0); }
   }
 
   .badge {
@@ -667,9 +675,13 @@ export function getUiStyles(): string {
     border-color: var(--border-strong);
     transform: translateY(-1px);
   }
+  .flow-mode-card:active {
+    transform: scale(0.99);
+  }
   .flow-mode-card.active {
     border-color: var(--accent);
-    box-shadow: 0 0 0 3px var(--accent-soft);
+    background: linear-gradient(180deg, var(--accent-soft) 0%, var(--bg-surface) 100%);
+    box-shadow: 0 0 0 2px var(--accent-border), var(--shadow-sm);
   }
   .flow-mode-card.is-stub {
     opacity: 0.76;
@@ -693,10 +705,13 @@ export function getUiStyles(): string {
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    transition: background 0.18s ease, color 0.18s ease, border-color 0.18s ease, transform 0.18s ease;
   }
   .flow-mode-card.active .flow-card-icon {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
+    background: var(--accent);
+    color: var(--accent-contrast);
+    border-color: var(--accent);
+    transform: scale(1.04);
   }
   .flow-card-title {
     font-size: 0.96rem;
@@ -773,7 +788,16 @@ export function getUiStyles(): string {
     color: var(--text-primary);
     background: var(--accent-soft);
   }
-  .step.active .num { background: var(--accent); color: var(--accent-contrast); }
+  .step.active .num {
+    background: var(--accent);
+    color: var(--accent-contrast);
+    animation: stepPulseRing 1.8s ease-out infinite;
+  }
+  @keyframes stepPulseRing {
+    0% { box-shadow: 0 0 0 0 var(--accent-border); }
+    70% { box-shadow: 0 0 0 6px transparent; }
+    100% { box-shadow: 0 0 0 0 transparent; }
+  }
   .step.done {
     border-color: var(--status-success-border);
     color: var(--status-success-text);
@@ -869,6 +893,7 @@ export function getUiStyles(): string {
     gap: 6px;
     transition: all 0.14s ease;
   }
+  button:active:not(:disabled) { transform: scale(0.98); }
   button:disabled { opacity: 0.5; cursor: not-allowed; }
   button:focus-visible,
   [tabindex]:focus-visible {
@@ -947,7 +972,10 @@ export function getUiStyles(): string {
     color: var(--accent-text);
   }
   .tab-panel { display: none; }
-  .tab-panel.active { display: block; }
+  .tab-panel.active {
+    display: block;
+    animation: viewFadeSlideIn 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+  }
 
   .status-bar {
     display: flex;
@@ -1371,6 +1399,11 @@ export function getUiStyles(): string {
     align-items: center;
     justify-content: center;
     padding: 20px;
+    animation: backdropFadeIn 0.16s ease-out;
+  }
+  @keyframes backdropFadeIn {
+    from { opacity: 0; }
+    to { opacity: 1; }
   }
   .gate-modal {
     width: 100%;
@@ -1383,6 +1416,11 @@ export function getUiStyles(): string {
     display: flex;
     flex-direction: column;
     overflow: hidden;
+    animation: modalPopIn 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  @keyframes modalPopIn {
+    from { opacity: 0; transform: scale(0.97) translateY(8px); }
+    to { opacity: 1; transform: scale(1) translateY(0); }
   }
   .gate-modal.settings-modal {
     border-color: var(--accent);
@@ -1662,6 +1700,11 @@ export function getUiStyles(): string {
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
     font-size: 0.8rem;
+    animation: rowSlideIn 0.16s ease-out;
+  }
+  @keyframes rowSlideIn {
+    from { opacity: 0; transform: translateY(4px); }
+    to { opacity: 1; transform: translateY(0); }
   }
   .activity-row.status-running {
     border-color: var(--accent-border);
@@ -1975,6 +2018,7 @@ export function getUiStyles(): string {
   }
   .settings-tab-panel.active {
     display: block;
+    animation: viewFadeSlideIn 0.16s ease-out;
   }
 
   .toast-container {
@@ -2037,6 +2081,14 @@ export function getUiStyles(): string {
     border: 1px dashed var(--border-strong);
     color: var(--text-secondary);
     font-size: 0.84rem;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
   }
   `;
 }

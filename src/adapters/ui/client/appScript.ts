@@ -219,14 +219,20 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
   if (sidebarBackdrop) {
     sidebarBackdrop.addEventListener('click', closeMobileDrawer);
   }
+  function syncSidebarCollapseUi(collapsed) {
+    if (!collapseSidebarBtn) return;
+    collapseSidebarBtn.title = collapsed ? 'Expand sidebar' : 'Collapse sidebar';
+    collapseSidebarBtn.setAttribute('aria-label', collapsed ? 'Expand sidebar' : 'Collapse sidebar');
+  }
   try {
-    if (localStorage.getItem('sf-sdd-sidebar-collapsed') === '1') {
-      document.body.classList.add('sidebar-collapsed');
-    }
+    const savedCollapsed = localStorage.getItem('sf-sdd-sidebar-collapsed') === '1';
+    if (savedCollapsed) document.body.classList.add('sidebar-collapsed');
+    syncSidebarCollapseUi(savedCollapsed);
   } catch {}
   if (collapseSidebarBtn) {
     collapseSidebarBtn.addEventListener('click', () => {
       const collapsed = document.body.classList.toggle('sidebar-collapsed');
+      syncSidebarCollapseUi(collapsed);
       try { localStorage.setItem('sf-sdd-sidebar-collapsed', collapsed ? '1' : '0'); } catch {}
     });
   }
@@ -482,7 +488,7 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
   function selectFlowMode(modeId) {
     const cfg = FLOW_MODES[modeId] || FLOW_MODES['sdd'];
     selectedFlowMode = cfg.id;
-    document.querySelectorAll('.flow-mode-card').forEach((card) => {
+    document.querySelectorAll('#flowCardsGrid .flow-mode-card').forEach((card) => {
       card.classList.toggle('active', card.dataset.flowMode === cfg.id);
     });
     if (startCardTitle) startCardTitle.textContent = cfg.cardTitle;
@@ -502,7 +508,7 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
     if (skipTestsWrap) skipTestsWrap.classList.toggle('hidden', !cfg.showSkipTests);
   }
 
-  document.querySelectorAll('.flow-mode-card').forEach((card) => {
+  document.querySelectorAll('#flowCardsGrid .flow-mode-card').forEach((card) => {
     card.addEventListener('click', () => selectFlowMode(card.dataset.flowMode));
   });
   selectFlowMode('sdd');
@@ -2324,7 +2330,15 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
       if (Array.isArray(data.proposals)) {
         setImprovements(data.proposals);
       }
-      showToast('Proposal marked as ' + (IMP_STATUS_LABELS[status] || status), 'success');
+      if (data.appliedSkill && data.appliedSkill.relativePath) {
+        const verb = data.appliedSkill.actionApplied === 'updated' ? 'Updated' : 'Created';
+        showToast(verb + ' skill: ' + data.appliedSkill.relativePath, 'success');
+      } else {
+        showToast('Proposal marked as ' + (IMP_STATUS_LABELS[status] || status), 'success');
+      }
+    } else {
+      const err = await r.json().catch(() => ({}));
+      showToast(err.error || 'Failed to update proposal', 'error');
     }
   }
 
@@ -2363,7 +2377,14 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
     flowPill.className = 'pill';
     flowPill.textContent = p.source?.flowType || 'SDD';
 
-    badges.append(statusPill, prioPill, typePill, flowPill);
+    badges.append(statusPill, prioPill, typePill);
+    if (p.skillAction === 'create' || p.skillAction === 'update') {
+      const actionPill = document.createElement('span');
+      actionPill.className = 'pill ' + (p.skillAction === 'create' ? 'pill-completed' : 'pill-open');
+      actionPill.textContent = p.skillAction === 'create' ? 'New Skill' : 'Update Existing Skill';
+      badges.appendChild(actionPill);
+    }
+    badges.appendChild(flowPill);
     head.append(title, badges);
 
     const sourceWrap = document.createElement('div');
@@ -2463,7 +2484,13 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
     const acceptBtn = document.createElement('button');
     acceptBtn.type = 'button';
     acceptBtn.className = 'btn-primary btn-sm';
-    acceptBtn.textContent = 'Accept';
+    acceptBtn.textContent = p.appliedSkillPath
+      ? 'Accepted & Applied'
+      : p.skillAction === 'update'
+        ? 'Accept & Update Skill'
+        : p.skillAction === 'create' || p.targetType === 'skill'
+          ? 'Accept & Create Skill'
+          : 'Accept';
     acceptBtn.disabled = p.status === 'accepted';
     acceptBtn.onclick = () => updateImprovementStatus(p.id, 'accepted');
 
@@ -2504,6 +2531,14 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
     };
 
     actionsBar.append(acceptBtn, implBtn, rejectToggleBtn);
+    if (p.appliedSkillPath) {
+      const appliedInfo = document.createElement('div');
+      appliedInfo.style.fontSize = '0.8rem';
+      appliedInfo.style.color = 'var(--status-success-text)';
+      appliedInfo.style.width = '100%';
+      appliedInfo.textContent = 'Applied to skill file: ' + p.appliedSkillPath;
+      actionsBar.appendChild(appliedInfo);
+    }
     if (p.status === 'rejected' && p.rejectionNote) {
       const noteInfo = document.createElement('div');
       noteInfo.style.fontSize = '0.8rem';

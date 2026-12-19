@@ -27,6 +27,7 @@ import {
 } from '../src/core/improvementStore.ts';
 import { collectFrictionFromSession } from '../src/core/frictionCollector.ts';
 import { evaluateRunFriction } from '../src/core/evaluationAgent.ts';
+import { applySkillProposal } from '../src/core/skillApplier.ts';
 import { routeFailuresToPackages } from '../src/core/gates/errorRouter.ts';
 import { loadRoleReferences } from '../src/core/referenceLoader.ts';
 import { discoverSkills, indexRoleSkills, loadSkillContent, preloadRoleSkills } from '../src/core/skillLoader.ts';
@@ -2335,6 +2336,99 @@ test('Async post-run evaluation: collects friction, runs read-only evaluation ag
     assert.ok(html.includes('data-nav="improvements"'));
     assert.ok(html.includes('id="view-improvements"'));
     assert.ok(html.includes('id="navCountImprovements"'));
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('applySkillProposal creates new skill and updates existing skill on accept', async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-skill-apply-'));
+  try {
+    const [createdProposal] = await addImprovementProposals(tmpRoot, [
+      {
+        title: 'Apex Trigger Recursion Guard',
+        summary: 'Prevent recursive trigger execution with a static Set<Id>.',
+        targetType: 'skill',
+        targetName: 'apex-recursion-guard',
+        skillAction: 'create',
+        source: { runId: 'spec-1', flowType: 'SDD' },
+        problemDescription: 'Agents forgot recursion guard on update triggers.',
+        proposedChange: 'Always track processed IDs in a static Set<Id>.',
+        frictionMoments: [],
+        priority: 'high',
+      },
+    ]);
+
+    const createRes = await applySkillProposal(tmpRoot, createdProposal);
+    assert.equal(createRes.actionApplied, 'created');
+    assert.equal(createRes.relativePath, '.agent/skills/apex-recursion-guard/SKILL.md');
+    const createdMd = await fs.readFile(createRes.filePath, 'utf-8');
+    assert.match(createdMd, /^---\nname: apex-recursion-guard/m);
+    assert.match(createdMd, /Always track processed IDs in a static Set<Id>\./);
+
+    const allAfterUpdate = await addImprovementProposals(tmpRoot, [
+      {
+        title: 'Add Bulk Test Rule',
+        summary: 'Require 251 records in bulk tests.',
+        targetType: 'skill',
+        targetName: 'apex-recursion-guard',
+        skillAction: 'update',
+        source: { runId: 'spec-2', flowType: 'SDD' },
+        problemDescription: 'Tests only inserted 1 record.',
+        proposedChange: '## Learned Rule: Bulk Testing\nInsert at least 251 records.',
+        frictionMoments: [],
+        priority: 'medium',
+      },
+    ]);
+    const updateProposal = allAfterUpdate.find((p) => p.title === 'Add Bulk Test Rule');
+    assert.ok(updateProposal);
+
+    const updateRes = await applySkillProposal(tmpRoot, updateProposal);
+    assert.equal(updateRes.actionApplied, 'updated');
+    const updatedMd = await fs.readFile(updateRes.filePath, 'utf-8');
+    assert.match(updatedMd, /Always track processed IDs in a static Set<Id>\./);
+    assert.match(updatedMd, /## Learned Rule: Bulk Testing/);
+
+    // Re-applying same update is idempotent (does not duplicate section)
+    await applySkillProposal(tmpRoot, updateProposal);
+    const afterIdempotentMd = await fs.readFile(updateRes.filePath, 'utf-8');
+    assert.equal(afterIdempotentMd, updatedMd);
+
+    // Verify PATCH /api/improvements applies skill when status === 'accepted'
+    const server = await startWebUiServer(tmpRoot, { openBrowser: false, persistWorkspace: false, skipOrgLookup: true });
+    try {
+      const [apiProp] = await addImprovementProposals(tmpRoot, [
+        {
+          title: 'SOQL With Security Enforced',
+          summary: 'Require WITH USER_MODE in SOQL.',
+          targetType: 'skill',
+          targetName: 'soql-user-mode',
+          skillAction: 'create',
+          source: { runId: 'spec-3', flowType: 'SDD' },
+          problemDescription: 'SOQL lacked USER_MODE.',
+          proposedChange: 'Always include WITH USER_MODE in SOQL queries.',
+          frictionMoments: [],
+          priority: 'high',
+        },
+      ]);
+      const patchRes = await fetch(`${server.url}/api/improvements`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: apiProp.id, status: 'accepted' }),
+      });
+      assert.equal(patchRes.status, 200);
+      const patchJson = (await patchRes.json()) as {
+        updated: { status: string; appliedSkillPath?: string };
+        appliedSkill?: { actionApplied: string; relativePath: string };
+      };
+      assert.equal(patchJson.updated.status, 'accepted');
+      assert.equal(patchJson.updated.appliedSkillPath, '.agent/skills/soql-user-mode/SKILL.md');
+      assert.equal(patchJson.appliedSkill?.actionApplied, 'created');
+      const diskContent = await fs.readFile(path.join(tmpRoot, '.agent', 'skills', 'soql-user-mode', 'SKILL.md'), 'utf-8');
+      assert.match(diskContent, /WITH USER_MODE/);
+    } finally {
+      await server.close();
+    }
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }

@@ -16,6 +16,7 @@ import {
   updateImprovementProposalStatus,
 } from '../../core/improvementStore';
 import { runSalesforceSddPipeline } from '../../core/sfSddOrchestrator';
+import { ApplySkillResult, applySkillProposal } from '../../core/skillApplier';
 import {
   AttachedContextFile,
   SpecSession,
@@ -785,13 +786,29 @@ export async function startWebUiServer(
         if (!id || !status || !['new', 'accepted', 'rejected', 'implemented'].includes(status)) {
           return sendJson(res, 400, { error: 'Valid id and status are required.' });
         }
-        const updated = await updateImprovementProposalStatus(currentWorkspaceRoot, id, status, rejectionNote);
-        if (!updated) {
+        const existingList = await listImprovementProposals(currentWorkspaceRoot);
+        const existing = existingList.find((p) => p.id === id);
+        if (!existing) {
           return sendJson(res, 404, { error: `Proposal "${id}" not found.` });
         }
+        let appliedSkill: ApplySkillResult | undefined;
+        if (
+          status === 'accepted' &&
+          !existing.appliedSkillPath &&
+          (existing.targetType === 'skill' || Boolean(existing.skillAction))
+        ) {
+          appliedSkill = await applySkillProposal(currentWorkspaceRoot, existing);
+        }
+        const updated = await updateImprovementProposalStatus(
+          currentWorkspaceRoot,
+          id,
+          status,
+          rejectionNote,
+          appliedSkill ? { appliedSkillPath: appliedSkill.relativePath } : undefined
+        );
         const proposals = await listImprovementProposals(currentWorkspaceRoot);
         broadcast({ type: 'improvements_updated', proposals });
-        return sendJson(res, 200, { updated, proposals });
+        return sendJson(res, 200, { updated, appliedSkill, proposals });
       }
 
       if (method === 'POST' && urlPath === '/api/cancel') {
