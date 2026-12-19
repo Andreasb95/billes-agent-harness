@@ -657,7 +657,11 @@ export async function startWebUiServer(
         }
 
         const attachedFiles = parseAttachedFiles(body.attachedFiles);
-        const flowMode = body.flowMode !== undefined ? normalizeFlowMode(body.flowMode) : undefined;
+        let flowMode = body.flowMode !== undefined ? normalizeFlowMode(body.flowMode) : undefined;
+        if (!flowMode && resumeSpecId) {
+          const existing = await loadSpecSession(currentWorkspaceRoot, resumeSpecId).catch(() => undefined);
+          flowMode = existing?.flowMode;
+        }
         const agentRole = normalizeAgentRole(body.agentRole);
         const devOrg = typeof body.devOrg === 'string' && body.devOrg.trim() ? body.devOrg.trim() : undefined;
         const baseBranch =

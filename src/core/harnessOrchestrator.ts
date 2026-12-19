@@ -1,7 +1,7 @@
 import { SddRole } from '../config/agentPolicies';
 import { loadHarnessConfig } from '../config/schemas/qualityConfig';
 import { deleteEphemeralScratchOrg } from '../tools/sfCliTool';
-import { runBuildOnTheGoFlow } from './flows/buildOnTheGoFlow';
+import { runBuildOnTheGoFlow, runCompletedSpecContinuationChat } from './flows/buildOnTheGoFlow';
 import { runSystemDesignFlow } from './flows/systemDesignFlow';
 import { IdeHostAdapter } from './hostAdapter';
 import {
@@ -68,6 +68,11 @@ export async function runHarnessPipeline(
     resumeSpecId: options?.resumeSpecId,
   });
   const { session, harnessConfig } = ctx;
+
+  if (options?.resumeSpecId && session.currentStage === 'completed') {
+    await runCompletedSpecContinuationChat(ctx, effectiveRequest);
+    return;
+  }
 
   try {
     // Stage 1: Business Developer -> ArchitectBrief

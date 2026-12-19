@@ -541,7 +541,7 @@ export function getLayoutStyles(): string {
       grid-template-columns: 1fr;
     }
   }
-  .flow-mode-card {
+  button.flow-mode-card {
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius);
@@ -550,6 +550,7 @@ export function getLayoutStyles(): string {
     text-align: left;
     display: flex;
     flex-direction: column;
+    align-items: stretch;
     gap: 10px;
     box-shadow: var(--shadow-sm);
     transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.12s ease;

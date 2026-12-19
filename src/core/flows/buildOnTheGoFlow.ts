@@ -9,10 +9,13 @@ import { ChatMessage, IdeHostAdapter } from '../hostAdapter';
 import { loadRoleReferences } from '../referenceLoader';
 import type { RunPipelineOptions } from '../harnessOrchestrator';
 import {
+  PipelineContext,
   askReviewGate,
+  buildResumedChatMessages,
   filterSkillIndexForRole,
   initPipelineContext,
   persistSession,
+  syncSessionChatMessages,
 } from '../stages/pipelineHelpers';
 import { PipelineAbortedError, assertNotAborted, wrapToolsWithTelemetry } from '../telemetry';
 
@@ -60,90 +63,172 @@ export async function runBuildOnTheGoFlow(
       );
     }
 
-    const selectedRole: SddRole | undefined = options?.agentRole ?? session.agentRole;
-    const effectiveRole: SddRole = selectedRole ?? 'developer';
-    const devPolicy = ROLE_POLICIES.developer;
-    const effectivePolicy = ROLE_POLICIES[effectiveRole];
-    const devReferences = await loadRoleReferences(
-      adapter.workspaceRoot,
-      effectivePolicy.references,
-      effectivePolicy.inlineReferences
-    );
-    const sfdxInfo = await loadSfdxProjectInfo(adapter.workspaceRoot);
-    const createdFiles = new Set<string>(session.createdFiles ?? []);
-    const writtenFiles = new Set<string>(session.createdFiles ?? []);
+    await runInteractiveCodingLoop(ctx, effectiveRequest, {
+      selectedRole: options?.agentRole ?? session.agentRole,
+      isResume: Boolean(options?.resumeSpecId),
+      modeBanner: 'MODE: BUILD ON THE GO — INTERACTIVE PROTOTYPING CHAT.',
+      gateTitle: 'Prototype Iteration Complete',
+      gateDescription: 'Reply in the chat for the next iteration, or click Finish Prototype when done:',
+      completedMessage: '\n**Prototype finished and saved.**\n',
+      completedProgress: 'Prototype completed.',
+      cancelledMessage: '\nPrototype session stopped by user.\n',
+    });
+  } catch (err: unknown) {
+    const isAborted = adapter.signal?.aborted || err instanceof PipelineAbortedError;
+    session.status = isAborted ? 'aborted' : 'failed';
+    session.lastError = err instanceof Error ? err.message : String(err);
+    await persistSession(adapter, session);
+    throw err;
+  } finally {
+    await adapter.closeSession?.(sessionKey).catch(() => {});
+  }
+}
 
-    const devTools = wrapToolsWithTelemetry(
-      adapter,
-      effectiveRole,
-      wrapToolsWithBudget(
-        [
-          ...createScopedTools(adapter.workspaceRoot, [], undefined, {
-            allowCreateUnderPrefixes: sfdxInfo.packagePrefixes,
-            createdFiles,
-            writtenFiles,
-          }),
-          ...(session.devOrg
-            ? [
-                createSfCliTool(adapter.workspaceRoot, devPolicy.allowedSfOperations, {
-                  defaultOrg: session.devOrg,
-                  allowedValidateFiles: writtenFiles,
-                }),
-              ]
-            : []),
-          createSfOrgListTool(adapter.workspaceRoot),
-          ...(adapter.getExternalTools?.() ?? []),
-        ].filter((t) => isToolAllowed(t.name, devPolicy.allowedTools)),
-        { maxToolCalls: harnessConfig.budgets.maxToolCallsPerAgent }
-      )
-    );
+/**
+ * Continues a completed SDD spec in an interactive coding chat with full spec context loaded.
+ */
+export async function runCompletedSpecContinuationChat(
+  ctx: PipelineContext,
+  effectiveRequest: string
+): Promise<void> {
+  const { adapter, session } = ctx;
+  const sessionKey = `continue-${session.id}`;
+  const contextParts: string[] = [];
+  if (session.brief) contextParts.push(`Architect Brief:\n${JSON.stringify(session.brief, null, 2)}`);
+  if (session.plan) contextParts.push(`Swarm Plan:\n${JSON.stringify(session.plan, null, 2)}`);
+  if (session.createdFiles?.length) contextParts.push(`Created/Modified Files:\n${session.createdFiles.join('\n')}`);
+  if (session.reviewVerdict) contextParts.push(`Review Verdict:\n${JSON.stringify(session.reviewVerdict, null, 2)}`);
 
-    const filteredSkillIndex = filterSkillIndexForRole(skillIndex, selectedRole);
-    const sfdxDirsLine = `SFDX Package Directories: ${sfdxInfo.packagePrefixes.join(', ')} (sourceApiVersion: ${sfdxInfo.sourceApiVersion})`;
+  try {
+    await runInteractiveCodingLoop(ctx, effectiveRequest, {
+      selectedRole: session.agentRole,
+      isResume: true,
+      modeBanner: 'MODE: CONTINUE COMPLETED SPEC — INTERACTIVE FOLLOW-UP CHAT.',
+      extraContextSection: contextParts.join('\n\n'),
+      gateTitle: 'Spec Follow-Up Complete',
+      gateDescription: 'Reply in the chat to continue working on this spec, or click Finish when done:',
+      completedMessage: '\n**Spec continuation finished and saved.**\n',
+      completedProgress: 'Spec continuation completed.',
+      cancelledMessage: '\nSpec continuation stopped by user.\n',
+    });
+  } catch (err: unknown) {
+    const isAborted = adapter.signal?.aborted || err instanceof PipelineAbortedError;
+    session.status = isAborted ? 'aborted' : 'failed';
+    session.lastError = err instanceof Error ? err.message : String(err);
+    await persistSession(adapter, session);
+    throw err;
+  } finally {
+    await adapter.closeSession?.(sessionKey).catch(() => {});
+  }
+}
 
-    const systemPrompt = [
-      rolePrompts[effectiveRole],
+interface InteractiveCodingLoopOptions {
+  selectedRole?: SddRole;
+  isResume: boolean;
+  modeBanner: string;
+  extraContextSection?: string;
+  gateTitle: string;
+  gateDescription: string;
+  completedMessage: string;
+  completedProgress: string;
+  cancelledMessage: string;
+}
+
+async function runInteractiveCodingLoop(
+  ctx: PipelineContext,
+  effectiveRequest: string,
+  opts: InteractiveCodingLoopOptions
+): Promise<void> {
+  const { adapter, session, rolePrompts, harnessConfig, skillIndex, attachedSection, projectFingerprint, emitText } = ctx;
+  const sessionKey = session.flowMode === 'sdd' ? `continue-${session.id}` : `proto-${session.id}`;
+  const selectedRole = opts.selectedRole;
+  const effectiveRole: SddRole = selectedRole ?? 'developer';
+  const devPolicy = ROLE_POLICIES.developer;
+  const effectivePolicy = ROLE_POLICIES[effectiveRole];
+  const devReferences = await loadRoleReferences(
+    adapter.workspaceRoot,
+    effectivePolicy.references,
+    effectivePolicy.inlineReferences
+  );
+  const sfdxInfo = await loadSfdxProjectInfo(adapter.workspaceRoot);
+  const createdFiles = new Set<string>(session.createdFiles ?? []);
+  const writtenFiles = new Set<string>(session.createdFiles ?? []);
+
+  const devTools = wrapToolsWithTelemetry(
+    adapter,
+    effectiveRole,
+    wrapToolsWithBudget(
       [
-        'MODE: BUILD ON THE GO — INTERACTIVE PROTOTYPING CHAT.',
-        selectedRole
-          ? `Selected Agent Persona: ${selectedRole}.`
-          : 'No specific agent selected — running freely with whatever skills are available (not all skills are required).',
-        'You are having a direct, interactive coding chat with the user. Build, explain, or refine Salesforce prototypes directly in the workspace using your file tools.',
-        `Create new prototype files under: ${sfdxInfo.packagePrefixes.join(', ')}.`,
-        'Respond in clear, concise Markdown (explain what you changed, show Mermaid diagrams or snippets when helpful, and suggest how to test). Do NOT wrap your reply in JSON.',
-        session.devOrg && !adapter.skipTests
-          ? `A sandbox org ("${session.devOrg}") is connected; you may validate your prototype with sf_cli if helpful.`
-          : 'Work fast and keep the prototype focused on the user request.',
-      ].join('\n'),
-      devReferences,
-      projectFingerprint ?? sfdxDirsLine,
-      filteredSkillIndex ? `Available skills:\n${filteredSkillIndex}` : '',
-    ]
-      .filter(Boolean)
-      .join('\n\n');
+        ...createScopedTools(adapter.workspaceRoot, [], undefined, {
+          allowCreateUnderPrefixes: sfdxInfo.packagePrefixes,
+          createdFiles,
+          writtenFiles,
+        }),
+        ...(session.devOrg
+          ? [
+              createSfCliTool(adapter.workspaceRoot, devPolicy.allowedSfOperations, {
+                defaultOrg: session.devOrg,
+                allowedValidateFiles: writtenFiles,
+              }),
+            ]
+          : []),
+        createSfOrgListTool(adapter.workspaceRoot),
+        ...(adapter.getExternalTools?.() ?? []),
+      ].filter((t) => isToolAllowed(t.name, devPolicy.allowedTools)),
+      { maxToolCalls: harnessConfig.budgets.maxToolCallsPerAgent }
+    )
+  );
 
-    const messages: ChatMessage[] = [
-      { role: 'system', content: systemPrompt },
-      {
-        role: 'user',
-        content: [effectiveRequest, attachedSection].filter(Boolean).join('\n\n'),
-      },
-    ];
+  const filteredSkillIndex = filterSkillIndexForRole(skillIndex, selectedRole);
+  const sfdxDirsLine = `SFDX Package Directories: ${sfdxInfo.packagePrefixes.join(', ')} (sourceApiVersion: ${sfdxInfo.sourceApiVersion})`;
 
-    if (!options?.resumeSpecId) {
-      emitText(`**You:** ${effectiveRequest}\n\n`);
-    }
+  const systemPrompt = [
+    rolePrompts[effectiveRole],
+    [
+      opts.modeBanner,
+      selectedRole
+        ? `Selected Agent Persona: ${selectedRole}.`
+        : 'No specific agent selected — running freely with whatever skills are available (not all skills are required).',
+      'You are having a direct, interactive coding chat with the user. Build, explain, or refine Salesforce code directly in the workspace using your file tools.',
+      `Create new files under: ${sfdxInfo.packagePrefixes.join(', ')}.`,
+      'Respond in clear, concise Markdown (explain what you changed, show Mermaid diagrams or snippets when helpful, and suggest how to test). Do NOT wrap your reply in JSON.',
+      session.devOrg && !adapter.skipTests
+        ? `A sandbox org ("${session.devOrg}") is connected; you may validate your changes with sf_cli if helpful.`
+        : 'Work fast and keep changes focused on the user request.',
+    ].join('\n'),
+    devReferences,
+    projectFingerprint ?? sfdxDirsLine,
+    opts.extraContextSection ?? '',
+    filteredSkillIndex ? `Available skills:\n${filteredSkillIndex}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
 
-    const tier = resolveEffectiveTier(effectiveRole, { complexity: 'medium' });
+  const { messages, hasPriorAssistantReply } = buildResumedChatMessages(
+    systemPrompt,
+    effectiveRequest,
+    attachedSection,
+    session,
+    opts.isResume
+  );
 
-    while (true) {
-      assertNotAborted(adapter);
-      adapter.reportProgress(`${effectiveRole} working on prototype...`);
+  if (!opts.isResume) {
+    emitText(`**You:** ${effectiveRequest}\n\n`);
+  }
+
+  const tier = resolveEffectiveTier(effectiveRole, { complexity: 'medium' });
+  let skipInitialGeneration = hasPriorAssistantReply;
+
+  while (true) {
+    assertNotAborted(adapter);
+    if (!skipInitialGeneration) {
+      adapter.reportProgress(`${effectiveRole} working...`);
       const reply = await adapter.generateCompletion(messages, devTools, tier, {
         role: effectiveRole,
         sessionKey,
       });
       messages.push({ role: 'assistant', content: reply });
+      syncSessionChatMessages(session, messages);
 
       const preflight = await runLocalMetadataPreflightGate(adapter.workspaceRoot, writtenFiles);
       const preflightWarning =
@@ -156,41 +241,37 @@ export async function runBuildOnTheGoFlow(
       session.createdFiles = Array.from(writtenFiles);
       await persistSession(adapter, session);
       emitText(`${reply.trim()}${preflightWarning}\n\n`);
-
-      const decision = await askReviewGate(
-        adapter,
-        'Prototype Iteration Complete',
-        'Reply in the chat for the next iteration, or click Finish Prototype when done:',
-        { isInteractiveChat: true }
-      );
-
-      if (decision.action === 'approve') {
-        session.currentStage = 'completed';
-        session.status = 'completed';
-        await persistSession(adapter, session);
-        emitText('\n**Prototype finished and saved.**\n');
-        adapter.reportProgress('Prototype completed.');
-        return;
-      }
-
-      if (decision.action === 'cancel') {
-        session.status = 'aborted';
-        await persistSession(adapter, session);
-        emitText('\nPrototype session stopped by user.\n');
-        return;
-      }
-
-      const feedback = decision.feedback?.trim() || 'Continue.';
-      emitText(`\n**You:** ${feedback}\n\n`);
-      messages.push({ role: 'user', content: feedback });
+    } else {
+      skipInitialGeneration = false;
+      syncSessionChatMessages(session, messages);
+      await persistSession(adapter, session);
+      adapter.reportProgress('Loaded previous context. Ready to continue.');
     }
-  } catch (err: unknown) {
-    const isAborted = adapter.signal?.aborted || err instanceof PipelineAbortedError;
-    session.status = isAborted ? 'aborted' : 'failed';
-    session.lastError = err instanceof Error ? err.message : String(err);
+
+    const decision = await askReviewGate(adapter, opts.gateTitle, opts.gateDescription, {
+      isInteractiveChat: true,
+    });
+
+    if (decision.action === 'approve') {
+      session.currentStage = 'completed';
+      session.status = 'completed';
+      await persistSession(adapter, session);
+      emitText(opts.completedMessage);
+      adapter.reportProgress(opts.completedProgress);
+      return;
+    }
+
+    if (decision.action === 'cancel') {
+      session.status = 'aborted';
+      await persistSession(adapter, session);
+      emitText(opts.cancelledMessage);
+      return;
+    }
+
+    const feedback = decision.feedback?.trim() || 'Continue.';
+    emitText(`\n**You:** ${feedback}\n\n`);
+    messages.push({ role: 'user', content: feedback });
+    syncSessionChatMessages(session, messages);
     await persistSession(adapter, session);
-    throw err;
-  } finally {
-    await adapter.closeSession?.(sessionKey).catch(() => {});
   }
 }

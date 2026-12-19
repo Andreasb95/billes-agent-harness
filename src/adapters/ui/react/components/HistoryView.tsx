@@ -6,6 +6,7 @@ import { Select } from './Select';
 
 interface HistoryViewProps {
   specs: SpecSummary[];
+  flowFilter: 'sdd' | 'system-design' | 'build-on-the-go';
   activeSpecId: string | null;
   isRunning: boolean;
   onNewSpec: () => void;
@@ -14,8 +15,36 @@ interface HistoryViewProps {
   onDeleteSpec: (id: string) => void;
 }
 
+const HISTORY_META: Record<
+  'sdd' | 'system-design' | 'build-on-the-go',
+  { title: string; newBtn: string; searchPlaceholder: string; emptyTitle: string; emptyDesc: string }
+> = {
+  sdd: {
+    title: 'Spec History',
+    newBtn: 'New Spec',
+    searchPlaceholder: 'Search specs by title, branch, or stage...',
+    emptyTitle: 'No Specs Recorded Yet',
+    emptyDesc: 'Start a new SDD Flow to see your specification history here.',
+  },
+  'system-design': {
+    title: 'Architect History',
+    newBtn: 'New Design',
+    searchPlaceholder: 'Search architecture sessions by title...',
+    emptyTitle: 'No Architect Sessions Yet',
+    emptyDesc: 'Start a System Design sparring session to see your architecture history here.',
+  },
+  'build-on-the-go': {
+    title: 'Prototype History',
+    newBtn: 'New Prototype',
+    searchPlaceholder: 'Search prototypes by title...',
+    emptyTitle: 'No Prototypes Recorded Yet',
+    emptyDesc: 'Start a Build on the Go flow to see your prototyping sessions here.',
+  },
+};
+
 export const HistoryView: React.FC<HistoryViewProps> = ({
   specs,
+  flowFilter,
   activeSpecId,
   isRunning,
   onNewSpec,
@@ -26,8 +55,11 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const meta = HISTORY_META[flowFilter];
 
-  const filtered = specs.filter((s) => {
+  const scopedSpecs = specs.filter((s) => (s.flowMode || 'sdd') === flowFilter);
+
+  const filtered = scopedSpecs.filter((s) => {
     const matchesStatus = statusFilter === 'all' || s.status === statusFilter;
     const q = search.trim().toLowerCase();
     const matchesSearch =
@@ -44,10 +76,10 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     <section id="view-history" className="view-section active">
       <div className="card" id="historyCard">
         <div className="card-header-row">
-          <h2>Spec History</h2>
+          <h2>{meta.title}</h2>
           <button id="newSpecBtn" className="btn-primary btn-sm btn-with-icon" type="button" onClick={onNewSpec}>
             <Plus size={14} strokeWidth={2.2} aria-hidden="true" />
-            <span>New Spec</span>
+            <span>{meta.newBtn}</span>
           </button>
         </div>
         <div className="history-filters">
@@ -56,7 +88,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
             <input
               id="specSearchInput"
               type="search"
-              placeholder="Search specs by title, branch, or stage..."
+              placeholder={meta.searchPlaceholder}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
@@ -81,11 +113,11 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
             <div className="empty-state-box">
               <History size={28} strokeWidth={1.6} className="empty-state-icon" aria-hidden="true" />
               <div className="empty-state-title">
-                {specs.length === 0 ? 'No Specs Recorded Yet' : 'No Matching Specs Found'}
+                {scopedSpecs.length === 0 ? meta.emptyTitle : 'No Matching Items Found'}
               </div>
               <div className="empty-state-desc">
-                {specs.length === 0
-                  ? 'Start a new SDD, System Design, or Prototyping flow to see your spec history here.'
+                {scopedSpecs.length === 0
+                  ? meta.emptyDesc
                   : 'Try clearing or adjusting your search query or status filter.'}
               </div>
             </div>
@@ -112,17 +144,20 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                       <Eye size={13} strokeWidth={2} aria-hidden="true" />
                       <span>View</span>
                     </button>
-                    {s.status !== 'completed' && (
-                      <button
-                        type="button"
-                        className="btn-primary btn-sm btn-with-icon"
-                        disabled={isRunning}
-                        onClick={() => onResumeSpec(s.id)}
-                      >
-                        <Play size={13} strokeWidth={2} aria-hidden="true" />
-                        <span>Resume</span>
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      className="btn-primary btn-sm btn-with-icon"
+                      disabled={isRunning}
+                      title={
+                        s.status === 'completed'
+                          ? 'Load session context into agent and continue'
+                          : `Resume from stage ${s.currentStage}`
+                      }
+                      onClick={() => onResumeSpec(s.id)}
+                    >
+                      <Play size={13} strokeWidth={2} aria-hidden="true" />
+                      <span>{s.status === 'completed' ? 'Continue' : 'Resume'}</span>
+                    </button>
                     <button
                       type="button"
                       className="btn-danger btn-sm btn-with-icon"

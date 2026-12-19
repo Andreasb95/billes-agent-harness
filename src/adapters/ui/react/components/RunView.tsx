@@ -146,7 +146,10 @@ export const RunView: React.FC<RunViewProps> = ({
   const chatInputRef = useRef<HTMLTextAreaElement>(null);
   const chatFileInputRef = useRef<HTMLInputElement>(null);
 
-  const isChatMode = activeRunFlowMode === 'system-design' || activeRunFlowMode === 'build-on-the-go';
+  const isChatMode =
+    activeRunFlowMode === 'system-design' ||
+    activeRunFlowMode === 'build-on-the-go' ||
+    Boolean(activeGate?.isInteractiveChat);
   const isWaitingChat = Boolean(isChatMode && activeGate?.isInteractiveChat && activeGate.kind === 'review');
 
   const handleContainerScroll = (el: HTMLDivElement | null) => {

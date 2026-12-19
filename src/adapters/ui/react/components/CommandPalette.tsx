@@ -65,7 +65,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     const navItems: CommandItem[] = [
       { id: 'nav-launcher', group: 'Navigation', label: 'Start Flow', hint: 'Launcher', icon: <Zap size={15} />, onSelect: () => onNavigate('launcher') },
       { id: 'nav-run', group: 'Navigation', label: 'Active Run', hint: 'Live monitor', icon: <Terminal size={15} />, onSelect: () => onNavigate('run') },
-      { id: 'nav-history', group: 'Navigation', label: 'Spec History', hint: `${specs.length} specs`, icon: <History size={15} />, onSelect: () => onNavigate('history') },
+      { id: 'nav-history', group: 'Navigation', label: 'Spec History', hint: `${specs.filter((s) => (s.flowMode || 'sdd') === 'sdd').length} specs`, icon: <History size={15} />, onSelect: () => onNavigate('history') },
+      { id: 'nav-history-design', group: 'Navigation', label: 'Architect History', hint: `${specs.filter((s) => s.flowMode === 'system-design').length} sessions`, icon: <History size={15} />, onSelect: () => onNavigate('history-design') },
+      { id: 'nav-history-proto', group: 'Navigation', label: 'Prototype History', hint: `${specs.filter((s) => s.flowMode === 'build-on-the-go').length} prototypes`, icon: <History size={15} />, onSelect: () => onNavigate('history-prototype') },
       { id: 'nav-improvements', group: 'Navigation', label: 'Improvements', icon: <Lightbulb size={15} />, onSelect: () => onNavigate('improvements') },
       { id: 'nav-sandbox', group: 'Navigation', label: 'Sandboxes', icon: <Box size={15} />, onSelect: () => onNavigate('sandbox') },
       { id: 'nav-allowlist', group: 'Navigation', label: 'Allowed Hosts', hint: '.harness/allowed-hosts.json', icon: <Globe size={15} />, onSelect: () => onNavigate('allowlist') },

@@ -242,7 +242,7 @@ export const App: React.FC = () => {
             activeSpec: ev.resumeSpecId ? prev.activeSpec : null,
             stageIndex: -1,
             cycle: null,
-            rawFeed: ev.resumeSpecId ? prev.rawFeed : '',
+            rawFeed: '',
             packageStatuses: [],
             toolActivities: [],
             agentActivities: [],
@@ -535,11 +535,19 @@ export const App: React.FC = () => {
   );
 
   const newImpCount = state.improvements.filter((p) => p.status === 'new').length;
+  const sddCount = state.specs.filter((s) => (s.flowMode || 'sdd') === 'sdd').length;
+  const designCount = state.specs.filter((s) => s.flowMode === 'system-design').length;
+  const prototypeCount = state.specs.filter((s) => s.flowMode === 'build-on-the-go').length;
+
   const pageTitle =
     state.activeNav === 'launcher'
       ? 'Start Flow'
       : state.activeNav === 'history'
         ? 'Spec History'
+        : state.activeNav === 'history-design'
+          ? 'Architect History'
+          : state.activeNav === 'history-prototype'
+            ? 'Prototype History'
         : state.activeNav === 'sandbox'
           ? 'Agent Sandbox'
         : state.activeNav === 'allowlist'
@@ -578,7 +586,9 @@ export const App: React.FC = () => {
           allowedHostsCount={(state.qualityConfig?.sandbox?.allowedHosts || []).length}
           writePathsCount={(state.qualityConfig?.sandbox?.readwritePaths || []).length}
           activeProvider={state.qualityConfig?.provider || 'copilot'}
-          historyCount={state.specs.length}
+          historyCount={sddCount}
+          designHistoryCount={designCount}
+          prototypeHistoryCount={prototypeCount}
           newImprovementsCount={newImpCount}
           isRunning={state.isRunning}
           liveStatus={state.liveStatus}
@@ -736,12 +746,30 @@ export const App: React.FC = () => {
               />
             )}
 
-            {state.activeNav === 'history' && (
+            {(state.activeNav === 'history' ||
+              state.activeNav === 'history-design' ||
+              state.activeNav === 'history-prototype') && (
               <HistoryView
                 specs={state.specs}
+                flowFilter={
+                  state.activeNav === 'history-design'
+                    ? 'system-design'
+                    : state.activeNav === 'history-prototype'
+                      ? 'build-on-the-go'
+                      : 'sdd'
+                }
                 activeSpecId={state.activeSpecId}
                 isRunning={state.isRunning}
-                onNewSpec={() => navigateTo('launcher')}
+                onNewSpec={() => {
+                  const targetMode =
+                    state.activeNav === 'history-design'
+                      ? 'system-design'
+                      : state.activeNav === 'history-prototype'
+                        ? 'build-on-the-go'
+                        : 'sdd';
+                  setState((p) => ({ ...p, selectedFlowMode: targetMode }));
+                  navigateTo('launcher');
+                }}
                 onViewSpec={(id) => void handleViewSpec(id)}
                 onResumeSpec={(id) => runActionSafe('start', { resumeSpecId: id })}
                 onDeleteSpec={(id) => void handleDeleteSpec(id)}

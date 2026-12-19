@@ -349,3 +349,61 @@ export async function runInteractiveJsonStage<T>(opts: InteractiveJsonStageOptio
     });
   }
 }
+
+/**
+ * Reconstructs conversational chat history when resuming or continuing a session,
+ * falling back to the saved transcript when structured chatMessages are unavailable.
+ */
+export function buildResumedChatMessages(
+  systemPrompt: string,
+  effectiveRequest: string,
+  attachedSection: string,
+  session: SpecSession,
+  isResume: boolean
+): { messages: ChatMessage[]; hasPriorAssistantReply: boolean } {
+  const messages: ChatMessage[] = [{ role: 'system', content: systemPrompt }];
+
+  if (isResume && session.chatMessages && session.chatMessages.length > 0) {
+    for (const msg of session.chatMessages) {
+      messages.push({ role: msg.role, content: msg.content });
+    }
+    const last = session.chatMessages[session.chatMessages.length - 1];
+    return {
+      messages,
+      hasPriorAssistantReply: last?.role === 'assistant',
+    };
+  }
+
+  if (isResume && session.transcript.trim()) {
+    messages.push({
+      role: 'user',
+      content: [effectiveRequest, attachedSection].filter(Boolean).join('\n\n'),
+    });
+    messages.push({
+      role: 'assistant',
+      content: `Here is our previous session context and transcript:\n\n${session.transcript.trim()}`,
+    });
+    return {
+      messages,
+      hasPriorAssistantReply: true,
+    };
+  }
+
+  messages.push({
+    role: 'user',
+    content: [effectiveRequest, attachedSection].filter(Boolean).join('\n\n'),
+  });
+  return {
+    messages,
+    hasPriorAssistantReply: false,
+  };
+}
+
+/**
+ * Syncs non-system chat turns back onto the SpecSession for future continuation.
+ */
+export function syncSessionChatMessages(session: SpecSession, messages: ChatMessage[]): void {
+  session.chatMessages = messages
+    .filter((m): m is { role: 'user' | 'assistant'; content: string } => m.role === 'user' || m.role === 'assistant')
+    .map((m) => ({ role: m.role, content: m.content }));
+}

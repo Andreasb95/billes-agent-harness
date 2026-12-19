@@ -4,8 +4,10 @@ import {
   ChevronRight,
   Folder,
   Globe,
+  Hammer,
   History,
   Layers,
+  LayoutGrid,
   Lightbulb,
   Moon,
   PanelLeft,
@@ -26,6 +28,8 @@ interface SidebarProps {
   writePathsCount: number;
   activeProvider: string;
   historyCount: number;
+  designHistoryCount: number;
+  prototypeHistoryCount: number;
   newImprovementsCount: number;
   isRunning: boolean;
   liveStatus: string;
@@ -44,6 +48,8 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   allowedHostsCount,
   writePathsCount,
   historyCount,
+  designHistoryCount,
+  prototypeHistoryCount,
   newImprovementsCount,
   isRunning,
   liveStatus,
@@ -107,6 +113,16 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             <History size={16} strokeWidth={1.8} aria-hidden="true" />
             <span className="nav-label">Spec History</span>
             <span id="navCountSpecs" className="nav-badge">{historyCount}</span>
+          </button>
+          <button type="button" className={`nav-item${activeNav === 'history-design' ? ' active' : ''}`} data-nav="history-design" title="Architect History" onClick={() => onNavigate('history-design')}>
+            <LayoutGrid size={16} strokeWidth={1.8} aria-hidden="true" />
+            <span className="nav-label">Architect History</span>
+            <span id="navCountDesign" className={`nav-badge${designHistoryCount === 0 ? ' hidden' : ''}`}>{designHistoryCount}</span>
+          </button>
+          <button type="button" className={`nav-item${activeNav === 'history-prototype' ? ' active' : ''}`} data-nav="history-prototype" title="Prototype History" onClick={() => onNavigate('history-prototype')}>
+            <Hammer size={16} strokeWidth={1.8} aria-hidden="true" />
+            <span className="nav-label">Prototype History</span>
+            <span id="navCountPrototype" className={`nav-badge${prototypeHistoryCount === 0 ? ' hidden' : ''}`}>{prototypeHistoryCount}</span>
           </button>
         </div>
 

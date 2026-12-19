@@ -33,6 +33,11 @@ export interface AttachedContextFile {
   content: string;
 }
 
+export interface PersistedChatMessage {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
 export type FlowMode = 'sdd' | 'system-design' | 'build-on-the-go';
 
 export function normalizeFlowMode(raw?: unknown): FlowMode {
@@ -113,6 +118,7 @@ export interface SpecSession {
   reviewOverride?: ReviewOverrideRecord;
   usageSummary?: WorkflowUsageSummary;
   lastPrFeedbackAt?: string;
+  chatMessages?: PersistedChatMessage[];
   transcript: string;
   lastError?: string;
   createdAt: string;

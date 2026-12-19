@@ -17,7 +17,16 @@ import type {
   UiEvent,
 } from '../uiEvents';
 
-export type NavKey = 'launcher' | 'history' | 'run' | 'sandbox' | 'allowlist' | 'writepaths' | 'improvements';
+export type NavKey =
+  | 'launcher'
+  | 'history'
+  | 'history-design'
+  | 'history-prototype'
+  | 'run'
+  | 'sandbox'
+  | 'allowlist'
+  | 'writepaths'
+  | 'improvements';
 export type RunTabKey = 'feed' | 'tools' | 'overview' | 'dag' | 'tests' | 'review' | 'context';
 export type SettingsTabKey = 'provider' | 'budgets' | 'quality' | 'onepassword';
 

@@ -9,9 +9,11 @@ import { loadRoleReferences } from '../referenceLoader';
 import type { RunPipelineOptions } from '../harnessOrchestrator';
 import {
   askReviewGate,
+  buildResumedChatMessages,
   filterSkillIndexForRole,
   initPipelineContext,
   persistSession,
+  syncSessionChatMessages,
 } from '../stages/pipelineHelpers';
 import { PipelineAbortedError, assertNotAborted, wrapToolsWithTelemetry } from '../telemetry';
 
@@ -86,13 +88,13 @@ export async function runSystemDesignFlow(
       .filter(Boolean)
       .join('\n\n');
 
-    const messages: ChatMessage[] = [
-      { role: 'system', content: systemPrompt },
-      {
-        role: 'user',
-        content: [effectiveRequest, attachedSection].filter(Boolean).join('\n\n'),
-      },
-    ];
+    const { messages, hasPriorAssistantReply } = buildResumedChatMessages(
+      systemPrompt,
+      effectiveRequest,
+      attachedSection,
+      session,
+      Boolean(options?.resumeSpecId)
+    );
 
     if (!options?.resumeSpecId) {
       emitText(`**You:** ${effectiveRequest}\n\n`);
@@ -100,18 +102,27 @@ export async function runSystemDesignFlow(
 
     const complexity = effectiveRequest.length < 400 && attachedSection.length === 0 ? 'medium' : 'high';
     const tier = resolveEffectiveTier(effectiveRole, { complexity });
+    let skipInitialGeneration = hasPriorAssistantReply;
 
     while (true) {
       assertNotAborted(adapter);
-      adapter.reportProgress('Solution Architect thinking...');
-      const reply = await adapter.generateCompletion(messages, archTools, tier, {
-        role: effectiveRole,
-        sessionKey,
-      });
-      messages.push({ role: 'assistant', content: reply });
+      if (!skipInitialGeneration) {
+        adapter.reportProgress('Solution Architect thinking...');
+        const reply = await adapter.generateCompletion(messages, archTools, tier, {
+          role: effectiveRole,
+          sessionKey,
+        });
+        messages.push({ role: 'assistant', content: reply });
+        syncSessionChatMessages(session, messages);
 
-      emitText(`${reply.trim()}\n\n`);
-      await persistSession(adapter, session);
+        emitText(`${reply.trim()}\n\n`);
+        await persistSession(adapter, session);
+      } else {
+        skipInitialGeneration = false;
+        syncSessionChatMessages(session, messages);
+        await persistSession(adapter, session);
+        adapter.reportProgress('Loaded previous Architect context. Ready to continue.');
+      }
 
       const decision = await askReviewGate(
         adapter,
@@ -140,6 +151,8 @@ export async function runSystemDesignFlow(
       const feedback = decision.feedback?.trim() || 'Continue.';
       emitText(`\n**You:** ${feedback}\n\n`);
       messages.push({ role: 'user', content: feedback });
+      syncSessionChatMessages(session, messages);
+      await persistSession(adapter, session);
     }
   } catch (err: unknown) {
     const isAborted = adapter.signal?.aborted || err instanceof PipelineAbortedError;
