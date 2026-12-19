@@ -353,6 +353,34 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
           </div>
 
           <div id="tab-feed" class="tab-panel active">
+            <div class="live-feed-toolbar">
+              <div class="live-feed-toolbar-left">
+                <span class="live-pulse-label"><span class="dot running"></span> Live Agent Stream</span>
+                <span id="liveActivityCount" class="tab-count">0</span>
+              </div>
+              <div class="live-feed-toolbar-right">
+                <select id="feedRoleFilter" style="width:auto;padding:5px 10px;font-size:0.79rem;">
+                  <option value="all">Alle agenter</option>
+                  <option value="orchestrator">Orchestrator</option>
+                  <option value="business-developer">Business Dev</option>
+                  <option value="architect">Architect</option>
+                  <option value="developer">Developer</option>
+                  <option value="tester">Tester</option>
+                  <option value="reviewer">Reviewer</option>
+                  <option value="deploy-manager">Deploy Manager</option>
+                </select>
+                <label style="margin:0;display:inline-flex;align-items:center;gap:5px;font-size:0.78rem;cursor:pointer;">
+                  <input id="feedAutoScroll" type="checkbox" checked style="width:auto;" />
+                  <span>Auto-scroll</span>
+                </label>
+              </div>
+            </div>
+            <div id="liveActivityStream" class="activity-stream">
+              <span class="empty-feed">Ingen agent-aktivitet endnu. Start et flow for at følge med live.</span>
+            </div>
+            <div class="live-transcript-header">
+              <span>Output &amp; Transcript (Markdown)</span>
+            </div>
             <div class="feed" id="feed"><span class="empty-feed">No output yet.</span></div>
           </div>
           <div id="tab-tools" class="tab-panel"><div id="toolsPanel"><span class="empty-feed">Role cards, loaded Salesforce skills, and tool calls will appear here during execution.</span></div></div>

@@ -29,6 +29,10 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
   const cycleBadge = document.getElementById('cycleBadge');
   const toolsPanel = document.getElementById('toolsPanel');
   const feed = document.getElementById('feed');
+  const liveActivityStream = document.getElementById('liveActivityStream');
+  const liveActivityCount = document.getElementById('liveActivityCount');
+  const feedRoleFilter = document.getElementById('feedRoleFilter');
+  const feedAutoScroll = document.getElementById('feedAutoScroll');
 
   const overviewPanel = document.getElementById('overviewPanel');
   const dagPanel = document.getElementById('dagPanel');
@@ -113,6 +117,7 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
   let currentOrgs = [];
   let packageStatuses = new Map();
   let toolActivities = [];
+  let agentActivities = [];
   let modelUsages = new Map();
   let usageSummary = null;
   let contextWindows = new Map();
@@ -1316,6 +1321,51 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
     });
   }
 
+  function pushAgentActivity(item) {
+    const idx = agentActivities.findIndex((a) => a.id === item.id);
+    if (idx !== -1) agentActivities[idx] = item;
+    else {
+      agentActivities.push(item);
+      if (agentActivities.length > 200) agentActivities = agentActivities.slice(-200);
+    }
+    renderLiveActivityStream();
+  }
+
+  function renderLiveActivityStream() {
+    if (!liveActivityStream) return;
+    const roleFilter = feedRoleFilter ? feedRoleFilter.value : 'all';
+    const filtered = agentActivities.filter((a) => roleFilter === 'all' || a.role === roleFilter);
+    if (liveActivityCount) liveActivityCount.textContent = String(filtered.length);
+    if (filtered.length === 0) {
+      liveActivityStream.innerHTML = '<span class="empty-feed">Ingen agent-aktivitet matcher filteret endnu.</span>';
+      return;
+    }
+    liveActivityStream.innerHTML = filtered.map((a) => {
+      const time = a.timestamp ? new Date(a.timestamp).toLocaleTimeString([], { hour12: false }) : '';
+      const statusCls = a.status === 'running' ? 'status-running' : a.status === 'error' ? 'status-error' : '';
+      const pillCls = a.status === 'running' ? 'pill-running' : a.status === 'error' ? 'pill-failed' : 'pill-minor';
+      const durText = typeof a.durationMs === 'number' ? ' · ' + a.durationMs + 'ms' : '';
+      return '<div class="activity-row ' + statusCls + '">' +
+        '<span class="activity-time">' + escapeHtml(time) + '</span>' +
+        '<div class="activity-body">' +
+        '<div class="activity-head">' +
+        '<span class="pill ' + pillCls + '">' + escapeHtml(a.role || 'agent') + '</span>' +
+        (a.packageId ? '<code>' + escapeHtml(a.packageId) + '</code>' : '') +
+        '<span class="activity-title">' + escapeHtml(a.title) + '</span>' +
+        (durText ? '<span class="activity-time">' + escapeHtml(durText) + '</span>' : '') +
+        '</div>' +
+        (a.detail ? '<div class="activity-detail">' + escapeHtml(a.detail) + '</div>' : '') +
+        '</div></div>';
+    }).join('');
+    if (!feedAutoScroll || feedAutoScroll.checked) {
+      liveActivityStream.scrollTop = liveActivityStream.scrollHeight;
+    }
+  }
+
+  if (feedRoleFilter) {
+    feedRoleFilter.addEventListener('change', () => renderLiveActivityStream());
+  }
+
   function appendFeed(text) {
     if (!feedStarted) {
       rawFeed = '';
@@ -1782,6 +1832,8 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
         }
         (ev.packageStatuses || []).forEach((ps) => packageStatuses.set(ps.packageId, ps));
         toolActivities = ev.toolActivities || [];
+        agentActivities = ev.agentActivities || [];
+        renderLiveActivityStream();
         modelUsages.clear();
         (ev.modelUsages || []).forEach((m) => modelUsages.set(m.role + ':' + (m.packageId || ''), m));
         renderToolsPanel();
@@ -1814,6 +1866,8 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
         }
         packageStatuses.clear();
         toolActivities = [];
+        agentActivities = [];
+        renderLiveActivityStream();
         modelUsages.clear();
         renderToolsPanel();
         cycleBadge.classList.add('hidden');
@@ -1833,6 +1887,14 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
         setBadge('running', 'Running');
         liveStatus.textContent = ev.message;
         updateStepper(ev.stageIndex);
+        pushAgentActivity({
+          id: 'status-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+          timestamp: new Date().toISOString(),
+          role: 'orchestrator',
+          kind: 'status',
+          status: 'done',
+          title: ev.message,
+        });
         break;
       case 'cycle_update':
         currentCycle = { cycle: ev.cycle, maxCycles: ev.maxCycles };
@@ -1842,18 +1904,51 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
       case 'package_status':
         packageStatuses.set(ev.packageId, ev);
         renderDag();
+        pushAgentActivity({
+          id: 'pkg-' + ev.packageId + '-' + ev.cycle,
+          timestamp: new Date().toISOString(),
+          role: ev.kind,
+          packageId: ev.packageId,
+          kind: 'package',
+          status: ev.status === 'running' ? 'running' : ev.status === 'failed' ? 'error' : 'done',
+          title: ev.title + ' (' + ev.status + ')',
+          detail: ev.errorSummary,
+        });
         break;
       case 'tool_activity': {
         const idx = toolActivities.findIndex((t) => t.id === ev.id);
         if (idx !== -1) toolActivities[idx] = ev;
         else toolActivities.push(ev);
         renderToolsPanel();
+        pushAgentActivity({
+          id: 'tool-' + ev.id,
+          timestamp: ev.timestamp,
+          role: ev.role,
+          packageId: ev.packageId,
+          kind: 'tool',
+          status: ev.status,
+          title: ev.toolName,
+          detail: ev.summary,
+          durationMs: ev.durationMs,
+        });
         break;
       }
       case 'model_used':
         modelUsages.set(ev.role + ':' + (ev.packageId || ''), ev);
         renderToolsPanel();
         if (ev.packageId) renderDag();
+        pushAgentActivity({
+          id: 'model-' + ev.role + '-' + (ev.packageId || '') + '-' + ev.timestamp,
+          timestamp: ev.timestamp,
+          role: ev.role,
+          packageId: ev.packageId,
+          kind: 'model',
+          status: 'done',
+          title: 'Model: ' + ev.model + ' (' + ev.tier + ')',
+        });
+        break;
+      case 'agent_activity':
+        if (ev.item) pushAgentActivity(ev.item);
         break;
       case 'workflow_usage':
         usageSummary = ev.usage;
@@ -1986,6 +2081,8 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
     activeSpec = null;
     packageStatuses.clear();
     toolActivities = [];
+    agentActivities = [];
+    renderLiveActivityStream();
     renderToolsPanel();
     cycleBadge.classList.add('hidden');
     renderSpecHistory(currentSpecs);

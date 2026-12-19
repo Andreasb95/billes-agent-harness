@@ -22,7 +22,7 @@ import { EVAL_SCENARIOS } from '../../evals/scenarios';
 import { createUnifiedLlmProvider, resolveProviderName } from '../../providers/providerFactory';
 import { getCurrentBranch, isGitRepo, listGitBranches } from '../../tools/gitTools';
 import { SfOrgInfo, listAuthenticatedOrgs } from '../../tools/sfCliTool';
-import { GateRequestEvent, ModelUsageInfo, PackageStatusInfo, ToolActivityInfo, UiEvent } from './uiEvents';
+import { AgentActivityItem, GateRequestEvent, ModelUsageInfo, PackageStatusInfo, ToolActivityInfo, UiEvent } from './uiEvents';
 import { getUiHtml } from './uiHtml';
 import { WebUiHostAdapter } from './webUiHostAdapter';
 
@@ -209,10 +209,23 @@ class UiSnapshotState {
   activeGate: GateRequestEvent | undefined;
   packageStatuses = new Map<string, PackageStatusInfo>();
   toolActivities: ToolActivityInfo[] = [];
+  agentActivities: AgentActivityItem[] = [];
   modelUsages = new Map<string, ModelUsageInfo>();
   usageSummary: WorkflowUsageSummary | undefined;
   contextWindows = new Map<string, ContextWindowBreakdown>();
   cycle: { cycle: number; maxCycles: number } | undefined;
+
+  private pushAgentActivity(item: AgentActivityItem): void {
+    const idx = this.agentActivities.findIndex((a) => a.id === item.id);
+    if (idx !== -1) {
+      this.agentActivities[idx] = item;
+    } else {
+      this.agentActivities.push(item);
+      if (this.agentActivities.length > 200) {
+        this.agentActivities = this.agentActivities.slice(-200);
+      }
+    }
+  }
 
   applyEvent(ev: UiEvent): void {
     switch (ev.type) {
@@ -223,6 +236,7 @@ class UiSnapshotState {
         this.activeGate = undefined;
         this.packageStatuses.clear();
         this.toolActivities = [];
+        this.agentActivities = [];
         this.modelUsages.clear();
         this.usageSummary = undefined;
         this.contextWindows.clear();
@@ -234,6 +248,14 @@ class UiSnapshotState {
       case 'status':
         this.liveStatus = ev.message;
         if (ev.stageIndex >= 0) this.stageIndex = ev.stageIndex;
+        this.pushAgentActivity({
+          id: `status-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          timestamp: new Date().toISOString(),
+          role: 'orchestrator',
+          kind: 'status',
+          status: 'done',
+          title: ev.message,
+        });
         break;
       case 'spec_updated':
       case 'spec_loaded':
@@ -248,15 +270,48 @@ class UiSnapshotState {
         break;
       case 'package_status':
         this.packageStatuses.set(ev.packageId, ev);
+        this.pushAgentActivity({
+          id: `pkg-${ev.packageId}-${ev.cycle}`,
+          timestamp: new Date().toISOString(),
+          role: ev.kind,
+          packageId: ev.packageId,
+          kind: 'package',
+          status: ev.status === 'running' ? 'running' : ev.status === 'failed' ? 'error' : 'done',
+          title: `${ev.title} (${ev.status})`,
+          detail: ev.errorSummary,
+        });
         break;
       case 'tool_activity': {
         const idx = this.toolActivities.findIndex((t) => t.id === ev.id);
         if (idx !== -1) this.toolActivities[idx] = ev;
         else this.toolActivities.push(ev);
+        this.pushAgentActivity({
+          id: `tool-${ev.id}`,
+          timestamp: ev.timestamp,
+          role: ev.role,
+          packageId: ev.packageId,
+          kind: 'tool',
+          status: ev.status,
+          title: ev.toolName,
+          detail: ev.summary,
+          durationMs: ev.durationMs,
+        });
         break;
       }
       case 'model_used':
         this.modelUsages.set(`${ev.role}:${ev.packageId ?? ''}`, ev);
+        this.pushAgentActivity({
+          id: `model-${ev.role}-${ev.packageId ?? ''}-${ev.timestamp}`,
+          timestamp: ev.timestamp,
+          role: ev.role,
+          packageId: ev.packageId,
+          kind: 'model',
+          status: 'done',
+          title: `Model: ${ev.model} (${ev.tier})`,
+        });
+        break;
+      case 'agent_activity':
+        this.pushAgentActivity(ev.item);
         break;
       case 'workflow_usage':
         this.usageSummary = ev.usage;
@@ -286,6 +341,7 @@ class UiSnapshotState {
       packageStatuses: Array.from(this.packageStatuses.values()),
       toolActivities: this.toolActivities.slice(-30),
       modelUsages: Array.from(this.modelUsages.values()),
+      agentActivities: this.agentActivities.slice(-150),
       usageSummary: this.usageSummary,
       contextWindows: Array.from(this.contextWindows.values()),
       cycle: this.cycle,

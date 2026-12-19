@@ -1547,5 +1547,98 @@ export function getUiStyles(): string {
   .cw-seg-assistant { background: var(--status-warn); }
   .cw-seg-toolResults { background: #ec4899; }
   .cw-legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 0.76rem; color: var(--text-muted); }
+
+  /* =========================================================
+     LIVE AGENT ACTIVITY STREAM
+     ========================================================= */
+  .live-feed-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+  }
+  .live-feed-toolbar-left,
+  .live-feed-toolbar-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .live-pulse-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+  .activity-stream {
+    background: var(--bg-code);
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    padding: 10px 12px;
+    min-height: 150px;
+    max-height: 290px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-bottom: 14px;
+  }
+  .activity-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 6px 9px;
+    border-radius: 6px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    font-size: 0.8rem;
+  }
+  .activity-row.status-running {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+  }
+  .activity-row.status-error {
+    border-color: var(--status-danger-border);
+    background: var(--status-danger-bg);
+  }
+  .activity-time {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.72rem;
+    color: var(--text-muted);
+    flex-shrink: 0;
+    padding-top: 2px;
+  }
+  .activity-body {
+    flex: 1;
+    min-width: 0;
+  }
+  .activity-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .activity-title {
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+  .activity-detail {
+    margin-top: 2px;
+    font-size: 0.76rem;
+    color: var(--text-secondary);
+    word-break: break-word;
+  }
+  .live-transcript-header {
+    font-size: 0.76rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-muted);
+    margin-bottom: 6px;
+  }
   `;
 }

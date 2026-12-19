@@ -41,6 +41,18 @@ export interface ModelUsageInfo {
   timestamp: string;
 }
 
+export interface AgentActivityItem {
+  id: string;
+  timestamp: string;
+  role: string;
+  packageId?: string;
+  kind: 'status' | 'model' | 'tool' | 'package' | 'turn';
+  status?: 'running' | 'done' | 'error';
+  title: string;
+  detail?: string;
+  durationMs?: number;
+}
+
 export type GateRequestEvent = {
   type: 'gate_request';
   gateId: string;
@@ -79,6 +91,7 @@ export type UiEvent =
   | ({ type: 'package_status' } & PackageStatusInfo)
   | ({ type: 'tool_activity' } & ToolActivityInfo)
   | ({ type: 'model_used' } & ModelUsageInfo)
+  | { type: 'agent_activity'; item: AgentActivityItem }
   | { type: 'workflow_usage'; usage: WorkflowUsageSummary }
   | { type: 'context_window'; breakdown: ContextWindowBreakdown }
   | GateRequestEvent
@@ -105,6 +118,7 @@ export type UiEvent =
       packageStatuses: PackageStatusInfo[];
       toolActivities: ToolActivityInfo[];
       modelUsages?: ModelUsageInfo[];
+      agentActivities?: AgentActivityItem[];
       usageSummary?: WorkflowUsageSummary;
       contextWindows?: ContextWindowBreakdown[];
       cycle?: { cycle: number; maxCycles: number };

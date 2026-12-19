@@ -2198,6 +2198,8 @@ test('HarnessConfigSchema defaults Copilot sandbox on and buildCopilotSdkSandbox
   assert.ok(html.includes('data-nav="sandboxes"'));
   assert.ok(html.includes('id="view-sandboxes"'));
   assert.ok(html.includes('id="dkImageInput"'));
+  assert.ok(html.includes('id="liveActivityStream"'));
+  assert.ok(html.includes('id="feedRoleFilter"'));
 });
 
 test('Docker sandbox mode configures docker run args and disables Copilot OS sandbox', () => {
