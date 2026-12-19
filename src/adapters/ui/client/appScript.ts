@@ -71,11 +71,37 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
   const retryReviewRepairInput = document.getElementById('retryReviewRepairInput');
   const budgetToolCallsInput = document.getElementById('budgetToolCallsInput');
   const budgetCreditsInput = document.getElementById('budgetCreditsInput');
+  const sandboxEnabledCheckbox = document.getElementById('sandboxEnabledCheckbox');
+  const sandboxConfineChildrenCheckbox = document.getElementById('sandboxConfineChildrenCheckbox');
+  const sandboxDevToolsCheckbox = document.getElementById('sandboxDevToolsCheckbox');
+  const sandboxAllowBypassCheckbox = document.getElementById('sandboxAllowBypassCheckbox');
   const skipTestsCheckbox = document.getElementById('skipTestsCheckbox');
   const startupOverlay = document.getElementById('startupOverlay');
   const usageBar = document.getElementById('usageBar');
   const contextPanel = document.getElementById('contextPanel');
   const evalsPanel = document.getElementById('evalsPanel');
+
+  const pageTitle = document.getElementById('pageTitle');
+  const activeFlowPill = document.getElementById('activeFlowPill');
+  const refreshContextBtn = document.getElementById('refreshContextBtn');
+  const newFlowNavBtn = document.getElementById('newFlowNavBtn');
+  const collapseSidebarBtn = document.getElementById('collapseSidebarBtn');
+  const mobileMenuBtn = document.getElementById('mobileMenuBtn');
+  const sidebarBackdrop = document.getElementById('sidebarBackdrop');
+  const themeToggleBtn = document.getElementById('themeToggleBtn');
+  const themeToggleLabel = document.getElementById('themeToggleLabel');
+  const themeIconSun = document.getElementById('themeIconSun');
+  const themeIconMoon = document.getElementById('themeIconMoon');
+  const sidebarStatusDot = document.getElementById('sidebarStatusDot');
+  const sidebarSystemStatus = document.getElementById('sidebarSystemStatus');
+  const navCountSpecs = document.getElementById('navCountSpecs');
+  const startCardTitle = document.getElementById('startCardTitle');
+  const startCardModeTag = document.getElementById('startCardModeTag');
+  const flowStubBanner = document.getElementById('flowStubBanner');
+  const flowStubBannerText = document.getElementById('flowStubBannerText');
+  const featureInputLabel = document.getElementById('featureInputLabel');
+  const flowOrgBranchRow = document.getElementById('flowOrgBranchRow');
+  const skipTestsWrap = document.getElementById('skipTestsWrap');
 
   let currentStep = -1;
   let feedStarted = false;
@@ -100,6 +126,349 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
   let isEvalRunning = false;
   let evalProgressMsg = '';
   let baseTitle = 'Salesforce SDD Agent Harness';
+  let selectedFlowMode = 'sdd';
+
+  const FLOW_MODES = {
+    'sdd': {
+      id: 'sdd',
+      name: 'SDD Flow',
+      subtitle: 'Spec-Driven Development',
+      buttonLabel: 'Start SDD Flow',
+      cardTitle: 'SDD Flow — Konfiguration',
+      promptLabel: 'Hvad vil du bygge eller ændre i Salesforce?',
+      promptPlaceholder: 'Example: When an Account\\'s AnnualRevenue is updated to >= 1,000,000, automatically set Customer_Tier__c to Gold and notify the Account Owner.',
+      endpointTag: 'POST /api/start',
+      isStub: false,
+      showOrgBranch: true,
+      showSkipTests: true,
+    },
+    'system-design': {
+      id: 'system-design',
+      name: 'System Design',
+      subtitle: 'Sparring med arkitekt',
+      buttonLabel: 'Start System Design',
+      cardTitle: 'System Design — Arkitekt-sparring',
+      promptLabel: 'Beskriv arkitektur-udfordringen, datamodel eller trade-offs du vil sparre om',
+      promptPlaceholder: 'Example: Vi skal designe en skalerbar integration mellem Salesforce Order og ERP via Platform Events vs. Change Data Capture...',
+      endpointTag: 'UI Stub (afventer backend)',
+      isStub: true,
+      stubMessage: 'System Design-flowet er klargjort som typed frontend-konfiguration. Separat backend-endpoint for interaktiv arkitekt-sparring er endnu ikke tilkoblet.',
+      showOrgBranch: false,
+      showSkipTests: false,
+    },
+    'build-on-the-go': {
+      id: 'build-on-the-go',
+      name: 'Build on the Go',
+      subtitle: 'Prototyping',
+      buttonLabel: 'Start Build on the Go',
+      cardTitle: 'Build on the Go — Hurtig Prototype',
+      promptLabel: 'Beskriv hvad du hurtigt vil prototype eller afprøve',
+      promptPlaceholder: 'Example: Byg en hurtig LWC-komponent der viser åbne Cases for en Account med inline status-opdatering...',
+      endpointTag: 'UI Stub (afventer backend)',
+      isStub: true,
+      stubMessage: 'Build on the Go-flowet er klargjort som typed frontend-konfiguration. Separat backend-endpoint for iterativ prototyping er endnu ikke tilkoblet.',
+      showOrgBranch: true,
+      showSkipTests: true,
+    },
+  };
+
+  function applyTheme(theme) {
+    const resolved = theme === 'light' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', resolved);
+    try { localStorage.setItem('sf-sdd-theme', resolved); } catch {}
+    if (themeToggleLabel) themeToggleLabel.textContent = resolved === 'light' ? 'Dark Mode' : 'Light Mode';
+    if (themeIconSun) themeIconSun.classList.toggle('hidden', resolved !== 'light');
+    if (themeIconMoon) themeIconMoon.classList.toggle('hidden', resolved === 'light');
+  }
+
+  applyTheme(document.documentElement.getAttribute('data-theme') || 'dark');
+  if (themeToggleBtn) {
+    themeToggleBtn.addEventListener('click', () => {
+      const current = document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+      applyTheme(current === 'light' ? 'dark' : 'light');
+    });
+  }
+
+  function closeMobileDrawer() {
+    document.body.classList.remove('sidebar-mobile-open');
+  }
+  if (mobileMenuBtn) {
+    mobileMenuBtn.addEventListener('click', () => {
+      document.body.classList.toggle('sidebar-mobile-open');
+    });
+  }
+  if (sidebarBackdrop) {
+    sidebarBackdrop.addEventListener('click', closeMobileDrawer);
+  }
+  if (collapseSidebarBtn) {
+    collapseSidebarBtn.addEventListener('click', () => {
+      document.body.classList.toggle('sidebar-collapsed');
+    });
+  }
+
+  const NAV_TITLES = {
+    launcher: 'Start Flow',
+    run: 'Aktivt Run',
+    history: 'Spec History',
+    dag: 'Swarm & DAG',
+    tests: 'Tests & Coverage',
+    review: 'Review & Quality',
+    context: 'Context Window',
+    evals: 'Evals & Benchmarks',
+    sandboxes: 'Sandboxes & Isolering',
+  };
+
+  function activateRunTab(tabKey) {
+    document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === tabKey));
+    document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === 'tab-' + tabKey));
+    if (tabKey === 'dag') requestAnimationFrame(drawSwarmEdges);
+  }
+
+  function navigateTo(navKey) {
+    document.querySelectorAll('.nav-item').forEach((item) => {
+      item.classList.toggle('active', item.dataset.nav === navKey);
+    });
+    const isLauncher = navKey === 'launcher';
+    const isHistory = navKey === 'history';
+    const isSandboxes = navKey === 'sandboxes';
+    const viewLauncher = document.getElementById('view-launcher');
+    const viewHistory = document.getElementById('view-history');
+    const viewSandboxes = document.getElementById('view-sandboxes');
+    const viewRun = document.getElementById('view-run');
+    if (viewLauncher) viewLauncher.classList.toggle('active', isLauncher);
+    if (viewHistory) viewHistory.classList.toggle('active', isHistory);
+    if (viewSandboxes) viewSandboxes.classList.toggle('active', isSandboxes);
+    if (viewRun) viewRun.classList.toggle('active', !isLauncher && !isHistory && !isSandboxes);
+
+    if (pageTitle) pageTitle.textContent = NAV_TITLES[navKey] || 'Salesforce SDD Harness';
+    if (isSandboxes) {
+      renderSandboxPage(currentConfig?.sandbox);
+    } else if (!isLauncher && !isHistory) {
+      if (navKey === 'run') {
+        const activeTab = document.querySelector('.tab-btn.active');
+        if (!activeTab) activateRunTab('feed');
+      } else {
+        activateRunTab(navKey);
+      }
+    }
+    closeMobileDrawer();
+  }
+
+  let selectedSandboxMode = 'copilot';
+  const navSandboxModeBadge = document.getElementById('navSandboxModeBadge');
+  const sandboxConfigTitle = document.getElementById('sandboxConfigTitle');
+  const sandboxSaveStatus = document.getElementById('sandboxSaveStatus');
+  const sandboxCopilotFields = document.getElementById('sandboxCopilotFields');
+  const sandboxDockerFields = document.getElementById('sandboxDockerFields');
+  const sandboxNoneFields = document.getElementById('sandboxNoneFields');
+  const sbPageCwdCheckbox = document.getElementById('sbPageCwdCheckbox');
+  const sbPageConfineCheckbox = document.getElementById('sbPageConfineCheckbox');
+  const sbPageDevToolsCheckbox = document.getElementById('sbPageDevToolsCheckbox');
+  const sbPageBypassCheckbox = document.getElementById('sbPageBypassCheckbox');
+  const sbReadonlyPathsInput = document.getElementById('sbReadonlyPathsInput');
+  const sbReadwritePathsInput = document.getElementById('sbReadwritePathsInput');
+  const sbAllowedHostsInput = document.getElementById('sbAllowedHostsInput');
+  const dkImageInput = document.getElementById('dkImageInput');
+  const dkNetworkSelect = document.getElementById('dkNetworkSelect');
+  const dkMountSelect = document.getElementById('dkMountSelect');
+  const dkWorkdirInput = document.getElementById('dkWorkdirInput');
+  const dkMemoryInput = document.getElementById('dkMemoryInput');
+  const dkCpuInput = document.getElementById('dkCpuInput');
+  const dkExtraArgsInput = document.getElementById('dkExtraArgsInput');
+  const dkAutoRemoveCheckbox = document.getElementById('dkAutoRemoveCheckbox');
+  const testDockerBtn = document.getElementById('testDockerBtn');
+  const dockerCheckResult = document.getElementById('dockerCheckResult');
+  const saveSandboxBtn = document.getElementById('saveSandboxBtn');
+  const resetSandboxBtn = document.getElementById('resetSandboxBtn');
+
+  function parseCsvList(val) {
+    return String(val || '').split(',').map((s) => s.trim()).filter(Boolean);
+  }
+
+  function updateSandboxModeBadge(mode) {
+    if (!navSandboxModeBadge) return;
+    navSandboxModeBadge.textContent = mode === 'docker' ? 'Docker' : mode === 'none' ? 'Off' : 'Copilot';
+  }
+
+  function selectSandboxMode(mode) {
+    selectedSandboxMode = mode === 'docker' || mode === 'none' ? mode : 'copilot';
+    document.querySelectorAll('#sandboxModeCards .flow-mode-card').forEach((card) => {
+      card.classList.toggle('active', card.dataset.sandboxMode === selectedSandboxMode);
+    });
+    if (sandboxCopilotFields) sandboxCopilotFields.classList.toggle('hidden', selectedSandboxMode !== 'copilot');
+    if (sandboxDockerFields) sandboxDockerFields.classList.toggle('hidden', selectedSandboxMode !== 'docker');
+    if (sandboxNoneFields) sandboxNoneFields.classList.toggle('hidden', selectedSandboxMode !== 'none');
+    if (sandboxConfigTitle) {
+      sandboxConfigTitle.textContent =
+        selectedSandboxMode === 'docker'
+          ? 'Docker Container — Konfiguration'
+          : selectedSandboxMode === 'none'
+            ? 'Ingen Sandbox — Kun Fil-scoping'
+            : 'Copilot SDK Sandbox — Konfiguration';
+    }
+  }
+
+  function renderSandboxPage(sb) {
+    const s = sb || {};
+    const mode = s.mode || (s.enabled === false ? 'none' : 'copilot');
+    selectSandboxMode(mode);
+    updateSandboxModeBadge(mode);
+    if (sbPageCwdCheckbox) sbPageCwdCheckbox.checked = s.addCurrentWorkingDirectory !== false;
+    if (sbPageConfineCheckbox) {
+      sbPageConfineCheckbox.checked = s.sandboxMcpServers !== false && s.sandboxLspServers !== false && s.sandboxExtensions !== false;
+    }
+    if (sbPageDevToolsCheckbox) sbPageDevToolsCheckbox.checked = s.allowDevToolAccess !== false;
+    if (sbPageBypassCheckbox) sbPageBypassCheckbox.checked = Boolean(s.allowBypass);
+    if (sbReadonlyPathsInput) sbReadonlyPathsInput.value = (s.readonlyPaths || []).join(', ');
+    if (sbReadwritePathsInput) sbReadwritePathsInput.value = (s.readwritePaths || []).join(', ');
+    if (sbAllowedHostsInput) sbAllowedHostsInput.value = (s.allowedHosts || []).join(', ');
+
+    const dk = s.docker || {};
+    if (dkImageInput) dkImageInput.value = dk.image || 'node:20-bookworm-slim';
+    if (dkNetworkSelect) dkNetworkSelect.value = dk.networkMode || 'none';
+    if (dkMountSelect) dkMountSelect.value = dk.mountMode || 'rw';
+    if (dkWorkdirInput) dkWorkdirInput.value = dk.workdir || '/workspace';
+    if (dkMemoryInput) dkMemoryInput.value = dk.memoryLimit || '2g';
+    if (dkCpuInput) dkCpuInput.value = dk.cpuLimit || '2';
+    if (dkExtraArgsInput) dkExtraArgsInput.value = (dk.extraArgs || []).join(', ');
+    if (dkAutoRemoveCheckbox) dkAutoRemoveCheckbox.checked = dk.autoRemove !== false;
+  }
+
+  document.querySelectorAll('#sandboxModeCards .flow-mode-card').forEach((card) => {
+    card.addEventListener('click', () => selectSandboxMode(card.dataset.sandboxMode));
+  });
+
+  if (testDockerBtn) {
+    testDockerBtn.addEventListener('click', async () => {
+      if (TRANSPORT === 'vscode') {
+        if (dockerCheckResult) dockerCheckResult.textContent = 'Docker-check understøttes via HTTP WebUI eller CLI.';
+        return;
+      }
+      testDockerBtn.disabled = true;
+      if (dockerCheckResult) dockerCheckResult.textContent = 'Tjekker Docker daemon...';
+      try {
+        const r = await fetch('/api/sandbox/docker-check');
+        const res = await r.json();
+        if (dockerCheckResult) {
+          dockerCheckResult.textContent = res.available
+            ? 'Docker tilgængelig (Server v' + (res.version || 'unknown') + ')'
+            : 'Ikke tilgængelig: ' + (res.error || 'Docker ikke fundet');
+          dockerCheckResult.style.color = res.available ? 'var(--status-success-text)' : 'var(--status-danger-text)';
+        }
+      } catch (err) {
+        if (dockerCheckResult) {
+          dockerCheckResult.textContent = 'Fejl ved tjek: ' + String(err);
+          dockerCheckResult.style.color = 'var(--status-danger-text)';
+        }
+      } finally {
+        testDockerBtn.disabled = false;
+      }
+    });
+  }
+
+  if (saveSandboxBtn) {
+    saveSandboxBtn.addEventListener('click', async () => {
+      const confine = sbPageConfineCheckbox ? sbPageConfineCheckbox.checked : true;
+      currentConfig.sandbox = {
+        mode: selectedSandboxMode,
+        enabled: selectedSandboxMode === 'copilot',
+        addCurrentWorkingDirectory: sbPageCwdCheckbox ? sbPageCwdCheckbox.checked : true,
+        sandboxMcpServers: confine,
+        sandboxLspServers: confine,
+        sandboxExtensions: confine,
+        allowDevToolAccess: sbPageDevToolsCheckbox ? sbPageDevToolsCheckbox.checked : true,
+        allowBypass: sbPageBypassCheckbox ? sbPageBypassCheckbox.checked : false,
+        readonlyPaths: parseCsvList(sbReadonlyPathsInput?.value),
+        readwritePaths: parseCsvList(sbReadwritePathsInput?.value),
+        allowedHosts: parseCsvList(sbAllowedHostsInput?.value),
+        docker: {
+          image: (dkImageInput?.value || '').trim() || 'node:20-bookworm-slim',
+          networkMode: dkNetworkSelect?.value || 'none',
+          mountMode: dkMountSelect?.value || 'rw',
+          workdir: (dkWorkdirInput?.value || '').trim() || '/workspace',
+          memoryLimit: (dkMemoryInput?.value || '').trim() || '2g',
+          cpuLimit: (dkCpuInput?.value || '').trim() || '2',
+          autoRemove: dkAutoRemoveCheckbox ? dkAutoRemoveCheckbox.checked : true,
+          extraArgs: parseCsvList(dkExtraArgsInput?.value),
+        },
+      };
+      updateSandboxModeBadge(selectedSandboxMode);
+      const payload = { config: currentConfig };
+      if (TRANSPORT === 'vscode') {
+        sendToHost('save_config', payload);
+        if (sandboxSaveStatus) {
+          sandboxSaveStatus.textContent = 'Gemt';
+          sandboxSaveStatus.className = 'pill pill-completed';
+          sandboxSaveStatus.classList.remove('hidden');
+        }
+      } else {
+        saveSandboxBtn.disabled = true;
+        try {
+          const r = await fetch('/api/config', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          if (r.ok && sandboxSaveStatus) {
+            sandboxSaveStatus.textContent = 'Gemt i sf-sdd.config.json';
+            sandboxSaveStatus.className = 'pill pill-completed';
+            sandboxSaveStatus.classList.remove('hidden');
+            setTimeout(() => sandboxSaveStatus.classList.add('hidden'), 2500);
+          } else {
+            const err = await r.json().catch(() => ({}));
+            alert(err.error || 'Failed to save sandbox config.');
+          }
+        } finally {
+          saveSandboxBtn.disabled = false;
+        }
+      }
+    });
+  }
+
+  if (resetSandboxBtn) {
+    resetSandboxBtn.addEventListener('click', () => {
+      renderSandboxPage({ mode: 'copilot', enabled: true, docker: {} });
+    });
+  }
+
+  document.querySelectorAll('.nav-item').forEach((item) => {
+    item.addEventListener('click', () => navigateTo(item.dataset.nav));
+  });
+
+  if (newFlowNavBtn) {
+    newFlowNavBtn.addEventListener('click', () => {
+      navigateTo('launcher');
+      if (featureInput) featureInput.focus();
+    });
+  }
+
+  function selectFlowMode(modeId) {
+    const cfg = FLOW_MODES[modeId] || FLOW_MODES['sdd'];
+    selectedFlowMode = cfg.id;
+    document.querySelectorAll('.flow-mode-card').forEach((card) => {
+      card.classList.toggle('active', card.dataset.flowMode === cfg.id);
+    });
+    if (startCardTitle) startCardTitle.textContent = cfg.cardTitle;
+    if (startCardModeTag) {
+      startCardModeTag.textContent = cfg.endpointTag;
+      startCardModeTag.className = 'pill ' + (cfg.isStub ? 'pill-aborted' : 'pill-open');
+    }
+    if (activeFlowPill) activeFlowPill.textContent = cfg.name;
+    if (featureInputLabel) featureInputLabel.textContent = cfg.promptLabel;
+    if (featureInput) featureInput.placeholder = cfg.promptPlaceholder;
+    if (startBtn) startBtn.textContent = cfg.buttonLabel;
+    if (flowStubBanner && flowStubBannerText) {
+      flowStubBanner.classList.toggle('hidden', !cfg.isStub);
+      flowStubBannerText.textContent = cfg.stubMessage || '';
+    }
+    if (flowOrgBranchRow) flowOrgBranchRow.classList.toggle('hidden', !cfg.showOrgBranch);
+    if (skipTestsWrap) skipTestsWrap.classList.toggle('hidden', !cfg.showSkipTests);
+  }
+
+  document.querySelectorAll('.flow-mode-card').forEach((card) => {
+    card.addEventListener('click', () => selectFlowMode(card.dataset.flowMode));
+  });
+  selectFlowMode('sdd');
 
   document.addEventListener('click', (e) => {
     const btn = e.target.closest('.copy-code-btn');
@@ -116,12 +485,7 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
   document.querySelectorAll('.tab-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       const target = btn.dataset.tab;
-      document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
-      document.querySelectorAll('.tab-panel').forEach((p) => p.classList.remove('active'));
-      btn.classList.add('active');
-      const panel = document.getElementById('tab-' + target);
-      if (panel) panel.classList.add('active');
-      if (target === 'dag') requestAnimationFrame(drawSwarmEdges);
+      activateRunTab(target);
     });
   });
 
@@ -199,6 +563,7 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
 
   function renderSpecHistory(specs) {
     currentSpecs = specs || [];
+    if (navCountSpecs) navCountSpecs.textContent = String(currentSpecs.length);
     const query = (specSearchInput.value || '').trim().toLowerCase();
     const statusFilter = specStatusFilter.value || 'all';
     const filtered = currentSpecs.filter((s) => {
@@ -603,7 +968,7 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
           '<div class="pkg-meta"><code>' + escapeHtml(p.id) + '</code><span>' + escapeHtml(p.specialty) + '</span>' + renderPkgModel(p.id) + '</div>' +
           '<div class="pkg-files">' + renderFilesCompact(p.allowedFiles) + '</div>' +
           renderLatestTool(p.id) +
-          (st.errorSummary ? '<div style="font-size:0.74rem;color:#fca5a5;">' + escapeHtml(st.errorSummary) + '</div>' : '') +
+          (st.errorSummary ? '<div style="font-size:0.74rem;color:var(--status-danger-text);">' + escapeHtml(st.errorSummary) + '</div>' : '') +
           '</div>';
       });
       html += '</div></div>';
@@ -621,7 +986,7 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
           '<div class="pkg-meta"><code>' + escapeHtml(tp.id) + '</code><span>' + (tp.testClassNames || []).length + ' test class(es)</span>' + renderPkgModel(tp.id) + '</div>' +
           '<div class="pkg-files">' + (tp.testClassNames || []).map((c) => '<span class="file-tag">' + escapeHtml(c) + '</span>').join('') + '</div>' +
           renderLatestTool(tp.id) +
-          (st.errorSummary ? '<div style="font-size:0.74rem;color:#fca5a5;">' + escapeHtml(st.errorSummary) + '</div>' : '') +
+          (st.errorSummary ? '<div style="font-size:0.74rem;color:var(--status-danger-text);">' + escapeHtml(st.errorSummary) + '</div>' : '') +
           '</div>';
       });
       html += '</div></div>';
@@ -721,7 +1086,7 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
     });
 
     if (coverageRows.length > 0) {
-      html += '<h3 style="margin:12px 0 8px;font-size:0.94rem;color:#38bdf8;">Acceptance Criteria Traceability Matrix</h3>';
+      html += '<h3 style="margin:12px 0 8px;font-size:0.94rem;color:var(--accent-text);">Acceptance Criteria Traceability Matrix</h3>';
       html += '<table class="matrix-table"><thead><tr><th>Criterion</th><th>Covered By Tests</th><th>Status</th></tr></thead><tbody>';
       coverageRows.forEach((row) => {
         html += '<tr><td>' + escapeHtml(row.criterion) + '</td><td>' +
@@ -785,7 +1150,7 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
             '<span class="file-tag">' + escapeHtml(iss.filePath) + '</span></span>' +
             '<span style="font-size:0.76rem;color:var(--muted);">Owner: ' + escapeHtml(iss.ownerRole) + '</span></div>' +
             '<p style="font-size:0.84rem;margin:6px 0 4px;">' + escapeHtml(iss.description) + '</p>' +
-            '<div style="font-size:0.8rem;color:#86efac;"><strong>Fix:</strong> ' + escapeHtml(iss.recommendation) + '</div>' +
+            '<div style="font-size:0.8rem;color:var(--status-success-text);"><strong>Fix:</strong> ' + escapeHtml(iss.recommendation) + '</div>' +
             '</div>';
         });
       }
@@ -840,7 +1205,7 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
           '<div>' + (a.passed ? '✅ ' : '❌ ') + escapeHtml(a.name) + '</div>'
         ).join('');
         const warnHtml = [...(sc.preflightFailures || []), ...(sc.bestPracticeFindings || []), ...(sc.error ? [sc.error] : [])]
-          .map((w) => '<div style="color:#fca5a5;">⚠️ ' + escapeHtml(w) + '</div>').join('');
+          .map((w) => '<div style="color:var(--status-danger-text);">' + escapeHtml(w) + '</div>').join('');
         html += '<tr>' +
           '<td><code>' + escapeHtml(sc.scenarioId) + '</code><div style="font-size:0.75rem;color:var(--muted);">' + (sc.durationMs / 1000).toFixed(1) + 's</div></td>' +
           '<td><span class="pill pill-' + (sc.passed ? 'passed' : 'failed') + '">' + sc.score + '/100</span></td>' +
@@ -871,7 +1236,7 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
           '<input type="checkbox" class="eval-sc-cb" data-id="' + escapeHtml(sc.id) + '" ' + checked + ' style="width:auto;" />' +
           '<span>' + escapeHtml(sc.title) + '</span></label>' + scoreBadge + '</div>' +
           '<div style="font-size:0.75rem;color:var(--muted);"><code>' + escapeHtml(sc.id) + '</code> · Domain: ' + escapeHtml(sc.domain) + '</div>' +
-          '<p style="font-size:0.81rem;margin:2px 0 6px;color:#cbd5e1;">' + escapeHtml(sc.featureRequest) + '</p>' +
+          '<p style="font-size:0.81rem;margin:2px 0 6px;color:var(--text-secondary);">' + escapeHtml(sc.featureRequest) + '</p>' +
           '<div style="display:flex;gap:6px;margin-top:auto;flex-wrap:wrap;">' +
           '<button type="button" class="btn-primary btn-xs eval-run-one-btn" data-id="' + escapeHtml(sc.id) + '" ' + (isEvalRunning ? 'disabled' : '') + '>▶ Run Scenario</button>' +
           '<button type="button" class="btn-secondary btn-xs eval-use-prompt-btn" data-id="' + escapeHtml(sc.id) + '">Use Prompt in Workflow</button>' +
@@ -914,6 +1279,8 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
       btn.addEventListener('click', () => {
         const sc = evalScenarios.find((s) => s.id === btn.dataset.id);
         if (sc) {
+          selectFlowMode('sdd');
+          navigateTo('launcher');
           featureInput.value = sc.featureRequest;
           featureInput.focus();
           window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -934,6 +1301,8 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
   function setBadge(state, text) {
     statusDot.className = 'dot ' + state;
     statusBadge.textContent = text;
+    if (sidebarStatusDot) sidebarStatusDot.className = 'dot ' + state;
+    if (sidebarSystemStatus) sidebarSystemStatus.textContent = text;
   }
 
   function updateStepper(idx) {
@@ -1194,6 +1563,13 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
     const budgets = currentConfig.budgets || {};
     if (budgetToolCallsInput) budgetToolCallsInput.value = String(budgets.maxToolCallsPerAgent ?? 40);
     if (budgetCreditsInput) budgetCreditsInput.value = budgets.maxCreditsPerRun !== undefined ? String(budgets.maxCreditsPerRun) : '';
+    const sandbox = currentConfig.sandbox || {};
+    if (sandboxEnabledCheckbox) sandboxEnabledCheckbox.checked = sandbox.enabled !== false;
+    if (sandboxConfineChildrenCheckbox) {
+      sandboxConfineChildrenCheckbox.checked = sandbox.sandboxMcpServers !== false && sandbox.sandboxLspServers !== false && sandbox.sandboxExtensions !== false;
+    }
+    if (sandboxDevToolsCheckbox) sandboxDevToolsCheckbox.checked = sandbox.allowDevToolAccess !== false;
+    if (sandboxAllowBypassCheckbox) sandboxAllowBypassCheckbox.checked = Boolean(sandbox.allowBypass);
     modelOverrideInput.value = modelOverride || '';
     const tools = currentConfig.reviewer?.qualityTools || [];
     settingsToolsList.innerHTML = '';
@@ -1275,6 +1651,18 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
       maxToolCallsPerAgent: Math.max(1, Math.min(1000, Number(budgetToolCallsInput?.value) || 40)),
       ...(maxCreditsRaw !== '' ? { maxCreditsPerRun: Math.max(0, Number(maxCreditsRaw) || 0) } : {}),
     };
+    const prevSandbox = currentConfig.sandbox || {};
+    const confineChildren = sandboxConfineChildrenCheckbox ? sandboxConfineChildrenCheckbox.checked : true;
+    currentConfig.sandbox = {
+      ...prevSandbox,
+      enabled: sandboxEnabledCheckbox ? sandboxEnabledCheckbox.checked : true,
+      addCurrentWorkingDirectory: prevSandbox.addCurrentWorkingDirectory !== false,
+      sandboxMcpServers: confineChildren,
+      sandboxLspServers: confineChildren,
+      sandboxExtensions: confineChildren,
+      allowDevToolAccess: sandboxDevToolsCheckbox ? sandboxDevToolsCheckbox.checked : true,
+      allowBypass: sandboxAllowBypassCheckbox ? sandboxAllowBypassCheckbox.checked : false,
+    };
     const tools = currentConfig.reviewer?.qualityTools || [];
     settingsToolsList.querySelectorAll('.cfg-tool-enabled').forEach((cb) => {
       const idx = Number(cb.dataset.idx);
@@ -1330,6 +1718,7 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
           if (quickProviderSelect && currentConfig.provider) {
             quickProviderSelect.value = currentConfig.provider;
           }
+          renderSandboxPage(currentConfig.sandbox);
         }
         if (Array.isArray(ev.evalScenarios)) {
           evalScenarios = ev.evalScenarios;
@@ -1375,6 +1764,8 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
             rawFeed = ev.spec.transcript || ('### ' + ev.spec.featureTitle + '\\n\\n' + ev.spec.featureRequest);
             feed.innerHTML = renderMarkdown(rawFeed);
             liveStatus.textContent = 'Viewing spec: ' + ev.spec.featureTitle + ' (' + ev.spec.status + ')';
+            navigateTo('run');
+            activateRunTab('feed');
           }
         }
         break;
@@ -1432,6 +1823,8 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
         rawFeed = '';
         feed.innerHTML = '<span class="empty-feed">Starting workflow...</span>';
         setBadge('running', 'Running');
+        navigateTo('run');
+        activateRunTab('feed');
         if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
           Notification.requestPermission().catch(() => {});
         }
@@ -1569,6 +1962,25 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
     };
   }
 
+  if (refreshContextBtn) {
+    refreshContextBtn.onclick = async () => {
+      refreshContextBtn.disabled = true;
+      try {
+        if (TRANSPORT === 'vscode') {
+          sendToHost('ready', {});
+        } else {
+          const r = await fetch('/api/context');
+          if (r.ok) {
+            const ctx = await r.json();
+            handleEvent({ type: 'context', ...ctx });
+          }
+        }
+      } finally {
+        setTimeout(() => { refreshContextBtn.disabled = false; }, 350);
+      }
+    };
+  }
+
   newSpecBtn.onclick = () => {
     activeSpecId = null;
     activeSpec = null;
@@ -1584,17 +1996,24 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
     liveStatus.textContent = 'Ready for a new spec.';
     setBadge('', 'Ready');
     document.querySelectorAll('.step').forEach((el) => el.classList.remove('active', 'done'));
+    navigateTo('launcher');
     featureInput.focus();
   };
 
   startBtn.onclick = () => {
+    const modeCfg = FLOW_MODES[selectedFlowMode] || FLOW_MODES['sdd'];
     const featureRequest = featureInput.value.trim();
     if (!featureRequest) {
-      alert('Please describe the Salesforce feature first.');
+      alert('Beskriv venligst opgaven eller feature-ønsket først.');
+      return;
+    }
+    if (modeCfg.isStub) {
+      alert(modeCfg.name + ': ' + (modeCfg.stubMessage || 'Backend-endpoint afventer implementering.'));
       return;
     }
     sendToHost('start', {
       featureRequest,
+      flowMode: modeCfg.id,
       attachedFiles,
       provider: quickProviderSelect ? quickProviderSelect.value : undefined,
       devOrg: orgSelect.value || undefined,

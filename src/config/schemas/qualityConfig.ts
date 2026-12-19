@@ -122,6 +122,60 @@ export const DEFAULT_VALIDATION_CONFIG = {
   enforceLocalMetadataPreflight: true,
 } as const;
 
+export const SandboxModeSchema = z.enum(['copilot', 'docker', 'none']);
+
+export const DockerSandboxConfigSchema = z.object({
+  image: z.string().min(1).default('node:20-bookworm-slim'),
+  networkMode: z.enum(['none', 'bridge', 'host']).default('none'),
+  memoryLimit: z.string().min(1).default('2g'),
+  cpuLimit: z.string().min(1).default('2'),
+  mountMode: z.enum(['rw', 'ro']).default('rw'),
+  workdir: z.string().min(1).default('/workspace'),
+  autoRemove: z.boolean().default(true),
+  extraArgs: z.array(z.string().min(1)).default([]),
+});
+
+export const DEFAULT_DOCKER_SANDBOX_CONFIG = {
+  image: 'node:20-bookworm-slim',
+  networkMode: 'none' as const,
+  memoryLimit: '2g',
+  cpuLimit: '2',
+  mountMode: 'rw' as const,
+  workdir: '/workspace',
+  autoRemove: true,
+  extraArgs: [] as string[],
+};
+
+export const CopilotSandboxConfigSchema = z.object({
+  mode: SandboxModeSchema.default('copilot'),
+  enabled: z.boolean().default(true),
+  addCurrentWorkingDirectory: z.boolean().default(true),
+  sandboxMcpServers: z.boolean().default(true),
+  sandboxLspServers: z.boolean().default(true),
+  sandboxExtensions: z.boolean().default(true),
+  allowBypass: z.boolean().default(false),
+  allowDevToolAccess: z.boolean().default(true),
+  readonlyPaths: z.array(z.string().min(1)).default([]),
+  readwritePaths: z.array(z.string().min(1)).default([]),
+  allowedHosts: z.array(z.string().min(1)).default([]),
+  docker: DockerSandboxConfigSchema.default({ ...DEFAULT_DOCKER_SANDBOX_CONFIG }),
+});
+
+export const DEFAULT_COPILOT_SANDBOX_CONFIG = {
+  mode: 'copilot' as const,
+  enabled: true,
+  addCurrentWorkingDirectory: true,
+  sandboxMcpServers: true,
+  sandboxLspServers: true,
+  sandboxExtensions: true,
+  allowBypass: false,
+  allowDevToolAccess: true,
+  readonlyPaths: [] as string[],
+  readwritePaths: [] as string[],
+  allowedHosts: [] as string[],
+  docker: { ...DEFAULT_DOCKER_SANDBOX_CONFIG },
+};
+
 export const HarnessConfigSchema = z
   .object({
     provider: LlmProviderNameSchema.default('copilot'),
@@ -129,6 +183,7 @@ export const HarnessConfigSchema = z
     budgets: BudgetsConfigSchema.default({ ...DEFAULT_BUDGETS }),
     models: TierModelsConfigSchema.optional(),
     validation: ValidationConfigSchema.default({ ...DEFAULT_VALIDATION_CONFIG }),
+    sandbox: CopilotSandboxConfigSchema.default({ ...DEFAULT_COPILOT_SANDBOX_CONFIG }),
     reviewer: z
       .object({
         qualityTools: z.array(QualityToolConfigSchema).default([]),
@@ -160,6 +215,9 @@ export type BudgetsConfig = z.infer<typeof BudgetsConfigSchema>;
 export type LlmProviderName = z.infer<typeof LlmProviderNameSchema>;
 export type TierModelsConfig = z.infer<typeof TierModelsConfigSchema>;
 export type ValidationConfig = z.infer<typeof ValidationConfigSchema>;
+export type SandboxMode = z.infer<typeof SandboxModeSchema>;
+export type DockerSandboxConfig = z.infer<typeof DockerSandboxConfigSchema>;
+export type CopilotSandboxConfig = z.infer<typeof CopilotSandboxConfigSchema>;
 export type HarnessConfig = z.infer<typeof HarnessConfigSchema>;
 
 export const CONFIG_FILE_NAME = 'sf-sdd.config.json';
@@ -177,6 +235,7 @@ export async function loadHarnessConfig(workspaceRoot: string): Promise<HarnessC
         retries: { ...DEFAULT_RETRY_LIMITS },
         budgets: { ...DEFAULT_BUDGETS },
         validation: { ...DEFAULT_VALIDATION_CONFIG },
+        sandbox: { ...DEFAULT_COPILOT_SANDBOX_CONFIG },
         reviewer: { qualityTools: [] },
       };
     }
@@ -206,6 +265,7 @@ export function getDefaultHarnessConfig(): HarnessConfig {
     retries: { ...DEFAULT_RETRY_LIMITS },
     budgets: { ...DEFAULT_BUDGETS },
     validation: { ...DEFAULT_VALIDATION_CONFIG },
+    sandbox: { ...DEFAULT_COPILOT_SANDBOX_CONFIG },
     reviewer: {
       qualityTools: [
         {

@@ -5,6 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
 import { loadHarnessConfig, saveHarnessConfig } from '../../config/schemas/qualityConfig';
+import { checkDockerAvailability } from '../../core/dockerSandbox';
 import { ContextWindowBreakdown } from '../../core/contextWindow';
 import { runSalesforceSddPipeline } from '../../core/sfSddOrchestrator';
 import {
@@ -423,6 +424,11 @@ export async function startWebUiServer(
         return sendJson(res, 200, { config, modelOverride: activeModelOverride });
       }
 
+      if (method === 'GET' && urlPath === '/api/sandbox/docker-check') {
+        const status = await checkDockerAvailability();
+        return sendJson(res, 200, status);
+      }
+
       if (method === 'POST' && urlPath === '/api/config') {
         const body = await readJsonBody(req);
         const saved = await saveHarnessConfig(currentWorkspaceRoot, body.config);
@@ -546,6 +552,8 @@ export async function startWebUiServer(
           modelOverride: activeModelOverride,
           tierModels: harnessConfig?.models,
           maxAgentTurns: harnessConfig?.budgets?.maxAgentTurns,
+          sandbox: harnessConfig?.sandbox,
+          workingDirectory: currentWorkspaceRoot,
           onModelSelected: ({ tier, model, meta }) => {
             broadcast({
               type: 'model_used',

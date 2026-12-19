@@ -1,4 +1,5 @@
-import { CopilotClient, ModelInfo, ToolResultObject, approveAll } from '@github/copilot-sdk';
+import { CopilotClient, ModelInfo, SandboxConfig, ToolResultObject, approveAll } from '@github/copilot-sdk';
+import { CopilotSandboxConfig, DEFAULT_COPILOT_SANDBOX_CONFIG } from '../config/schemas/qualityConfig';
 import { ContextWindowBreakdown, computeContextWindowBreakdown, estimateTokens } from '../core/contextWindow';
 import { ChatMessage, CompletionMeta, ToolDefinition } from '../core/hostAdapter';
 
@@ -25,9 +26,66 @@ export interface CopilotCliProviderOptions {
   tierModels?: Partial<Record<'fast' | 'standard' | 'reasoning', string>>;
   timeoutMs?: number;
   maxAgentTurns?: number;
+  sandbox?: CopilotSandboxConfig;
+  workingDirectory?: string;
   onModelSelected?: (event: ModelSelectionEvent) => void;
   onUsage?: (event: UsageReportedEvent) => void;
   onContextWindow?: (breakdown: ContextWindowBreakdown) => void;
+}
+
+/**
+ * Converts harness sandbox settings (plus optional `SF_SDD_SANDBOX` env override)
+ * into `@github/copilot-sdk`'s `SandboxConfig`.
+ */
+export function buildCopilotSdkSandboxConfig(cfg?: CopilotSandboxConfig): SandboxConfig {
+  const envFlag = process.env.SF_SDD_SANDBOX?.trim().toLowerCase();
+  const resolved = cfg ?? DEFAULT_COPILOT_SANDBOX_CONFIG;
+  const modeEnabled = resolved.mode ? resolved.mode === 'copilot' && resolved.enabled : resolved.enabled;
+  const enabled =
+    envFlag === '0' || envFlag === 'false'
+      ? false
+      : envFlag === '1' || envFlag === 'true'
+        ? true
+        : modeEnabled;
+
+  if (!enabled) {
+    return { enabled: false };
+  }
+
+  const hasFsPolicy =
+    (resolved.readonlyPaths?.length ?? 0) > 0 || (resolved.readwritePaths?.length ?? 0) > 0;
+  const hasNetPolicy = (resolved.allowedHosts?.length ?? 0) > 0;
+
+  return {
+    enabled: true,
+    addCurrentWorkingDirectory: resolved.addCurrentWorkingDirectory,
+    sandboxMcpServers: resolved.sandboxMcpServers,
+    sandboxLspServers: resolved.sandboxLspServers,
+    sandboxExtensions: resolved.sandboxExtensions,
+    allowBypass: resolved.allowBypass,
+    allowDevToolAccess: resolved.allowDevToolAccess,
+    ...(hasFsPolicy || hasNetPolicy
+      ? {
+          userPolicy: {
+            ...(hasFsPolicy
+              ? {
+                  filesystem: {
+                    ...(resolved.readonlyPaths?.length ? { readonlyPaths: resolved.readonlyPaths } : {}),
+                    ...(resolved.readwritePaths?.length ? { readwritePaths: resolved.readwritePaths } : {}),
+                  },
+                }
+              : {}),
+            ...(hasNetPolicy
+              ? {
+                  network: {
+                    allowedHosts: resolved.allowedHosts,
+                  },
+                }
+              : {}),
+          },
+        }
+      : {}),
+  };
 }
 
 const TIER_PREFERENCES: Record<'fast' | 'standard' | 'reasoning', string[]> = {
@@ -159,10 +217,13 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
       const fusionTier = modelId === 'fusion' ? (tier === 'reasoning' ? 'high' : 'standard') : undefined;
       if (!session) {
         try {
+          const sandboxConfig = buildCopilotSdkSandboxConfig(options?.sandbox);
           session = await client.createSession({
             ...(modelId ? { model: modelId } : {}),
             ...(fusionTier ? { fusionTier } : {}),
+            ...(options?.workingDirectory ? { workingDirectory: options.workingDirectory } : {}),
             ...(systemContent ? { systemMessage: { mode: 'replace', content: systemContent } } : {}),
+            sandboxConfig,
             availableTools: tools.map((t) => t.name),
             infiniteSessions: { enabled: false },
             onPermissionRequest: approveAll,

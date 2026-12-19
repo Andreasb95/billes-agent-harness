@@ -212,6 +212,7 @@ export async function runEvalSuite(options?: RunEvalSuiteOptions): Promise<{
         sharedProvider = createUnifiedLlmProvider({
           provider: providerName,
           modelOverride: options?.modelOverride,
+          workingDirectory: tmpWorkspace,
           onUsage: (u) => {
             usageTracker.recordUsage(u);
           },

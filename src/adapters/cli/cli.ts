@@ -197,6 +197,8 @@ async function main() {
     modelOverride,
     tierModels: harnessConfig?.models,
     maxAgentTurns: harnessConfig?.budgets?.maxAgentTurns,
+    sandbox: harnessConfig?.sandbox,
+    workingDirectory: workspaceRoot,
     onModelSelected: ({ tier, model, meta }) => {
       adapter?.onModelUsed({
         role: meta?.role ?? 'unknown',

@@ -54,6 +54,8 @@ import {
 import { inferMetadataComponentSpec } from '../src/core/gates/sharedSandboxRetrieveGate.ts';
 import { buildCodebaseFingerprint } from '../src/core/codebaseFingerprint.ts';
 import { createDirectApiProvider } from '../src/providers/directApiProviders.ts';
+import { buildCopilotSdkSandboxConfig } from '../src/providers/copilotCliProvider.ts';
+import { buildDockerRunArgs } from '../src/core/dockerSandbox.ts';
 import { resolveProviderName } from '../src/providers/providerFactory.ts';
 import { EVAL_SCENARIOS } from '../src/evals/scenarios.ts';
 import { formatEvalScorecardMarkdown, runEvalSuite } from '../src/evals/evalRunner.ts';
@@ -2150,4 +2152,79 @@ test('runEvalSuite scores 100/100 on trigger-handler-one-per-object and writes M
   } finally {
     await fs.rm(tmpOut, { recursive: true, force: true });
   }
+});
+
+test('HarnessConfigSchema defaults Copilot sandbox on and buildCopilotSdkSandboxConfig maps policies', () => {
+  const defaultCfg = HarnessConfigSchema.parse({});
+  assert.equal(defaultCfg.sandbox.enabled, true);
+  assert.equal(defaultCfg.sandbox.sandboxMcpServers, true);
+  assert.equal(defaultCfg.sandbox.allowBypass, false);
+
+  const sdkDefault = buildCopilotSdkSandboxConfig(defaultCfg.sandbox);
+  assert.equal(sdkDefault.enabled, true);
+  assert.equal(sdkDefault.addCurrentWorkingDirectory, true);
+  assert.equal(sdkDefault.userPolicy, undefined);
+
+  const customCfg = HarnessConfigSchema.parse({
+    sandbox: {
+      enabled: true,
+      allowBypass: true,
+      readonlyPaths: ['/etc/ssl'],
+      readwritePaths: ['./force-app'],
+      allowedHosts: ['login.salesforce.com'],
+    },
+  });
+  const sdkCustom = buildCopilotSdkSandboxConfig(customCfg.sandbox);
+  assert.equal(sdkCustom.enabled, true);
+  assert.equal(sdkCustom.allowBypass, true);
+  assert.deepEqual(sdkCustom.userPolicy?.filesystem?.readonlyPaths, ['/etc/ssl']);
+  assert.deepEqual(sdkCustom.userPolicy?.filesystem?.readwritePaths, ['./force-app']);
+  assert.deepEqual(sdkCustom.userPolicy?.network?.allowedHosts, ['login.salesforce.com']);
+
+  const disabledSdk = buildCopilotSdkSandboxConfig({ ...defaultCfg.sandbox, enabled: false });
+  assert.deepEqual(disabledSdk, { enabled: false });
+
+  const prevEnv = process.env.SF_SDD_SANDBOX;
+  try {
+    process.env.SF_SDD_SANDBOX = 'false';
+    assert.deepEqual(buildCopilotSdkSandboxConfig(defaultCfg.sandbox), { enabled: false });
+  } finally {
+    if (prevEnv === undefined) delete process.env.SF_SDD_SANDBOX;
+    else process.env.SF_SDD_SANDBOX = prevEnv;
+  }
+
+  const html = getUiHtml('http');
+  assert.ok(html.includes('id="sandboxEnabledCheckbox"'));
+  assert.ok(html.includes('data-nav="sandboxes"'));
+  assert.ok(html.includes('id="view-sandboxes"'));
+  assert.ok(html.includes('id="dkImageInput"'));
+});
+
+test('Docker sandbox mode configures docker run args and disables Copilot OS sandbox', () => {
+  const dockerCfg = HarnessConfigSchema.parse({
+    sandbox: {
+      mode: 'docker',
+      docker: {
+        image: 'salesforce/cli:latest-slim',
+        networkMode: 'bridge',
+        memoryLimit: '4g',
+        cpuLimit: '2',
+        mountMode: 'ro',
+        workdir: '/app',
+        autoRemove: true,
+        extraArgs: ['--pids-limit=128'],
+      },
+    },
+  });
+
+  assert.equal(dockerCfg.sandbox.mode, 'docker');
+  assert.deepEqual(buildCopilotSdkSandboxConfig(dockerCfg.sandbox), { enabled: false });
+
+  const args = buildDockerRunArgs(dockerCfg.sandbox.docker, '/tmp/my-sf-repo', 'sf', ['org', 'list']);
+  assert.ok(args.includes('--rm'));
+  assert.ok(args.includes('bridge'));
+  assert.ok(args.includes('4g'));
+  assert.ok(args.includes('--pids-limit=128'));
+  assert.equal(args[args.length - 4], 'salesforce/cli:latest-slim');
+  assert.deepEqual(args.slice(-3), ['sf', 'org', 'list']);
 });
