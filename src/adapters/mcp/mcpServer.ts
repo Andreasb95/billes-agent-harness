@@ -161,7 +161,7 @@ export async function handleMcpRequest(
         result: {
           protocolVersion: '2024-11-05',
           capabilities: { tools: {} },
-          serverInfo: { name: 'sf-sdd-agent-harness', version: '0.1.0' },
+          serverInfo: { name: 'billes-agent-harness', version: '0.1.0' },
         },
       };
     }

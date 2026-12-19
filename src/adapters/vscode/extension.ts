@@ -4,25 +4,28 @@ import { loadHarnessConfig, saveHarnessConfig } from '../../config/schemas/quali
 import { ContextWindowBreakdown, computeContextWindowBreakdown, estimateTokens } from '../../core/contextWindow';
 import { ChatMessage, CompletionMeta, IdeHostAdapter, ModelUsageUpdate, ToolDefinition } from '../../core/hostAdapter';
 import { runSalesforceSddPipeline } from '../../core/sfSddOrchestrator';
+import { createRunTelemetryWiring, launchCoordinatedRun } from '../shared/runSessionCoordinator';
 import {
   AttachedContextFile,
   deleteSpecSession,
   listSpecSessions,
   loadSpecSession,
+  normalizeAgentRole,
+  normalizeFlowMode,
 } from '../../core/specStore';
 import { PipelineAbortedError } from '../../core/telemetry';
 import { UsageEventInput, UsageTracker } from '../../core/usageTracker';
-import { runEvalSuite } from '../../evals/evalRunner';
+import { loadSavedTheme, saveSavedTheme } from '../../core/uiStateStore';
+import { EvalSuiteReport, getEvalScenariosMeta, loadLatestEvalReport, runEvalSuite } from '../../evals/evalRunner';
 import { createUnifiedLlmProvider, resolveProviderName } from '../../providers/providerFactory';
 import { getCurrentBranch, isGitRepo, listGitBranches } from '../../tools/gitTools';
 import { listAuthenticatedOrgs } from '../../tools/sfCliTool';
 import { getUiHtml } from '../ui/uiHtml';
 import { WebUiHostAdapter } from '../ui/webUiHostAdapter';
-import { getEvalScenariosMeta, loadLatestEvalReport } from '../ui/webUiServer';
 
-const PIPELINE_TOOL_NAME = 'sf-sdd-agent-harness_runPipeline';
-const PIPELINE_COMMAND_ID = 'sf-sdd-agent-harness.runPipeline';
-const OPEN_UI_COMMAND_ID = 'sf-sdd-agent-harness.openUi';
+const PIPELINE_TOOL_NAME = 'billes-agent-harness_runPipeline';
+const PIPELINE_COMMAND_ID = 'billes-agent-harness.runPipeline';
+const OPEN_UI_COMMAND_ID = 'billes-agent-harness.openUi';
 
 export interface RunPipelineToolInput {
   featureRequest: string;
@@ -270,7 +273,7 @@ function createVsCodeHostAdapter(
 }
 
 export function activate(context: vscode.ExtensionContext) {
-  const outputChannel = vscode.window.createOutputChannel('Salesforce SDD Agent Harness');
+  const outputChannel = vscode.window.createOutputChannel('Billes Agent Harness');
 
   const lmTool = vscode.lm.registerTool<RunPipelineToolInput>(PIPELINE_TOOL_NAME, {
     prepareInvocation: async (options) => ({
@@ -315,7 +318,7 @@ export function activate(context: vscode.ExtensionContext) {
     }
 
     const featureRequest = await vscode.window.showInputBox({
-      title: 'Salesforce SDD: Run Feature Pipeline',
+      title: 'Billes Agent Harness: Run Feature Pipeline',
       prompt: 'Describe the Salesforce feature or change you want to build:',
       ignoreFocusOut: true,
     });
@@ -334,7 +337,7 @@ export function activate(context: vscode.ExtensionContext) {
     await vscode.window.withProgress(
       {
         location: vscode.ProgressLocation.Notification,
-        title: 'Salesforce SDD Agent Harness',
+        title: 'Billes Agent Harness',
         cancellable: true,
       },
       async (progress, token) => {
@@ -355,7 +358,7 @@ export function activate(context: vscode.ExtensionContext) {
     );
   });
 
-  const openUiCommand = vscode.commands.registerCommand(OPEN_UI_COMMAND_ID, () => {
+  const openUiCommand = vscode.commands.registerCommand(OPEN_UI_COMMAND_ID, async () => {
     const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
     if (!workspaceRoot) {
       vscode.window.showErrorMessage('Please open a Salesforce DX project folder first.');
@@ -364,11 +367,12 @@ export function activate(context: vscode.ExtensionContext) {
 
     const panel = vscode.window.createWebviewPanel(
       'sfSddVisualUi',
-      'Salesforce SDD Agent Harness',
+      'Billes Agent Harness',
       vscode.ViewColumn.One,
       { enableScripts: true, retainContextWhenHidden: true }
     );
-    panel.webview.html = getUiHtml('vscode');
+    const savedTheme = await loadSavedTheme().catch(() => undefined);
+    panel.webview.html = getUiHtml('vscode', savedTheme);
 
     let activeAdapter: WebUiHostAdapter | undefined;
     let activeAbortController: AbortController | undefined;
@@ -515,6 +519,14 @@ export function activate(context: vscode.ExtensionContext) {
         return;
       }
 
+      if (msg.action === 'theme') {
+        const theme = msg.theme === 'light' ? 'light' : msg.theme === 'dark' ? 'dark' : undefined;
+        if (theme) {
+          await saveSavedTheme(theme).catch(() => {});
+        }
+        return;
+      }
+
       if (msg.action === 'start' && !isRunning) {
         const resumeSpecId =
           typeof msg.resumeSpecId === 'string' && msg.resumeSpecId.trim() ? msg.resumeSpecId.trim() : undefined;
@@ -530,6 +542,8 @@ export function activate(context: vscode.ExtensionContext) {
               .map((f) => ({ name: f.name, content: f.content }))
           : [];
 
+        const flowMode = msg.flowMode !== undefined ? normalizeFlowMode(msg.flowMode) : undefined;
+        const agentRole = normalizeAgentRole(msg.agentRole);
         const devOrg = typeof msg.devOrg === 'string' && msg.devOrg.trim() ? msg.devOrg.trim() : undefined;
         const baseBranch =
           typeof msg.baseBranch === 'string' && msg.baseBranch.trim() ? msg.baseBranch.trim() : undefined;
@@ -540,11 +554,8 @@ export function activate(context: vscode.ExtensionContext) {
         activeAbortController = new AbortController();
         const cfg = await loadHarnessConfig(workspaceRoot).catch(() => undefined);
         const resolvedProvider = resolveProviderName(reqProvider, cfg?.provider);
-        const usageTracker = new UsageTracker({
-          maxCreditsPerRun: cfg?.budgets?.maxCreditsPerRun,
-          maxTokensPerRun: cfg?.budgets?.maxTokensPerRun,
-        });
         const postEvent = (ev: unknown) => void panel.webview.postMessage(ev);
+        const { usageTracker, providerCallbacks } = createRunTelemetryWiring(cfg, postEvent);
         const baseVsCodeAdapter = createVsCodeHostAdapter(
           workspaceRoot,
           outputChannel,
@@ -568,20 +579,7 @@ export function activate(context: vscode.ExtensionContext) {
                 provider: resolvedProvider,
                 tierModels: cfg?.models,
                 maxAgentTurns: cfg?.budgets?.maxAgentTurns,
-                onModelSelected: ({ tier, model, meta }) =>
-                  postEvent({
-                    type: 'model_used',
-                    role: meta?.role ?? 'unknown',
-                    packageId: meta?.packageId,
-                    tier,
-                    model,
-                    timestamp: new Date().toISOString(),
-                  }),
-                onUsage: (u) => {
-                  const summary = usageTracker.recordUsage(u);
-                  postEvent({ type: 'workflow_usage', usage: summary });
-                },
-                onContextWindow: (breakdown) => postEvent({ type: 'context_window', breakdown }),
+                ...providerCallbacks,
               })
             : undefined;
 
@@ -590,49 +588,32 @@ export function activate(context: vscode.ExtensionContext) {
           : (messages: ChatMessage[], tools: ToolDefinition[], tier: 'fast' | 'standard' | 'reasoning', meta?: CompletionMeta) =>
               baseVsCodeAdapter.generateCompletion(messages, tools, tier, meta);
 
-        activeAdapter = new WebUiHostAdapter(
-          workspaceRoot,
-          devOrg,
-          baseBranch,
-          (ev) => {
-            if (ev.type === 'tool_activity' && ev.status === 'running') {
-              const summary = usageTracker.recordToolCall(ev.role, ev.packageId);
-              postEvent({ type: 'workflow_usage', usage: summary });
-            }
-            postEvent(ev);
+        const coordinated = launchCoordinatedRun(
+          {
+            workspaceRoot,
+            featureRequest,
+            flowMode,
+            agentRole,
+            resumeSpecId,
+            attachedFiles,
+            devOrg,
+            baseBranch,
+            skipTests,
+            harnessConfig: cfg,
+            abortSignal: activeAbortController.signal,
+            emitEvent: postEvent,
+            completionDriver,
+            externalToolsProvider: () => baseVsCodeAdapter.getExternalTools?.() ?? [],
+            onFinished: async () => {
+              isRunning = false;
+              activeAdapter = undefined;
+              activeAbortController = undefined;
+              await directProvider?.dispose().catch(() => {});
+            },
           },
-          completionDriver,
-          () => baseVsCodeAdapter.getExternalTools?.() ?? [],
-          activeAbortController.signal,
-          skipTests
+          usageTracker
         );
-
-        void panel.webview.postMessage({
-          type: 'run_started',
-          featureRequest: featureRequest || `Resuming ${resumeSpecId}`,
-          resumeSpecId,
-        });
-        runSalesforceSddPipeline(featureRequest, activeAdapter, {
-          attachedFiles: attachedFiles.length > 0 ? attachedFiles : undefined,
-          resumeSpecId,
-        })
-          .then(() => void panel.webview.postMessage({ type: 'run_finished', success: true }))
-          .catch((err: unknown) => {
-            const aborted = activeAbortController?.signal.aborted || err instanceof PipelineAbortedError;
-            void panel.webview.postMessage({
-              type: 'run_finished',
-              success: false,
-              aborted,
-              error: err instanceof Error ? err.message : String(err),
-            });
-          })
-          .finally(async () => {
-            isRunning = false;
-            activeAdapter = undefined;
-            activeAbortController = undefined;
-            const specs = await listSpecSessions(workspaceRoot).catch(() => []);
-            void panel.webview.postMessage({ type: 'specs_updated', specs });
-          });
+        activeAdapter = coordinated.adapter;
       }
     });
   });

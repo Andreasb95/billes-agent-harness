@@ -2,11 +2,15 @@ import * as crypto from 'node:crypto';
 import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import type { SddRole } from '../config/agentPolicies';
 import { ArchitectBrief } from '../config/schemas/architectBrief';
 import { DeveloperHandover } from '../config/schemas/developerHandover';
+import { PrototypeIterationResult } from '../config/schemas/prototypeResult';
 import { ReviewVerdict } from '../config/schemas/reviewVerdict';
 import { SwarmPlan } from '../config/schemas/swarmPlan';
+import { SystemDesignProposal } from '../config/schemas/systemDesignProposal';
 import { TesterReport } from '../config/schemas/testerReport';
+import type { FlowType } from './improvementStore';
 import { WorkflowUsageSummary } from './usageTracker';
 
 export interface ReviewOverrideRecord {
@@ -29,6 +33,35 @@ export interface AttachedContextFile {
   content: string;
 }
 
+export type FlowMode = 'sdd' | 'system-design' | 'build-on-the-go';
+
+export function normalizeFlowMode(raw?: unknown): FlowMode {
+  if (raw === 'system-design' || raw === 'build-on-the-go') return raw;
+  return 'sdd';
+}
+
+export function flowModeToFlowType(mode?: FlowMode): FlowType {
+  if (mode === 'system-design') return 'System Design';
+  if (mode === 'build-on-the-go') return 'Build on the Go';
+  return 'SDD';
+}
+
+const VALID_SDD_ROLES = new Set<SddRole>([
+  'business-developer',
+  'architect',
+  'developer',
+  'tester',
+  'reviewer',
+  'deploy-manager',
+]);
+
+export function normalizeAgentRole(raw?: unknown): SddRole | undefined {
+  if (typeof raw === 'string' && VALID_SDD_ROLES.has(raw as SddRole)) {
+    return raw as SddRole;
+  }
+  return undefined;
+}
+
 export type SpecStage =
   | 'business-developer'
   | 'architect'
@@ -49,6 +82,8 @@ export interface ValidatedDeployJobRecord {
 
 export interface SpecSession {
   id: string;
+  flowMode?: FlowMode;
+  agentRole?: SddRole;
   featureTitle: string;
   featureRequest: string;
   attachedFiles: AttachedContextFile[];
@@ -62,6 +97,9 @@ export interface SpecSession {
   briefApproved?: boolean;
   plan?: SwarmPlan;
   planApproved?: boolean;
+  designProposal?: SystemDesignProposal;
+  designApproved?: boolean;
+  prototypeIterations?: PrototypeIterationResult[];
   skipTests?: boolean;
   retrievedFiles?: string[];
   createdFiles?: string[];
@@ -86,6 +124,8 @@ export type SpecSummary = Omit<
   | 'attachedFiles'
   | 'brief'
   | 'plan'
+  | 'designProposal'
+  | 'prototypeIterations'
   | 'retrievedFiles'
   | 'createdFiles'
   | 'workedFilesByPackage'
@@ -110,7 +150,7 @@ function resolveHarnessRoot(): string {
     if (fsSync.existsSync(pkgPath)) {
       try {
         const pkg = JSON.parse(fsSync.readFileSync(pkgPath, 'utf-8')) as { name?: string };
-        if (pkg.name === 'sf-sdd-agent-harness') {
+        if (pkg.name === 'billes-agent-harness' || pkg.name === 'sf-sdd-agent-harness') {
           return dir;
         }
       } catch {}
@@ -230,6 +270,8 @@ export async function listSpecSessions(workspaceRoot: string): Promise<SpecSumma
       const parsed = JSON.parse(raw) as SpecSession;
       sessions.push({
         id: parsed.id,
+        flowMode: parsed.flowMode,
+        agentRole: parsed.agentRole,
         featureTitle: parsed.featureTitle,
         featureRequest: parsed.featureRequest,
         status: parsed.status,

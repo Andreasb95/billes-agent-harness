@@ -13,7 +13,7 @@ import { loadRoleReferences } from '../referenceLoader';
 import { wrapToolsWithTelemetry } from '../telemetry';
 import { PipelineContext, persistSession, runInteractiveJsonStage } from './pipelineHelpers';
 
-async function resolveUnansweredOpenQuestions(
+export async function resolveUnansweredOpenQuestions(
   ctx: PipelineContext,
   stageLabel: string,
   questions: OpenQuestion[]

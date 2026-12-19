@@ -142,6 +142,20 @@ function injectOscillationEscalation(feedbackMap: Map<string, string[]>): void {
     feedbackMap.set(pkgId, [notice, ...list]);
   }
 }
+async function filterExistingSourcePaths(workspaceRoot: string, paths: Iterable<string>): Promise<string[]> {
+  const existing: string[] = [];
+  for (const rel of paths) {
+    const clean = rel.replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!clean) continue;
+    const exists = await fs
+      .stat(path.resolve(workspaceRoot, clean))
+      .then(() => true)
+      .catch(() => false);
+    if (exists) existing.push(clean);
+  }
+  return existing;
+}
+
 /**
  * Stage 4 & 5: Runs iterative Developer -> Pre-Flight -> Compile Gate -> Tester -> Validation/Coverage/Jest cycles.
  */
@@ -197,7 +211,13 @@ export async function runDevTestValidationCycle(
       await persistSession(adapter, session);
 
       if (roundHandovers.length > 0) {
-        const blockerOutcome = await resolveDeveloperBlockers(ctx, brief, plan, roundHandovers);
+        const blockerOutcome = await resolveDeveloperBlockers(
+          ctx,
+          brief,
+          plan,
+          roundHandovers,
+          state.devFeedbackByPackage
+        );
         if (blockerOutcome.action === 'stop') {
           throw new Error('Pipeline stopped at Developer blocker resolution gate.');
         }
@@ -254,50 +274,55 @@ export async function runDevTestValidationCycle(
 
     // Quick compile gate for developer files before Tester handover
     if (state.devOrg && state.activeDevPackages.length > 0) {
-      adapter.reportProgress(`Compiling developer metadata against "${state.devOrg}"...`);
-      const devSourceDirs = Array.from(
+      const candidateDevDirs = Array.from(
         new Set([...plan.developerPackages.flatMap((p) => p.allowedFiles), ...state.createdFiles])
       );
-      const compileGate = await runSalesforceValidationGate(adapter.workspaceRoot, state.devOrg, {
-        sourceDirs: devSourceDirs,
-      });
-
-      if (!compileGate.success) {
-        const compileRepair = routeFailuresToPackages(
-          plan.developerPackages,
-          plan.testPackages,
-          compileGate,
-          [],
-          state.developerWorkedFilesByPackage
-        );
-        if (compileRepair.developerPackagesToRerun.length > 0) {
-          adapter.streamText(
-            `\nCompile validation failed in ${compileRepair.brokenDeveloperPackages.size} developer package(s) — returning to Developer...\n`
-          );
-          state.activeDevPackages = compileRepair.developerPackagesToRerun;
-          state.devFeedbackByPackage = compileRepair.brokenDeveloperPackages;
-          continue;
-        }
-        if (
-          !(adapter.skipTests || session.skipTests) &&
-          plan.testPackages.length > 0 &&
-          cycle < maxCycles
-        ) {
-          adapter.streamText(
-            '\nUnmapped compile errors detected — routing to Tester for diagnosis before stopping...\n'
-          );
-          const diagMsg = `Unmapped compile error(s) — diagnose root cause and report defects:\n${compileGate.rawErrorSummary}`;
-          const diagMap = new Map<string, string[]>();
-          for (const tp of plan.testPackages) {
-            diagMap.set(tp.id, [diagMsg]);
-          }
-          state.testFeedbackByPackage = diagMap;
-          state.activeTestPackages = plan.testPackages;
-        } else {
-          throw new Error(`Salesforce compile gate failed with unmapped errors: ${compileGate.rawErrorSummary}`);
-        }
+      const devSourceDirs = await filterExistingSourcePaths(adapter.workspaceRoot, candidateDevDirs);
+      if (devSourceDirs.length === 0) {
+        adapter.streamText('No existing developer files found on disk — skipping compile check.\n');
       } else {
-        adapter.streamText('Developer compile check passed.\n');
+        adapter.reportProgress(`Compiling developer metadata against "${state.devOrg}"...`);
+        const compileGate = await runSalesforceValidationGate(adapter.workspaceRoot, state.devOrg, {
+          sourceDirs: devSourceDirs,
+        });
+
+        if (!compileGate.success) {
+          const compileRepair = routeFailuresToPackages(
+            plan.developerPackages,
+            plan.testPackages,
+            compileGate,
+            [],
+            state.developerWorkedFilesByPackage
+          );
+          if (compileRepair.developerPackagesToRerun.length > 0) {
+            adapter.streamText(
+              `\nCompile validation failed in ${compileRepair.brokenDeveloperPackages.size} developer package(s) — returning to Developer...\n`
+            );
+            state.activeDevPackages = compileRepair.developerPackagesToRerun;
+            state.devFeedbackByPackage = compileRepair.brokenDeveloperPackages;
+            continue;
+          }
+          if (
+            !(adapter.skipTests || session.skipTests) &&
+            plan.testPackages.length > 0 &&
+            cycle < maxCycles
+          ) {
+            adapter.streamText(
+              '\nUnmapped compile errors detected — routing to Tester for diagnosis before stopping...\n'
+            );
+            const diagMsg = `Unmapped compile error(s) — diagnose root cause and report defects:\n${compileGate.rawErrorSummary}`;
+            const diagMap = new Map<string, string[]>();
+            for (const tp of plan.testPackages) {
+              diagMap.set(tp.id, [diagMsg]);
+            }
+            state.testFeedbackByPackage = diagMap;
+            state.activeTestPackages = plan.testPackages;
+          } else {
+            throw new Error(`Salesforce compile gate failed with unmapped errors: ${compileGate.rawErrorSummary}`);
+          }
+        } else {
+          adapter.streamText('Developer compile check passed.\n');
+        }
       }
     }
 
@@ -401,11 +426,12 @@ export async function runDevTestValidationCycle(
             .map((f) => f.match(/\/([A-Za-z0-9_]+)\.trigger$/)?.[1])
             .filter((n): n is string => Boolean(n))
         : [];
+      const existingWorkedFiles = await filterExistingSourcePaths(adapter.workspaceRoot, allWorkedFiles);
       adapter.reportProgress(
         `Running deterministic Salesforce validation & Apex tests (${allTestClasses.join(', ')}) on "${state.devOrg}"...`
       );
       state.latestValidationResult = await runSalesforceValidationGate(adapter.workspaceRoot, state.devOrg, {
-        sourceDirs: allWorkedFiles,
+        sourceDirs: existingWorkedFiles.length > 0 ? existingWorkedFiles : allWorkedFiles,
         testClasses: allTestClasses,
         minCoveragePct: harnessConfig.validation.minApexCoveragePct,
         requiredApexClasses,

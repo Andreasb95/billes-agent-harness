@@ -91,15 +91,15 @@ export const DEFAULT_RETRY_LIMITS = {
 } as const;
 
 export const BudgetsConfigSchema = z.object({
-  maxToolCallsPerAgent: z.number().int().min(1).max(1000).default(40),
+  maxToolCallsPerAgent: z.number().int().min(1).max(1000).default(25),
   maxCreditsPerRun: z.number().min(0).optional(),
   maxTokensPerRun: z.number().int().min(0).optional(),
-  maxAgentTurns: z.number().int().min(1).max(200).default(25),
+  maxAgentTurns: z.number().int().min(1).max(200).default(12),
 });
 
 export const DEFAULT_BUDGETS = {
-  maxToolCallsPerAgent: 40,
-  maxAgentTurns: 25,
+  maxToolCallsPerAgent: 25,
+  maxAgentTurns: 12,
 } as const;
 
 export const LlmProviderNameSchema = z.enum(['copilot', 'anthropic', 'openai', 'gemini']);
@@ -108,6 +108,24 @@ export const TierModelsConfigSchema = z.object({
   fast: z.string().min(1).optional(),
   standard: z.string().min(1).optional(),
   reasoning: z.string().min(1).optional(),
+});
+
+export const OnePasswordSecretRefSchema = z.object({
+  envVar: z
+    .string()
+    .regex(/^[A-Z0-9_]+$/, 'envVar must be an uppercase environment variable name'),
+  ref: z
+    .string()
+    .regex(
+      /^op:\/\/[a-zA-Z0-9._ -]+\/[a-zA-Z0-9._ -]+(\/[a-zA-Z0-9._ -]+)+$/,
+      'ref must be a valid op://vault/item/field secret reference'
+    ),
+});
+
+export const OnePasswordConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  account: z.string().min(1).optional(),
+  secrets: z.array(OnePasswordSecretRefSchema).default([]),
 });
 
 export const ValidationConfigSchema = z.object({
@@ -202,6 +220,7 @@ export const HarnessConfigSchema = z
     retries: RetryLimitsSchema.default({ ...DEFAULT_RETRY_LIMITS }),
     budgets: BudgetsConfigSchema.default({ ...DEFAULT_BUDGETS }),
     models: TierModelsConfigSchema.optional(),
+    onePassword: OnePasswordConfigSchema.optional(),
     validation: ValidationConfigSchema.default({ ...DEFAULT_VALIDATION_CONFIG }),
     sandbox: CopilotSandboxConfigSchema.default({ ...DEFAULT_COPILOT_SANDBOX_CONFIG }),
     reviewer: z
@@ -234,6 +253,8 @@ export type RetryLimits = z.infer<typeof RetryLimitsSchema>;
 export type BudgetsConfig = z.infer<typeof BudgetsConfigSchema>;
 export type LlmProviderName = z.infer<typeof LlmProviderNameSchema>;
 export type TierModelsConfig = z.infer<typeof TierModelsConfigSchema>;
+export type OnePasswordSecretRef = z.infer<typeof OnePasswordSecretRefSchema>;
+export type OnePasswordConfig = z.infer<typeof OnePasswordConfigSchema>;
 export type ValidationConfig = z.infer<typeof ValidationConfigSchema>;
 export type OrgEnvironmentMode = z.infer<typeof OrgEnvironmentModeSchema>;
 export type ScratchOrgConfig = z.infer<typeof ScratchOrgConfigSchema>;

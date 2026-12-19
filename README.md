@@ -1,6 +1,6 @@
-# Salesforce SDD Agent Harness (`sf-sdd-agent-harness`)
+# Billes Agent Harness (`billes-agent-harness`)
 
-A deterministic, Spec-Driven Development (SDD) multi-agent harness for Salesforce delivery. It orchestrates a full 6-agent lifecycle from business requirement intake through architecture, shared-sandbox synchronization, parallel development, Apex unit testing with codebase-native mocking, critical code review, Git branch push, human approval, and Salesforce CLI deployment.
+A deterministic multi-agent harness for Salesforce delivery supporting **SDD Flow** (Spec-Driven Development), **System Design** (Architect Sparring), and **Build on the Go** (Rapid Prototyping). It orchestrates up to 6 specialized agents from business requirement intake through architecture, shared-sandbox synchronization, parallel development, Apex unit testing with codebase-native mocking, critical code review, Git branch push, human approval, and Salesforce CLI deployment.
 
 ## 6-Agent Workflow
 

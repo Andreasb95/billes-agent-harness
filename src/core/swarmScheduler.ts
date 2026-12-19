@@ -17,7 +17,7 @@ import { toCompactPromptSchemaJson } from '../utils/processRunner';
 import { loadSfdxProjectInfo } from '../utils/sfdxProject';
 import { IdeHostAdapter, ToolDefinition } from './hostAdapter';
 import { createLoadReferenceTool, loadRoleReferences } from './referenceLoader';
-import { indexRoleSkills } from './skillLoader';
+import { discoverSkills, indexRoleSkills } from './skillLoader';
 import { generateValidatedJson } from './stages/pipelineHelpers';
 import { assertNotAborted, wrapToolsWithTelemetry } from './telemetry';
 
@@ -85,7 +85,7 @@ function emitInitialPackageStatuses(
   }
 }
 
-function buildPackageTools(params: {
+async function buildPackageTools(params: {
   adapter: IdeHostAdapter;
   role: 'developer' | 'tester';
   packageId: string;
@@ -101,7 +101,7 @@ function buildPackageTools(params: {
   maxToolCallsPerAgent?: number;
   sandbox?: CopilotSandboxConfig;
   orgStrategy?: OrgEnvironmentMode;
-}): ToolDefinition[] {
+}): Promise<ToolDefinition[]> {
   const {
     adapter,
     role,
@@ -129,11 +129,17 @@ function buildPackageTools(params: {
 
   const loadedReferences = new Set<string>(policy.inlineReferences ?? []);
   const loadedSkills = new Set<string>();
-  const flowWritePrerequisites =
+  const availableFlowSkills =
     role === 'developer'
+      ? (await discoverSkills(adapter.workspaceRoot).catch(() => []))
+          .map((s) => s.name)
+          .filter((name) => name === 'flows' || name === 'automation-flow-generate')
+      : [];
+  const flowWritePrerequisites =
+    role === 'developer' && availableFlowSkills.length > 0
       ? {
           extensions: ['.flow-meta.xml'],
-          requiredAnySkill: ['flows', 'automation-flow-generate'],
+          requiredAnySkill: availableFlowSkills,
           loadedReferences,
           loadedSkills,
         }
@@ -212,7 +218,7 @@ async function runSingleDeveloperPackage(params: {
 
   const testerFilesForValidation = plan.testPackages.flatMap((tp) => tp.allowedFiles);
   const actualWrittenInInvocation = new Set<string>();
-  const rawTools = buildPackageTools({
+  const rawTools = await buildPackageTools({
     adapter,
     role: 'developer',
     packageId: pkg.id,
@@ -265,7 +271,7 @@ async function runSingleDeveloperPackage(params: {
     (p) => p.id !== pkg.id && p.specialty === 'metadata-config'
   );
   const orgContext = options.devOrg
-    ? `${options.orgStrategy === 'scratch-org' ? 'Scratch Org' : options.orgStrategy === 'individual-sandbox' ? 'Individual Sandbox' : 'Shared Development Sandbox Org'}: ${options.devOrg} (${options.orgStrategy === 'shared-sandbox' || !options.orgStrategy ? 'MANDATORY: retrieve existing files via sf_cli before modifying them; ' : ''}use validate for dry-run checks${hasSiblingMetadata ? ' — note: sibling metadata-config packages may not be in the org yet until the combined validation gate runs' : ''}).`
+    ? `${options.orgStrategy === 'scratch-org' ? 'Scratch Org' : options.orgStrategy === 'individual-sandbox' ? 'Individual Sandbox' : 'Shared Development Sandbox Org'}: ${options.devOrg} (${options.orgStrategy === 'shared-sandbox' || !options.orgStrategy ? 'retrieve existing org files via sf_cli if not already present locally; ' : ''}always check local workspace files first — local metadata/Apex files not yet deployed to the org are valid targets, so do NOT block just because a field/class is local-only${hasSiblingMetadata ? '; note: sibling metadata-config packages may not be in the org yet until the combined validation gate runs' : ''}).`
     : 'Offline Workspace Mode (no org connected; skip sf_cli org calls).';
 
   const skillIndexSection = await indexRoleSkills(adapter.workspaceRoot, suggestedSkills);
@@ -280,6 +286,7 @@ async function runSingleDeveloperPackage(params: {
           upstreamSection,
           `ORIGINAL PACKAGE INSTRUCTIONS (preserve all existing requirements while fixing the reported issues):\n${pkg.instructions}`,
           `ALLOWED FILES:\n${pkg.allowedFiles.map((f) => `- ${f}`).join('\n')}`,
+          `TURN EFFICIENCY: Batch independent read_project_file / write_project_file calls in the SAME turn (parallel tool calls). Skip redundant load_skill calls when requirements are straightforward${pkg.specialty === 'metadata-config' ? ' (complete metadata-config packages in 2-4 turns max)' : ''}, and return your DeveloperHandover JSON immediately after writing.`,
           skillIndexSection,
           `Read the existing files on disk, apply the targeted fix, and respond EXCLUSIVELY with valid JSON matching DeveloperHandover (packageId="${pkg.id}").`,
         ]
@@ -291,6 +298,7 @@ async function runSingleDeveloperPackage(params: {
           `WORK PACKAGE (${pkg.id} / ${pkg.specialty}): ${pkg.title}`,
           `INSTRUCTIONS:\n${pkg.instructions}`,
           `ALLOWED FILES:\n${pkg.allowedFiles.map((f) => `- ${f}`).join('\n')}`,
+          `TURN EFFICIENCY: Batch independent read_project_file / write_project_file calls in the SAME turn (parallel tool calls). Skip redundant load_skill calls when requirements are straightforward${pkg.specialty === 'metadata-config' ? ' (complete metadata-config packages in 2-4 turns max)' : ''}, and return your DeveloperHandover JSON immediately after writing.`,
           plan.existingFilesToRetrieve.length > 0
             ? `PRE-EXISTING FILES FLAGGED FOR SHARED SANDBOX RETRIEVAL:\n${plan.existingFilesToRetrieve.join(', ')}`
             : '',
@@ -478,7 +486,7 @@ async function runSingleTesterPackage(params: {
     ...plan.testPackages.filter((tp) => tp.id !== testPkg.id).flatMap((tp) => tp.allowedFiles),
   ];
 
-  const trackedTools = buildPackageTools({
+  const trackedTools = await buildPackageTools({
     adapter,
     role: 'tester',
     packageId: testPkg.id,
@@ -509,7 +517,7 @@ async function runSingleTesterPackage(params: {
       : '';
 
   const orgContext = options.devOrg
-    ? `Connected Sandbox Org: ${options.devOrg} (Use sf_cli validate_with_tests / run_apex_tests to verify implementation & tests).`
+    ? `Connected Sandbox Org: ${options.devOrg} (Always inspect local workspace files first. Local Apex/metadata files not yet on the org are valid test targets — write complete unit tests against them and use sf_cli validate_with_tests / run_apex_tests when applicable).`
     : 'Offline Workspace Mode (no org connected; set cliValidationExecuted=false and write complete Apex tests).';
 
   const testerSkills = Array.from(new Set([...policy.requiredSkills, ...policy.allowedOptionalSkills]));
@@ -527,6 +535,7 @@ async function runSingleTesterPackage(params: {
           `TEST CLASSES: ${testPkg.testClassNames.join(', ')}`,
           `ORIGINAL TEST PACKAGE INSTRUCTIONS (preserve full AC coverage while fixing the issues):\n${testPkg.instructions}`,
           `ALLOWED FILES:\n${testPkg.allowedFiles.map((f) => `- ${f}`).join('\n')}`,
+          `TURN EFFICIENCY: Batch independent read_project_file / write_project_file calls in the SAME turn (parallel tool calls). Avoid redundant load_skill calls when patterns are clear, and return your TesterReport JSON immediately once tests are written/verified.`,
           skillIndexSection,
           `Read existing test/production files, fix the issues, and respond EXCLUSIVELY with valid JSON matching TesterReport (packageId="${testPkg.id}").`,
         ]
@@ -540,6 +549,7 @@ async function runSingleTesterPackage(params: {
           `TEST CLASSES: ${testPkg.testClassNames.join(', ')}`,
           `INSTRUCTIONS:\n${testPkg.instructions}`,
           `ALLOWED FILES:\n${testPkg.allowedFiles.map((f) => `- ${f}`).join('\n')}`,
+          `TURN EFFICIENCY: Batch independent read_project_file / write_project_file calls in the SAME turn (parallel tool calls). Avoid redundant load_skill calls when patterns are clear, and return your TesterReport JSON immediately once tests are written/verified.`,
           `Respond EXCLUSIVELY with valid JSON matching TesterReport (with packageId="${testPkg.id}").`,
         ]
   )

@@ -8,7 +8,8 @@ import { UsageTracker } from '../../core/usageTracker';
 import { EVAL_SCENARIOS } from '../../evals/scenarios';
 import { formatEvalScorecardMarkdown, runEvalSuite } from '../../evals/evalRunner';
 import { createUnifiedLlmProvider, resolveProviderName } from '../../providers/providerFactory';
-import { loadLastWorkspaceRoot, saveLastWorkspaceRoot, startWebUiServer } from '../ui/webUiServer';
+import { loadLastWorkspaceRoot, saveLastWorkspaceRoot } from '../../core/uiStateStore';
+import { startWebUiServer } from '../ui/webUiServer';
 import { startMcpServer } from '../mcp/mcpServer';
 import { CliHostAdapter } from './cliHostAdapter';
 
@@ -237,7 +238,7 @@ async function main() {
 
   if (!featureRequest && !resumeSpecId) {
     featureRequest = await adapter.promptInput(
-      'Salesforce SDD Agent Harness',
+      'Billes Agent Harness',
       'Describe the Salesforce feature or change you want to build:',
       { requireHuman: true }
     );

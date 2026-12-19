@@ -1,10 +1,99 @@
-import { LlmProviderName } from '../config/schemas/qualityConfig';
+import { CopilotClient } from '@github/copilot-sdk';
+import { LlmProviderName, TierModelsConfig } from '../config/schemas/qualityConfig';
 import {
   CopilotCliCompletionFn,
   CopilotCliProviderOptions,
   createCopilotCliProvider,
 } from './copilotCliProvider';
 import { createDirectApiProvider } from './directApiProviders';
+
+export interface ProviderModelOption {
+  id: string;
+  label: string;
+  tierHint?: 'fast' | 'standard' | 'reasoning';
+}
+
+const STATIC_MODELS_BY_PROVIDER: Record<LlmProviderName, ProviderModelOption[]> = {
+  copilot: [
+    { id: 'claude-sonnet-4.5', label: 'Claude Sonnet 4.5 (Standard)', tierHint: 'standard' },
+    { id: 'claude-haiku-4.5', label: 'Claude Haiku 4.5 (Fast)', tierHint: 'fast' },
+    { id: 'claude-opus-4.5', label: 'Claude Opus 4.5 (Reasoning)', tierHint: 'reasoning' },
+    { id: 'gpt-4.1', label: 'GPT-4.1 (Standard)', tierHint: 'standard' },
+    { id: 'gpt-4.1-mini', label: 'GPT-4.1 Mini (Fast)', tierHint: 'fast' },
+    { id: 'gpt-4o', label: 'GPT-4o', tierHint: 'standard' },
+    { id: 'gpt-4o-mini', label: 'GPT-4o Mini (Fast)', tierHint: 'fast' },
+    { id: 'o4-mini', label: 'o4-mini (Reasoning)', tierHint: 'reasoning' },
+    { id: 'o3', label: 'o3 (Reasoning)', tierHint: 'reasoning' },
+  ],
+  anthropic: [
+    { id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5 (Standard)', tierHint: 'standard' },
+    { id: 'claude-haiku-4-5', label: 'Claude Haiku 4.5 (Fast)', tierHint: 'fast' },
+    { id: 'claude-opus-4-5', label: 'Claude Opus 4.5 (Reasoning)', tierHint: 'reasoning' },
+  ],
+  openai: [
+    { id: 'gpt-4.1', label: 'GPT-4.1 (Standard)', tierHint: 'standard' },
+    { id: 'gpt-4.1-mini', label: 'GPT-4.1 Mini (Fast)', tierHint: 'fast' },
+    { id: 'o4-mini', label: 'o4-mini (Reasoning)', tierHint: 'reasoning' },
+    { id: 'o3', label: 'o3 (Reasoning)', tierHint: 'reasoning' },
+    { id: 'gpt-4o', label: 'GPT-4o', tierHint: 'standard' },
+    { id: 'gpt-4o-mini', label: 'GPT-4o Mini', tierHint: 'fast' },
+  ],
+  gemini: [
+    { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro (Standard / Reasoning)', tierHint: 'standard' },
+    { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (Fast)', tierHint: 'fast' },
+    { id: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash Lite', tierHint: 'fast' },
+  ],
+};
+
+/**
+ * Returns the list of selectable models for a given LLM provider, querying live Copilot SDK
+ * models when `provider === 'copilot'` (with a fast timeout fallback to curated defaults)
+ * and merging any custom `tierModels` configured by the user.
+ */
+export async function listAvailableModelsForProvider(
+  provider: LlmProviderName,
+  tierModels?: TierModelsConfig,
+  options?: { queryLiveCopilot?: boolean }
+): Promise<ProviderModelOption[]> {
+  let base: ProviderModelOption[] = [...STATIC_MODELS_BY_PROVIDER[provider]];
+
+  if (provider === 'copilot' && options?.queryLiveCopilot) {
+    const client = new CopilotClient();
+    try {
+      const live = await Promise.race([
+        (async () => {
+          await client.start();
+          return client.listModels();
+        })(),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 2500)),
+      ]);
+      const enabled = live.filter((m) => m.policy?.state !== 'disabled');
+      const pool = enabled.length > 0 ? enabled : live;
+      if (pool.length > 0) {
+        base = pool.map((m) => ({
+          id: m.id,
+          label: m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id,
+        }));
+      }
+    } catch {
+      // Fall back to curated defaults if Copilot CLI is unavailable or slow
+    } finally {
+      await client.stop().catch(() => {});
+    }
+  }
+
+  const seen = new Set(base.map((m) => m.id));
+  if (tierModels) {
+    for (const [tier, id] of Object.entries(tierModels)) {
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        base.push({ id, label: `${id} (${tier} tier)` });
+      }
+    }
+  }
+
+  return base;
+}
 
 export interface UnifiedProviderOptions extends CopilotCliProviderOptions {
   provider?: LlmProviderName;

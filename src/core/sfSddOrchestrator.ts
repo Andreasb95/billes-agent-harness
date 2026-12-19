@@ -1,23 +1,21 @@
+import { SddRole } from '../config/agentPolicies';
 import { loadHarnessConfig } from '../config/schemas/qualityConfig';
 import { deleteEphemeralScratchOrg } from '../tools/sfCliTool';
-import { buildCodebaseFingerprint } from './codebaseFingerprint';
+import { runBuildOnTheGoFlow } from './flows/buildOnTheGoFlow';
+import { runSystemDesignFlow } from './flows/systemDesignFlow';
 import { IdeHostAdapter } from './hostAdapter';
-import { discoverSkills } from './skillLoader';
 import {
   AttachedContextFile,
-  SpecSession,
-  createSpecId,
+  FlowMode,
   loadSpecSession,
+  normalizeFlowMode,
 } from './specStore';
 import { runBranchAndSandboxSyncStage } from './stages/branchAndSyncStage';
 import { createDevTestCycleState, runDevTestValidationCycle } from './stages/devTestStage';
 import {
-  PipelineContext,
-  RolePrompts,
   STAGE_ORDER,
-  formatAttachedFilesSection,
+  initPipelineContext,
   persistSession,
-  readRoleMd,
 } from './stages/pipelineHelpers';
 import { runReviewAndDeployStages } from './stages/reviewAndDeployStages';
 import { runArchitectStage, runBusinessDeveloperStage } from './stages/specAndPlanStages';
@@ -26,25 +24,31 @@ import { PipelineAbortedError } from './telemetry';
 export interface RunPipelineOptions {
   attachedFiles?: AttachedContextFile[];
   resumeSpecId?: string;
+  flowMode?: FlowMode;
+  agentRole?: SddRole;
 }
 
-async function loadAllRolePrompts(workspaceRoot: string): Promise<RolePrompts> {
-  const [businessDeveloper, architect, developer, tester, reviewer, deployManager] = await Promise.all([
-    readRoleMd(workspaceRoot, 'business-developer'),
-    readRoleMd(workspaceRoot, 'architect'),
-    readRoleMd(workspaceRoot, 'developer'),
-    readRoleMd(workspaceRoot, 'tester'),
-    readRoleMd(workspaceRoot, 'reviewer'),
-    readRoleMd(workspaceRoot, 'deploy-manager'),
-  ]);
-  return {
-    'business-developer': businessDeveloper,
-    architect,
-    developer,
-    tester,
-    reviewer,
-    'deploy-manager': deployManager,
-  };
+/**
+ * Dispatches execution to the selected workflow mode (SDD, System Design, or Build on the Go).
+ */
+export async function runFlowPipeline(
+  userRequest: string,
+  adapter: IdeHostAdapter,
+  options?: RunPipelineOptions
+): Promise<void> {
+  let effectiveMode = options?.flowMode;
+  if (!effectiveMode && options?.resumeSpecId) {
+    const existing = await loadSpecSession(adapter.workspaceRoot, options.resumeSpecId).catch(() => undefined);
+    effectiveMode = existing?.flowMode;
+  }
+  const mode = normalizeFlowMode(effectiveMode);
+  if (mode === 'system-design') {
+    return runSystemDesignFlow(userRequest, adapter, options);
+  }
+  if (mode === 'build-on-the-go') {
+    return runBuildOnTheGoFlow(userRequest, adapter, options);
+  }
+  return runSalesforceSddPipeline(userRequest, adapter, options);
 }
 
 /**
@@ -56,77 +60,16 @@ export async function runSalesforceSddPipeline(
   adapter: IdeHostAdapter,
   options?: RunPipelineOptions
 ): Promise<void> {
-  const existingSession = options?.resumeSpecId
-    ? await loadSpecSession(adapter.workspaceRoot, options.resumeSpecId)
-    : undefined;
-
-  const effectiveRequest = (userFeatureRequest || existingSession?.featureRequest || '').trim();
-  if (!effectiveRequest) {
-    throw new Error('Feature request cannot be empty.');
-  }
-
-  const attachedFiles = options?.attachedFiles?.length
-    ? options.attachedFiles
-    : existingSession?.attachedFiles ?? [];
-
-  const now = new Date().toISOString();
-  const session: SpecSession = existingSession
-    ? {
-        ...existingSession,
-        attachedFiles,
-        status: 'open',
-        lastError: undefined,
-        devOrg: adapter.devOrg ?? existingSession.devOrg,
-        baseBranch: adapter.baseBranch ?? existingSession.baseBranch,
-        skipTests: adapter.skipTests ?? existingSession.skipTests,
-      }
-    : {
-        id: createSpecId(effectiveRequest),
-        featureTitle: effectiveRequest.slice(0, 80),
-        featureRequest: effectiveRequest,
-        attachedFiles,
-        status: 'open',
-        currentStage: 'business-developer',
-        devOrg: adapter.devOrg,
-        baseBranch: adapter.baseBranch,
-        skipTests: adapter.skipTests,
-        transcript: '',
-        createdAt: now,
-        updatedAt: now,
-      };
-
-  const emitText = (markdown: string) => {
-    session.transcript += markdown;
-    adapter.streamText(markdown);
-  };
-
-  if (existingSession?.transcript) {
-    adapter.streamText(
-      `${existingSession.transcript}\n---\n**Resuming spec \`${session.id}\` from stage \`${session.currentStage}\`...**\n\n`
-    );
-  }
-
-  await persistSession(adapter, session);
+  const { ctx, effectiveRequest } = await initPipelineContext(userFeatureRequest, adapter, {
+    flowMode: 'sdd',
+    initialStage: 'business-developer',
+    agentRole: options?.agentRole,
+    attachedFiles: options?.attachedFiles,
+    resumeSpecId: options?.resumeSpecId,
+  });
+  const { session, harnessConfig } = ctx;
 
   try {
-    const [rolePrompts, harnessConfig, skills, fingerprint] = await Promise.all([
-      loadAllRolePrompts(adapter.workspaceRoot),
-      loadHarnessConfig(adapter.workspaceRoot),
-      discoverSkills(adapter.workspaceRoot),
-      buildCodebaseFingerprint(adapter.workspaceRoot),
-    ]);
-
-    const ctx: PipelineContext = {
-      adapter,
-      session,
-      rolePrompts,
-      harnessConfig,
-      skillIndex: skills.map((s) => `- ${s.name}: ${s.description}`).join('\n'),
-      attachedSection: formatAttachedFilesSection(attachedFiles),
-      projectFingerprint: fingerprint.promptSection || undefined,
-      emitText,
-    };
-
     // Stage 1: Business Developer -> ArchitectBrief
     const brief = await runBusinessDeveloperStage(ctx, effectiveRequest);
     if (!brief) return;

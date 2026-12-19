@@ -1,0 +1,339 @@
+import { ROLE_POLICIES, isToolAllowed } from '../../config/agentPolicies';
+import { ArchitectBrief } from '../../config/schemas/architectBrief';
+import { SwarmPlan } from '../../config/schemas/swarmPlan';
+import {
+  commitAndPushBranch,
+  createOrGetPullRequest,
+  fetchPullRequestFeedback,
+} from '../../tools/gitTools';
+import { createScopedTools } from '../../tools/scopedFileTools';
+import { createSfDeployTool, isProductionOrg, listAuthenticatedOrgs } from '../../tools/sfCliTool';
+import { wrapToolsWithTelemetry } from '../telemetry';
+import { BranchAndSyncResult } from './branchAndSyncStage';
+import { DevTestCycleState, computeFilesContentHash } from './devTestStage';
+import { PipelineContext, askReviewGate, persistSession } from './pipelineHelpers';
+
+export async function pushAndOpenPullRequest(
+  ctx: PipelineContext,
+  brief: ArchitectBrief,
+  branchInfo: BranchAndSyncResult,
+  allModifiedFiles: string[]
+): Promise<{ prUrl?: string; prCompareUrl?: string }> {
+  const { adapter, emitText } = ctx;
+  if (!branchInfo.inGitRepo || !branchInfo.featureBranch) {
+    return {};
+  }
+
+  adapter.reportProgress(`Committing and pushing approved changes to branch "${branchInfo.featureBranch}"...`);
+  const pushRes = await commitAndPushBranch(
+    adapter.workspaceRoot,
+    branchInfo.featureBranch,
+    `feat: ${brief.featureTitle}`,
+    allModifiedFiles
+  );
+  emitText(`\n### 6. Git Branch Push & Pull Request\n${pushRes.message}\n`);
+
+  if (!pushRes.pushed) {
+    return {};
+  }
+
+  adapter.reportProgress(`Creating Pull Request for branch "${branchInfo.featureBranch}"...`);
+  const overrideLine = ctx.session.reviewOverride
+    ? `- **Reviewer Override:** ${ctx.session.reviewOverride.reason} (${ctx.session.reviewOverride.overriddenIssuesCount} issue(s) overridden at ${ctx.session.reviewOverride.overriddenAt})`
+    : '';
+  const prBody = [
+    `## ${brief.featureTitle}`,
+    '',
+    brief.businessSummary,
+    '',
+    '### Review Summary',
+    `- **Reviewer:** ${ctx.session.reviewOverride ? 'Overridden by Human' : 'Approved'}`,
+    overrideLine,
+    `- **Files:** ${allModifiedFiles.length > 0 ? allModifiedFiles.join(', ') : 'See branch diff'}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const prRes = await createOrGetPullRequest(adapter.workspaceRoot, {
+    headBranch: branchInfo.featureBranch,
+    baseBranch: branchInfo.baseBranch,
+    title: `feat: ${brief.featureTitle}`,
+    body: prBody,
+  });
+
+  if (prRes.url) {
+    emitText(`**Pull Request:** [${prRes.url}](${prRes.url})\n`);
+  } else if (prRes.compareUrl) {
+    emitText(`${prRes.message}\n**Open PR:** [${prRes.compareUrl}](${prRes.compareUrl})\n`);
+  } else {
+    emitText(`${prRes.message}\n`);
+  }
+
+  return { prUrl: prRes.url, prCompareUrl: prRes.compareUrl };
+}
+
+async function collectPrFeedback(
+  ctx: PipelineContext,
+  plan: SwarmPlan,
+  branchInfo: BranchAndSyncResult,
+  modalFeedback?: string
+): Promise<{ items: string[]; byPackage: Map<string, string[]> }> {
+  const { adapter, session, emitText } = ctx;
+  const items: string[] = [];
+  const byPackage = new Map<string, string[]>();
+
+  if (branchInfo.inGitRepo && branchInfo.featureBranch) {
+    adapter.reportProgress(`Fetching Pull Request comments for branch "${branchInfo.featureBranch}"...`);
+    const prCommentsRes = await fetchPullRequestFeedback(adapter.workspaceRoot, branchInfo.featureBranch);
+    if (prCommentsRes.error) {
+      emitText(`\nWarning fetching PR comments: ${prCommentsRes.error}\n`);
+    }
+
+    for (const comment of prCommentsRes.comments) {
+      if (comment.createdAt && session.lastPrFeedbackAt && comment.createdAt <= session.lastPrFeedbackAt) {
+        continue;
+      }
+      const loc = comment.path ? `${comment.path}${comment.line ? `:${comment.line}` : ''}` : 'PR';
+      const formatted = `[PR comment by @${comment.author} on ${loc}]: ${comment.body}`;
+      items.push(formatted);
+
+      if (comment.path) {
+        const matchedPkg = plan.developerPackages.find((p) =>
+          p.allowedFiles.some((f) => f === comment.path || f.endsWith(comment.path!) || comment.path!.endsWith(f))
+        );
+        if (matchedPkg) {
+          byPackage.set(matchedPkg.id, [...(byPackage.get(matchedPkg.id) ?? []), formatted]);
+        }
+      }
+    }
+  }
+
+  if (modalFeedback?.trim()) {
+    items.push(`[Human Reviewer Feedback]: ${modalFeedback.trim()}`);
+  }
+
+  const mappedItems = new Set(Array.from(byPackage.values()).flat());
+  const generalFeedback = items.filter((item) => !mappedItems.has(item));
+  if (generalFeedback.length > 0) {
+    for (const pkg of plan.developerPackages) {
+      byPackage.set(pkg.id, [...(byPackage.get(pkg.id) ?? []), ...generalFeedback]);
+    }
+  }
+
+  return { items, byPackage };
+}
+
+export async function waitForDeployGateOrRevision(
+  ctx: PipelineContext,
+  plan: SwarmPlan,
+  state: DevTestCycleState,
+  branchInfo: BranchAndSyncResult,
+  prUrl?: string,
+  prCompareUrl?: string
+): Promise<'approve' | 'cancel' | 'revise'> {
+  const { adapter, session, emitText } = ctx;
+  const prSummary = prUrl ? `\n\nPull Request: ${prUrl}` : prCompareUrl ? `\n\nCreate PR: ${prCompareUrl}` : '';
+
+  while (true) {
+    const decision = await askReviewGate(
+      adapter,
+      'Human Review & Deployment Authorization',
+      `Reviewer approved the implementation${branchInfo.featureBranch ? ` on branch "${branchInfo.featureBranch}"` : ''}.${prSummary}\n\nReview the PR on GitHub, then **Approve** to deploy or **Request Changes** to pull your PR comments and revise the code.`,
+      { isDeployGate: true, prUrl }
+    );
+
+    if (decision.action === 'approve' || decision.action === 'cancel') {
+      return decision.action;
+    }
+
+    const feedback = await collectPrFeedback(ctx, plan, branchInfo, decision.feedback);
+    if (feedback.items.length === 0) {
+      emitText('\nNo PR comments or feedback found. Add comments on the GitHub PR or type feedback in the modal.\n');
+      continue;
+    }
+
+    emitText(
+      `\n### Human PR Feedback Received (${feedback.items.length} item(s))\n${feedback.items.map((f) => `- ${f}`).join('\n')}\n`
+    );
+
+    state.activeDevPackages = plan.developerPackages.filter((p) => feedback.byPackage.has(p.id));
+    if (state.activeDevPackages.length === 0) {
+      state.activeDevPackages = plan.developerPackages;
+    }
+    state.activeTestPackages = plan.testPackages;
+    state.devFeedbackByPackage = feedback.byPackage;
+    state.testFeedbackByPackage = new Map();
+
+    session.lastPrFeedbackAt = new Date().toISOString();
+    session.currentStage = 'review';
+    await persistSession(adapter, session);
+    return 'revise';
+  }
+}
+
+export async function executeDeployManagerStage(
+  ctx: PipelineContext,
+  brief: ArchitectBrief,
+  plan: SwarmPlan,
+  devOrg: string | undefined,
+  allModifiedFiles: string[]
+): Promise<void> {
+  const { adapter, session, rolePrompts, emitText } = ctx;
+  const orgs = await listAuthenticatedOrgs(adapter.workspaceRoot);
+  const nonProdOrgs = orgs.filter((o) => !isProductionOrg(o));
+  const orgChoices = nonProdOrgs.map((o) => (o.alias ? `${o.alias} (${o.type}: ${o.username})` : o.username));
+
+  const orgSelection = await adapter.promptInput(
+    'Select Target Deployment Org (Production Blocked)',
+    'Which non-production Salesforce org should the Deploy Manager deploy to?',
+    {
+      choices: orgChoices.length > 0 ? orgChoices : devOrg ? [devOrg] : undefined,
+      defaultValue: devOrg,
+      allowCustom: true,
+      requireHuman: true,
+      gateMeta: { isOrgSelectionGate: true },
+    }
+  );
+
+  const matchedDeployOrg = orgs.find(
+    (o) => orgSelection === o.alias || orgSelection === o.username || orgSelection.startsWith(`${o.alias} (`)
+  );
+  const targetDeployOrg = matchedDeployOrg?.alias ?? matchedDeployOrg?.username ?? orgSelection.trim().split(' ')[0];
+
+  if (!targetDeployOrg) {
+    throw new Error('No target org provided for deployment.');
+  }
+  if (isProductionOrg(matchedDeployOrg, targetDeployOrg)) {
+    throw new Error(
+      `PRODUCTION DEPLOYMENT BLOCKED: "${targetDeployOrg}" is a Production/Dev Hub org. Deploying to production is disabled in this harness.`
+    );
+  }
+
+  const testLevelChoice = await adapter.promptInput(
+    'Select Deployment Test Level',
+    'Choose the Apex test level for deployment:',
+    {
+      choices: ['RunSpecifiedTests', 'RunLocalTests', 'NoTestRun'],
+      defaultValue: 'RunSpecifiedTests',
+      requireHuman: true,
+    }
+  );
+
+  const deployPolicy = ROLE_POLICIES['deploy-manager'];
+  const sfDeployTool = createSfDeployTool(adapter.workspaceRoot, targetDeployOrg, {
+    allowedDeployFiles: allModifiedFiles,
+  });
+  const allTestClasses = Array.from(new Set(plan.testPackages.flatMap((tp) => tp.testClassNames)));
+
+  adapter.reportProgress(`Deploy Manager deploying to "${targetDeployOrg}"...`);
+  let deployReport: string;
+  try {
+    type RawDeployPayload = {
+      status?: number;
+      result?: {
+        id?: string;
+        status?: string;
+        success?: boolean;
+        numberComponentsDeployed?: number;
+        numberComponentsTotal?: number;
+        numberTestsCompleted?: number;
+        numberTestsTotal?: number;
+      };
+    };
+
+    let rawDeployRes: RawDeployPayload | undefined;
+    let usedQuickDeploy = false;
+
+    if (
+      session.validatedDeployJob &&
+      session.validatedDeployJob.targetOrg === targetDeployOrg &&
+      testLevelChoice === 'RunSpecifiedTests'
+    ) {
+      const currentHash = await computeFilesContentHash(adapter.workspaceRoot, allModifiedFiles);
+      if (currentHash === session.validatedDeployJob.filesHash) {
+        adapter.reportProgress(
+          `Attempting Salesforce Quick-Deploy (validated job ${session.validatedDeployJob.jobId}) on "${targetDeployOrg}"...`
+        );
+        try {
+          const quickRes = (await sfDeployTool.execute({
+            targetOrg: targetDeployOrg,
+            quickDeployJobId: session.validatedDeployJob.jobId,
+          })) as RawDeployPayload;
+          if (quickRes?.result?.success || quickRes?.status === 0) {
+            rawDeployRes = quickRes;
+            usedQuickDeploy = true;
+          } else {
+            adapter.reportProgress('Quick-Deploy did not succeed — falling back to full deployment...');
+          }
+        } catch {
+          adapter.reportProgress('Quick-Deploy failed or expired — falling back to full deployment...');
+        }
+      }
+    }
+
+    if (!rawDeployRes) {
+      rawDeployRes = (await sfDeployTool.execute({
+        targetOrg: targetDeployOrg,
+        sourceDirs: allModifiedFiles,
+        testLevel: testLevelChoice,
+        ...(testLevelChoice === 'RunSpecifiedTests' ? { testClasses: allTestClasses } : {}),
+      })) as RawDeployPayload;
+    }
+
+    const r = rawDeployRes?.result;
+    if (r?.success || rawDeployRes?.status === 0) {
+      deployReport = [
+        `- **Status:** ${r?.status ?? 'Succeeded'}${usedQuickDeploy ? ' (Quick-Deploy)' : ''}`,
+        r?.id ? `- **Deploy ID:** \`${r.id}\`` : '',
+        r?.numberComponentsDeployed !== undefined
+          ? `- **Components:** ${r.numberComponentsDeployed}/${r.numberComponentsTotal ?? r.numberComponentsDeployed}`
+          : '',
+        r?.numberTestsTotal !== undefined
+          ? `- **Tests:** ${r.numberTestsCompleted ?? 0}/${r.numberTestsTotal}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+    } else {
+      throw new Error(`Deployment did not succeed: ${JSON.stringify(rawDeployRes).slice(0, 2000)}`);
+    }
+  } catch (err: unknown) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    const deployTools = wrapToolsWithTelemetry(
+      adapter,
+      'deploy-manager',
+      [...createScopedTools(adapter.workspaceRoot, []), sfDeployTool].filter((t) =>
+        isToolAllowed(t.name, deployPolicy.allowedTools)
+      )
+    );
+    deployReport = await adapter.generateCompletion(
+      [
+        {
+          role: 'system',
+          content: `${rolePrompts['deploy-manager']}\n\nLoad skill via load_skill if needed: ${deployPolicy.requiredSkills.join(', ')}`,
+        },
+        {
+          role: 'user',
+          content: [
+            `Human reviewer has approved deployment of "${brief.featureTitle}" to targetOrg="${targetDeployOrg}".`,
+            `Test level: ${testLevelChoice}`,
+            testLevelChoice === 'RunSpecifiedTests' ? `Test classes: ${allTestClasses.join(', ')}` : '',
+            `Source paths to deploy: ${allModifiedFiles.join(', ')}.`,
+            `Direct deterministic sf_deploy failed with:\n${errMsg}`,
+            'Diagnose the failure, retry sf_deploy if appropriate, or report the Deploy ID, status, and errors.',
+          ]
+            .filter(Boolean)
+            .join('\n\n'),
+        },
+      ],
+      deployTools,
+      deployPolicy.tier,
+      { role: 'deploy-manager' }
+    );
+  }
+
+  emitText(`\n### 7. Deployment Report (${targetDeployOrg})\n${deployReport}\n`);
+  session.status = 'completed';
+  session.currentStage = 'completed';
+  await persistSession(adapter, session);
+}

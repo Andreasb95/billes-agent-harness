@@ -1,11 +1,21 @@
 import * as fs from 'node:fs/promises';
 import { z } from 'zod';
-import { SddRole } from '../../config/agentPolicies';
-import { HarnessConfig } from '../../config/schemas/qualityConfig';
+import { ROLE_POLICIES, SddRole } from '../../config/agentPolicies';
+import { HarnessConfig, loadHarnessConfig } from '../../config/schemas/qualityConfig';
 import { extractJsonString } from '../../utils/jsonExtractor';
 import { resolveAgentFile } from '../agentAssets';
+import { buildCodebaseFingerprint } from '../codebaseFingerprint';
 import { ChatMessage, CompletionMeta, GateMeta, IdeHostAdapter, ReviewGateResult, ToolDefinition } from '../hostAdapter';
-import { AttachedContextFile, SpecSession, SpecStage, saveSpecSession } from '../specStore';
+import { discoverSkills } from '../skillLoader';
+import {
+  AttachedContextFile,
+  FlowMode,
+  SpecSession,
+  SpecStage,
+  createSpecId,
+  loadSpecSession,
+  saveSpecSession,
+} from '../specStore';
 import { assertNotAborted } from '../telemetry';
 
 export const STAGE_ORDER: Record<SpecStage, number> = {
@@ -53,6 +63,139 @@ export function formatAttachedFilesSection(files: AttachedContextFile[]): string
 export async function readRoleMd(workspaceRoot: string, role: SddRole): Promise<string> {
   const rolePath = await resolveAgentFile(workspaceRoot, 'roles', `${role}.md`);
   return fs.readFile(rolePath, 'utf-8');
+}
+
+/**
+ * Loads all 6 role markdown prompts in parallel.
+ */
+export async function loadAllRolePrompts(workspaceRoot: string): Promise<RolePrompts> {
+  const [businessDeveloper, architect, developer, tester, reviewer, deployManager] = await Promise.all([
+    readRoleMd(workspaceRoot, 'business-developer'),
+    readRoleMd(workspaceRoot, 'architect'),
+    readRoleMd(workspaceRoot, 'developer'),
+    readRoleMd(workspaceRoot, 'tester'),
+    readRoleMd(workspaceRoot, 'reviewer'),
+    readRoleMd(workspaceRoot, 'deploy-manager'),
+  ]);
+  return {
+    'business-developer': businessDeveloper,
+    architect,
+    developer,
+    tester,
+    reviewer,
+    'deploy-manager': deployManager,
+  };
+}
+
+export interface InitPipelineContextOptions {
+  flowMode: FlowMode;
+  initialStage: SpecStage;
+  agentRole?: SddRole;
+  attachedFiles?: AttachedContextFile[];
+  resumeSpecId?: string;
+}
+
+/**
+ * Filters a skill index string to skills permitted for a specific role, or returns all
+ * discovered skills when no role is forced. Missing skills never block execution.
+ */
+export function filterSkillIndexForRole(skillIndex: string, role?: SddRole): string {
+  if (!skillIndex.trim()) return '';
+  if (!role) return skillIndex;
+  const policy = ROLE_POLICIES[role];
+  const allowed = new Set([...policy.requiredSkills, ...policy.allowedOptionalSkills]);
+  return skillIndex
+    .split('\n')
+    .filter((line) => {
+      const m = line.match(/^- ([a-z0-9-]+):/);
+      return !m || allowed.has(m[1]);
+    })
+    .join('\n');
+}
+
+/**
+ * Initializes or resumes a SpecSession and builds the shared PipelineContext.
+ */
+export async function initPipelineContext(
+  userRequest: string,
+  adapter: IdeHostAdapter,
+  opts: InitPipelineContextOptions
+): Promise<{ ctx: PipelineContext; effectiveRequest: string }> {
+  const existingSession = opts.resumeSpecId
+    ? await loadSpecSession(adapter.workspaceRoot, opts.resumeSpecId)
+    : undefined;
+
+  const effectiveRequest = (userRequest || existingSession?.featureRequest || '').trim();
+  if (!effectiveRequest) {
+    throw new Error('Feature request cannot be empty.');
+  }
+
+  const attachedFiles = opts.attachedFiles?.length
+    ? opts.attachedFiles
+    : existingSession?.attachedFiles ?? [];
+
+  const now = new Date().toISOString();
+  const session: SpecSession = existingSession
+    ? {
+        ...existingSession,
+        flowMode: existingSession.flowMode ?? opts.flowMode,
+        agentRole: opts.agentRole ?? existingSession.agentRole,
+        attachedFiles,
+        status: 'open',
+        lastError: undefined,
+        devOrg: adapter.devOrg ?? existingSession.devOrg,
+        baseBranch: adapter.baseBranch ?? existingSession.baseBranch,
+        skipTests: adapter.skipTests ?? existingSession.skipTests,
+      }
+    : {
+        id: createSpecId(effectiveRequest),
+        flowMode: opts.flowMode,
+        agentRole: opts.agentRole,
+        featureTitle: effectiveRequest.slice(0, 80),
+        featureRequest: effectiveRequest,
+        attachedFiles,
+        status: 'open',
+        currentStage: opts.initialStage,
+        devOrg: adapter.devOrg,
+        baseBranch: adapter.baseBranch,
+        skipTests: adapter.skipTests,
+        transcript: '',
+        createdAt: now,
+        updatedAt: now,
+      };
+
+  const emitText = (markdown: string) => {
+    session.transcript += markdown;
+    adapter.streamText(markdown);
+  };
+
+  if (existingSession?.transcript) {
+    adapter.streamText(
+      `${existingSession.transcript}\n---\n**Resuming \`${session.id}\` from stage \`${session.currentStage}\`...**\n\n`
+    );
+  }
+
+  await persistSession(adapter, session);
+
+  const [rolePrompts, harnessConfig, skills, fingerprint] = await Promise.all([
+    loadAllRolePrompts(adapter.workspaceRoot),
+    loadHarnessConfig(adapter.workspaceRoot),
+    discoverSkills(adapter.workspaceRoot).catch(() => []),
+    buildCodebaseFingerprint(adapter.workspaceRoot),
+  ]);
+
+  const ctx: PipelineContext = {
+    adapter,
+    session,
+    rolePrompts,
+    harnessConfig,
+    skillIndex: skills.map((s) => `- ${s.name}: ${s.description}`).join('\n'),
+    attachedSection: formatAttachedFilesSection(attachedFiles),
+    projectFingerprint: fingerprint.promptSection || undefined,
+    emitText,
+  };
+
+  return { ctx, effectiveRequest };
 }
 
 /**

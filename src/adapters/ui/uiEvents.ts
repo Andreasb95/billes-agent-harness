@@ -1,9 +1,11 @@
+import type { SddRole } from '../../config/agentPolicies';
 import { HarnessConfig } from '../../config/schemas/qualityConfig';
 import { ContextWindowBreakdown } from '../../core/contextWindow';
 import { ImprovementProposal } from '../../core/improvementStore';
-import { SpecSession, SpecSummary } from '../../core/specStore';
+import { FlowMode, SpecSession, SpecSummary } from '../../core/specStore';
 import { WorkflowUsageSummary } from '../../core/usageTracker';
 import { EvalSuiteReport } from '../../evals/evalRunner';
+import { ProviderModelOption } from '../../providers/providerFactory';
 import { SfOrgInfo } from '../../tools/sfCliTool';
 
 export interface EvalScenarioMeta {
@@ -79,6 +81,7 @@ export type UiEvent =
       specs: SpecSummary[];
       qualityConfig?: HarnessConfig;
       modelOverride?: string;
+      availableModels?: ProviderModelOption[];
       evalScenarios?: EvalScenarioMeta[];
       latestEvalReport?: EvalSuiteReport;
       improvements?: ImprovementProposal[];
@@ -89,7 +92,7 @@ export type UiEvent =
   | { type: 'evaluation_finished'; runId: string; createdCount: number; skippedReason?: string; error?: string }
   | { type: 'spec_loaded'; spec: SpecSession }
   | { type: 'spec_updated'; spec: SpecSession }
-  | { type: 'run_started'; featureRequest: string; resumeSpecId?: string; skipTests?: boolean }
+  | { type: 'run_started'; featureRequest: string; flowMode?: FlowMode; agentRole?: SddRole; resumeSpecId?: string; skipTests?: boolean }
   | { type: 'status'; message: string; stageIndex: number }
   | { type: 'markdown'; chunk: string }
   | { type: 'cycle_update'; cycle: number; maxCycles: number }

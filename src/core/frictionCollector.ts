@@ -67,73 +67,84 @@ export function createLiveFrictionTracker(): LiveFrictionTracker {
     }
   };
 
-  const wrapAdapter = (adapter: IdeHostAdapter): IdeHostAdapter => ({
-    ...adapter,
-    reportProgress: (status: string) => {
-      adapter.reportProgress(status);
-      if (
-        /retry|attempt\s+[2-9]|oscillation|blocker|failed to produce valid json/i.test(status)
-      ) {
-        pushMoment('retry', status, status);
-      }
-    },
-    onSpecUpdated: (spec: unknown) => {
-      adapter.onSpecUpdated?.(spec);
-      const s = spec as { currentStage?: string } | undefined;
-      if (s?.currentStage) {
-        currentStage = s.currentStage;
-      }
-    },
-    onToolActivity: (activity: ToolActivityUpdate) => {
-      adapter.onToolActivity?.(activity);
-      recordToolActivity(activity);
-    },
-    promptInput: async (title: string, prompt: string, options?: PromptInputOptions): Promise<string> => {
-      const answer = await adapter.promptInput(title, prompt, options);
-      if (answer && answer.trim()) {
-        pushMoment(
-          'user-clarification',
-          `Bruger-afklaring ved "${title}"`,
-          `Spørgsmål: ${prompt}\nSvar: ${answer}`
-        );
-      }
-      return answer;
-    },
-    requestApproval: async (
-      title: string,
-      description: string,
-      options?: ApprovalOptions
-    ): Promise<boolean> => {
-      const approved = await adapter.requestApproval(title, description, options);
-      if (!approved) {
-        pushMoment(
-          'review-feedback',
-          `Bruger afviste godkendelse: "${title}"`,
-          description
-        );
-      }
-      return approved;
-    },
-    requestReviewGate: adapter.requestReviewGate
-      ? async (
-          title: string,
-          description: string,
-          options?: ApprovalOptions
-        ): Promise<ReviewGateResult> => {
-          const result = await adapter.requestReviewGate!(title, description, options);
-          if (result.action === 'revise') {
-            pushMoment(
-              'review-feedback',
-              `Bruger bad om revision ved "${title}"`,
-              result.feedback ? `Feedback: ${result.feedback}` : description
-            );
-          } else if (result.action === 'cancel') {
-            pushMoment('review-feedback', `Bruger annullerede ved "${title}"`, description);
-          }
-          return result;
+  const wrapAdapter = (adapter: IdeHostAdapter): IdeHostAdapter => {
+    const overrides: Partial<IdeHostAdapter> = {
+      reportProgress: (status: string) => {
+        adapter.reportProgress(status);
+        if (
+          /retry|attempt\s+[2-9]|oscillation|blocker|failed to produce valid json/i.test(status)
+        ) {
+          pushMoment('retry', status, status);
         }
-      : undefined,
-  });
+      },
+      onSpecUpdated: (spec: unknown) => {
+        adapter.onSpecUpdated?.(spec);
+        const s = spec as { currentStage?: string } | undefined;
+        if (s?.currentStage) {
+          currentStage = s.currentStage;
+        }
+      },
+      onToolActivity: (activity: ToolActivityUpdate) => {
+        adapter.onToolActivity?.(activity);
+        recordToolActivity(activity);
+      },
+      promptInput: async (title: string, prompt: string, options?: PromptInputOptions): Promise<string> => {
+        const answer = await adapter.promptInput(title, prompt, options);
+        if (answer && answer.trim()) {
+          pushMoment(
+            'user-clarification',
+            `User clarification at "${title}"`,
+            `Question: ${prompt}\nAnswer: ${answer}`
+          );
+        }
+        return answer;
+      },
+      requestApproval: async (
+        title: string,
+        description: string,
+        options?: ApprovalOptions
+      ): Promise<boolean> => {
+        const approved = await adapter.requestApproval(title, description, options);
+        if (!approved) {
+          pushMoment(
+            'review-feedback',
+            `User rejected approval: "${title}"`,
+            description
+          );
+        }
+        return approved;
+      },
+      requestReviewGate: adapter.requestReviewGate
+        ? async (
+            title: string,
+            description: string,
+            options?: ApprovalOptions
+          ): Promise<ReviewGateResult> => {
+            const result = await adapter.requestReviewGate!(title, description, options);
+            if (result.action === 'revise') {
+              pushMoment(
+                'review-feedback',
+                `User requested revision at "${title}"`,
+                result.feedback ? `Feedback: ${result.feedback}` : description
+              );
+            } else if (result.action === 'cancel') {
+              pushMoment('review-feedback', `User cancelled at "${title}"`, description);
+            }
+            return result;
+          }
+        : undefined,
+    };
+
+    return new Proxy(adapter, {
+      get(target, prop) {
+        if (prop in overrides) {
+          return overrides[prop as keyof IdeHostAdapter];
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+  };
 
   return {
     wrapAdapter,

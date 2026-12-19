@@ -362,3 +362,24 @@ export async function runEvalSuite(options?: RunEvalSuiteOptions): Promise<{
 
   return { report, jsonPath, markdownPath };
 }
+
+export async function loadLatestEvalReport(workspaceRoot: string): Promise<EvalSuiteReport | undefined> {
+  const dir = path.join(workspaceRoot, '.sf-sdd', 'evals');
+  try {
+    const files = (await fs.readdir(dir)).filter((f) => f.startsWith('eval-') && f.endsWith('.json')).sort().reverse();
+    if (files.length === 0) return undefined;
+    const raw = await fs.readFile(path.join(dir, files[0]), 'utf-8');
+    return JSON.parse(raw) as EvalSuiteReport;
+  } catch {
+    return undefined;
+  }
+}
+
+export function getEvalScenariosMeta() {
+  return EVAL_SCENARIOS.map(({ id, title, domain, featureRequest }) => ({
+    id,
+    title,
+    domain,
+    featureRequest,
+  }));
+}

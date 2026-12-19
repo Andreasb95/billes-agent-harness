@@ -2,20 +2,22 @@ import { getAppScript } from './client/appScript';
 import { getMarkdownScript } from './client/markdown';
 import { getUiStyles } from './client/styles';
 
-export function getUiHtml(transport: 'http' | 'vscode'): string {
+export function getUiHtml(transport: 'http' | 'vscode', initialTheme?: 'light' | 'dark'): string {
+  const serverThemeLiteral = initialTheme === 'light' || initialTheme === 'dark' ? JSON.stringify(initialTheme) : 'null';
   return `<!DOCTYPE html>
-<html lang="en">
+<html lang="en"${initialTheme ? ` data-theme="${initialTheme}"` : ''}>
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Salesforce SDD Agent Harness</title>
+<title>Billes Agent Harness</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230176d3'/%3E%3Cpath d='M9 17l4 4 10-10' stroke='white' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
 <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
 <script>
 (function() {
   try {
-    var t = localStorage.getItem('sf-sdd-theme');
+    var serverTheme = ${serverThemeLiteral};
+    var t = (serverTheme === 'light' || serverTheme === 'dark') ? serverTheme : localStorage.getItem('sf-sdd-theme');
     if (t !== 'light' && t !== 'dark') {
       t = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
     }
@@ -46,8 +48,8 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
           </div>
           <div class="brand-text">
-            <span class="brand-name">SF SDD Harness</span>
-            <span class="brand-sub">6-Agent Swarm</span>
+            <span class="brand-name">Billes Agent Harness</span>
+            <span class="brand-sub">Multi-Agent Salesforce</span>
           </div>
         </div>
         <button id="collapseSidebarBtn" class="icon-btn sidebar-collapse-btn" type="button" title="Collapse sidebar" aria-label="Collapse sidebar">
@@ -198,12 +200,12 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
             </ul>
           </button>
 
-          <button type="button" class="flow-mode-card is-stub" data-flow-mode="system-design">
+          <button type="button" class="flow-mode-card" data-flow-mode="system-design">
             <div class="flow-card-top">
               <div class="flow-card-icon">
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></svg>
               </div>
-              <span class="pill pill-minor">Coming Soon</span>
+              <span class="pill pill-completed">Live</span>
             </div>
             <div>
               <h3 class="flow-card-title">System Design</h3>
@@ -216,12 +218,12 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
             </ul>
           </button>
 
-          <button type="button" class="flow-mode-card is-stub" data-flow-mode="build-on-the-go">
+          <button type="button" class="flow-mode-card" data-flow-mode="build-on-the-go">
             <div class="flow-card-top">
               <div class="flow-card-icon">
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
               </div>
-              <span class="pill pill-minor">Coming Soon</span>
+              <span class="pill pill-completed">Live</span>
             </div>
             <div>
               <h3 class="flow-card-title">Build on the Go</h3>
@@ -276,14 +278,26 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
           <div class="actions">
             <button id="startBtn" class="btn-primary" type="button">Start SDD Flow</button>
             <div style="display:inline-flex;align-items:center;gap:6px;">
-              <label for="quickProviderSelect" style="margin:0;font-size:0.8rem;">Provider:</label>
-              <select id="quickProviderSelect" style="width:auto;padding:6px 10px;font-size:0.82rem;">
-                <option value="copilot">GitHub Copilot</option>
-                <option value="anthropic">Anthropic (Prompt Cache)</option>
-                <option value="openai">OpenAI</option>
-                <option value="gemini">Google Gemini</option>
+              <label for="quickAgentSelect" style="margin:0;font-size:0.8rem;">Agent:</label>
+              <select id="quickAgentSelect" style="width:auto;padding:6px 10px;font-size:0.82rem;">
+                <option value="">Auto (Optional)</option>
+                <option value="business-developer">Business Developer</option>
+                <option value="architect">Solution Architect</option>
+                <option value="developer">Developer</option>
+                <option value="tester">Tester</option>
+                <option value="reviewer">Critical Reviewer</option>
+                <option value="deploy-manager">Deploy Manager</option>
               </select>
             </div>
+            <div style="display:inline-flex;align-items:center;gap:6px;">
+              <label for="quickModelSelect" style="margin:0;font-size:0.8rem;">Model:</label>
+              <select id="quickModelSelect" style="width:auto;padding:6px 10px;font-size:0.82rem;">
+                <option value="">Default (Tier Routing)</option>
+              </select>
+            </div>
+            <button id="activeProviderPill" type="button" class="btn-secondary btn-sm" title="Provider is configured in Settings">
+              Provider: <strong id="activeProviderLabel">GitHub Copilot</strong>
+            </button>
             <label id="skipTestsWrap" class="checkbox-inline" style="margin:0;display:flex;align-items:center;gap:6px;cursor:pointer;">
               <input id="skipTestsCheckbox" type="checkbox" style="width:auto;" />
               <span>Skip Tests (<code>--skip-tests</code>)</span>
@@ -344,15 +358,22 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
           </div>
 
           <div id="tab-feed" class="tab-panel active">
-            <div class="feed-split-grid">
+            <div class="feed-split-grid" id="feedSplitGrid">
               <div class="feed-split-col">
                 <div class="live-feed-toolbar">
                   <div class="live-feed-toolbar-left">
-                    <span class="live-pulse-label"><span class="dot running"></span> Live Agent Stream</span>
+                    <span class="live-pulse-label"><span id="liveStreamDot" class="dot"></span> Live Agent Stream</span>
                     <span id="liveActivityCount" class="tab-count">0</span>
+                    <div class="feed-kind-pills" id="feedKindPills" role="group" aria-label="Filter by event kind">
+                      <button type="button" class="kind-pill active" data-kind="all">All</button>
+                      <button type="button" class="kind-pill" data-kind="milestones">Milestones</button>
+                      <button type="button" class="kind-pill" data-kind="tools">Tools</button>
+                      <button type="button" class="kind-pill" data-kind="errors">Errors <span id="feedErrorCount" class="kind-err-badge hidden">0</span></button>
+                    </div>
                   </div>
                   <div class="live-feed-toolbar-right">
-                    <select id="feedRoleFilter" style="width:auto;padding:5px 10px;font-size:0.79rem;">
+                    <input id="feedSearchInput" class="feed-search-input" type="search" placeholder="Filter file, tool, pkg..." />
+                    <select id="feedRoleFilter" class="feed-role-select">
                       <option value="all">All agents</option>
                       <option value="orchestrator">Orchestrator</option>
                       <option value="business-developer">Business Dev</option>
@@ -362,19 +383,32 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
                       <option value="reviewer">Reviewer</option>
                       <option value="deploy-manager">Deploy Manager</option>
                     </select>
-                    <label style="margin:0;display:inline-flex;align-items:center;gap:5px;font-size:0.78rem;cursor:pointer;">
-                      <input id="feedAutoScroll" type="checkbox" checked style="width:auto;" />
+                    <button id="toggleExpandToolsBtn" class="btn-secondary btn-xs" type="button" title="Expand or collapse grouped tool bursts">Expand tools</button>
+                    <label class="feed-autoscroll-label">
+                      <input id="feedAutoScroll" type="checkbox" checked />
                       <span>Auto-scroll</span>
                     </label>
                   </div>
                 </div>
-                <div id="liveActivityStream" class="activity-stream">
-                  <span class="empty-feed">No agent activity yet. Start a flow to follow live progress.</span>
+                <div id="activeNowStrip" class="active-now-strip hidden"></div>
+                <div class="activity-stream-wrap">
+                  <div id="liveActivityStream" class="activity-stream">
+                    <div class="empty-state-box">
+                      <div class="empty-state-title">Waiting for Agent Activity</div>
+                      <div class="empty-state-desc">Stage transitions, Swarm packages, and tool calls will stream here in real time once you start a flow.</div>
+                    </div>
+                  </div>
+                  <button id="jumpLatestBtn" class="jump-latest-btn hidden" type="button">&#8595; Jump to latest <span id="jumpLatestCount"></span></button>
                 </div>
               </div>
               <div class="feed-split-col">
                 <div class="live-transcript-header">
                   <span>Output &amp; Transcript (Markdown)</span>
+                  <div class="live-transcript-actions">
+                    <button id="copyTranscriptBtn" class="btn-secondary btn-xs" type="button" title="Copy transcript Markdown">Copy</button>
+                    <button id="scrollTranscriptBtn" class="btn-secondary btn-xs" type="button" title="Scroll to bottom">&#8595; Latest</button>
+                    <button id="toggleSplitLayoutBtn" class="btn-secondary btn-xs" type="button" title="Toggle stream/transcript layout">Focus</button>
+                  </div>
                 </div>
                 <div class="feed" id="feed"><span class="empty-feed">No output yet.</span></div>
               </div>
@@ -657,7 +691,8 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
       <div class="settings-tabs-bar" role="tablist">
         <button type="button" class="settings-tab-btn active" data-settings-tab="llm">LLM &amp; Models</button>
         <button type="button" class="settings-tab-btn" data-settings-tab="validation">Validation &amp; Retries</button>
-        <button type="button" class="settings-tab-btn" data-settings-tab="budgets">Budgets &amp; Tools</button>
+        <button type="button" class="settings-tab-btn" data-settings-tab="budgets">Budgets &amp; Quality Tools</button>
+        <button type="button" class="settings-tab-btn" data-settings-tab="secrets">Secrets &amp; 1Password</button>
       </div>
 
       <div id="settings-panel-llm" class="settings-tab-panel active">
@@ -771,8 +806,60 @@ export function getUiHtml(transport: 'http' | 'vscode'): string {
             </div>
           </div>
         </div>
-        <label>Configured Quality Tools (<code>sf-sdd.config.json</code>)</label>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+          <label style="margin:0;">Code Quality Tools (<code>sf-sdd.config.json</code>)</label>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <select id="addQualityToolPreset" style="width:auto;padding:5px 10px;font-size:0.8rem;">
+              <option value="sonarqube-scanner">SonarQube CLI (sonar-scanner)</option>
+              <option value="sonarqube-api">SonarQube API</option>
+              <option value="sf-code-analyzer">Salesforce Code Analyzer</option>
+              <option value="pmd">PMD CLI</option>
+              <option value="eslint">ESLint</option>
+              <option value="custom">Custom CLI Tool</option>
+            </select>
+            <button id="addQualityToolBtn" class="btn-secondary btn-sm" type="button">+ Add Tool</button>
+          </div>
+        </div>
         <div id="settingsToolsList"></div>
+      </div>
+
+      <div id="settings-panel-secrets" class="settings-tab-panel">
+        <div class="subcard" style="margin-bottom:14px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+            <div>
+              <strong style="font-size:0.88rem;">1Password CLI Secret Injection</strong>
+              <div style="font-size:0.78rem;color:var(--text-muted);margin-top:2px;">
+                Automatically resolve <code>op://Vault/Item/field</code> references before each run so agents, LLM providers, and SonarQube CLI can use secrets without storing plaintext keys.
+              </div>
+            </div>
+            <label style="margin:0;display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+              <input id="opEnabledCheckbox" type="checkbox" style="width:auto;" />
+              <span>Enable 1Password</span>
+            </label>
+          </div>
+          <div class="row" style="margin-top:10px;align-items:end;">
+            <div>
+              <label for="opAccountInput">1Password Account (optional, e.g. my.1password.com)</label>
+              <input id="opAccountInput" type="text" placeholder="Leave blank for default signed-in account" />
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;padding-bottom:2px;">
+              <button id="checkOpBtn" class="btn-secondary btn-sm" type="button">Check 1Password CLI</button>
+              <span id="opStatusResult" style="font-size:0.79rem;color:var(--text-muted);"></span>
+            </div>
+          </div>
+        </div>
+
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+          <label style="margin:0;">Configured Secret Mappings (<code>ENV_VAR</code> &larr; <code>op://...</code>)</label>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button type="button" class="btn-secondary btn-xs op-preset-btn" data-env="ANTHROPIC_API_KEY">+ Anthropic Key</button>
+            <button type="button" class="btn-secondary btn-xs op-preset-btn" data-env="OPENAI_API_KEY">+ OpenAI Key</button>
+            <button type="button" class="btn-secondary btn-xs op-preset-btn" data-env="GEMINI_API_KEY">+ Gemini Key</button>
+            <button type="button" class="btn-secondary btn-xs op-preset-btn" data-env="SONAR_TOKEN">+ SonarQube Token</button>
+            <button type="button" class="btn-secondary btn-xs op-preset-btn" data-env="">+ Custom</button>
+          </div>
+        </div>
+        <div id="opSecretsList"></div>
       </div>
     </div>
     <div class="gate-modal-footer">

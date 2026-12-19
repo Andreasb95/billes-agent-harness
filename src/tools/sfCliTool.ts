@@ -5,101 +5,35 @@ import { z } from 'zod';
 import { SfCliOperation } from '../config/agentPolicies';
 import { ToolDefinition } from '../core/hostAdapter';
 import { execSf, execSfDeploy, toSchemaJson } from '../utils/processRunner';
+import {
+  ORG_ALIAS_REGEX,
+  assertNotProductionOrg,
+  isProductionOrg,
+} from './sfOrgUtils';
+import {
+  compressApexTestResult,
+  compressDeployValidationResult,
+  compressSoqlResult,
+  parseJsonOrText,
+} from './sfOutputFormatter';
 
-const ORG_ALIAS_REGEX = /^[a-zA-Z0-9._@-]+$/;
+export {
+  assertNotProductionOrg,
+  createEphemeralScratchOrg,
+  createSfOrgListTool,
+  deleteEphemeralScratchOrg,
+  isProductionOrg,
+  listAuthenticatedOrgs,
+  type SfOrgInfo,
+} from './sfOrgUtils';
+export {
+  compressApexTestResult,
+  compressDeployValidationResult,
+  compressSoqlResult,
+} from './sfOutputFormatter';
+
 const TEST_NAME_REGEX = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)?$/;
 const SOBJECT_REGEX = /^[A-Za-z][A-Za-z0-9_]*(__c|__mdt|__e|__b)?$/;
-
-export interface SfOrgInfo {
-  alias?: string;
-  username: string;
-  type: string;
-  isDefault?: boolean;
-  isSandbox?: boolean;
-  isScratch?: boolean;
-  instanceUrl?: string;
-}
-
-/**
- * Returns true if the org metadata or identifier indicates a Production / Dev Hub org.
- * Production deployments are strictly prohibited by the harness.
- */
-export function isProductionOrg(org: SfOrgInfo | undefined, orgIdentifier?: string): boolean {
-  if (org) {
-    if (org.isScratch || org.type === 'Scratch Org' || org.type === 'Sandbox' || org.isSandbox === true) {
-      return false;
-    }
-    if (org.type === 'Dev Hub' || org.isSandbox === false) {
-      return true;
-    }
-    const url = (org.instanceUrl ?? '').toLowerCase();
-    if (url.includes('login.salesforce.com') || (url.includes('.my.salesforce.com') && !url.includes('.sandbox.'))) {
-      return true;
-    }
-    if (org.type === 'Org') {
-      return true;
-    }
-  }
-  const id = (orgIdentifier ?? org?.alias ?? org?.username ?? '').trim().toLowerCase();
-  if (/^(prod|production|prd)(-org)?$/i.test(id)) {
-    return true;
-  }
-  return false;
-}
-
-export async function assertNotProductionOrg(workspaceRoot: string, targetOrg: string): Promise<void> {
-  const orgs = await listAuthenticatedOrgs(workspaceRoot);
-  const matched = orgs.find((o) => o.alias === targetOrg || o.username === targetOrg);
-  if (isProductionOrg(matched, targetOrg)) {
-    throw new Error(
-      `PRODUCTION DEPLOYMENT BLOCKED: "${targetOrg}" is a Production/Dev Hub org. Deploying to production is disabled in this harness.`
-    );
-  }
-}
-
-export async function createEphemeralScratchOrg(
-  workspaceRoot: string,
-  options: {
-    alias: string;
-    definitionFile?: string;
-    durationDays?: number;
-  }
-): Promise<{ alias: string; username?: string }> {
-  const defFile = sanitizeRelativeSourceDir(workspaceRoot, options.definitionFile ?? 'config/project-scratch-def.json');
-  const duration = Math.max(1, Math.min(30, options.durationDays ?? 7));
-  const res = await execSf(
-    [
-      'org',
-      'create',
-      'scratch',
-      '--definition-file',
-      defFile,
-      '--duration-days',
-      String(duration),
-      '--alias',
-      options.alias,
-      '--json',
-    ],
-    workspaceRoot,
-    240_000
-  );
-  if (res.exitCode !== 0) {
-    throw new Error(`Failed to create scratch org "${options.alias}": ${(res.stderr || res.stdout).slice(0, 600)}`);
-  }
-  try {
-    const parsed = JSON.parse(res.stdout) as { result?: { username?: string } };
-    return { alias: options.alias, username: parsed.result?.username };
-  } catch {
-    return { alias: options.alias };
-  }
-}
-
-export async function deleteEphemeralScratchOrg(workspaceRoot: string, targetOrg: string): Promise<void> {
-  if (!ORG_ALIAS_REGEX.test(targetOrg)) return;
-  await execSf(['org', 'delete', 'scratch', '--target-org', targetOrg, '--no-prompt', '--json'], workspaceRoot, 120_000).catch(
-    () => {}
-  );
-}
 
 export interface SfCliToolOptions {
   defaultOrg?: string;
@@ -292,177 +226,6 @@ async function markPathAsRetrieved(
   } catch {
     // Ignore missing local files or companion metadata
   }
-}
-
-function parseJsonOrText(stdout: string, stderr: string, exitCode: number): unknown {
-  const trimmed = stdout.trim();
-  if (trimmed) {
-    try {
-      return JSON.parse(trimmed);
-    } catch {
-      // Fall back to plain output payload below
-    }
-  }
-  return {
-    exitCode,
-    stdout: stdout.slice(0, 4000),
-    stderr: stderr.slice(0, 4000),
-  };
-}
-
-export function compressSoqlResult(parsed: unknown, maxRecords = 50): unknown {
-  if (!parsed || typeof parsed !== 'object') return parsed;
-  const obj = parsed as {
-    status?: number;
-    result?: { totalSize?: number; done?: boolean; records?: Array<Record<string, unknown>> };
-  };
-  if (!obj.result?.records || !Array.isArray(obj.result.records)) return parsed;
-
-  const cleaned = obj.result.records.slice(0, maxRecords).map((rec) => {
-    const { attributes: _attr, ...rest } = rec;
-    return rest;
-  });
-  return {
-    status: obj.status ?? 0,
-    totalSize: obj.result.totalSize ?? obj.result.records.length,
-    done: obj.result.done ?? true,
-    truncated: obj.result.records.length > maxRecords,
-    records: cleaned,
-  };
-}
-
-export function compressDeployValidationResult(parsed: unknown): unknown {
-  if (!parsed || typeof parsed !== 'object') return parsed;
-  const obj = parsed as {
-    status?: number;
-    message?: string;
-    result?: {
-      success?: boolean;
-      status?: string;
-      numberComponentErrors?: number;
-      numberTestErrors?: number;
-      details?: {
-        componentFailures?: unknown[];
-        runTestResult?: {
-          numTestsRun?: number;
-          numFailures?: number;
-          failures?: unknown[];
-          codeCoverageWarnings?: unknown[];
-        };
-      };
-    };
-  };
-  if (!obj.result) return parsed;
-  const r = obj.result;
-  return {
-    status: obj.status,
-    message: obj.message,
-    success: r.success,
-    deployStatus: r.status,
-    numberComponentErrors: r.numberComponentErrors ?? 0,
-    numberTestErrors: r.numberTestErrors ?? 0,
-    componentFailures: (r.details?.componentFailures ?? []).slice(0, 30),
-    testSummary: r.details?.runTestResult
-      ? {
-          numTestsRun: r.details.runTestResult.numTestsRun,
-          numFailures: r.details.runTestResult.numFailures,
-          failures: (r.details.runTestResult.failures ?? []).slice(0, 30),
-          codeCoverageWarnings: (r.details.runTestResult.codeCoverageWarnings ?? []).slice(0, 20),
-        }
-      : undefined,
-  };
-}
-
-export function compressApexTestResult(parsed: unknown): unknown {
-  if (!parsed || typeof parsed !== 'object') return parsed;
-  const obj = parsed as {
-    status?: number;
-    message?: string;
-    result?: {
-      summary?: Record<string, unknown>;
-      tests?: Array<{ FullName?: string; Outcome?: string; Message?: string; StackTrace?: string }>;
-    };
-  };
-  if (!obj.result?.tests) return parsed;
-  const failures = obj.result.tests
-    .filter((t) => t.Outcome && t.Outcome !== 'Pass')
-    .slice(0, 30);
-  return {
-    status: obj.status,
-    message: obj.message,
-    summary: obj.result.summary,
-    failedTests: failures,
-  };
-}
-
-export async function listAuthenticatedOrgs(workspaceRoot: string): Promise<SfOrgInfo[]> {
-  const res = await execSf(['org', 'list', '--json'], workspaceRoot, 60_000);
-  if (!res.stdout.trim()) return [];
-
-  try {
-    const parsed = JSON.parse(res.stdout) as {
-      result?: Record<
-        string,
-        Array<{
-          alias?: string;
-          username?: string;
-          isDefaultUsername?: boolean;
-          isSandbox?: boolean;
-          isScratch?: boolean;
-          instanceUrl?: string;
-        }>
-      >;
-    };
-    const result = parsed.result ?? {};
-    const buckets: Array<[string, string]> = [
-      ['scratchOrgs', 'Scratch Org'],
-      ['sandboxes', 'Sandbox'],
-      ['nonScratchOrgs', 'Org'],
-      ['devHubs', 'Dev Hub'],
-      ['other', 'Other'],
-    ];
-
-    const seen = new Set<string>();
-    const orgs: SfOrgInfo[] = [];
-
-    for (const [key, label] of buckets) {
-      const list = result[key];
-      if (!Array.isArray(list)) continue;
-      for (const item of list) {
-        if (!item.username) continue;
-        const dedupKey = `${item.alias ?? ''}::${item.username}`;
-        if (seen.has(dedupKey)) continue;
-        seen.add(dedupKey);
-        const isScratch = key === 'scratchOrgs' || Boolean(item.isScratch);
-        const isSandbox =
-          key === 'sandboxes' || isScratch ? true : typeof item.isSandbox === 'boolean' ? item.isSandbox : undefined;
-        orgs.push({
-          alias: item.alias,
-          username: item.username,
-          type: label,
-          isDefault: Boolean(item.isDefaultUsername),
-          isSandbox,
-          isScratch,
-          instanceUrl: item.instanceUrl,
-        });
-      }
-    }
-    return orgs;
-  } catch {
-    return [];
-  }
-}
-
-export function createSfOrgListTool(workspaceRoot: string): ToolDefinition {
-  return {
-    name: 'sf_org_list',
-    description: 'List authenticated Salesforce org aliases and usernames via sf CLI.',
-    inputSchema: { type: 'object', properties: {} },
-    execute: async () => {
-      const orgs = await listAuthenticatedOrgs(workspaceRoot);
-      return { count: orgs.length, orgs };
-    },
-  };
 }
 
 export function createSfCliTool(

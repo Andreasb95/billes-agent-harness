@@ -1,9 +1,6 @@
-import { execFile } from 'node:child_process';
 import * as fs from 'node:fs/promises';
 import * as http from 'node:http';
-import * as os from 'node:os';
 import * as path from 'node:path';
-import { promisify } from 'node:util';
 import { loadHarnessConfig, saveHarnessConfig } from '../../config/schemas/qualityConfig';
 import { checkDockerAvailability } from '../../core/dockerSandbox';
 import { ContextWindowBreakdown } from '../../core/contextWindow';
@@ -15,100 +12,58 @@ import {
   listImprovementProposals,
   updateImprovementProposalStatus,
 } from '../../core/improvementStore';
-import { runSalesforceSddPipeline } from '../../core/sfSddOrchestrator';
+import { createRunTelemetryWiring, launchCoordinatedRun } from '../shared/runSessionCoordinator';
 import { ApplySkillResult, applySkillProposal } from '../../core/skillApplier';
 import {
   AttachedContextFile,
   SpecSession,
   deleteSpecSession,
+  flowModeToFlowType,
   listSpecSessions,
   loadSpecSession,
+  normalizeAgentRole,
+  normalizeFlowMode,
 } from '../../core/specStore';
 import { PipelineAbortedError } from '../../core/telemetry';
+import {
+  UiTheme,
+  getDefaultUiStatePath,
+  loadSavedTheme,
+  saveLastWorkspaceRoot,
+  saveSavedTheme,
+} from '../../core/uiStateStore';
 import { UsageTracker, WorkflowUsageSummary } from '../../core/usageTracker';
-import { EvalSuiteReport, runEvalSuite } from '../../evals/evalRunner';
+import { EvalSuiteReport, getEvalScenariosMeta, loadLatestEvalReport, runEvalSuite } from '../../evals/evalRunner';
 import { EVAL_SCENARIOS } from '../../evals/scenarios';
-import { createUnifiedLlmProvider, resolveProviderName } from '../../providers/providerFactory';
+import {
+  createUnifiedLlmProvider,
+  listAvailableModelsForProvider,
+  resolveProviderName,
+} from '../../providers/providerFactory';
 import { getCurrentBranch, isGitRepo, listGitBranches } from '../../tools/gitTools';
 import { SfOrgInfo, listAuthenticatedOrgs } from '../../tools/sfCliTool';
+import { openBrowserUrl, pickFolderNative } from '../../utils/nativeDesktop';
+import {
+  checkOnePasswordStatus,
+  hydrateOnePasswordSecrets,
+  resolveOnePasswordRef,
+} from '../../utils/onePassword';
 import { AgentActivityItem, GateRequestEvent, ModelUsageInfo, PackageStatusInfo, ToolActivityInfo, UiEvent } from './uiEvents';
 import { getUiHtml } from './uiHtml';
 import { WebUiHostAdapter } from './webUiHostAdapter';
 
-const execFileAsync = promisify(execFile);
-
-export function getDefaultUiStatePath(): string {
-  return path.join(os.homedir(), '.sf-sdd-harness', 'ui-state.json');
-}
-
-export async function loadLastWorkspaceRoot(stateFilePath = getDefaultUiStatePath()): Promise<string | undefined> {
-  try {
-    const raw = await fs.readFile(stateFilePath, 'utf-8');
-    const parsed = JSON.parse(raw) as { lastWorkspaceRoot?: unknown };
-    if (typeof parsed.lastWorkspaceRoot !== 'string' || !parsed.lastWorkspaceRoot.trim()) {
-      return undefined;
-    }
-    const resolved = path.resolve(parsed.lastWorkspaceRoot);
-    const stat = await fs.stat(resolved).catch(() => undefined);
-    return stat?.isDirectory() ? resolved : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-export async function saveLastWorkspaceRoot(
-  workspaceRoot: string,
-  stateFilePath = getDefaultUiStatePath()
-): Promise<void> {
-  const resolved = path.resolve(workspaceRoot);
-  await fs.mkdir(path.dirname(stateFilePath), { recursive: true });
-  await fs.writeFile(stateFilePath, JSON.stringify({ lastWorkspaceRoot: resolved }, null, 2), 'utf-8');
-}
-
-function openBrowserUrl(url: string): void {
-  if (process.platform === 'win32') {
-    execFile('cmd.exe', ['/d', '/c', 'start', '', url], () => {});
-  } else if (process.platform === 'darwin') {
-    execFile('open', [url], () => {});
-  } else {
-    execFile('xdg-open', [url], () => {});
-  }
-}
-
-async function pickFolderNative(initialDir: string): Promise<string | undefined> {
-  if (process.platform === 'win32') {
-    const safeInit = initialDir.replace(/'/g, "''");
-    const psScript = [
-      'Add-Type -AssemblyName System.Windows.Forms',
-      '$d = New-Object System.Windows.Forms.FolderBrowserDialog',
-      "$d.Description = 'Select your Salesforce DX project folder'",
-      `$d.SelectedPath = '${safeInit}'`,
-      'if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }',
-    ].join('; ');
-    const { stdout } = await execFileAsync(
-      'powershell.exe',
-      ['-NoProfile', '-STA', '-Command', psScript],
-      { timeout: 120_000 }
-    );
-    return stdout.trim() || undefined;
-  }
-
-  if (process.platform === 'darwin') {
-    const { stdout } = await execFileAsync(
-      'osascript',
-      ['-e', 'POSIX path of (choose folder with prompt "Select your Salesforce DX project folder")'],
-      { timeout: 120_000 }
-    );
-    return stdout.trim() || undefined;
-  }
-
-  const { stdout } = await execFileAsync(
-    'zenity',
-    ['--file-selection', '--directory', '--title=Select Salesforce DX project folder'],
-    { timeout: 120_000 }
-  );
-  return stdout.trim() || undefined;
-}
+export {
+  getDefaultUiStatePath,
+  loadLastWorkspaceRoot,
+  loadSavedTheme,
+  loadUiState,
+  saveLastWorkspaceRoot,
+  saveSavedTheme,
+  saveUiState,
+  type UiState,
+  type UiTheme,
+} from '../../core/uiStateStore';
+export { getEvalScenariosMeta, loadLatestEvalReport } from '../../evals/evalRunner';
 
 function sendJson(res: http.ServerResponse, statusCode: number, data: unknown): void {
   res.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -133,27 +88,6 @@ function parseAttachedFiles(rawFiles: unknown): AttachedContextFile[] {
         Boolean(f && typeof f === 'object' && typeof (f as any).name === 'string' && typeof (f as any).content === 'string')
     )
     .map((f) => ({ name: f.name, content: f.content }));
-}
-
-export async function loadLatestEvalReport(workspaceRoot: string): Promise<EvalSuiteReport | undefined> {
-  const dir = path.join(workspaceRoot, '.sf-sdd', 'evals');
-  try {
-    const files = (await fs.readdir(dir)).filter((f) => f.startsWith('eval-') && f.endsWith('.json')).sort().reverse();
-    if (files.length === 0) return undefined;
-    const raw = await fs.readFile(path.join(dir, files[0]), 'utf-8');
-    return JSON.parse(raw) as EvalSuiteReport;
-  } catch {
-    return undefined;
-  }
-}
-
-export function getEvalScenariosMeta() {
-  return EVAL_SCENARIOS.map(({ id, title, domain, featureRequest }) => ({
-    id,
-    title,
-    domain,
-    featureRequest,
-  }));
 }
 
 const cachedOrgsByWorkspace = new Map<string, SfOrgInfo[]>();
@@ -197,6 +131,12 @@ async function buildWorkspaceContext(
       ])
     : [[], undefined];
 
+  const activeProvider = resolveProviderName(undefined, (qualityConfig as { provider?: any })?.provider);
+  const availableModels = await listAvailableModelsForProvider(
+    activeProvider,
+    (qualityConfig as { models?: any })?.models
+  );
+
   return {
     workspaceRoot,
     isSalesforceProject: hasSfdxProject,
@@ -206,6 +146,7 @@ async function buildWorkspaceContext(
     specs,
     qualityConfig,
     modelOverride,
+    availableModels,
     evalScenarios: getEvalScenariosMeta(),
     latestEvalReport,
     improvements,
@@ -375,6 +316,7 @@ export async function startWebUiServer(
   let activeModelOverride = options?.modelOverride;
   const persistWorkspace = options?.persistWorkspace !== false;
   const stateFilePath = options?.stateFilePath ?? getDefaultUiStatePath();
+  let activeTheme: UiTheme | undefined = await loadSavedTheme(stateFilePath).catch(() => undefined);
   const sseClients = new Set<http.ServerResponse>();
   const snapshot = new UiSnapshotState();
 
@@ -430,7 +372,7 @@ export async function startWebUiServer(
         });
         return;
       }
-      const report = collectFrictionFromSession(session, liveMoments, 'SDD');
+      const report = collectFrictionFromSession(session, liveMoments, flowModeToFlowType(session.flowMode));
       evalProvider = createUnifiedLlmProvider({
         provider: providerName,
         modelOverride: activeModelOverride,
@@ -471,8 +413,19 @@ export async function startWebUiServer(
     try {
       if (method === 'GET' && urlPath === '/') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(getUiHtml('http'));
+        res.end(getUiHtml('http', activeTheme));
         return;
+      }
+
+      if (method === 'POST' && urlPath === '/api/theme') {
+        const body = await readJsonBody(req);
+        const theme = body.theme === 'light' ? 'light' : body.theme === 'dark' ? 'dark' : undefined;
+        if (!theme) {
+          return sendJson(res, 400, { error: 'theme must be "light" or "dark".' });
+        }
+        activeTheme = theme;
+        await saveSavedTheme(theme, stateFilePath);
+        return sendJson(res, 200, { theme });
       }
 
       if (method === 'GET' && urlPath === '/api/context') {
@@ -547,6 +500,33 @@ export async function startWebUiServer(
       if (method === 'GET' && urlPath === '/api/sandbox/docker-check') {
         const status = await checkDockerAvailability();
         return sendJson(res, 200, status);
+      }
+
+      if (method === 'GET' && urlPath === '/api/models') {
+        const config = await loadHarnessConfig(currentWorkspaceRoot).catch(() => undefined);
+        const reqProv = parsedUrl.searchParams.get('provider') ?? undefined;
+        const prov = resolveProviderName(reqProv, config?.provider);
+        const live = parsedUrl.searchParams.get('live') === 'true';
+        const models = await listAvailableModelsForProvider(prov, config?.models, {
+          queryLiveCopilot: live,
+        });
+        return sendJson(res, 200, { provider: prov, models });
+      }
+
+      if (method === 'GET' && urlPath === '/api/onepassword/status') {
+        const status = await checkOnePasswordStatus(currentWorkspaceRoot);
+        return sendJson(res, 200, status);
+      }
+
+      if (method === 'POST' && urlPath === '/api/onepassword/test') {
+        const body = await readJsonBody(req);
+        const ref = String(body.ref ?? '').trim();
+        const account = typeof body.account === 'string' && body.account.trim() ? body.account.trim() : undefined;
+        const result = await resolveOnePasswordRef(ref, currentWorkspaceRoot, account);
+        return sendJson(res, result.value ? 200 : 400, {
+          ok: Boolean(result.value),
+          error: result.error,
+        });
       }
 
       if (method === 'POST' && urlPath === '/api/config') {
@@ -650,6 +630,8 @@ export async function startWebUiServer(
         }
 
         const attachedFiles = parseAttachedFiles(body.attachedFiles);
+        const flowMode = body.flowMode !== undefined ? normalizeFlowMode(body.flowMode) : undefined;
+        const agentRole = normalizeAgentRole(body.agentRole);
         const devOrg = typeof body.devOrg === 'string' && body.devOrg.trim() ? body.devOrg.trim() : undefined;
         const baseBranch =
           typeof body.baseBranch === 'string' && body.baseBranch.trim() ? body.baseBranch.trim() : undefined;
@@ -660,103 +642,60 @@ export async function startWebUiServer(
         sendJson(res, 202, { started: true });
 
         const harnessConfig = await loadHarnessConfig(currentWorkspaceRoot).catch(() => undefined);
-        const usageTracker = new UsageTracker({
-          maxCreditsPerRun: harnessConfig?.budgets?.maxCreditsPerRun,
-          maxTokensPerRun: harnessConfig?.budgets?.maxTokensPerRun,
-        });
+        if (harnessConfig?.onePassword?.enabled) {
+          await hydrateOnePasswordSecrets(harnessConfig.onePassword, currentWorkspaceRoot).catch(() => {});
+        }
+        const { usageTracker, providerCallbacks } = createRunTelemetryWiring(harnessConfig, broadcast);
 
-        const reqProvider = typeof body.provider === 'string' && body.provider.trim() ? body.provider.trim() : undefined;
-        const resolvedProvider = resolveProviderName(reqProvider ?? options?.providerOverride, harnessConfig?.provider);
+        const resolvedProvider = resolveProviderName(options?.providerOverride, harnessConfig?.provider);
+        const reqModel =
+          typeof body.modelOverride === 'string' && body.modelOverride.trim()
+            ? body.modelOverride.trim()
+            : activeModelOverride;
         const provider = createUnifiedLlmProvider({
           provider: resolvedProvider,
-          modelOverride: activeModelOverride,
+          modelOverride: reqModel,
           tierModels: harnessConfig?.models,
           maxAgentTurns: harnessConfig?.budgets?.maxAgentTurns,
           sandbox: harnessConfig?.sandbox,
           workingDirectory: currentWorkspaceRoot,
-          onModelSelected: ({ tier, model, meta }) => {
-            broadcast({
-              type: 'model_used',
-              role: meta?.role ?? 'unknown',
-              packageId: meta?.packageId,
-              tier,
-              model,
-              timestamp: new Date().toISOString(),
-            });
-          },
-          onUsage: (u) => {
-            const summary = usageTracker.recordUsage(u);
-            broadcast({ type: 'workflow_usage', usage: summary });
-          },
-          onContextWindow: (breakdown) => {
-            broadcast({ type: 'context_window', breakdown });
-          },
+          ...providerCallbacks,
         });
-        const liveFriction = createLiveFrictionTracker();
-        let activeRunSpecId: string | undefined = resumeSpecId;
-        activeAdapter = new WebUiHostAdapter(
-          currentWorkspaceRoot,
-          devOrg,
-          baseBranch,
-          (ev) => {
-            if (ev.type === 'tool_activity' && ev.status === 'running') {
-              const summary = usageTracker.recordToolCall(ev.role, ev.packageId);
-              broadcast({ type: 'workflow_usage', usage: summary });
-            }
-            if (ev.type === 'tool_activity') {
-              liveFriction.recordToolActivity(ev);
-            }
-            if (ev.type === 'spec_updated' && ev.spec?.id) {
-              activeRunSpecId = ev.spec.id;
-            }
-            broadcast(ev);
+
+        const coordinated = launchCoordinatedRun(
+          {
+            workspaceRoot: currentWorkspaceRoot,
+            featureRequest,
+            flowMode,
+            agentRole,
+            resumeSpecId,
+            attachedFiles,
+            devOrg,
+            baseBranch,
+            skipTests,
+            harnessConfig,
+            abortSignal: activeAbortController.signal,
+            emitEvent: broadcast,
+            completionDriver: provider,
+            onFinished: async ({ activeRunSpecId, liveMoments }) => {
+              isRunning = false;
+              activeAdapter = undefined;
+              activeAbortController = undefined;
+              await provider.dispose();
+              if (activeRunSpecId) {
+                void runAsyncPostEvaluation(
+                  currentWorkspaceRoot,
+                  activeRunSpecId,
+                  liveMoments,
+                  resolvedProvider,
+                  harnessConfig
+                );
+              }
+            },
           },
-          provider,
-          undefined,
-          activeAbortController.signal,
-          skipTests
+          usageTracker
         );
-        const wrappedAdapter = liveFriction.wrapAdapter(activeAdapter);
-
-        broadcast({
-          type: 'run_started',
-          featureRequest: featureRequest || `Resuming ${resumeSpecId}`,
-          resumeSpecId,
-          skipTests,
-        });
-        runSalesforceSddPipeline(featureRequest, wrappedAdapter, {
-          attachedFiles: attachedFiles.length > 0 ? attachedFiles : undefined,
-          resumeSpecId,
-        })
-          .then(() => broadcast({ type: 'run_finished', success: true }))
-          .catch((err: unknown) => {
-            const aborted = activeAbortController?.signal.aborted || err instanceof PipelineAbortedError;
-            broadcast({
-              type: 'run_finished',
-              success: false,
-              aborted,
-              error: err instanceof Error ? err.message : String(err),
-            });
-          })
-          .finally(async () => {
-            isRunning = false;
-            activeAdapter = undefined;
-            activeAbortController = undefined;
-            await provider.dispose();
-            const specs = await listSpecSessions(currentWorkspaceRoot).catch(() => []);
-            broadcast({ type: 'specs_updated', specs });
-
-            const targetSpecId = activeRunSpecId ?? specs[0]?.id;
-            if (targetSpecId) {
-              void runAsyncPostEvaluation(
-                currentWorkspaceRoot,
-                targetSpecId,
-                liveFriction.getMoments(),
-                resolvedProvider,
-                harnessConfig
-              );
-            }
-          });
+        activeAdapter = coordinated.adapter;
         return;
       }
 
