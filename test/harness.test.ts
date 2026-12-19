@@ -20,6 +20,13 @@ import {
 import { ReviewVerdictSchema } from '../src/config/schemas/reviewVerdict.ts';
 import { SwarmPlanSchema, TestPackage, WorkPackage } from '../src/config/schemas/swarmPlan.ts';
 import { TesterReportSchema } from '../src/config/schemas/testerReport.ts';
+import {
+  addImprovementProposals,
+  listImprovementProposals,
+  updateImprovementProposalStatus,
+} from '../src/core/improvementStore.ts';
+import { collectFrictionFromSession } from '../src/core/frictionCollector.ts';
+import { evaluateRunFriction } from '../src/core/evaluationAgent.ts';
 import { routeFailuresToPackages } from '../src/core/gates/errorRouter.ts';
 import { loadRoleReferences } from '../src/core/referenceLoader.ts';
 import { discoverSkills, indexRoleSkills, loadSkillContent, preloadRoleSkills } from '../src/core/skillLoader.ts';
@@ -2194,7 +2201,7 @@ test('HarnessConfigSchema defaults Copilot sandbox on and buildCopilotSdkSandbox
   }
 
   const html = getUiHtml('http');
-  assert.ok(html.includes('id="sandboxEnabledCheckbox"'));
+  assert.ok(html.includes('id="openSandboxesFromSettingsBtn"'));
   assert.ok(html.includes('data-nav="sandboxes"'));
   assert.ok(html.includes('id="view-sandboxes"'));
   assert.ok(html.includes('id="dkImageInput"'));
@@ -2229,4 +2236,106 @@ test('Docker sandbox mode configures docker run args and disables Copilot OS san
   assert.ok(args.includes('--pids-limit=128'));
   assert.equal(args[args.length - 4], 'salesforce/cli:latest-slim');
   assert.deepEqual(args.slice(-3), ['sf', 'org', 'list']);
+});
+
+test('Async post-run evaluation: collects friction, runs read-only evaluation agent, and updates proposal status', async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-sdd-imp-test-'));
+  try {
+    const fakeSession = {
+      id: 'spec-test-friction-1',
+      featureTitle: 'Add Tiered Discount',
+      featureRequest: 'Add tiered discount logic on Account',
+      attachedFiles: [],
+      status: 'completed' as const,
+      currentStage: 'completed' as const,
+      developerHandovers: [
+        {
+          packageId: 'pkg-1',
+          status: 'blocked' as const,
+          summary: 'Missing clarity on discount threshold',
+          filesWritten: [],
+          entryPoints: [],
+          mockableCollaborators: [],
+          fixedClaims: [],
+          blockers: [
+            {
+              id: 'b1',
+              question: 'Should Gold tier apply 15% or 20%?',
+              category: 'business-rule' as const,
+              blockingFiles: ['AccountService.cls'],
+            },
+          ],
+        },
+      ],
+      reviewOverride: {
+        reason: 'Accepted minor naming issue for now',
+        overriddenAt: new Date().toISOString(),
+        overriddenIssuesCount: 1,
+      },
+      transcript: '> **Repeated Failure Detected:** Injecting oscillation-breaker escalation guidance into retry prompt.\n',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+
+    const report = collectFrictionFromSession(fakeSession, [], 'SDD');
+    assert.ok(report.moments.length >= 3);
+    assert.ok(report.moments.some((m) => m.kind === 'blocker'));
+    assert.ok(report.moments.some((m) => m.kind === 'override'));
+    assert.ok(report.moments.some((m) => m.kind === 'retry'));
+
+    let passedToolsLength = -1;
+    const result = await evaluateRunFriction(tmpRoot, report, async (_messages, tools) => {
+      passedToolsLength = tools.length;
+      return JSON.stringify({
+        proposals: [
+          {
+            title: 'Præcisér rabat-regler i Business Developer prompt',
+            summary: 'Business Developer bør altid afklare eksakte procentsatser før Architect.',
+            targetType: 'agent-prompt',
+            targetName: '.agent/roles/business-developer.md',
+            stage: 'business-developer',
+            problemDescription: 'Developer blev blokeret fordi rabat-satser ikke var specificeret.',
+            proposedChange: 'Tilføj tjekliste: "Bekræft altid eksakte tærskelværdier og procentsatser."',
+            priority: 'high',
+            relatedMomentIndices: [0],
+          },
+        ],
+      });
+    });
+
+    assert.equal(passedToolsLength, 0, 'Evaluation agent must not receive any write/tool definitions');
+    assert.equal(result.createdProposals.length, 1);
+    assert.equal(result.createdProposals[0].status, 'new');
+    assert.equal(result.createdProposals[0].priority, 'high');
+
+    // Add a low-priority proposal directly and verify sorting
+    await addImprovementProposals(tmpRoot, [
+      {
+        title: 'Low prio note',
+        summary: 'Minor checklist improvement',
+        targetType: 'guardrail',
+        source: { runId: 'spec-test-friction-1', flowType: 'SDD' },
+        problemDescription: 'Minor issue',
+        proposedChange: 'Add minor rule',
+        frictionMoments: [],
+        priority: 'low',
+      },
+    ]);
+
+    const all = await listImprovementProposals(tmpRoot);
+    assert.equal(all.length, 2);
+    assert.equal(all[0].priority, 'high');
+    assert.equal(all[1].priority, 'low');
+
+    const rejected = await updateImprovementProposalStatus(tmpRoot, all[0].id, 'rejected', 'Allerede dækket');
+    assert.equal(rejected?.status, 'rejected');
+    assert.equal(rejected?.rejectionNote, 'Allerede dækket');
+
+    const html = getUiHtml('http');
+    assert.ok(html.includes('data-nav="improvements"'));
+    assert.ok(html.includes('id="view-improvements"'));
+    assert.ok(html.includes('id="navCountImprovements"'));
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
 });

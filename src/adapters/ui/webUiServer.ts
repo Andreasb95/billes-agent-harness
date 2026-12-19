@@ -7,6 +7,14 @@ import { promisify } from 'node:util';
 import { loadHarnessConfig, saveHarnessConfig } from '../../config/schemas/qualityConfig';
 import { checkDockerAvailability } from '../../core/dockerSandbox';
 import { ContextWindowBreakdown } from '../../core/contextWindow';
+import { evaluateRunFriction } from '../../core/evaluationAgent';
+import { collectFrictionFromSession, createLiveFrictionTracker } from '../../core/frictionCollector';
+import {
+  FrictionMoment,
+  ProposalStatus,
+  listImprovementProposals,
+  updateImprovementProposalStatus,
+} from '../../core/improvementStore';
 import { runSalesforceSddPipeline } from '../../core/sfSddOrchestrator';
 import {
   AttachedContextFile,
@@ -164,7 +172,7 @@ async function buildWorkspaceContext(
       .catch(() => {});
   }
 
-  const [orgs, gitRepo, specs, hasSfdxProject, qualityConfig, latestEvalReport] = await Promise.all([
+  const [orgs, gitRepo, specs, hasSfdxProject, qualityConfig, latestEvalReport, improvements] = await Promise.all([
     cachedOrgs !== undefined
       ? Promise.resolve(cachedOrgs)
       : onOrgsRefreshed
@@ -178,6 +186,7 @@ async function buildWorkspaceContext(
       .catch(() => false),
     loadHarnessConfig(workspaceRoot).catch(() => ({ reviewer: { qualityTools: [] } })),
     loadLatestEvalReport(workspaceRoot),
+    listImprovementProposals(workspaceRoot).catch(() => []),
   ]);
 
   const [branches, currentBranch] = gitRepo
@@ -198,6 +207,7 @@ async function buildWorkspaceContext(
     modelOverride,
     evalScenarios: getEvalScenariosMeta(),
     latestEvalReport,
+    improvements,
   };
 }
 
@@ -397,6 +407,59 @@ export async function startWebUiServer(
     );
     broadcast({ type: 'context', ...ctx });
     return ctx;
+  };
+
+  const runAsyncPostEvaluation = async (
+    workspaceRoot: string,
+    runId: string,
+    liveMoments: FrictionMoment[],
+    providerName: ReturnType<typeof resolveProviderName>,
+    harnessConfig?: Awaited<ReturnType<typeof loadHarnessConfig>>
+  ): Promise<void> => {
+    broadcast({ type: 'evaluation_started', runId });
+    let evalProvider: ReturnType<typeof createUnifiedLlmProvider> | undefined;
+    try {
+      const session = await loadSpecSession(workspaceRoot, runId);
+      if (!session) {
+        broadcast({
+          type: 'evaluation_finished',
+          runId,
+          createdCount: 0,
+          skippedReason: `Spec session "${runId}" blev ikke fundet.`,
+        });
+        return;
+      }
+      const report = collectFrictionFromSession(session, liveMoments, 'SDD');
+      evalProvider = createUnifiedLlmProvider({
+        provider: providerName,
+        modelOverride: activeModelOverride,
+        tierModels: harnessConfig?.models,
+        maxAgentTurns: 3,
+        sandbox: harnessConfig?.sandbox,
+        workingDirectory: workspaceRoot,
+      });
+
+      const result = await evaluateRunFriction(workspaceRoot, report, evalProvider);
+      if (result.createdProposals.length > 0) {
+        const all = await listImprovementProposals(workspaceRoot);
+        broadcast({ type: 'improvements_updated', proposals: all });
+      }
+      broadcast({
+        type: 'evaluation_finished',
+        runId,
+        createdCount: result.createdProposals.length,
+        ...(result.skippedReason ? { skippedReason: result.skippedReason } : {}),
+      });
+    } catch (err: unknown) {
+      broadcast({
+        type: 'evaluation_finished',
+        runId,
+        createdCount: 0,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      await evalProvider?.dispose().catch(() => {});
+    }
   };
 
   const server = http.createServer(async (req, res) => {
@@ -628,6 +691,8 @@ export async function startWebUiServer(
             broadcast({ type: 'context_window', breakdown });
           },
         });
+        const liveFriction = createLiveFrictionTracker();
+        let activeRunSpecId: string | undefined = resumeSpecId;
         activeAdapter = new WebUiHostAdapter(
           currentWorkspaceRoot,
           devOrg,
@@ -637,6 +702,12 @@ export async function startWebUiServer(
               const summary = usageTracker.recordToolCall(ev.role, ev.packageId);
               broadcast({ type: 'workflow_usage', usage: summary });
             }
+            if (ev.type === 'tool_activity') {
+              liveFriction.recordToolActivity(ev);
+            }
+            if (ev.type === 'spec_updated' && ev.spec?.id) {
+              activeRunSpecId = ev.spec.id;
+            }
             broadcast(ev);
           },
           provider,
@@ -644,6 +715,7 @@ export async function startWebUiServer(
           activeAbortController.signal,
           skipTests
         );
+        const wrappedAdapter = liveFriction.wrapAdapter(activeAdapter);
 
         broadcast({
           type: 'run_started',
@@ -651,7 +723,7 @@ export async function startWebUiServer(
           resumeSpecId,
           skipTests,
         });
-        runSalesforceSddPipeline(featureRequest, activeAdapter, {
+        runSalesforceSddPipeline(featureRequest, wrappedAdapter, {
           attachedFiles: attachedFiles.length > 0 ? attachedFiles : undefined,
           resumeSpecId,
         })
@@ -672,8 +744,54 @@ export async function startWebUiServer(
             await provider.dispose();
             const specs = await listSpecSessions(currentWorkspaceRoot).catch(() => []);
             broadcast({ type: 'specs_updated', specs });
+
+            const targetSpecId = activeRunSpecId ?? specs[0]?.id;
+            if (targetSpecId) {
+              void runAsyncPostEvaluation(
+                currentWorkspaceRoot,
+                targetSpecId,
+                liveFriction.getMoments(),
+                resolvedProvider,
+                harnessConfig
+              );
+            }
           });
         return;
+      }
+
+      if (method === 'GET' && urlPath === '/api/improvements') {
+        const proposals = await listImprovementProposals(currentWorkspaceRoot);
+        return sendJson(res, 200, { proposals });
+      }
+
+      if (method === 'POST' && urlPath === '/api/improvements/evaluate') {
+        const body = await readJsonBody(req);
+        const runId = typeof body.runId === 'string' ? body.runId.trim() : '';
+        if (!runId) {
+          return sendJson(res, 400, { error: 'runId is required.' });
+        }
+        const harnessConfig = await loadHarnessConfig(currentWorkspaceRoot).catch(() => undefined);
+        const resolvedProvider = resolveProviderName(options?.providerOverride, harnessConfig?.provider);
+        sendJson(res, 202, { started: true, runId });
+        void runAsyncPostEvaluation(currentWorkspaceRoot, runId, [], resolvedProvider, harnessConfig);
+        return;
+      }
+
+      if (method === 'PATCH' && urlPath === '/api/improvements') {
+        const body = await readJsonBody(req);
+        const id = typeof body.id === 'string' ? body.id.trim() : '';
+        const status = body.status as ProposalStatus | undefined;
+        const rejectionNote = typeof body.rejectionNote === 'string' ? body.rejectionNote : undefined;
+        if (!id || !status || !['new', 'accepted', 'rejected', 'implemented'].includes(status)) {
+          return sendJson(res, 400, { error: 'Valid id and status are required.' });
+        }
+        const updated = await updateImprovementProposalStatus(currentWorkspaceRoot, id, status, rejectionNote);
+        if (!updated) {
+          return sendJson(res, 404, { error: `Proposal "${id}" not found.` });
+        }
+        const proposals = await listImprovementProposals(currentWorkspaceRoot);
+        broadcast({ type: 'improvements_updated', proposals });
+        return sendJson(res, 200, { updated, proposals });
       }
 
       if (method === 'POST' && urlPath === '/api/cancel') {

@@ -139,8 +139,8 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
       name: 'SDD Flow',
       subtitle: 'Spec-Driven Development',
       buttonLabel: 'Start SDD Flow',
-      cardTitle: 'SDD Flow — Konfiguration',
-      promptLabel: 'Hvad vil du bygge eller ændre i Salesforce?',
+      cardTitle: 'SDD Flow — Configuration',
+      promptLabel: 'What would you like to build or change in Salesforce?',
       promptPlaceholder: 'Example: When an Account\\'s AnnualRevenue is updated to >= 1,000,000, automatically set Customer_Tier__c to Gold and notify the Account Owner.',
       endpointTag: 'POST /api/start',
       isStub: false,
@@ -150,14 +150,14 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
     'system-design': {
       id: 'system-design',
       name: 'System Design',
-      subtitle: 'Sparring med arkitekt',
+      subtitle: 'Architect Sparring',
       buttonLabel: 'Start System Design',
-      cardTitle: 'System Design — Arkitekt-sparring',
-      promptLabel: 'Beskriv arkitektur-udfordringen, datamodel eller trade-offs du vil sparre om',
-      promptPlaceholder: 'Example: Vi skal designe en skalerbar integration mellem Salesforce Order og ERP via Platform Events vs. Change Data Capture...',
-      endpointTag: 'UI Stub (afventer backend)',
+      cardTitle: 'System Design — Architect Sparring',
+      promptLabel: 'Describe the architecture challenge, data model, or trade-offs you want to discuss',
+      promptPlaceholder: 'Example: Design a scalable integration between Salesforce Order and ERP using Platform Events vs. Change Data Capture...',
+      endpointTag: 'Coming Soon (UI Stub)',
       isStub: true,
-      stubMessage: 'System Design-flowet er klargjort som typed frontend-konfiguration. Separat backend-endpoint for interaktiv arkitekt-sparring er endnu ikke tilkoblet.',
+      stubMessage: 'The System Design flow is prepared as a typed frontend configuration. A dedicated interactive architect-sparring backend endpoint is not yet connected.',
       showOrgBranch: false,
       showSkipTests: false,
     },
@@ -166,16 +166,30 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
       name: 'Build on the Go',
       subtitle: 'Prototyping',
       buttonLabel: 'Start Build on the Go',
-      cardTitle: 'Build on the Go — Hurtig Prototype',
-      promptLabel: 'Beskriv hvad du hurtigt vil prototype eller afprøve',
-      promptPlaceholder: 'Example: Byg en hurtig LWC-komponent der viser åbne Cases for en Account med inline status-opdatering...',
-      endpointTag: 'UI Stub (afventer backend)',
+      cardTitle: 'Build on the Go — Rapid Prototype',
+      promptLabel: 'Describe what you want to quickly prototype or test',
+      promptPlaceholder: 'Example: Build a quick LWC component showing open Cases for an Account with inline status updates...',
+      endpointTag: 'Coming Soon (UI Stub)',
       isStub: true,
-      stubMessage: 'Build on the Go-flowet er klargjort som typed frontend-konfiguration. Separat backend-endpoint for iterativ prototyping er endnu ikke tilkoblet.',
+      stubMessage: 'The Build on the Go flow is prepared as a typed frontend configuration. A dedicated iterative prototyping backend endpoint is not yet connected.',
       showOrgBranch: true,
       showSkipTests: true,
     },
   };
+
+  function showToast(message, variant) {
+    const container = document.getElementById('toastContainer');
+    if (!container || !message) return;
+    const toast = document.createElement('div');
+    toast.className = 'toast toast-' + (variant || 'info');
+    toast.textContent = message;
+    container.appendChild(toast);
+    setTimeout(() => {
+      toast.style.opacity = '0';
+      toast.style.transition = 'opacity 0.18s ease';
+      setTimeout(() => toast.remove(), 200);
+    }, 3200);
+  }
 
   function applyTheme(theme) {
     const resolved = theme === 'light' ? 'light' : 'dark';
@@ -205,22 +219,29 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
   if (sidebarBackdrop) {
     sidebarBackdrop.addEventListener('click', closeMobileDrawer);
   }
+  try {
+    if (localStorage.getItem('sf-sdd-sidebar-collapsed') === '1') {
+      document.body.classList.add('sidebar-collapsed');
+    }
+  } catch {}
   if (collapseSidebarBtn) {
     collapseSidebarBtn.addEventListener('click', () => {
-      document.body.classList.toggle('sidebar-collapsed');
+      const collapsed = document.body.classList.toggle('sidebar-collapsed');
+      try { localStorage.setItem('sf-sdd-sidebar-collapsed', collapsed ? '1' : '0'); } catch {}
     });
   }
 
   const NAV_TITLES = {
     launcher: 'Start Flow',
-    run: 'Aktivt Run',
+    run: 'Active Run',
     history: 'Spec History',
     dag: 'Swarm & DAG',
     tests: 'Tests & Coverage',
     review: 'Review & Quality',
     context: 'Context Window',
     evals: 'Evals & Benchmarks',
-    sandboxes: 'Sandboxes & Isolering',
+    improvements: 'Improvements',
+    sandboxes: 'Sandboxes & Isolation',
   };
 
   function activateRunTab(tabKey) {
@@ -236,18 +257,27 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
     const isLauncher = navKey === 'launcher';
     const isHistory = navKey === 'history';
     const isSandboxes = navKey === 'sandboxes';
+    const isImprovements = navKey === 'improvements';
     const viewLauncher = document.getElementById('view-launcher');
     const viewHistory = document.getElementById('view-history');
     const viewSandboxes = document.getElementById('view-sandboxes');
+    const viewImprovements = document.getElementById('view-improvements');
     const viewRun = document.getElementById('view-run');
     if (viewLauncher) viewLauncher.classList.toggle('active', isLauncher);
     if (viewHistory) viewHistory.classList.toggle('active', isHistory);
     if (viewSandboxes) viewSandboxes.classList.toggle('active', isSandboxes);
-    if (viewRun) viewRun.classList.toggle('active', !isLauncher && !isHistory && !isSandboxes);
+    if (viewImprovements) viewImprovements.classList.toggle('active', isImprovements);
+    if (viewRun) {
+      viewRun.classList.toggle('active', !isLauncher && !isHistory && !isSandboxes && !isImprovements);
+      viewRun.classList.toggle('evals-standalone', navKey === 'evals');
+    }
 
     if (pageTitle) pageTitle.textContent = NAV_TITLES[navKey] || 'Salesforce SDD Harness';
+    if (activeFlowPill) activeFlowPill.classList.toggle('hidden', navKey !== 'launcher' && navKey !== 'run');
     if (isSandboxes) {
       renderSandboxPage(currentConfig?.sandbox);
+    } else if (isImprovements) {
+      renderImprovementsInbox();
     } else if (!isLauncher && !isHistory) {
       if (navKey === 'run') {
         const activeTab = document.querySelector('.tab-btn.active');
@@ -306,10 +336,10 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
     if (sandboxConfigTitle) {
       sandboxConfigTitle.textContent =
         selectedSandboxMode === 'docker'
-          ? 'Docker Container — Konfiguration'
+          ? 'Docker Container — Configuration'
           : selectedSandboxMode === 'none'
-            ? 'Ingen Sandbox — Kun Fil-scoping'
-            : 'Copilot SDK Sandbox — Konfiguration';
+            ? 'No Sandbox — File-Scoping Only'
+            : 'Copilot SDK Sandbox — Configuration';
     }
   }
 
@@ -346,23 +376,23 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
   if (testDockerBtn) {
     testDockerBtn.addEventListener('click', async () => {
       if (TRANSPORT === 'vscode') {
-        if (dockerCheckResult) dockerCheckResult.textContent = 'Docker-check understøttes via HTTP WebUI eller CLI.';
+        if (dockerCheckResult) dockerCheckResult.textContent = 'Docker check is supported via HTTP WebUI or CLI.';
         return;
       }
       testDockerBtn.disabled = true;
-      if (dockerCheckResult) dockerCheckResult.textContent = 'Tjekker Docker daemon...';
+      if (dockerCheckResult) dockerCheckResult.textContent = 'Checking Docker daemon...';
       try {
         const r = await fetch('/api/sandbox/docker-check');
         const res = await r.json();
         if (dockerCheckResult) {
           dockerCheckResult.textContent = res.available
-            ? 'Docker tilgængelig (Server v' + (res.version || 'unknown') + ')'
-            : 'Ikke tilgængelig: ' + (res.error || 'Docker ikke fundet');
+            ? 'Docker available (Server v' + (res.version || 'unknown') + ')'
+            : 'Unavailable: ' + (res.error || 'Docker not found');
           dockerCheckResult.style.color = res.available ? 'var(--status-success-text)' : 'var(--status-danger-text)';
         }
       } catch (err) {
         if (dockerCheckResult) {
-          dockerCheckResult.textContent = 'Fejl ved tjek: ' + String(err);
+          dockerCheckResult.textContent = 'Check error: ' + String(err);
           dockerCheckResult.style.color = 'var(--status-danger-text)';
         }
       } finally {
@@ -402,10 +432,11 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
       if (TRANSPORT === 'vscode') {
         sendToHost('save_config', payload);
         if (sandboxSaveStatus) {
-          sandboxSaveStatus.textContent = 'Gemt';
+          sandboxSaveStatus.textContent = 'Saved';
           sandboxSaveStatus.className = 'pill pill-completed';
           sandboxSaveStatus.classList.remove('hidden');
         }
+        showToast('Sandbox configuration saved', 'success');
       } else {
         saveSandboxBtn.disabled = true;
         try {
@@ -415,13 +446,14 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
             body: JSON.stringify(payload),
           });
           if (r.ok && sandboxSaveStatus) {
-            sandboxSaveStatus.textContent = 'Gemt i sf-sdd.config.json';
+            sandboxSaveStatus.textContent = 'Saved to sf-sdd.config.json';
             sandboxSaveStatus.className = 'pill pill-completed';
             sandboxSaveStatus.classList.remove('hidden');
             setTimeout(() => sandboxSaveStatus.classList.add('hidden'), 2500);
+            showToast('Sandbox configuration saved', 'success');
           } else {
             const err = await r.json().catch(() => ({}));
-            alert(err.error || 'Failed to save sandbox config.');
+            showToast(err.error || 'Failed to save sandbox config.', 'error');
           }
         } finally {
           saveSandboxBtn.disabled = false;
@@ -456,7 +488,7 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
     if (startCardTitle) startCardTitle.textContent = cfg.cardTitle;
     if (startCardModeTag) {
       startCardModeTag.textContent = cfg.endpointTag;
-      startCardModeTag.className = 'pill ' + (cfg.isStub ? 'pill-aborted' : 'pill-open');
+      startCardModeTag.className = 'pill ' + (cfg.isStub ? 'pill-minor' : 'pill-open');
     }
     if (activeFlowPill) activeFlowPill.textContent = cfg.name;
     if (featureInputLabel) featureInputLabel.textContent = cfg.promptLabel;
@@ -582,7 +614,21 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
 
     specList.innerHTML = '';
     if (filtered.length === 0) {
-      specList.innerHTML = '<span class="empty-feed">No matching specs.</span>';
+      if (currentSpecs.length === 0) {
+        const box = document.createElement('div');
+        box.className = 'empty-state-box';
+        const msg = document.createElement('span');
+        msg.textContent = 'No specs recorded yet. Launch an SDD flow to generate your first specification.';
+        const cta = document.createElement('button');
+        cta.type = 'button';
+        cta.className = 'btn-primary btn-sm';
+        cta.textContent = 'Start New Flow';
+        cta.onclick = () => navigateTo('launcher');
+        box.append(msg, cta);
+        specList.appendChild(box);
+      } else {
+        specList.innerHTML = '<span class="empty-feed">No specs match your current search or filter.</span>';
+      }
       return;
     }
     filtered.forEach((s) => {
@@ -630,6 +676,27 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
       };
       btns.appendChild(viewBtn);
 
+      if (s.status !== 'open' && TRANSPORT !== 'vscode') {
+        const evalRunBtn = document.createElement('button');
+        evalRunBtn.className = 'btn-secondary btn-xs';
+        evalRunBtn.textContent = 'Evaluate';
+        evalRunBtn.title = 'Run asynchronous evaluation of this run into Improvements';
+        evalRunBtn.onclick = async () => {
+          evalRunBtn.disabled = true;
+          evalRunBtn.textContent = 'Evaluating...';
+          await fetch('/api/improvements/evaluate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ runId: s.id }),
+          }).catch(() => null);
+          setTimeout(() => {
+            evalRunBtn.disabled = false;
+            evalRunBtn.textContent = 'Evaluate';
+          }, 1500);
+        };
+        btns.appendChild(evalRunBtn);
+      }
+
       if (s.status !== 'completed') {
         const resumeBtn = document.createElement('button');
         resumeBtn.className = 'btn-primary btn-xs';
@@ -661,16 +728,31 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
       const delBtn = document.createElement('button');
       delBtn.className = 'btn-secondary btn-xs';
       delBtn.textContent = 'Delete';
+      let confirmPending = false;
+      let confirmTimer = null;
       delBtn.onclick = async () => {
-        if (!confirm('Delete spec "' + (s.featureTitle || s.id) + '"?')) return;
+        if (!confirmPending) {
+          confirmPending = true;
+          delBtn.textContent = 'Confirm?';
+          delBtn.className = 'btn-danger btn-xs';
+          confirmTimer = setTimeout(() => {
+            confirmPending = false;
+            delBtn.textContent = 'Delete';
+            delBtn.className = 'btn-secondary btn-xs';
+          }, 3000);
+          return;
+        }
+        if (confirmTimer) clearTimeout(confirmTimer);
         if (TRANSPORT === 'vscode') {
           sendToHost('delete_spec', { specId: s.id });
+          showToast('Spec deleted', 'info');
         } else {
           const r = await fetch('/api/spec?id=' + encodeURIComponent(s.id), { method: 'DELETE' });
           if (r.ok) {
             const data = await r.json();
             if (activeSpecId === s.id) activeSpecId = null;
             renderSpecHistory(data.specs || []);
+            showToast('Spec deleted', 'info');
           }
         }
       };
@@ -1092,13 +1174,13 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
 
     if (coverageRows.length > 0) {
       html += '<h3 style="margin:12px 0 8px;font-size:0.94rem;color:var(--accent-text);">Acceptance Criteria Traceability Matrix</h3>';
-      html += '<table class="matrix-table"><thead><tr><th>Criterion</th><th>Covered By Tests</th><th>Status</th></tr></thead><tbody>';
+      html += '<div class="table-scroll-wrap"><table class="matrix-table"><thead><tr><th>Criterion</th><th>Covered By Tests</th><th>Status</th></tr></thead><tbody>';
       coverageRows.forEach((row) => {
         html += '<tr><td>' + escapeHtml(row.criterion) + '</td><td>' +
           (row.coveredByTests || []).map((t) => '<span class="file-tag">' + escapeHtml(t) + '</span> ').join('') +
           '</td><td><span class="pill pill-' + escapeHtml(row.status) + '">' + escapeHtml(row.status) + '</span></td></tr>';
       });
-      html += '</tbody></table>';
+      html += '</tbody></table></div>';
     }
     testsPanel.innerHTML = html;
   }
@@ -1203,7 +1285,7 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
         'Tokens: <strong>' + (r.totalInputTokens || 0).toLocaleString() + '</strong> in (' + (r.totalCacheReadTokens || 0).toLocaleString() + ' cached / ' + cachePct + '%) · ' +
         '<strong>' + (r.totalOutputTokens || 0).toLocaleString() + '</strong> out · ' +
         'Timestamp: ' + escapeHtml((r.timestamp || '').slice(0, 19).replace('T', ' ')) + '</div>' +
-        '<table class="matrix-table"><thead><tr><th>Scenario</th><th>Score</th><th>Pipeline (30)</th><th>XML Gate (25)</th><th>Best Practices (25)</th><th>Domain (20)</th><th>Findings &amp; Checks</th></tr></thead><tbody>';
+        '<div class="table-scroll-wrap"><table class="matrix-table"><thead><tr><th>Scenario</th><th>Score</th><th>Pipeline (30)</th><th>XML Gate (25)</th><th>Best Practices (25)</th><th>Domain (20)</th><th>Findings &amp; Checks</th></tr></thead><tbody>';
 
       r.scenarios.forEach((sc) => {
         const checksHtml = (sc.scenarioAssertions || []).map((a) =>
@@ -1221,7 +1303,7 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
           '<td style="font-size:0.78rem;">' + checksHtml + warnHtml + '</td>' +
           '</tr>';
       });
-      html += '</tbody></table></div>';
+      html += '</tbody></table></div></div>';
     }
 
     if (evalScenarios.length === 0) {
@@ -1337,7 +1419,7 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
     const filtered = agentActivities.filter((a) => roleFilter === 'all' || a.role === roleFilter);
     if (liveActivityCount) liveActivityCount.textContent = String(filtered.length);
     if (filtered.length === 0) {
-      liveActivityStream.innerHTML = '<span class="empty-feed">Ingen agent-aktivitet matcher filteret endnu.</span>';
+      liveActivityStream.innerHTML = '<span class="empty-feed">No agent activity matches this filter yet.</span>';
       return;
     }
     liveActivityStream.innerHTML = filtered.map((a) => {
@@ -1459,7 +1541,7 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
         const feedback = gateFeedbackInput.value.trim();
         if (!feedback && !ev.isDeployGate) {
           gateFeedbackInput.focus();
-          alert('Please enter feedback describing what should be revised.');
+          showToast('Please enter feedback describing what should be revised.', 'error');
           return;
         }
         sendToHost('gate', { gateId: ev.gateId, value: { action: 'revise', feedback } });
@@ -1645,7 +1727,13 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
     }
   }
 
+  function activateSettingsTab(tabKey) {
+    document.querySelectorAll('.settings-tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.settingsTab === tabKey));
+    document.querySelectorAll('.settings-tab-panel').forEach((p) => p.classList.toggle('active', p.id === 'settings-panel-' + tabKey));
+  }
+
   settingsBtn.addEventListener('click', async () => {
+    activateSettingsTab('llm');
     if (TRANSPORT === 'vscode') {
       sendToHost('get_config', {});
     } else {
@@ -1659,6 +1747,36 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
   });
 
   [closeSettingsBtn, cancelSettingsBtn].forEach((b) => b.addEventListener('click', () => settingsBackdrop.classList.add('hidden')));
+  settingsBackdrop.addEventListener('click', (e) => {
+    if (e.target === settingsBackdrop) settingsBackdrop.classList.add('hidden');
+  });
+
+  document.querySelectorAll('.settings-tab-btn').forEach((btn) => {
+    btn.addEventListener('click', () => activateSettingsTab(btn.dataset.settingsTab));
+  });
+
+  const openSandboxesFromSettingsBtn = document.getElementById('openSandboxesFromSettingsBtn');
+  if (openSandboxesFromSettingsBtn) {
+    openSandboxesFromSettingsBtn.addEventListener('click', () => {
+      settingsBackdrop.classList.add('hidden');
+      navigateTo('sandboxes');
+    });
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if (settingsBackdrop && !settingsBackdrop.classList.contains('hidden')) {
+      settingsBackdrop.classList.add('hidden');
+      return;
+    }
+    if (gateBackdrop && !gateBackdrop.classList.contains('hidden') && minimizeGateBtn) {
+      minimizeGateBtn.click();
+      return;
+    }
+    if (projectBar && !projectBar.classList.contains('hidden') && projectWarning && projectWarning.classList.contains('hidden')) {
+      projectBar.classList.add('hidden');
+    }
+  });
 
   if (quickProviderSelect) {
     quickProviderSelect.addEventListener('change', () => {
@@ -1701,18 +1819,6 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
       maxToolCallsPerAgent: Math.max(1, Math.min(1000, Number(budgetToolCallsInput?.value) || 40)),
       ...(maxCreditsRaw !== '' ? { maxCreditsPerRun: Math.max(0, Number(maxCreditsRaw) || 0) } : {}),
     };
-    const prevSandbox = currentConfig.sandbox || {};
-    const confineChildren = sandboxConfineChildrenCheckbox ? sandboxConfineChildrenCheckbox.checked : true;
-    currentConfig.sandbox = {
-      ...prevSandbox,
-      enabled: sandboxEnabledCheckbox ? sandboxEnabledCheckbox.checked : true,
-      addCurrentWorkingDirectory: prevSandbox.addCurrentWorkingDirectory !== false,
-      sandboxMcpServers: confineChildren,
-      sandboxLspServers: confineChildren,
-      sandboxExtensions: confineChildren,
-      allowDevToolAccess: sandboxDevToolsCheckbox ? sandboxDevToolsCheckbox.checked : true,
-      allowBypass: sandboxAllowBypassCheckbox ? sandboxAllowBypassCheckbox.checked : false,
-    };
     const tools = currentConfig.reviewer?.qualityTools || [];
     settingsToolsList.querySelectorAll('.cfg-tool-enabled').forEach((cb) => {
       const idx = Number(cb.dataset.idx);
@@ -1726,16 +1832,19 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
     if (TRANSPORT === 'vscode') {
       sendToHost('save_config', payload);
       settingsBackdrop.classList.add('hidden');
+      showToast('Settings saved', 'success');
     } else {
       const r = await fetch('/api/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      if (r.ok) settingsBackdrop.classList.add('hidden');
-      else {
+      if (r.ok) {
+        settingsBackdrop.classList.add('hidden');
+        showToast('Settings saved to sf-sdd.config.json', 'success');
+      } else {
         const err = await r.json().catch(() => ({}));
-        alert(err.error || 'Failed to save config.');
+        showToast(err.error || 'Failed to save config.', 'error');
       }
     }
   });
@@ -1744,9 +1853,13 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
     switch (ev.type) {
       case 'context':
         if (startupOverlay) startupOverlay.classList.add('hidden');
-        workspaceLabel.textContent = 'Project: ' + (ev.workspaceRoot || 'No folder');
+        workspaceLabel.textContent = ev.workspaceRoot || 'No folder selected';
         workspacePathInput.value = ev.workspaceRoot || '';
-        projectWarning.classList.toggle('hidden', ev.isSalesforceProject !== false);
+        const missingSfProject = ev.isSalesforceProject === false;
+        projectWarning.classList.toggle('hidden', !missingSfProject);
+        if (TRANSPORT !== 'vscode') {
+          projectBar.classList.toggle('hidden', !missingSfProject);
+        }
         orgSelect.innerHTML = '<option value="">Ask during workflow / Offline mode</option>';
         (ev.orgs || []).forEach((o) => {
           const opt = document.createElement('option');
@@ -1781,9 +1894,31 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
         }
         activeSpecId = null;
         activeSpec = null;
+        if (Array.isArray(ev.improvements)) {
+          setImprovements(ev.improvements);
+        }
         renderSpecHistory(ev.specs || []);
         syncStructuredViews();
         break;
+      case 'improvements_updated':
+        setImprovements(ev.proposals || []);
+        break;
+      case 'evaluation_started': {
+        const badge = document.getElementById('impEvalStatus');
+        if (badge) {
+          badge.textContent = 'Evaluating run...';
+          badge.classList.remove('hidden');
+        }
+        break;
+      }
+      case 'evaluation_finished': {
+        const badge = document.getElementById('impEvalStatus');
+        if (badge) badge.classList.add('hidden');
+        if (typeof ev.proposalsAdded === 'number' && ev.proposalsAdded > 0) {
+          showToast('Post-run evaluation added ' + ev.proposalsAdded + ' improvement proposal(s)', 'info');
+        }
+        break;
+      }
       case 'config_loaded':
         renderSettingsModal(ev.config, ev.modelOverride);
         break;
@@ -2026,9 +2161,23 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
     }
   }
 
+  const workspaceToggleBtn = document.getElementById('workspaceToggleBtn');
   if (TRANSPORT === 'vscode') {
     projectBar.classList.add('hidden');
+    if (workspaceToggleBtn) workspaceToggleBtn.style.pointerEvents = 'none';
   } else {
+    if (workspaceToggleBtn) {
+      workspaceToggleBtn.addEventListener('click', () => {
+        projectBar.classList.toggle('hidden');
+        if (!projectBar.classList.contains('hidden')) workspacePathInput.focus();
+      });
+    }
+    workspacePathInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        setWorkspaceBtn.click();
+      }
+    });
     setWorkspaceBtn.onclick = async () => {
       const target = workspacePathInput.value.trim();
       if (!target) return;
@@ -2038,8 +2187,9 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
         body: JSON.stringify({ workspaceRoot: target }),
       });
       const data = await r.json();
-      if (!r.ok) { alert(data.error || 'Failed to switch project folder.'); return; }
+      if (!r.ok) { showToast(data.error || 'Failed to switch project folder.', 'error'); return; }
       handleEvent({ type: 'context', ...data });
+      showToast('Workspace switched', 'success');
     };
 
     browseWorkspaceBtn.onclick = async () => {
@@ -2048,8 +2198,11 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
       try {
         const r = await fetch('/api/browse-folder', { method: 'POST' });
         const data = await r.json();
-        if (!r.ok) { alert(data.error || 'Failed to browse folder.'); return; }
-        if (!data.cancelled) handleEvent({ type: 'context', ...data });
+        if (!r.ok) { showToast(data.error || 'Failed to browse folder.', 'error'); return; }
+        if (!data.cancelled) {
+          handleEvent({ type: 'context', ...data });
+          showToast('Workspace switched', 'success');
+        }
       } finally {
         browseWorkspaceBtn.disabled = false;
         browseWorkspaceBtn.textContent = 'Browse Folder...';
@@ -2101,11 +2254,12 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
     const modeCfg = FLOW_MODES[selectedFlowMode] || FLOW_MODES['sdd'];
     const featureRequest = featureInput.value.trim();
     if (!featureRequest) {
-      alert('Beskriv venligst opgaven eller feature-ønsket først.');
+      showToast('Please describe the task or feature request first.', 'error');
+      featureInput.focus();
       return;
     }
     if (modeCfg.isStub) {
-      alert(modeCfg.name + ': ' + (modeCfg.stubMessage || 'Backend-endpoint afventer implementering.'));
+      showToast(modeCfg.name + ': ' + (modeCfg.stubMessage || 'Backend endpoint pending.'), 'info');
       return;
     }
     sendToHost('start', {
@@ -2124,6 +2278,343 @@ export function getAppScript(transport: 'http' | 'vscode'): string {
     sendToHost('cancel', {});
     setTimeout(() => { stopBtn.disabled = false; }, 1500);
   };
+
+  // ---- Improvements Inbox ----
+  let currentImprovements = [];
+  let selectedImprovementId = null;
+
+  const navCountImprovements = document.getElementById('navCountImprovements');
+  const improvementsListEl = document.getElementById('improvementsList');
+  const improvementDetailEl = document.getElementById('improvementDetail');
+  const impSearchInput = document.getElementById('impSearchInput');
+  const impStatusFilter = document.getElementById('impStatusFilter');
+  const impTypeFilter = document.getElementById('impTypeFilter');
+  const impFlowFilter = document.getElementById('impFlowFilter');
+  const impRefreshBtn = document.getElementById('impRefreshBtn');
+
+  const IMP_STATUS_LABELS = {
+    new: 'New',
+    accepted: 'Accepted',
+    rejected: 'Rejected',
+    implemented: 'Implemented',
+  };
+
+  function setImprovements(proposals) {
+    currentImprovements = Array.isArray(proposals) ? proposals : [];
+    const newCount = currentImprovements.filter((p) => p.status === 'new').length;
+    if (navCountImprovements) {
+      navCountImprovements.textContent = String(newCount);
+      navCountImprovements.classList.toggle('hidden', newCount === 0);
+    }
+    if (selectedImprovementId && !currentImprovements.some((p) => p.id === selectedImprovementId)) {
+      selectedImprovementId = null;
+    }
+    renderImprovementsInbox();
+  }
+
+  async function updateImprovementStatus(id, status, rejectionNote) {
+    if (TRANSPORT === 'vscode') return;
+    const r = await fetch('/api/improvements', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, status, rejectionNote }),
+    });
+    if (r.ok) {
+      const data = await r.json();
+      if (Array.isArray(data.proposals)) {
+        setImprovements(data.proposals);
+      }
+      showToast('Proposal marked as ' + (IMP_STATUS_LABELS[status] || status), 'success');
+    }
+  }
+
+  function renderImprovementDetail(p) {
+    if (!improvementDetailEl) return;
+    improvementDetailEl.innerHTML = '';
+    if (!p) {
+      const empty = document.createElement('div');
+      empty.className = 'empty-feed';
+      empty.textContent = 'Select an improvement proposal from the list on the left to inspect details and take action.';
+      improvementDetailEl.appendChild(empty);
+      return;
+    }
+
+    const head = document.createElement('div');
+    head.className = 'imp-detail-head';
+    const title = document.createElement('h3');
+    title.className = 'imp-detail-title';
+    title.textContent = p.title;
+
+    const badges = document.createElement('div');
+    badges.className = 'imp-detail-badges';
+    const statusPill = document.createElement('span');
+    statusPill.className = 'pill pill-' + (p.status === 'implemented' ? 'completed' : p.status === 'rejected' ? 'failed' : p.status === 'accepted' ? 'active' : 'open');
+    statusPill.textContent = IMP_STATUS_LABELS[p.status] || p.status;
+
+    const prioPill = document.createElement('span');
+    prioPill.className = 'pill pill-prio-' + (p.priority || 'medium');
+    prioPill.textContent = 'Priority: ' + (p.priority || 'medium');
+
+    const typePill = document.createElement('span');
+    typePill.className = 'pill';
+    typePill.textContent = p.targetType + (p.targetName ? ' · ' + p.targetName : '');
+
+    const flowPill = document.createElement('span');
+    flowPill.className = 'pill';
+    flowPill.textContent = p.source?.flowType || 'SDD';
+
+    badges.append(statusPill, prioPill, typePill, flowPill);
+    head.append(title, badges);
+
+    const sourceWrap = document.createElement('div');
+    const sourceLabel = document.createElement('div');
+    sourceLabel.className = 'imp-section-label';
+    sourceLabel.textContent = 'Source & Run';
+    const sourceBar = document.createElement('div');
+    sourceBar.className = 'imp-source-bar';
+    const runBtn = document.createElement('button');
+    runBtn.type = 'button';
+    runBtn.className = 'imp-link-btn';
+    runBtn.textContent = p.source?.runId || 'unknown run';
+    runBtn.onclick = async () => {
+      if (!p.source?.runId || TRANSPORT === 'vscode') return;
+      const r = await fetch('/api/spec?id=' + encodeURIComponent(p.source.runId)).catch(() => null);
+      if (r && r.ok) {
+        const data = await r.json();
+        if (data.spec) handleEvent({ type: 'spec_loaded', spec: data.spec });
+      }
+    };
+    sourceBar.appendChild(document.createTextNode('Run: '));
+    sourceBar.appendChild(runBtn);
+    if (p.source?.stage) {
+      sourceBar.appendChild(document.createTextNode(' · Stage: ' + p.source.stage));
+    }
+    if (p.source?.featureTitle) {
+      sourceBar.appendChild(document.createTextNode(' · ' + p.source.featureTitle));
+    }
+    sourceWrap.append(sourceLabel, sourceBar);
+
+    const probWrap = document.createElement('div');
+    const probLabel = document.createElement('div');
+    probLabel.className = 'imp-section-label';
+    probLabel.textContent = 'Problem Description';
+    const probBody = document.createElement('div');
+    probBody.style.fontSize = '0.88rem';
+    probBody.style.lineHeight = '1.5';
+    probBody.style.color = 'var(--text-secondary)';
+    probBody.textContent = p.problemDescription;
+    probWrap.append(probLabel, probBody);
+
+    const momentsWrap = document.createElement('div');
+    const momentsLabel = document.createElement('div');
+    momentsLabel.className = 'imp-section-label';
+    momentsLabel.textContent = 'What Happened During the Run (' + (p.frictionMoments?.length || 0) + ')';
+    const momentsList = document.createElement('div');
+    momentsList.className = 'imp-moments-list';
+    (p.frictionMoments || []).forEach((m) => {
+      const mEl = document.createElement('div');
+      mEl.className = 'imp-moment-item';
+      const mHead = document.createElement('div');
+      mHead.className = 'imp-moment-head';
+      const mSum = document.createElement('span');
+      mSum.textContent = m.summary;
+      const mTag = document.createElement('span');
+      mTag.className = 'pill';
+      mTag.textContent = m.kind + (m.role ? ' · ' + m.role : '');
+      mHead.append(mSum, mTag);
+      const mEv = document.createElement('pre');
+      mEv.className = 'imp-moment-evidence';
+      mEv.textContent = m.evidence;
+      mEl.append(mHead, mEv);
+      momentsList.appendChild(mEl);
+    });
+    momentsWrap.append(momentsLabel, momentsList);
+
+    const patchWrap = document.createElement('div');
+    const patchHeader = document.createElement('div');
+    patchHeader.className = 'imp-patch-header';
+    const patchLabel = document.createElement('div');
+    patchLabel.className = 'imp-section-label';
+    patchLabel.style.marginBottom = '0';
+    patchLabel.textContent = 'Proposed Change';
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'btn-secondary btn-xs';
+    copyBtn.textContent = 'Copy Proposal';
+    copyBtn.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(p.proposedChange || '');
+        copyBtn.textContent = 'Copied!';
+        showToast('Proposal copied to clipboard', 'success');
+        setTimeout(() => { copyBtn.textContent = 'Copy Proposal'; }, 1500);
+      } catch {}
+    };
+    patchHeader.append(patchLabel, copyBtn);
+    const patchPre = document.createElement('pre');
+    patchPre.className = 'imp-patch-block';
+    const patchCode = document.createElement('code');
+    patchCode.textContent = p.proposedChange || '';
+    patchPre.appendChild(patchCode);
+    patchWrap.append(patchHeader, patchPre);
+
+    const actionsBar = document.createElement('div');
+    actionsBar.className = 'imp-actions-bar';
+
+    const acceptBtn = document.createElement('button');
+    acceptBtn.type = 'button';
+    acceptBtn.className = 'btn-primary btn-sm';
+    acceptBtn.textContent = 'Accept';
+    acceptBtn.disabled = p.status === 'accepted';
+    acceptBtn.onclick = () => updateImprovementStatus(p.id, 'accepted');
+
+    const implBtn = document.createElement('button');
+    implBtn.type = 'button';
+    implBtn.className = 'btn-secondary btn-sm';
+    implBtn.textContent = 'Mark Implemented';
+    implBtn.disabled = p.status === 'implemented';
+    implBtn.onclick = () => updateImprovementStatus(p.id, 'implemented');
+
+    const rejectToggleBtn = document.createElement('button');
+    rejectToggleBtn.type = 'button';
+    rejectToggleBtn.className = 'btn-danger btn-sm';
+    rejectToggleBtn.textContent = 'Reject';
+
+    const rejectRow = document.createElement('div');
+    rejectRow.className = 'imp-reject-row hidden';
+    const rejectInput = document.createElement('input');
+    rejectInput.type = 'text';
+    rejectInput.placeholder = 'Optional short note explaining why this proposal is rejected...';
+    rejectInput.value = p.rejectionNote || '';
+    const rejectConfirmBtn = document.createElement('button');
+    rejectConfirmBtn.type = 'button';
+    rejectConfirmBtn.className = 'btn-danger btn-sm';
+    rejectConfirmBtn.textContent = 'Confirm Reject';
+    rejectConfirmBtn.onclick = () => updateImprovementStatus(p.id, 'rejected', rejectInput.value);
+    rejectInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        rejectConfirmBtn.click();
+      }
+    });
+    rejectRow.append(rejectInput, rejectConfirmBtn);
+
+    rejectToggleBtn.onclick = () => {
+      rejectRow.classList.toggle('hidden');
+      if (!rejectRow.classList.contains('hidden')) rejectInput.focus();
+    };
+
+    actionsBar.append(acceptBtn, implBtn, rejectToggleBtn);
+    if (p.status === 'rejected' && p.rejectionNote) {
+      const noteInfo = document.createElement('div');
+      noteInfo.style.fontSize = '0.8rem';
+      noteInfo.style.color = 'var(--status-danger-text)';
+      noteInfo.style.width = '100%';
+      noteInfo.textContent = 'Rejection note: ' + p.rejectionNote;
+      actionsBar.appendChild(noteInfo);
+    }
+    actionsBar.appendChild(rejectRow);
+
+    improvementDetailEl.append(head, sourceWrap, probWrap, momentsWrap, patchWrap, actionsBar);
+  }
+
+  function renderImprovementsInbox() {
+    if (!improvementsListEl) return;
+    const statusFilter = impStatusFilter ? impStatusFilter.value : 'new';
+    const typeFilter = impTypeFilter ? impTypeFilter.value : 'all';
+    const flowFilter = impFlowFilter ? impFlowFilter.value : 'all';
+    const query = (impSearchInput ? impSearchInput.value : '').trim().toLowerCase();
+
+    const filtered = currentImprovements.filter((p) => {
+      if (statusFilter !== 'all' && p.status !== statusFilter) return false;
+      if (typeFilter !== 'all' && p.targetType !== typeFilter) return false;
+      if (flowFilter !== 'all' && (p.source?.flowType || 'SDD') !== flowFilter) return false;
+      if (query) {
+        const hay = ((p.title || '') + ' ' + (p.summary || '') + ' ' + (p.problemDescription || '') + ' ' + (p.source?.runId || '') + ' ' + (p.targetName || '')).toLowerCase();
+        if (!hay.includes(query)) return false;
+      }
+      return true;
+    });
+
+    improvementsListEl.innerHTML = '';
+    if (filtered.length === 0) {
+      if (currentImprovements.length === 0) {
+        const box = document.createElement('div');
+        box.className = 'empty-state-box';
+        const msg = document.createElement('span');
+        msg.textContent = 'No improvement proposals yet. Proposals appear here automatically after a run finishes with friction or corrections.';
+        const cta = document.createElement('button');
+        cta.type = 'button';
+        cta.className = 'btn-secondary btn-sm';
+        cta.textContent = 'Go to Spec History';
+        cta.onclick = () => navigateTo('history');
+        box.append(msg, cta);
+        improvementsListEl.appendChild(box);
+      } else {
+        const empty = document.createElement('span');
+        empty.className = 'empty-feed';
+        empty.textContent = 'No improvement proposals match the selected filters.';
+        improvementsListEl.appendChild(empty);
+      }
+      renderImprovementDetail(null);
+      return;
+    }
+
+    if (!selectedImprovementId || !filtered.some((p) => p.id === selectedImprovementId)) {
+      selectedImprovementId = filtered[0].id;
+    }
+
+    filtered.forEach((p) => {
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.className = 'imp-card' + (p.id === selectedImprovementId ? ' active' : '');
+      card.onclick = () => {
+        selectedImprovementId = p.id;
+        renderImprovementsInbox();
+        if (window.innerWidth <= 980 && improvementDetailEl) {
+          improvementDetailEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }
+      };
+
+      const top = document.createElement('div');
+      top.className = 'imp-card-top';
+      const title = document.createElement('div');
+      title.className = 'imp-card-title';
+      title.textContent = p.title;
+      const prio = document.createElement('span');
+      prio.className = 'pill pill-prio-' + (p.priority || 'medium');
+      prio.textContent = p.priority || 'medium';
+      top.append(title, prio);
+
+      const sum = document.createElement('div');
+      sum.className = 'imp-card-summary';
+      sum.textContent = p.summary;
+
+      const meta = document.createElement('div');
+      meta.className = 'imp-card-meta';
+      meta.textContent = (IMP_STATUS_LABELS[p.status] || p.status) + ' · ' + p.targetType + ' · ' + (p.source?.flowType || 'SDD') + ' · ' + (p.createdAt || '').slice(0, 10);
+
+      card.append(top, sum, meta);
+      improvementsListEl.appendChild(card);
+    });
+
+    const selected = filtered.find((p) => p.id === selectedImprovementId) || filtered[0];
+    renderImprovementDetail(selected);
+  }
+
+  if (impSearchInput) impSearchInput.addEventListener('input', renderImprovementsInbox);
+  if (impStatusFilter) impStatusFilter.addEventListener('change', renderImprovementsInbox);
+  if (impTypeFilter) impTypeFilter.addEventListener('change', renderImprovementsInbox);
+  if (impFlowFilter) impFlowFilter.addEventListener('change', renderImprovementsInbox);
+  if (impRefreshBtn) {
+    impRefreshBtn.onclick = async () => {
+      if (TRANSPORT === 'vscode') return;
+      const r = await fetch('/api/improvements').catch(() => null);
+      if (r && r.ok) {
+        const data = await r.json();
+        setImprovements(data.proposals || []);
+      }
+    };
+  }
 
   if (TRANSPORT === 'vscode') {
     window.addEventListener('message', (msg) => handleEvent(msg.data));
