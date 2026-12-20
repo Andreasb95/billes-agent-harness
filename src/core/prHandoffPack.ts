@@ -1,0 +1,172 @@
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
+import type { ArchitectBrief } from '../config/schemas/architectBrief';
+import type { SpecSession } from './specStore';
+
+export interface PostDeployChecklistItem {
+  category: 'PermissionSet' | 'CustomMetadata' | 'Flow' | 'Destructive' | 'ValidationOrTrigger';
+  filePath: string;
+  actionRequired: string;
+}
+
+export interface PrHandoffPack {
+  markdown: string;
+  postDeployFlags: PostDeployChecklistItem[];
+}
+
+/**
+ * Automatically detects metadata changes that require manual pre/post-deploy actions
+ * in Salesforce (Permission Set assignments, Custom Metadata records, Flow activation, destructiveChanges.xml).
+ */
+export function detectPostDeployFlags(modifiedFiles: string[], deletedFiles: string[] = []): PostDeployChecklistItem[] {
+  const flags: PostDeployChecklistItem[] = [];
+
+  for (const raw of modifiedFiles) {
+    const f = raw.replace(/\\/g, '/');
+    if (f.endsWith('.permissionset-meta.xml')) {
+      flags.push({
+        category: 'PermissionSet',
+        filePath: f,
+        actionRequired: 'Post-deploy: Assign Permission Set to target users/integration profiles in Salesforce.',
+      });
+    } else if (f.endsWith('.md-meta.xml')) {
+      flags.push({
+        category: 'CustomMetadata',
+        filePath: f,
+        actionRequired: 'Post-deploy: Verify Custom Metadata Type record values in target environment.',
+      });
+    } else if (f.endsWith('.flow-meta.xml')) {
+      flags.push({
+        category: 'Flow',
+        filePath: f,
+        actionRequired: 'Post-deploy: Verify Flow version is Active in target org.',
+      });
+    } else if (f.endsWith('.trigger') || f.endsWith('.validationRule-meta.xml')) {
+      flags.push({
+        category: 'ValidationOrTrigger',
+        filePath: f,
+        actionRequired: 'Pre/Post-deploy: Confirm trigger/validation rule active status and regression tests.',
+      });
+    }
+  }
+
+  for (const del of deletedFiles) {
+    flags.push({
+      category: 'Destructive',
+      filePath: del,
+      actionRequired: 'Destructive: Add component to destructiveChanges.xml / Copado Destructive Changes.',
+    });
+  }
+
+  return flags;
+}
+
+/**
+ * Generates an enterprise PR / Copado-ready Handoff & Review Pack combining:
+ * - ArchitectBrief summary & Acceptance Criteria checklist (checked by Tester)
+ * - 0Af Validation ID & per-class test coverage
+ * - Org Drift SHA-256 report
+ * - Reviewer Quality Tool Scorecard (SonarQube, PMD, ESLint, Code Analyzer)
+ * - Pre/Post-deploy & Destructive flags
+ */
+export function buildPrHandoffPack(
+  session: SpecSession,
+  brief: ArchitectBrief,
+  modifiedFiles: string[],
+  deletedFiles: string[] = []
+): PrHandoffPack {
+  const coverageEntries = (session.testerReports ?? []).flatMap((r) => r.acceptanceCriteriaCoverage ?? []);
+  const acChecklist = brief.acceptanceCriteria.map((ac) => {
+    const lowerAc = ac.toLowerCase();
+    const matched = coverageEntries.find(
+      (entry) =>
+        entry.status === 'covered' &&
+        (lowerAc.includes(entry.criterion.toLowerCase()) ||
+          entry.criterion.toLowerCase().includes(lowerAc.slice(0, 24)))
+    );
+    const mark = matched ? 'x' : ' ';
+    const testNote = matched && matched.coveredByTests.length > 0 ? ` *(verified by \`${matched.coveredByTests.join(', ')}\`)*` : '';
+    return `- [${mark}] ${ac}${testNote}`;
+  });
+
+  const validationSection = session.validatedDeployJob
+    ? [
+        `- **0Af Validation Job ID:** \`${session.validatedDeployJob.jobId}\``,
+        `- **Validated Org:** \`${session.validatedDeployJob.targetOrg}\``,
+        `- **Validated At:** ${session.validatedDeployJob.validatedAt}`,
+        `- **Content Hash:** \`${session.validatedDeployJob.filesHash}\``,
+      ]
+    : ['- **0Af Validation Job ID:** *Not yet validated against an org*'];
+
+  const testerSummaryLines = (session.testerReports ?? []).map(
+    (r) => `- **${r.packageId}** (${r.passed ? 'PASSED' : 'FAILED'}): ${r.testsSummary}`
+  );
+
+  const driftLines =
+    session.driftedFiles && session.driftedFiles.length > 0
+      ? session.driftedFiles.map((f) => `- \`${f}\` *(SHA-256 differed in shared sandbox vs Git base; synced before coding)*`)
+      : ['- No org drift detected before development started.'];
+
+  const qualityLines =
+    session.qualityResults && session.qualityResults.length > 0
+      ? session.qualityResults.map(
+          (q) => `- **${q.name}** (\`${q.preset}\`): \`${q.status.toUpperCase()}\` — ${q.summary}`
+        )
+      : ['- No external static quality tools configured/run.'];
+
+  const reviewStatusLine = session.reviewOverride
+    ? `- **Reviewer:** Overridden by Human — ${session.reviewOverride.reason} (${session.reviewOverride.overriddenIssuesCount} issue(s) at ${session.reviewOverride.overriddenAt})`
+    : `- **Reviewer:** ${session.reviewVerdict?.approved ? 'Approved' : 'Pending / Not Approved'}`;
+
+  const postDeployFlags = detectPostDeployFlags(modifiedFiles, deletedFiles);
+  const flagLines =
+    postDeployFlags.length > 0
+      ? postDeployFlags.map((fl) => `- **[${fl.category}]** \`${fl.filePath}\` — ${fl.actionRequired}`)
+      : ['- None (standard Apex/LWC/metadata deploy only).'];
+
+  const markdown = [
+    `## ${brief.featureTitle}`,
+    '',
+    brief.businessSummary,
+    '',
+    `**User Story:** ${brief.userStory}`,
+    '',
+    '### Acceptance Criteria Checklist',
+    ...acChecklist,
+    '',
+    '### Salesforce Validation & Test Coverage',
+    ...validationSection,
+    ...(testerSummaryLines.length > 0 ? ['', '**Tester Package Reports:**', ...testerSummaryLines] : []),
+    '',
+    '### Org Drift Report (Pre-Dev SHA-256 Check)',
+    ...driftLines,
+    '',
+    '### Reviewer & Quality Tool Scorecard',
+    reviewStatusLine,
+    ...qualityLines,
+    '',
+    '### Destructive / Pre- & Post-Deploy Flags',
+    ...flagLines,
+    '',
+    '### Changed Files',
+    ...(modifiedFiles.length > 0 ? modifiedFiles.map((f) => `- \`${f}\``) : ['- See branch diff']),
+  ].join('\n');
+
+  return { markdown, postDeployFlags };
+}
+
+/**
+ * Persists the generated PR / Copado handoff pack to `.harness/handoffs/<specId>.md`.
+ */
+export async function savePrHandoffPack(
+  workspaceRoot: string,
+  specId: string,
+  pack: PrHandoffPack
+): Promise<string> {
+  const dir = path.join(workspaceRoot, '.harness', 'handoffs');
+  await fs.mkdir(dir, { recursive: true });
+  const safeId = specId.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const outPath = path.join(dir, `${safeId}.md`);
+  await fs.writeFile(outPath, pack.markdown, 'utf-8');
+  return outPath;
+}

@@ -1,6 +1,7 @@
 import { SddRole } from '../config/agentPolicies';
 import { loadHarnessConfig } from '../config/schemas/qualityConfig';
 import { deleteEphemeralScratchOrg } from '../tools/sfCliTool';
+import { saveStepCheckpoint } from './checkpointStore';
 import { runBuildOnTheGoFlow, runCompletedSpecContinuationChat } from './flows/buildOnTheGoFlow';
 import { runSystemDesignFlow } from './flows/systemDesignFlow';
 import { IdeHostAdapter } from './hostAdapter';
@@ -24,6 +25,7 @@ import { PipelineAbortedError } from './telemetry';
 export interface RunPipelineOptions {
   attachedFiles?: AttachedContextFile[];
   resumeSpecId?: string;
+  resumeFrom?: string;
   flowMode?: FlowMode;
   agentRole?: SddRole;
 }
@@ -60,16 +62,17 @@ export async function runHarnessPipeline(
   adapter: IdeHostAdapter,
   options?: RunPipelineOptions
 ): Promise<void> {
-  const { ctx, effectiveRequest } = await initPipelineContext(userFeatureRequest, adapter, {
+  const { ctx, effectiveRequest, resumePackageId } = await initPipelineContext(userFeatureRequest, adapter, {
     flowMode: 'sdd',
     initialStage: 'business-developer',
     agentRole: options?.agentRole,
     attachedFiles: options?.attachedFiles,
     resumeSpecId: options?.resumeSpecId,
+    resumeFrom: options?.resumeFrom,
   });
   const { session, harnessConfig } = ctx;
 
-  if (options?.resumeSpecId && session.currentStage === 'completed') {
+  if (options?.resumeSpecId && !options?.resumeFrom && session.currentStage === 'completed') {
     await runCompletedSpecContinuationChat(ctx, effectiveRequest);
     return;
   }
@@ -78,20 +81,55 @@ export async function runHarnessPipeline(
     // Stage 1: Business Developer -> ArchitectBrief
     const brief = await runBusinessDeveloperStage(ctx, effectiveRequest);
     if (!brief) return;
+    await saveStepCheckpoint(adapter.workspaceRoot, session, {
+      stage: 'business-developer',
+      role: 'business-developer',
+      label: 'Business Developer approved',
+    }).catch(() => {});
 
     // Stage 2: Solution Architect -> SwarmPlan
     const plan = await runArchitectStage(ctx, brief);
     if (!plan) return;
+    await saveStepCheckpoint(adapter.workspaceRoot, session, {
+      stage: 'architect',
+      role: 'architect',
+      label: 'Solution Architect plan approved',
+    }).catch(() => {});
 
     // Stage 3: Feature Branch & Shared Sandbox Retrieve
     const branchInfo = await runBranchAndSandboxSyncStage(ctx, plan);
+    await saveStepCheckpoint(adapter.workspaceRoot, session, {
+      stage: 'branch-and-sync',
+      label: 'Branch & Sandbox sync completed',
+    }).catch(() => {});
 
     // Stage 4 & 5: Developer Swarm <-> Tester Handover & Validation Loop
     const devTestState = createDevTestCycleState(plan, branchInfo.devOrg, branchInfo.retrievedFiles, session);
+    if (resumePackageId) {
+      if (resumePackageId === 'tester') {
+        devTestState.activeDevPackages = [];
+        devTestState.activeTestPackages = plan.testPackages;
+      } else {
+        const matchedDev = plan.developerPackages.filter((p) => p.id.toLowerCase() === resumePackageId.toLowerCase());
+        const matchedTest = plan.testPackages.filter((p) => p.id.toLowerCase() === resumePackageId.toLowerCase());
+        if (matchedDev.length > 0) {
+          devTestState.activeDevPackages = matchedDev;
+          devTestState.activeTestPackages = plan.testPackages;
+        } else if (matchedTest.length > 0) {
+          devTestState.activeDevPackages = [];
+          devTestState.activeTestPackages = matchedTest;
+        }
+      }
+    }
     if (STAGE_ORDER[session.currentStage] < STAGE_ORDER['review']) {
       await runDevTestValidationCycle(ctx, brief, plan, devTestState, harnessConfig.retries.devTestCycles);
       session.currentStage = 'review';
       await persistSession(adapter, session);
+      await saveStepCheckpoint(adapter.workspaceRoot, session, {
+        stage: 'development-and-test',
+        role: 'tester',
+        label: 'Development & Testing completed',
+      }).catch(() => {});
     } else {
       adapter.streamText('\nResuming directly at Critical Code Review stage (Development & Testing already completed).\n');
     }

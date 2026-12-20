@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowRight, Ban, Box, Folder, Globe, Shield } from 'lucide-react';
+import { AlertTriangle, ArrowRight, Ban, Box, Folder, Globe, RotateCcw, Shield } from 'lucide-react';
 import { HarnessConfig } from '../types';
 import { Select } from './Select';
 import { ToggleSwitch } from './ToggleSwitch';
@@ -30,6 +30,39 @@ export const SandboxView: React.FC<SandboxViewProps> = ({
   const [dockerCpus, setDockerCpus] = useState(sb?.docker?.cpuLimit || '2');
   const [dockerMountMode, setDockerMountMode] = useState<'rw' | 'ro'>(sb?.docker?.mountMode || 'rw');
   const [saving, setSaving] = useState(false);
+  const [rollbacks, setRollbacks] = useState<Array<{ runId: string; targetOrg: string; createdAt: string; files: unknown[] }>>([]);
+  const [rollbackStatus, setRollbackStatus] = useState<string>('');
+
+  const loadRollbacks = async () => {
+    try {
+      const res = await fetch('/api/rollback');
+      if (res.ok) {
+        const data = await res.json();
+        setRollbacks(Array.isArray(data.snapshots) ? data.snapshots : []);
+      }
+    } catch {
+      // Ignore in offline/VS Code webview mode
+    }
+  };
+
+  useEffect(() => {
+    void loadRollbacks();
+  }, []);
+
+  const handleRollback = async (runId: string, dryRun: boolean) => {
+    setRollbackStatus(`${dryRun ? 'Dry-run validating' : 'Rolling back'} ${runId}...`);
+    try {
+      const res = await fetch('/api/rollback', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ runId, dryRun }),
+      });
+      const data = await res.json();
+      setRollbackStatus(data.message || (res.ok ? 'Succeeded' : 'Failed'));
+    } catch (err) {
+      setRollbackStatus(err instanceof Error ? err.message : 'Rollback request failed');
+    }
+  };
 
   useEffect(() => {
     if (!sb) return;
@@ -239,6 +272,59 @@ export const SandboxView: React.FC<SandboxViewProps> = ({
             {saving ? 'Saving...' : 'Save Sandbox Settings'}
           </button>
         </div>
+      </div>
+
+      <div className="card" style={{ marginTop: 16 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+          <h3 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 6 }}>
+            <RotateCcw size={16} /> Shared Sandbox Rollback Snapshots
+          </h3>
+          <button type="button" className="btn-secondary btn-sm" onClick={() => void loadRollbacks()}>
+            Refresh
+          </button>
+        </div>
+        <p className="muted" style={{ marginBottom: 12 }}>
+          Pre-deploy metadata snapshots saved in <code>.harness/rollback/</code>. Run a dry-run preview or reverse-deploy if a shared sandbox breaks.
+        </p>
+        {rollbackStatus && (
+          <div className="flow-stub-banner" style={{ marginBottom: 10 }}>
+            <AlertTriangle size={14} /> <span>{rollbackStatus}</span>
+          </div>
+        )}
+        {rollbacks.length === 0 ? (
+          <div className="muted">No rollback snapshots recorded yet.</div>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {rollbacks.map((rb) => (
+              <div
+                key={rb.runId}
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  padding: '8px 12px',
+                  borderRadius: 8,
+                  border: '1px solid var(--border-subtle)',
+                }}
+              >
+                <div>
+                  <div style={{ fontWeight: 600, fontSize: '0.85rem' }}>{rb.runId}</div>
+                  <div className="muted" style={{ fontSize: '0.78rem' }}>
+                    Org: <code>{rb.targetOrg}</code> · {rb.files.length} file(s) · {new Date(rb.createdAt).toLocaleString()}
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <button type="button" className="btn-secondary btn-sm" onClick={() => void handleRollback(rb.runId, true)}>
+                    Dry-Run Preview
+                  </button>
+                  <button type="button" className="btn-danger btn-sm" onClick={() => void handleRollback(rb.runId, false)}>
+                    Rollback
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </section>
   );

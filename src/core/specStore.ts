@@ -107,6 +107,8 @@ export interface SpecSession {
   prototypeIterations?: PrototypeIterationResult[];
   skipTests?: boolean;
   retrievedFiles?: string[];
+  driftedFiles?: string[];
+  baselineFileHashes?: Record<string, string>;
   createdFiles?: string[];
   workedFilesByPackage?: Record<string, string[]>;
   developerSummaries?: Record<string, string>;

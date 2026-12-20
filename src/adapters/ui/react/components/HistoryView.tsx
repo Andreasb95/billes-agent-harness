@@ -144,20 +144,18 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                       <Eye size={13} strokeWidth={2} aria-hidden="true" />
                       <span>View</span>
                     </button>
-                    <button
-                      type="button"
-                      className="btn-primary btn-sm btn-with-icon"
-                      disabled={isRunning}
-                      title={
-                        s.status === 'completed'
-                          ? 'Load session context into agent and continue'
-                          : `Resume from stage ${s.currentStage}`
-                      }
-                      onClick={() => onResumeSpec(s.id)}
-                    >
-                      <Play size={13} strokeWidth={2} aria-hidden="true" />
-                      <span>{s.status === 'completed' ? 'Continue' : 'Resume'}</span>
-                    </button>
+                    {s.status !== 'completed' && (
+                      <button
+                        type="button"
+                        className="btn-primary btn-sm btn-with-icon"
+                        disabled={isRunning}
+                        title={`Resume from stage ${s.currentStage}`}
+                        onClick={() => onResumeSpec(s.id)}
+                      >
+                        <Play size={13} strokeWidth={2} aria-hidden="true" />
+                        <span>Resume</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="btn-danger btn-sm btn-with-icon"

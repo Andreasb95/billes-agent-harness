@@ -8,6 +8,7 @@ import { createScopedTools } from '../../tools/scopedFileTools';
 import { createSfCliTool, createSfOrgListTool } from '../../tools/sfCliTool';
 import { toCompactPromptSchemaJson } from '../../utils/processRunner';
 import { loadSfdxProjectInfo } from '../../utils/sfdxProject';
+import { analyzeFeatureBlastRadius, formatBlastRadiusForPrompt } from '../dependencyGraph';
 import { ChatMessage } from '../hostAdapter';
 import { loadRoleReferences } from '../referenceLoader';
 import { wrapToolsWithTelemetry } from '../telemetry';
@@ -169,6 +170,18 @@ export async function runArchitectStage(
   const swarmPlanJsonSchema = toCompactPromptSchemaJson(dynamicSwarmPlanSchema);
   const archComplexity =
     brief.affectedDomains.length <= 1 && brief.functionalRequirements.length <= 4 ? 'low' : 'medium';
+  const blastRadius = await analyzeFeatureBlastRadius(
+    adapter.workspaceRoot,
+    [
+      brief.featureTitle,
+      brief.businessSummary,
+      ...brief.affectedDomains,
+      ...brief.functionalRequirements,
+      ...brief.nonFunctionalRequirements,
+    ],
+    adapter.devOrg
+  ).catch(() => undefined);
+  const blastRadiusSection = blastRadius ? formatBlastRadiusForPrompt(blastRadius) : '';
   const sfdxDirsLine = `SFDX Package Directories: ${sfdxInfo.packagePrefixes.join(', ')} (sourceApiVersion: ${sfdxInfo.sourceApiVersion})`;
   const archSystemPrompt = [
     rolePrompts.architect,
@@ -186,6 +199,7 @@ export async function runArchitectStage(
         'Decompose this ArchitectBrief into conflict-free developerPackages and testPackages.',
         `Respond EXCLUSIVELY with valid JSON matching this schema:\n${swarmPlanJsonSchema}`,
         `ARCHITECT BRIEF:\n${JSON.stringify(brief)}`,
+        blastRadiusSection,
       ]
         .filter(Boolean)
         .join('\n\n'),

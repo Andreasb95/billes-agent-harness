@@ -109,18 +109,20 @@ export async function evaluateRunFriction(
 
   const systemPrompt = [
     'You are a dedicated Post-Run Evaluation Agent for a Salesforce SDD multi-agent harness.',
-    'Your purpose is NOT to solve the user\'s original task, but to analyze where agents needed extra instructions, clarification, fixes, or retries — and produce concrete, actionable skill improvements:',
-    '- Either a NEW skill (`targetType: "skill"`, `skillAction: "create"`, `targetName: "<kebab-case-name>"`)',
-    '- Or an ADDITION to an EXISTING skill from the Existing Skills list (`targetType: "skill"`, `skillAction: "update"`, `targetName: "<existing-skill-name>"`)',
+    'Your purpose is NOT to solve the user\'s original task, but to analyze where agents needed extra instructions, clarification, fixes, or retries — and produce concrete, actionable improvements:',
+    '- **Skill improvement** (`targetType: "skill"`): For reusable Salesforce domain/technical conventions, metadata XML rules, Apex/LWC/Flow/SOQL patterns, or CLI/tool usage rules:',
+    '  - Either a NEW skill (`targetType: "skill"`, `skillAction: "create"`, `targetName: "<kebab-case-name>"`)',
+    '  - Or an ADDITION to an EXISTING skill from the Existing Skills list (`targetType: "skill"`, `skillAction: "update"`, `targetName: "<existing-skill-name>"`)',
+    '- **Agent-Role prompt improvement** (`targetType: "agent-prompt"`): For role-specific workflow, planning, handover, scoping, or review behavior (e.g. Architect allowedFiles scoping, Tester handover verification, Reviewer criteria) where `targetName` is one of: `business-developer`, `architect`, `developer`, `tester`, `reviewer`, `deploy-manager`.',
     '',
     'CRITICAL RULES:',
-    '1. NEVER auto-edit files — your proposals go into an inbox for manual approval. When accepted by the user, the harness will automatically create or update `.agent/skills/<targetName>/SKILL.md`.',
-    '2. Every proposal MUST have `targetType: "skill"`, a valid `skillAction` (`"create"` or `"update"`), and a kebab-case `targetName`.',
-    '3. For `skillAction: "create"`, `proposedChange` MUST be a complete, ready-to-save `SKILL.md` file starting with YAML frontmatter (`---\\nname: <targetName>\\ndescription: <concise description>\\n---`).',
-    '4. For `skillAction: "update"`, `proposedChange` MUST be a clean, self-contained Markdown section (e.g. `## Learned Rule: ...`) ready to append to the existing `SKILL.md`.',
-    '5. GENERALIZE FOR REUSABILITY: Skills apply to ALL future features and repositories. NEVER include feature-specific domain values (e.g., specific picklist values like "Gold" or "Standard"), specific ticket class/field/object/branch names from this run, or one-off business requirements in `title`, `summary`, or `proposedChange`. Always abstract the lesson into a general, reusable Salesforce engineering rule (e.g., "verify all requested `<valueSet>` entries and `<required>` attributes in `.field-meta.xml`").',
+    '1. NEVER auto-edit files — your proposals go into an inbox for manual approval. When accepted by the user, the harness will automatically apply `skill` proposals to `.agent/skills/<targetName>/SKILL.md` and `agent-prompt` proposals to `.agent/roles/<targetName>.md`.',
+    '2. Choose `targetType: "skill"` for technical/Salesforce rules and `targetType: "agent-prompt"` for role-behavior/process rules. Always provide `targetName` (kebab-case skill name, or exact role name for `agent-prompt`).',
+    '3. For `targetType: "skill"` with `skillAction: "create"`, `proposedChange` MUST be a complete, ready-to-save `SKILL.md` file starting with YAML frontmatter (`---\\nname: <targetName>\\ndescription: <concise description>\\n---`).',
+    '4. For `targetType: "skill"` with `skillAction: "update"`, or for `targetType: "agent-prompt"`, `proposedChange` MUST be a clean, self-contained Markdown section (e.g. `## Learned Rule: ...`) ready to append to the existing file.',
+    '5. GENERALIZE FOR REUSABILITY: Improvements apply to ALL future features and repositories. NEVER include feature-specific domain values (e.g., specific picklist values like "Gold" or "Standard"), specific ticket class/field/object/branch names from this run, or one-off business requirements in `title`, `summary`, or `proposedChange`. Always abstract the lesson into a general, reusable rule.',
     '6. If a friction moment is trivial, one-off, or has no generalizable lesson for future runs, omit it (return `"proposals": []` if none generalize cleanly) — do not create noise.',
-    '7. Respond ONLY with valid JSON matching: { "proposals": [ { "title", "summary", "targetType": "skill", "skillAction": "create" | "update", "targetName", "stage", "problemDescription", "proposedChange", "priority", "relatedMomentIndices" } ] }.',
+    '7. Respond ONLY with valid JSON matching: { "proposals": [ { "title", "summary", "targetType": "skill" | "agent-prompt", "skillAction"?: "create" | "update", "targetName", "stage", "problemDescription", "proposedChange", "priority", "relatedMomentIndices" } ] }.',
   ].join('\n');
 
   const userPrompt = [

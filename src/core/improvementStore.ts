@@ -1,6 +1,7 @@
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import type { SkillEvalGateDiff } from './skillEvalGate';
 import { getSpecsDir } from './specStore';
 
 export type ProposalTargetType = 'skill' | 'agent-prompt' | 'guardrail' | 'workflow';
@@ -60,6 +61,7 @@ export interface ImprovementProposal {
   status: ProposalStatus;
   priority: ProposalPriority;
   rejectionNote?: string;
+  evalGateResult?: SkillEvalGateDiff;
   createdAt: string;
   updatedAt: string;
 }
@@ -189,6 +191,25 @@ export async function updateImprovementProposalStatus(
     ...(status === 'rejected'
       ? { rejectionNote: rejectionNote?.trim() || undefined }
       : { rejectionNote: undefined }),
+  };
+  proposals[idx] = updated;
+  await writeProposals(workspaceRoot, proposals);
+  return updated;
+}
+
+export async function updateImprovementProposalEvalGate(
+  workspaceRoot: string,
+  proposalId: string,
+  evalGateResult: SkillEvalGateDiff
+): Promise<ImprovementProposal | undefined> {
+  const proposals = await listImprovementProposals(workspaceRoot);
+  const idx = proposals.findIndex((p) => p.id === proposalId);
+  if (idx === -1) return undefined;
+
+  const updated: ImprovementProposal = {
+    ...proposals[idx],
+    evalGateResult,
+    updatedAt: new Date().toISOString(),
   };
   proposals[idx] = updated;
   await writeProposals(workspaceRoot, proposals);

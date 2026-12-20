@@ -1,0 +1,248 @@
+import * as crypto from 'node:crypto';
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { execSf, execSfDeploy } from '../utils/processRunner';
+
+export interface RollbackFileEntry {
+  relPath: string;
+  sha256: string | null;
+  existedBefore: boolean;
+}
+
+export interface RollbackManifest {
+  version: 1;
+  runId: string;
+  targetOrg: string;
+  createdAt: string;
+  files: RollbackFileEntry[];
+}
+
+export interface SandboxConflictCheckResult {
+  hasConflicts: boolean;
+  conflictedFiles: string[];
+  checkedFiles: string[];
+  warnings: string[];
+}
+
+export function getRollbackDir(workspaceRoot: string, runId?: string): string {
+  const base = path.join(workspaceRoot, '.harness', 'rollback');
+  if (!runId) return base;
+  return path.join(base, runId.replace(/[^a-zA-Z0-9._-]/g, '_'));
+}
+
+async function sha256IfPresent(fullPath: string): Promise<string | null> {
+  try {
+    const buf = await fs.readFile(fullPath);
+    return crypto.createHash('sha256').update(buf).digest('hex');
+  } catch {
+    return null;
+  }
+}
+
+function expandWithCompanionMeta(files: string[]): string[] {
+  const set = new Set<string>();
+  for (const raw of files) {
+    const norm = raw.replace(/\\/g, '/');
+    set.add(norm);
+    if (
+      /\.(cls|trigger|page|component)$/i.test(norm) &&
+      !norm.endsWith('-meta.xml')
+    ) {
+      set.add(`${norm}-meta.xml`);
+    }
+  }
+  return Array.from(set).sort();
+}
+
+/**
+ * Saves a pre-deploy metadata snapshot to `.harness/rollback/<run-id>/` so a shared sandbox
+ * deployment can be reversed if something breaks unexpectedly.
+ */
+export async function createRollbackSnapshot(
+  workspaceRoot: string,
+  runId: string,
+  targetOrg: string,
+  files: string[]
+): Promise<RollbackManifest> {
+  const rollbackDir = getRollbackDir(workspaceRoot, runId);
+  const filesDir = path.join(rollbackDir, 'files');
+  await fs.mkdir(filesDir, { recursive: true });
+
+  const expanded = expandWithCompanionMeta(files);
+  const entries: RollbackFileEntry[] = [];
+
+  for (const relPath of expanded) {
+    const src = path.resolve(workspaceRoot, relPath);
+    const sha256 = await sha256IfPresent(src);
+    if (sha256 !== null) {
+      const dest = path.join(filesDir, relPath);
+      await fs.mkdir(path.dirname(dest), { recursive: true });
+      await fs.copyFile(src, dest);
+    }
+    entries.push({
+      relPath,
+      sha256,
+      existedBefore: sha256 !== null,
+    });
+  }
+
+  const manifest: RollbackManifest = {
+    version: 1,
+    runId,
+    targetOrg,
+    createdAt: new Date().toISOString(),
+    files: entries,
+  };
+
+  await fs.writeFile(path.join(rollbackDir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf-8');
+  return manifest;
+}
+
+/**
+ * Lists all saved rollback manifests under `.harness/rollback/`.
+ */
+export async function listRollbackSnapshots(workspaceRoot: string): Promise<RollbackManifest[]> {
+  const base = getRollbackDir(workspaceRoot);
+  let dirs: string[];
+  try {
+    dirs = await fs.readdir(base);
+  } catch {
+    return [];
+  }
+  const manifests: RollbackManifest[] = [];
+  for (const d of dirs) {
+    try {
+      const raw = await fs.readFile(path.join(base, d, 'manifest.json'), 'utf-8');
+      manifests.push(JSON.parse(raw) as RollbackManifest);
+    } catch {
+      // Skip incomplete directories
+    }
+  }
+  return manifests.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
+/**
+ * Performs a fast SHA-256 re-check against `targetOrg` in a temporary retrieve directory
+ * to detect if another developer modified any of `files` since the initial sandbox sync.
+ */
+export async function checkSharedSandboxConflicts(
+  workspaceRoot: string,
+  targetOrg: string,
+  files: string[],
+  baselineHashes: Record<string, string>
+): Promise<SandboxConflictCheckResult> {
+  const checkedFiles = Object.keys(baselineHashes);
+  if (checkedFiles.length === 0 || files.length === 0) {
+    return { hasConflicts: false, conflictedFiles: [], checkedFiles: [], warnings: [] };
+  }
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-conflict-check-'));
+  try {
+    // Copy sfdx-project.json into temp dir so `sf project retrieve start` resolves paths
+    await fs
+      .copyFile(path.join(workspaceRoot, 'sfdx-project.json'), path.join(tmpDir, 'sfdx-project.json'))
+      .catch(() => {});
+
+    for (const rel of checkedFiles) {
+      const src = path.resolve(workspaceRoot, rel);
+      const dst = path.join(tmpDir, rel);
+      await fs.mkdir(path.dirname(dst), { recursive: true });
+      await fs.copyFile(src, dst).catch(() => {});
+    }
+
+    const args = ['project', 'retrieve', 'start'];
+    for (const rel of checkedFiles) {
+      args.push('--source-dir', rel);
+    }
+    args.push('--target-org', targetOrg, '--json');
+
+    const res = await execSf(args, tmpDir, 90_000).catch((err) => ({
+      exitCode: 1,
+      stdout: '',
+      stderr: err instanceof Error ? err.message : String(err),
+    }));
+
+    if (res.exitCode !== 0) {
+      return {
+        hasConflicts: false,
+        conflictedFiles: [],
+        checkedFiles,
+        warnings: [`Could not re-check "${targetOrg}" for conflicts: ${(res.stderr || res.stdout).slice(0, 200)}`],
+      };
+    }
+
+    const conflictedFiles: string[] = [];
+    for (const rel of checkedFiles) {
+      const currentOrgHash = await sha256IfPresent(path.join(tmpDir, rel));
+      if (currentOrgHash && baselineHashes[rel] && currentOrgHash !== baselineHashes[rel]) {
+        conflictedFiles.push(rel);
+      }
+    }
+
+    return {
+      hasConflicts: conflictedFiles.length > 0,
+      conflictedFiles,
+      checkedFiles,
+      warnings: [],
+    };
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/**
+ * Generates and executes (or dry-runs) a reverse-deploy package from `.harness/rollback/<run-id>/`.
+ */
+export async function executeRollbackSnapshot(
+  workspaceRoot: string,
+  runId: string,
+  opts?: { targetOrg?: string; dryRun?: boolean }
+): Promise<{ success: boolean; targetOrg: string; restoredFiles: string[]; deployId?: string; message: string }> {
+  const rollbackDir = getRollbackDir(workspaceRoot, runId);
+  const raw = await fs.readFile(path.join(rollbackDir, 'manifest.json'), 'utf-8');
+  const manifest = JSON.parse(raw) as RollbackManifest;
+  const targetOrg = opts?.targetOrg ?? manifest.targetOrg;
+
+  const restorable = manifest.files.filter((f) => f.existedBefore).map((f) => f.relPath);
+  if (restorable.length === 0) {
+    return {
+      success: false,
+      targetOrg,
+      restoredFiles: [],
+      message: `Rollback snapshot "${runId}" contains no pre-existing files to reverse-deploy.`,
+    };
+  }
+
+  const filesDir = path.join(rollbackDir, 'files');
+  await fs
+    .copyFile(path.join(workspaceRoot, 'sfdx-project.json'), path.join(filesDir, 'sfdx-project.json'))
+    .catch(() => {});
+
+  const args = ['project', 'deploy', opts?.dryRun ? 'validate' : 'start'];
+  for (const rel of restorable) {
+    args.push('--source-dir', rel);
+  }
+  args.push('--target-org', targetOrg, '--json');
+
+  const res = await execSfDeploy(args, filesDir, { targetOrg, waitMinutes: 30 });
+  let deployId: string | undefined;
+  let ok = res.exitCode === 0;
+  try {
+    const parsed = JSON.parse(res.stdout) as { status?: number; result?: { id?: string; success?: boolean } };
+    deployId = parsed.result?.id;
+    if (parsed.result?.success || parsed.status === 0) ok = true;
+  } catch {
+    // Keep exitCode-based ok
+  }
+
+  return {
+    success: ok,
+    targetOrg,
+    restoredFiles: restorable,
+    deployId,
+    message: ok
+      ? `${opts?.dryRun ? 'Dry-run validation' : 'Reverse-deploy rollback'} succeeded on "${targetOrg}" (${restorable.length} file(s)).`
+      : `Rollback ${opts?.dryRun ? 'validation' : 'deploy'} failed on "${targetOrg}": ${(res.stderr || res.stdout).slice(0, 300)}`,
+  };
+}

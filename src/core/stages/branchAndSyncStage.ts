@@ -1,3 +1,6 @@
+import * as crypto from 'node:crypto';
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
 import { SwarmPlan } from '../../config/schemas/swarmPlan';
 import { createFeatureBranch, getCurrentBranch, isGitRepo, listGitBranches } from '../../tools/gitTools';
 import {
@@ -162,6 +165,17 @@ export async function runBranchAndSandboxSyncStage(
       retrievedFiles
     );
     session.retrievedFiles = Array.from(retrievedFiles);
+    session.driftedFiles = retrieveRes.driftedFiles;
+    const baselineHashes: Record<string, string> = {};
+    for (const rel of retrieveRes.retrieved) {
+      try {
+        const buf = await fs.readFile(path.resolve(adapter.workspaceRoot, rel));
+        baselineHashes[rel] = crypto.createHash('sha256').update(buf).digest('hex');
+      } catch {
+        // Ignore missing files
+      }
+    }
+    session.baselineFileHashes = baselineHashes;
     adapter.streamText(
       `\n### 3. ${modeTitle}\n- Retrieved existing files: ${retrieveRes.retrieved.length}\n- New/not-yet-in-org files: ${retrieveRes.skippedNewOrMissing.length}\n`
     );

@@ -11,6 +11,9 @@ import { createSfDeployTool, isProductionOrg, listAuthenticatedOrgs } from '../.
 import { wrapToolsWithTelemetry } from '../telemetry';
 import { BranchAndSyncResult } from './branchAndSyncStage';
 import { DevTestCycleState, computeFilesContentHash } from './devTestStage';
+import { resolveTargetedTestClasses } from '../dependencyGraph';
+import { buildPrHandoffPack, savePrHandoffPack } from '../prHandoffPack';
+import { checkSharedSandboxConflicts, createRollbackSnapshot } from '../rollbackSnapshot';
 import { PipelineContext, askReviewGate, persistSession } from './pipelineHelpers';
 
 export async function pushAndOpenPullRequest(
@@ -38,21 +41,17 @@ export async function pushAndOpenPullRequest(
   }
 
   adapter.reportProgress(`Creating Pull Request for branch "${branchInfo.featureBranch}"...`);
-  const overrideLine = ctx.session.reviewOverride
-    ? `- **Reviewer Override:** ${ctx.session.reviewOverride.reason} (${ctx.session.reviewOverride.overriddenIssuesCount} issue(s) overridden at ${ctx.session.reviewOverride.overriddenAt})`
-    : '';
-  const prBody = [
-    `## ${brief.featureTitle}`,
-    '',
-    brief.businessSummary,
-    '',
-    '### Review Summary',
-    `- **Reviewer:** ${ctx.session.reviewOverride ? 'Overridden by Human' : 'Approved'}`,
-    overrideLine,
-    `- **Files:** ${allModifiedFiles.length > 0 ? allModifiedFiles.join(', ') : 'See branch diff'}`,
-  ]
-    .filter(Boolean)
-    .join('\n');
+  const handoffPack = buildPrHandoffPack(ctx.session, brief, allModifiedFiles);
+  const handoffPath = await savePrHandoffPack(adapter.workspaceRoot, ctx.session.id, handoffPack).catch(() => undefined);
+  if (handoffPath) {
+    emitText(`- **PR / Copado Handoff Pack:** Saved to \`${handoffPath}\`\n`);
+  }
+  if (handoffPack.postDeployFlags.length > 0) {
+    emitText(
+      `- **Post-Deploy / Destructive Flags (${handoffPack.postDeployFlags.length}):**\n${handoffPack.postDeployFlags.map((fl) => `  - [${fl.category}] \`${fl.filePath}\` — ${fl.actionRequired}`).join('\n')}\n`
+    );
+  }
+  const prBody = handoffPack.markdown;
 
   const prRes = await createOrGetPullRequest(adapter.workspaceRoot, {
     headBranch: branchInfo.featureBranch,
@@ -223,7 +222,32 @@ export async function executeDeployManagerStage(
   const sfDeployTool = createSfDeployTool(adapter.workspaceRoot, targetDeployOrg, {
     allowedDeployFiles: allModifiedFiles,
   });
-  const allTestClasses = Array.from(new Set(plan.testPackages.flatMap((tp) => tp.testClassNames)));
+  const graphTestClasses = await resolveTargetedTestClasses(adapter.workspaceRoot, allModifiedFiles).catch(() => []);
+  const allTestClasses = Array.from(
+    new Set([...plan.testPackages.flatMap((tp) => tp.testClassNames), ...graphTestClasses])
+  );
+
+  // Feature #4: Pre-deploy rollback snapshot & Shared Sandbox SHA-256 conflict re-check
+  await createRollbackSnapshot(adapter.workspaceRoot, session.id, targetDeployOrg, allModifiedFiles).catch(() => {});
+  if (session.baselineFileHashes && Object.keys(session.baselineFileHashes).length > 0) {
+    const conflictCheck = await checkSharedSandboxConflicts(
+      adapter.workspaceRoot,
+      targetDeployOrg,
+      allModifiedFiles,
+      session.baselineFileHashes
+    ).catch(() => ({ hasConflicts: false, conflictedFiles: [], checkedFiles: [], warnings: [] }));
+    if (conflictCheck.hasConflicts) {
+      const proceed = await adapter.requestApproval(
+        'Shared Sandbox Conflict Warning',
+        `Another developer modified the following file(s) in "${targetDeployOrg}" since your initial retrieve:\n\n${conflictCheck.conflictedFiles.map((f) => `- ${f}`).join('\n')}\n\nProceed with deployment anyway?`
+      );
+      if (!proceed) {
+        throw new Error(
+          `Deployment aborted by user due to shared sandbox conflict on: ${conflictCheck.conflictedFiles.join(', ')}`
+        );
+      }
+    }
+  }
 
   adapter.reportProgress(`Deploy Manager deploying to "${targetDeployOrg}"...`);
   let deployReport: string;

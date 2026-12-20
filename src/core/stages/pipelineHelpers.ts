@@ -4,6 +4,7 @@ import { ROLE_POLICIES, SddRole } from '../../config/agentPolicies';
 import { HarnessConfig, loadHarnessConfig } from '../../config/schemas/qualityConfig';
 import { extractJsonString } from '../../utils/jsonExtractor';
 import { resolveAgentFile } from '../agentAssets';
+import { findCheckpointForTarget, restoreStepCheckpoint } from '../checkpointStore';
 import { buildCodebaseFingerprint } from '../codebaseFingerprint';
 import { ChatMessage, CompletionMeta, GateMeta, IdeHostAdapter, ReviewGateResult, ToolDefinition } from '../hostAdapter';
 import { discoverSkills } from '../skillLoader';
@@ -93,6 +94,7 @@ export interface InitPipelineContextOptions {
   agentRole?: SddRole;
   attachedFiles?: AttachedContextFile[];
   resumeSpecId?: string;
+  resumeFrom?: string;
 }
 
 /**
@@ -113,6 +115,43 @@ export function filterSkillIndexForRole(skillIndex: string, role?: SddRole): str
     .join('\n');
 }
 
+export function applyResumeTargetToSession(session: SpecSession, resumeFrom: string): string | undefined {
+  const target = resumeFrom.trim().toLowerCase();
+  if (!target) return undefined;
+  if (target === 'business-developer') {
+    session.currentStage = 'business-developer';
+    session.briefApproved = false;
+    return undefined;
+  }
+  if (target === 'architect') {
+    session.currentStage = 'architect';
+    session.planApproved = false;
+    return undefined;
+  }
+  if (target === 'branch-and-sync') {
+    session.currentStage = 'branch-and-sync';
+    return undefined;
+  }
+  if (target === 'developer' || target === 'tester' || target === 'development-and-test') {
+    session.currentStage = 'development-and-test';
+    return target === 'tester' ? 'tester' : undefined;
+  }
+  if (target === 'reviewer' || target === 'review') {
+    session.currentStage = 'review';
+    if (session.reviewVerdict) {
+      session.reviewVerdict = { ...session.reviewVerdict, approved: false };
+    }
+    return undefined;
+  }
+  if (target === 'deploy-manager' || target === 'deploy') {
+    session.currentStage = 'deploy';
+    return undefined;
+  }
+  // Assume WorkPackage ID (e.g. dev-1, test-1)
+  session.currentStage = 'development-and-test';
+  return resumeFrom.trim();
+}
+
 /**
  * Initializes or resumes a SpecSession and builds the shared PipelineContext.
  */
@@ -120,10 +159,26 @@ export async function initPipelineContext(
   userRequest: string,
   adapter: IdeHostAdapter,
   opts: InitPipelineContextOptions
-): Promise<{ ctx: PipelineContext; effectiveRequest: string }> {
-  const existingSession = opts.resumeSpecId
+): Promise<{ ctx: PipelineContext; effectiveRequest: string; resumePackageId?: string }> {
+  let existingSession = opts.resumeSpecId
     ? await loadSpecSession(adapter.workspaceRoot, opts.resumeSpecId)
     : undefined;
+  let resumePackageId: string | undefined;
+
+  if (existingSession && opts.resumeFrom) {
+    const checkpoint = await findCheckpointForTarget(
+      adapter.workspaceRoot,
+      existingSession.id,
+      opts.resumeFrom
+    ).catch(() => undefined);
+    if (checkpoint) {
+      existingSession = await restoreStepCheckpoint(adapter.workspaceRoot, checkpoint);
+      adapter.streamText(
+        `\nRestored checkpoint \`${checkpoint.checkpointId}\` (${checkpoint.label}) for \`${existingSession.id}\`.\n`
+      );
+    }
+    resumePackageId = applyResumeTargetToSession(existingSession, opts.resumeFrom);
+  }
 
   const effectiveRequest = (userRequest || existingSession?.featureRequest || '').trim();
   if (!effectiveRequest) {
@@ -195,7 +250,7 @@ export async function initPipelineContext(
     emitText,
   };
 
-  return { ctx, effectiveRequest };
+  return { ctx, effectiveRequest, resumePackageId };
 }
 
 /**

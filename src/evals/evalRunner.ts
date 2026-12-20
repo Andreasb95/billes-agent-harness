@@ -5,6 +5,7 @@ import { LlmProviderName } from '../config/schemas/qualityConfig';
 import { runLocalMetadataPreflightGate } from '../core/gates/localMetadataPreflightGate';
 import { ApprovalOptions, ChatMessage, CompletionMeta, IdeHostAdapter, ToolDefinition } from '../core/hostAdapter';
 import { runHarnessPipeline } from '../core/harnessOrchestrator';
+import { createReplayAdapter, RunRecording } from '../core/runRecorder';
 import { listSpecSessions, loadSpecSession, SpecSession } from '../core/specStore';
 import { UsageTracker, WorkflowUsageSummary } from '../core/usageTracker';
 import { createUnifiedLlmProvider } from '../providers/providerFactory';
@@ -55,6 +56,10 @@ export interface RunEvalSuiteOptions {
   modelOverride?: string;
   devOrg?: string;
   outputDir?: string;
+  /** Optional directory containing candidate `.agent/skills` overrides to inject into each eval workspace. */
+  overlaySkillsDir?: string;
+  /** Optional directory containing candidate `.agent/roles` overrides to inject into each eval workspace. */
+  overlayRolesDir?: string;
   /** Optional custom completion driver (used for deterministic unit tests and offline replay evals). */
   completionDriverFactory?: (scenario: EvalScenario, workspaceRoot: string) => IdeHostAdapter['generateCompletion'];
   onProgress?: (msg: string) => void;
@@ -204,6 +209,16 @@ export async function runEvalSuite(options?: RunEvalSuiteOptions): Promise<{
 
     try {
       await seedScenarioWorkspace(tmpWorkspace, scenario.seedFiles);
+      if (options?.overlaySkillsDir) {
+        const targetSkillsDir = path.join(tmpWorkspace, '.agent', 'skills');
+        await fs.mkdir(targetSkillsDir, { recursive: true });
+        await fs.cp(options.overlaySkillsDir, targetSkillsDir, { recursive: true, force: true }).catch(() => {});
+      }
+      if (options?.overlayRolesDir) {
+        const targetRolesDir = path.join(tmpWorkspace, '.agent', 'roles');
+        await fs.mkdir(targetRolesDir, { recursive: true });
+        await fs.cp(options.overlayRolesDir, targetRolesDir, { recursive: true, force: true }).catch(() => {});
+      }
 
       let completionFn: IdeHostAdapter['generateCompletion'];
       if (options?.completionDriverFactory) {
@@ -386,4 +401,65 @@ export function getEvalScenariosMeta() {
     domain,
     featureRequest,
   }));
+}
+
+export interface WhatIfReplayOptions {
+  recordingPath: string;
+  provider?: LlmProviderName;
+  modelOverride?: string;
+  overlaySkillsDir?: string;
+  /** When true, replays recorded completions deterministically instead of calling a live LLM. */
+  offlineReplay?: boolean;
+  onProgress?: (msg: string) => void;
+}
+
+export interface WhatIfReplayResult {
+  recordingPath: string;
+  featureRequest: string;
+  matchedScenarioId?: string;
+  report: EvalSuiteReport;
+}
+
+/**
+ * Re-runs a recorded run (`RunRecording`) against the eval suite — either offline via
+ * `createReplayAdapter` or live with a new model/skill overlay ("What-If Eval Replay").
+ */
+export async function runWhatIfEvalReplay(options: WhatIfReplayOptions): Promise<WhatIfReplayResult> {
+  const raw = await fs.readFile(options.recordingPath, 'utf-8');
+  const recording = JSON.parse(raw) as RunRecording;
+
+  const matched =
+    EVAL_SCENARIOS.find(
+      (s) => s.featureRequest.trim().toLowerCase() === recording.featureRequest.trim().toLowerCase()
+    ) ?? EVAL_SCENARIOS[0];
+
+  const { report } = await runEvalSuite({
+    scenarioIds: [matched.id],
+    provider: options.provider,
+    modelOverride: options.modelOverride,
+    overlaySkillsDir: options.overlaySkillsDir,
+    onProgress: options.onProgress,
+    ...(options.offlineReplay
+      ? {
+          completionDriverFactory: (_scenario, workspaceRoot) => {
+            const stubAdapter: IdeHostAdapter = {
+              workspaceRoot,
+              streamText: () => {},
+              reportProgress: () => {},
+              requestApproval: async () => true,
+              promptInput: async () => '',
+              generateCompletion: async () => '',
+            };
+            return createReplayAdapter(stubAdapter, recording).generateCompletion;
+          },
+        }
+      : {}),
+  });
+
+  return {
+    recordingPath: options.recordingPath,
+    featureRequest: recording.featureRequest,
+    matchedScenarioId: matched.id,
+    report,
+  };
 }

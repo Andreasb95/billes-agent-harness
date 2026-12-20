@@ -13,6 +13,7 @@ import {
   FileText,
   Loader2,
   Paperclip,
+  Play,
   Square,
   User,
   Wrench,
@@ -55,6 +56,7 @@ interface RunViewProps {
   onChatApprove: (gateId: string) => void;
   onChatCancel: (gateId: string) => void;
   onStopRun: () => void;
+  onResumeSpec: (id: string) => void;
   onNavigate: (nav: NavKey, tab?: RunTabKey) => void;
   onToast: (msg: string, variant?: 'info' | 'success' | 'error') => void;
 }
@@ -126,6 +128,7 @@ export const RunView: React.FC<RunViewProps> = ({
   onChatApprove,
   onChatCancel,
   onStopRun,
+  onResumeSpec,
   onNavigate,
   onToast,
 }) => {
@@ -311,11 +314,29 @@ export const RunView: React.FC<RunViewProps> = ({
       <div className="card">
         <div className="status-bar">
           <span id="liveStatus">{liveStatus}</span>
-          {cycle && (
-            <span id="cycleBadge" className="pill pill-open">
-              Cycle {cycle.cycle}/{cycle.maxCycles}
-            </span>
-          )}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            {cycle && (
+              <span id="cycleBadge" className="pill pill-open">
+                Cycle {cycle.cycle}/{cycle.maxCycles}
+              </span>
+            )}
+            {!isRunning && activeSpec && (
+              <button
+                type="button"
+                id="viewResumeSpecBtn"
+                className="btn-primary btn-sm btn-with-icon"
+                title={
+                  activeSpec.status === 'completed'
+                    ? 'Load session context into agent and continue'
+                    : `Resume from stage ${activeSpec.currentStage}`
+                }
+                onClick={() => onResumeSpec(activeSpec.id)}
+              >
+                <Play size={13} strokeWidth={2} aria-hidden="true" />
+                <span>{activeSpec.status === 'completed' ? 'Continue' : 'Resume'}</span>
+              </button>
+            )}
+          </div>
         </div>
 
         {usageSummary && usageSummary.totalCalls > 0 && (

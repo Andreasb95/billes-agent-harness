@@ -798,6 +798,7 @@ export const App: React.FC = () => {
                 onChatApprove={(gateId) => runActionSafe('gate', { gateId, value: { action: 'approve' } })}
                 onChatCancel={(gateId) => runActionSafe('gate', { gateId, value: { action: 'cancel' } })}
                 onStopRun={() => runActionSafe('cancel', {})}
+                onResumeSpec={(id) => runActionSafe('start', { resumeSpecId: id })}
                 onNavigate={navigateTo}
                 onToast={showToast}
               />

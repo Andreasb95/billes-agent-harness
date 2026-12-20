@@ -1,12 +1,14 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { loadHarnessConfig } from '../../config/schemas/qualityConfig';
+import { analyzeFeatureBlastRadius, formatBlastRadiusForPrompt } from '../../core/dependencyGraph';
+import { executeRollbackSnapshot, listRollbackSnapshots } from '../../core/rollbackSnapshot';
 import { createRunRecorder } from '../../core/runRecorder';
 import { runHarnessPipeline } from '../../core/harnessOrchestrator';
 import { AttachedContextFile, listSpecSessions } from '../../core/specStore';
 import { UsageTracker } from '../../core/usageTracker';
 import { EVAL_SCENARIOS } from '../../evals/scenarios';
-import { formatEvalScorecardMarkdown, runEvalSuite } from '../../evals/evalRunner';
+import { formatEvalScorecardMarkdown, runEvalSuite, runWhatIfEvalReplay } from '../../evals/evalRunner';
 import { createUnifiedLlmProvider, resolveProviderName } from '../../providers/providerFactory';
 import { loadLastWorkspaceRoot, saveLastWorkspaceRoot } from '../../core/uiStateStore';
 import { startWebUiServer } from '../ui/webUiServer';
@@ -33,6 +35,7 @@ async function main() {
         '  --project <path>          Path to the target Salesforce DX project folder',
         '  --file <path>             Attach a CSV/JSON/MD/TXT context file for Business Developer (repeatable)',
         '  --resume <specId>         Resume an existing open/aborted/failed spec by ID',
+        '  --resume-from <target>    Time-travel resume from a specific stage, role, or WorkPackage ID (e.g. dev-1, tester)',
         '  --dev-org, --org <alias>  Shared development sandbox org alias or username',
         '  --base-branch <branch>    Base Git branch to create the feature branch from',
         '  --provider <name>         LLM provider: copilot (default), anthropic, openai, or gemini',
@@ -46,7 +49,10 @@ async function main() {
         '  billes-harness ui                 Open the visual browser UI widget',
         '  billes-harness mcp                Start stdio MCP server for Antigravity / external AI hosts',
         '  billes-harness specs              List open and completed specs in this project',
+        '  billes-harness rollback [runId]   Reverse-deploy a pre-deploy snapshot (supports --dry-run, --org)',
+        '  billes-harness blast-radius <q>   Analyze local + Tooling API metadata dependency blast radius',
         '  billes-harness eval               Run the 6-scenario Billes Agent Harness benchmark evaluation suite',
+        '  billes-harness eval --replay <p>  Re-run a recorded run against evals with current model/skills',
         '  billes-harness eval --list        List all available Salesforce benchmark scenarios',
         '  billes-harness                    Start in interactive terminal mode',
       ].join('\n')
@@ -74,6 +80,39 @@ async function main() {
     return;
   }
 
+  if (args[0] === 'rollback') {
+    const targetDir = getFlagValue(args, '--project') ?? getFlagValue(args, '--cwd');
+    const ws = targetDir ? path.resolve(process.cwd(), targetDir) : process.cwd();
+    const runId = args[1] && !args[1].startsWith('-') ? args[1] : undefined;
+    if (!runId) {
+      const manifests = await listRollbackSnapshots(ws);
+      if (manifests.length === 0) {
+        console.log('No rollback snapshots found in .harness/rollback/.');
+        return;
+      }
+      for (const m of manifests) {
+        console.log(`- ${m.runId} (org: ${m.targetOrg}, files: ${m.files.length}, created: ${m.createdAt})`);
+      }
+      return;
+    }
+    const targetOrg = getFlagValue(args, '--org') ?? getFlagValue(args, '--dev-org');
+    const dryRun = args.includes('--dry-run');
+    const res = await executeRollbackSnapshot(ws, runId, { targetOrg, dryRun });
+    console.log(res.message);
+    if (!res.success) process.exitCode = 1;
+    return;
+  }
+
+  if (args[0] === 'blast-radius') {
+    const targetDir = getFlagValue(args, '--project') ?? getFlagValue(args, '--cwd');
+    const ws = targetDir ? path.resolve(process.cwd(), targetDir) : process.cwd();
+    const devOrgArg = getFlagValue(args, '--dev-org') ?? getFlagValue(args, '--org');
+    const hints = args.slice(1).filter((a) => !a.startsWith('-'));
+    const blast = await analyzeFeatureBlastRadius(ws, hints, devOrgArg);
+    console.log(formatBlastRadiusForPrompt(blast) || 'No matching metadata dependencies found.');
+    return;
+  }
+
   if (args[0] === 'eval') {
     if (args.includes('--list')) {
       console.log('Available Billes Agent Harness Benchmark Scenarios:\n');
@@ -81,6 +120,24 @@ async function main() {
         console.log(`  - ${s.id} [${s.domain}]: ${s.title}`);
         console.log(`      ${s.featureRequest}\n`);
       }
+      return;
+    }
+
+    const replayArg = getFlagValue(args, '--replay');
+    if (replayArg) {
+      const providerFlag = getFlagValue(args, '--provider');
+      const evalModel = getFlagValue(args, '--model');
+      const offlineReplay = args.includes('--offline');
+      const cfg = await loadHarnessConfig(process.cwd()).catch(() => undefined);
+      const provider = resolveProviderName(providerFlag, cfg?.provider);
+      const replayRes = await runWhatIfEvalReplay({
+        recordingPath: path.resolve(process.cwd(), replayArg),
+        provider,
+        modelOverride: evalModel,
+        offlineReplay,
+        onProgress: (msg) => console.log(`\x1b[36m${msg}\x1b[0m`),
+      });
+      console.log('\n' + formatEvalScorecardMarkdown(replayRes.report));
       return;
     }
 
@@ -170,13 +227,14 @@ async function main() {
   const devOrg = getFlagValue(args, '--dev-org') ?? getFlagValue(args, '--org');
   const baseBranch = getFlagValue(args, '--base-branch');
   const resumeSpecId = getFlagValue(args, '--resume');
+  const resumeFrom = getFlagValue(args, '--resume-from');
 
   const attachedFiles: AttachedContextFile[] = [];
   const consumedIndexes = new Set<number>();
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (
-      ['--dev-org', '--org', '--base-branch', '--provider', '--model', '--resume', '--project', '--cwd'].includes(arg)
+      ['--dev-org', '--org', '--base-branch', '--provider', '--model', '--resume', '--resume-from', '--project', '--cwd'].includes(arg)
     ) {
       consumedIndexes.add(i);
       if (i + 1 < args.length) consumedIndexes.add(i + 1);
@@ -254,6 +312,7 @@ async function main() {
     await runHarnessPipeline(featureRequest, effectiveAdapter, {
       attachedFiles: attachedFiles.length > 0 ? attachedFiles : undefined,
       resumeSpecId,
+      resumeFrom,
     });
   } finally {
     if (recorder) {

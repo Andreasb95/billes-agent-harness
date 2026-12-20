@@ -8,6 +8,7 @@ import {
   saveWritePathsConfig,
 } from '../../config/schemas/qualityConfig';
 import { checkDockerAvailability } from '../../core/dockerSandbox';
+import { listStepCheckpoints } from '../../core/checkpointStore';
 import { ContextWindowBreakdown } from '../../core/contextWindow';
 import { evaluateRunFriction } from '../../core/evaluationAgent';
 import { collectFrictionFromSession, createLiveFrictionTracker } from '../../core/frictionCollector';
@@ -15,10 +16,17 @@ import {
   FrictionMoment,
   ProposalStatus,
   listImprovementProposals,
+  updateImprovementProposalEvalGate,
   updateImprovementProposalStatus,
 } from '../../core/improvementStore';
+import {
+  checkSharedSandboxConflicts,
+  executeRollbackSnapshot,
+  listRollbackSnapshots,
+} from '../../core/rollbackSnapshot';
+import { runSkillEvalGate } from '../../core/skillEvalGate';
 import { createRunTelemetryWiring, launchCoordinatedRun } from '../shared/runSessionCoordinator';
-import { ApplySkillResult, applySkillProposal } from '../../core/skillApplier';
+import { ApplySkillResult, applyImprovementProposal } from '../../core/skillApplier';
 import {
   AttachedContextFile,
   SpecSession,
@@ -651,6 +659,8 @@ export async function startWebUiServer(
         const body = await readJsonBody(req);
         const resumeSpecId =
           typeof body.resumeSpecId === 'string' && body.resumeSpecId.trim() ? body.resumeSpecId.trim() : undefined;
+        const resumeFrom =
+          typeof body.resumeFrom === 'string' && body.resumeFrom.trim() ? body.resumeFrom.trim() : undefined;
         const featureRequest = String(body.featureRequest ?? '').trim();
         if (!featureRequest && !resumeSpecId) {
           return sendJson(res, 400, { error: 'featureRequest or resumeSpecId is required.' });
@@ -709,6 +719,7 @@ export async function startWebUiServer(
             flowMode,
             agentRole,
             resumeSpecId,
+            resumeFrom,
             attachedFiles,
             devOrg,
             baseBranch,
@@ -757,6 +768,84 @@ export async function startWebUiServer(
         return;
       }
 
+      if (method === 'GET' && urlPath === '/api/checkpoints') {
+        const specId = parsedUrl.searchParams.get('specId') ?? '';
+        if (!specId) {
+          return sendJson(res, 400, { error: 'specId query param is required.' });
+        }
+        const checkpoints = await listStepCheckpoints(currentWorkspaceRoot, specId).catch(() => []);
+        return sendJson(res, 200, { checkpoints });
+      }
+
+      if (method === 'GET' && urlPath === '/api/rollback') {
+        const snapshots = await listRollbackSnapshots(currentWorkspaceRoot).catch(() => []);
+        return sendJson(res, 200, { snapshots });
+      }
+
+      if (method === 'POST' && urlPath === '/api/rollback') {
+        const body = await readJsonBody(req);
+        const runId = typeof body.runId === 'string' ? body.runId.trim() : '';
+        if (!runId) {
+          return sendJson(res, 400, { error: 'runId is required.' });
+        }
+        const targetOrg = typeof body.targetOrg === 'string' && body.targetOrg.trim() ? body.targetOrg.trim() : undefined;
+        const dryRun = Boolean(body.dryRun);
+        const result = await executeRollbackSnapshot(currentWorkspaceRoot, runId, { targetOrg, dryRun });
+        return sendJson(res, result.success ? 200 : 400, result);
+      }
+
+      if (method === 'POST' && urlPath === '/api/sandbox/conflicts') {
+        const body = await readJsonBody(req);
+        const specId = typeof body.specId === 'string' ? body.specId.trim() : '';
+        const spec = specId ? await loadSpecSession(currentWorkspaceRoot, specId).catch(() => undefined) : undefined;
+        const targetOrg =
+          (typeof body.targetOrg === 'string' && body.targetOrg.trim() ? body.targetOrg.trim() : undefined) ??
+          spec?.devOrg;
+        const baselineHashes = spec?.baselineFileHashes ?? {};
+        const files = spec?.retrievedFiles ?? Object.keys(baselineHashes);
+        if (!targetOrg) {
+          return sendJson(res, 400, { error: 'targetOrg (or specId with devOrg) is required.' });
+        }
+        const conflictResult = await checkSharedSandboxConflicts(
+          currentWorkspaceRoot,
+          targetOrg,
+          files,
+          baselineHashes
+        );
+        return sendJson(res, 200, conflictResult);
+      }
+
+      if (method === 'POST' && urlPath === '/api/improvements/eval-gate') {
+        if (isRunning) {
+          return sendJson(res, 409, { error: 'Another workflow or eval is already running.' });
+        }
+        const body = await readJsonBody(req);
+        const id = typeof body.id === 'string' ? body.id.trim() : '';
+        const scenarioId =
+          typeof body.scenarioId === 'string' && body.scenarioId.trim() ? body.scenarioId.trim() : undefined;
+        const proposalsList = await listImprovementProposals(currentWorkspaceRoot);
+        const proposal = proposalsList.find((p) => p.id === id);
+        if (!proposal) {
+          return sendJson(res, 404, { error: `Proposal "${id}" not found.` });
+        }
+        const harnessConfig = await loadHarnessConfig(currentWorkspaceRoot).catch(() => undefined);
+        const resolvedProvider = resolveProviderName(options?.providerOverride, harnessConfig?.provider);
+        isRunning = true;
+        try {
+          const evalGateResult = await runSkillEvalGate(currentWorkspaceRoot, proposal, {
+            scenarioId,
+            provider: resolvedProvider,
+            modelOverride: activeModelOverride,
+          });
+          const updated = await updateImprovementProposalEvalGate(currentWorkspaceRoot, id, evalGateResult);
+          const proposals = await listImprovementProposals(currentWorkspaceRoot);
+          broadcast({ type: 'improvements_updated', proposals });
+          return sendJson(res, 200, { updated, evalGateResult, proposals });
+        } finally {
+          isRunning = false;
+        }
+      }
+
       if (method === 'PATCH' && urlPath === '/api/improvements') {
         const body = await readJsonBody(req);
         const id = typeof body.id === 'string' ? body.id.trim() : '';
@@ -774,9 +863,9 @@ export async function startWebUiServer(
         if (
           status === 'accepted' &&
           !existing.appliedSkillPath &&
-          (existing.targetType === 'skill' || Boolean(existing.skillAction))
+          (existing.targetType === 'skill' || existing.targetType === 'agent-prompt' || Boolean(existing.skillAction))
         ) {
-          appliedSkill = await applySkillProposal(currentWorkspaceRoot, existing);
+          appliedSkill = await applyImprovementProposal(currentWorkspaceRoot, existing);
         }
         const updated = await updateImprovementProposalStatus(
           currentWorkspaceRoot,

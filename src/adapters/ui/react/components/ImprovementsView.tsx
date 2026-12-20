@@ -99,6 +99,7 @@ export const ImprovementsView: React.FC<ImprovementsViewProps> = ({
   const [rejectionNote, setRejectionNote] = useState('');
   const [updatingId, setUpdatingId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [testingEvalId, setTestingEvalId] = useState<string | null>(null);
 
   const statusCounts = useMemo(() => {
     const counts = { all: proposals.length, new: 0, accepted: 0, implemented: 0, rejected: 0 };
@@ -156,6 +157,33 @@ export const ImprovementsView: React.FC<ImprovementsViewProps> = ({
   const openModal = (p: ImprovementProposal) => {
     setRejectionNote('');
     setModalProposalId(p.id);
+  };
+
+  const handleTestEvalGate = async (id: string) => {
+    setTestingEvalId(id);
+    try {
+      const res = await fetch('/api/improvements/eval-gate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        onToast?.(data?.error || 'Eval-gating failed', 'error');
+      } else {
+        onToast?.(
+          data.evalGateResult?.delta?.improved
+            ? `Eval-Gate PASSED (${data.evalGateResult.baseline.score} -> ${data.evalGateResult.candidate.score})`
+            : `Eval-Gate completed (${data.evalGateResult?.baseline?.score ?? 0} -> ${data.evalGateResult?.candidate?.score ?? 0})`,
+          data.evalGateResult?.delta?.improved ? 'success' : 'info'
+        );
+        onRefresh();
+      }
+    } catch (err) {
+      onToast?.(err instanceof Error ? err.message : 'Eval-gating failed', 'error');
+    } finally {
+      setTestingEvalId(null);
+    }
   };
 
   const handleStatusChange = async (
@@ -547,10 +575,52 @@ export const ImprovementsView: React.FC<ImprovementsViewProps> = ({
                       <MarkdownView content={selected.proposedChange} />
                     </div>
                   </div>
+
+                  {selected.evalGateResult && (
+                    <div className="imp-modal-section" style={{ marginTop: 14 }}>
+                      <div className="imp-section-head">
+                        <Activity size={14} strokeWidth={2} aria-hidden="true" />
+                        <span>Eval-Gating Scorecard Diff ({selected.evalGateResult.scenarioId})</span>
+                      </div>
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginTop: 8 }}>
+                        <div style={{ padding: 10, borderRadius: 8, border: '1px solid var(--border-subtle)', background: 'var(--bg-subtle)' }}>
+                          <div style={{ fontWeight: 600, fontSize: '0.82rem', marginBottom: 4 }}>Baseline (Before)</div>
+                          <div style={{ fontSize: '0.8rem' }}>Status: {selected.evalGateResult.baseline.passed ? 'PASS' : 'FAIL'}</div>
+                          <div style={{ fontSize: '0.8rem' }}>Score: {selected.evalGateResult.baseline.score}/100</div>
+                          <div style={{ fontSize: '0.8rem' }}>LLM Calls: {selected.evalGateResult.baseline.llmCalls}</div>
+                          <div style={{ fontSize: '0.8rem' }}>Tokens: {selected.evalGateResult.baseline.totalTokens}</div>
+                          <div style={{ fontSize: '0.8rem' }}>Time: {(selected.evalGateResult.baseline.durationMs / 1000).toFixed(1)}s</div>
+                        </div>
+                        <div style={{ padding: 10, borderRadius: 8, border: '1px solid var(--border-subtle)', background: 'var(--bg-subtle)' }}>
+                          <div style={{ fontWeight: 600, fontSize: '0.82rem', marginBottom: 4 }}>
+                            Candidate (With Skill) {selected.evalGateResult.delta.improved ? '· IMPROVED' : ''}
+                          </div>
+                          <div style={{ fontSize: '0.8rem' }}>Status: {selected.evalGateResult.candidate.passed ? 'PASS' : 'FAIL'}</div>
+                          <div style={{ fontSize: '0.8rem' }}>
+                            Score: {selected.evalGateResult.candidate.score}/100 (
+                            {selected.evalGateResult.delta.scoreDelta >= 0 ? '+' : ''}
+                            {selected.evalGateResult.delta.scoreDelta})
+                          </div>
+                          <div style={{ fontSize: '0.8rem' }}>LLM Calls: {selected.evalGateResult.candidate.llmCalls}</div>
+                          <div style={{ fontSize: '0.8rem' }}>Tokens: {selected.evalGateResult.candidate.totalTokens}</div>
+                          <div style={{ fontSize: '0.8rem' }}>Time: {(selected.evalGateResult.candidate.durationMs / 1000).toFixed(1)}s</div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <div className="imp-modal-footer">
                   <div className="imp-footer-primary">
+                    <button
+                      type="button"
+                      className="btn-secondary btn-sm imp-icon-action"
+                      disabled={testingEvalId === selected.id}
+                      onClick={() => void handleTestEvalGate(selected.id)}
+                    >
+                      <Zap size={14} strokeWidth={2} aria-hidden="true" />
+                      <span>{testingEvalId === selected.id ? 'Testing Eval...' : 'Test mod Eval Suite'}</span>
+                    </button>
                     {selected.status !== 'implemented' && (
                       <button
                         type="button"

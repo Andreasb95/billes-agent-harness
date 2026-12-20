@@ -1,6 +1,6 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { getAgentSearchDirs } from './agentAssets';
+import { getAgentSearchDirs, resolveAgentFile } from './agentAssets';
 import { ImprovementProposal } from './improvementStore';
 
 export interface ApplySkillResult {
@@ -101,4 +101,64 @@ export async function applySkillProposal(
     filePath: targetSkillFile,
     relativePath: path.relative(workspaceRoot, targetSkillFile).replace(/\\/g, '/'),
   };
+}
+
+const VALID_ROLES = new Set([
+  'business-developer',
+  'architect',
+  'developer',
+  'tester',
+  'reviewer',
+  'deploy-manager',
+]);
+
+/**
+ * Applies an `agent-prompt` proposal to `<workspaceRoot>/.agent/roles/<role>.md`,
+ * seeding from the bundled role prompt if the workspace does not yet override it.
+ */
+export async function applyAgentPromptProposal(
+  workspaceRoot: string,
+  proposal: ImprovementProposal
+): Promise<ApplySkillResult> {
+  const rawRole = normalizeSkillName(proposal.targetName || proposal.source.stage || 'developer');
+  const roleName = VALID_ROLES.has(rawRole) ? rawRole : 'developer';
+  const rolesDir = getAgentSearchDirs(workspaceRoot, 'roles')[0];
+  const targetRoleFile = path.join(rolesDir, `${roleName}.md`);
+
+  let existingContent = await readIfExists(targetRoleFile);
+  if (existingContent === undefined) {
+    try {
+      const resolved = await resolveAgentFile(workspaceRoot, 'roles', `${roleName}.md`);
+      existingContent = await readIfExists(resolved);
+    } catch {
+      existingContent = undefined;
+    }
+  }
+
+  await fs.mkdir(rolesDir, { recursive: true });
+  const addition = (proposal.proposedChange || '').trim();
+  const base = (existingContent ?? `# ${roleName}\n`).trimEnd();
+  const alreadyPresent = addition.length > 0 && base.includes(addition);
+  const nextContent = alreadyPresent ? `${base}\n` : `${base}\n\n${addition}\n`;
+  await fs.writeFile(targetRoleFile, nextContent, 'utf-8');
+
+  return {
+    skillName: roleName,
+    actionApplied: existingContent !== undefined ? 'updated' : 'created',
+    filePath: targetRoleFile,
+    relativePath: path.relative(workspaceRoot, targetRoleFile).replace(/\\/g, '/'),
+  };
+}
+
+/**
+ * Applies an accepted `ImprovementProposal` to either `.agent/skills/` or `.agent/roles/`.
+ */
+export async function applyImprovementProposal(
+  workspaceRoot: string,
+  proposal: ImprovementProposal
+): Promise<ApplySkillResult> {
+  if (proposal.targetType === 'agent-prompt') {
+    return applyAgentPromptProposal(workspaceRoot, proposal);
+  }
+  return applySkillProposal(workspaceRoot, proposal);
 }

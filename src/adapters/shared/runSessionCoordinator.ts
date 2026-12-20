@@ -18,6 +18,7 @@ export interface StartCoordinatedRunOptions {
   flowMode?: FlowMode;
   agentRole?: SddRole;
   resumeSpecId?: string;
+  resumeFrom?: string;
   attachedFiles: AttachedContextFile[];
   devOrg?: string;
   baseBranch?: string;
@@ -140,6 +141,7 @@ export function launchCoordinatedRun(
   const done = runFlowPipeline(opts.featureRequest, wrappedAdapter, {
     attachedFiles: opts.attachedFiles.length > 0 ? opts.attachedFiles : undefined,
     resumeSpecId: opts.resumeSpecId,
+    resumeFrom: opts.resumeFrom,
     flowMode: opts.flowMode,
     agentRole: opts.agentRole,
   })

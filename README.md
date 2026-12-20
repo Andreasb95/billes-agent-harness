@@ -41,12 +41,19 @@ flowchart TD
 | **Reviewer** | Critically audits Developer + Tester code for simplicity, best practices & quality gates | Read-only (`load_skill`, `list_project_files`, `search_project_files`, `read_project_file`, `git_diff`, `run_quality_tool`) |
 | **Deploy Manager** | Executes final deployment (including `0Af` Quick-Deploy when validated hashes match) after human sign-off | Exclusive `sf_deploy` tool locked to the exact human-approved target org |
 
-## Shared Development Sandbox Safeguard
+## Shared Development Sandbox Safeguard & Rollback
 
 When a shared development sandbox is active:
 1. Before any Developer runs, the orchestrator batch-retrieves pre-existing planned files from the target sandbox in a single `sf project retrieve start` invocation and reports any **Org Drift** (SHA-256 diff vs. Git base).
 2. `write_project_file` and `edit_project_file` enforce a **Shared Sandbox Write Guard** and **Line-Shrinkage Guard**: overwriting an un-retrieved existing file or truncating >35% of a large file is blocked deterministically.
 3. **Local Millisecond Pre-Flight & Coverage Gates**: Missing companion `-meta.xml` files, malformed XML, `@IsTest(SeeAllData=true)`, and deprecated `System.assert*` calls are caught locally in milliseconds before invoking `sf project deploy validate`, alongside deterministic LWC Jest and per-class Apex coverage thresholds (`validation.minApexCoveragePct` in `harness.config.json`).
+4. **Pre-Deploy Rollback Snapshots & Conflict Re-Check**: Before Deploy Manager executes, pre-deploy metadata and companion `-meta.xml` files are saved to `.harness/rollback/<run-id>/`, and a SHA-256 re-check warns if another developer modified planned files in the shared sandbox since initial retrieve. Reverse-deploy or dry-run preview anytime via `billes-harness rollback <run-id> [--dry-run]` or the **Sandboxes** view in the Visual UI.
+
+## Enterprise Delivery Capabilities
+
+- **Dynamic Blast Radius & Dependency Graph (`billes-harness blast-radius <query>`)**: Scans local Apex classes/triggers, Flows, Validation Rules, Permission Sets, and LWC (plus optional Tooling API `MetadataComponentDependency` against `--dev-org`) to feed exact callers, triggers, flows, and impacted `*Test` classes to the Solution Architect and target `RunSpecifiedTests` in Deploy Manager.
+- **Deterministic Time-Travel & Replay (`--resume-from <target>`)**: Saves workspace file snapshots, handover JSON, and token usage after each stage and WorkPackage under `.harness/checkpoints/<specId>/`. Resume directly from any stage, role (`tester`, `reviewer`), or WorkPackage ID (`dev-1`, `test-1`), or replay recorded runs against the eval suite with `billes-harness eval --replay <recording.json> [--offline]`.
+- **Automated PR / Copado-Ready Handoff & Review Pack**: Generates `.harness/handoffs/<specId>.md` and populates the GitHub/GitLab PR body with checked Acceptance Criteria from `TesterReport`, `0Af` Validation ID, Org Drift SHA-256 report, Quality Tool Scorecard, and auto-detected Pre-/Post-Deploy & Destructive flags (Permission Sets, Custom Metadata, Flows, Triggers/Validation Rules, deleted components).
 
 ## Included Salesforce Skills (`.agent/skills/`)
 
@@ -125,11 +132,14 @@ billes-harness
 billes-harness "Add an Account tier calculation service and trigger with validation rule" --dev-org dev-sandbox --base-branch main
 ```
 
-Optional flags:
+Optional flags & commands:
 - `--provider <copilot|anthropic|openai|gemini>`: Select LLM backend (defaults to `copilot`; direct providers use `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY` with prompt caching).
 - `--dev-org <alias>` (or `--org <alias>`): Shared development sandbox alias/username.
 - `--base-branch <branch>`: Base Git branch to create the new feature branch from (if omitted, the CLI prompts the human).
+- `--resume <specId>` & `--resume-from <stage|role|wp-id>`: Time-travel resume from a saved checkpoint.
 - `--yes` / `-y`: Auto-approve intermediate specification/plan gates (never bypasses human branch choice when unset, human deployment confirmation, or target deployment org selection).
+- `billes-harness blast-radius <query> [--dev-org <alias>]`: Inspect local + Tooling API metadata blast radius.
+- `billes-harness rollback [<run-id>] [--dry-run] [--org <alias>]`: List or reverse-deploy pre-deploy rollback snapshots.
 
 ### Benchmark Evaluation Suite (`billes-harness eval`)
 
@@ -139,6 +149,9 @@ billes-harness eval --list
 
 # Run full evaluation suite or a specific scenario (writes Markdown + JSON scorecards to .harness/evals/)
 billes-harness eval --scenario trigger-handler-one-per-object --provider anthropic
+
+# What-if replay of a recorded run against evals
+billes-harness eval --replay .harness/recordings/run-....json --offline
 ```
 
 ### Visual Browser UI (`billes-harness ui`)
@@ -150,7 +163,7 @@ Launch the React-based Visual UI (`billes-harness ui`) for a full interactive wo
 - **Sandboxes, Allowed Hosts & Allowed Paths**: Dedicated management views with one-click presets saved directly to `.harness/`.
 - **1Password Default Vault**: Set a default vault in **Settings → 1Password** and add/remove secret mappings (`Item/field` or `op://Vault/Item/field`).
 - **Modern File Attachments**: Drag-and-drop or browse reference files in both **Start Flow** and the interactive **Chat** composer.
-- **Improvements Inbox**: Post-run evaluation agent distills friction and human review feedback into general, reusable skill proposals.
+- **Improvements Inbox & Eval-Gating**: Post-run evaluation agent distills friction and human review feedback into reusable **skill** (`.agent/skills/`) or **agent-role** (`.agent/roles/`) proposals, with one-click **"Test mod Eval Suite"** before/after scorecard diffs prior to acceptance.
 
 ### VS Code Copilot Chat & Command Palette
 

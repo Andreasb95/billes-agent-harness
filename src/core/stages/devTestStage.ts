@@ -8,6 +8,7 @@ import { TesterDefect, TesterReport } from '../../config/schemas/testerReport';
 import { commitBranchChanges } from '../../tools/gitTools';
 import { createLwcJestTool } from '../../tools/lwcJestTool';
 import { loadSfdxProjectInfo } from '../../utils/sfdxProject';
+import { saveStepCheckpoint } from '../checkpointStore';
 import { routeFailuresToPackages } from '../gates/errorRouter';
 import { runLocalMetadataPreflightGate } from '../gates/localMetadataPreflightGate';
 import { runSalesforceValidationGate, ValidationGateResult } from '../gates/salesforceValidationGate';
@@ -209,6 +210,14 @@ export async function runDevTestValidationCycle(
       }
       syncCycleStateToSession(state, session);
       await persistSession(adapter, session);
+      for (const pkg of state.activeDevPackages) {
+        await saveStepCheckpoint(adapter.workspaceRoot, session, {
+          stage: 'development-and-test',
+          role: 'developer',
+          packageId: pkg.id,
+          label: `Developer ${pkg.id} (cycle ${cycle})`,
+        }).catch(() => {});
+      }
 
       if (roundHandovers.length > 0) {
         const blockerOutcome = await resolveDeveloperBlockers(
@@ -358,6 +367,14 @@ export async function runDevTestValidationCycle(
       session.testerReports = state.latestTesterReports;
       syncCycleStateToSession(state, session);
       await persistSession(adapter, session);
+      for (const tp of state.activeTestPackages) {
+        await saveStepCheckpoint(adapter.workspaceRoot, session, {
+          stage: 'development-and-test',
+          role: 'tester',
+          packageId: tp.id,
+          label: `Tester ${tp.id} (cycle ${cycle})`,
+        }).catch(() => {});
+      }
     }
 
     // Collect Tester-reported defects for Developers
