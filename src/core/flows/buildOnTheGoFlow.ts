@@ -223,9 +223,14 @@ async function runInteractiveCodingLoop(
     assertNotAborted(adapter);
     if (!skipInitialGeneration) {
       adapter.reportProgress(`${effectiveRole} working...`);
+      let streamedAnyDelta = false;
       const reply = await adapter.generateCompletion(messages, devTools, tier, {
         role: effectiveRole,
         sessionKey,
+        onTextDelta: (delta) => {
+          streamedAnyDelta = true;
+          adapter.streamText(delta);
+        },
       });
       messages.push({ role: 'assistant', content: reply });
       syncSessionChatMessages(session, messages);
@@ -240,7 +245,12 @@ async function runInteractiveCodingLoop(
 
       session.createdFiles = Array.from(writtenFiles);
       await persistSession(adapter, session);
-      emitText(`${reply.trim()}${preflightWarning}\n\n`);
+      if (streamedAnyDelta) {
+        session.transcript = `${session.transcript ?? ''}${reply.trim()}${preflightWarning}\n\n`;
+        adapter.streamText(`${preflightWarning}\n\n`);
+      } else {
+        emitText(`${reply.trim()}${preflightWarning}\n\n`);
+      }
     } else {
       skipInitialGeneration = false;
       syncSessionChatMessages(session, messages);

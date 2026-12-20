@@ -69,6 +69,7 @@ export interface CompletionMeta {
   packageId?: string;
   sessionKey?: string;
   signal?: AbortSignal;
+  onTextDelta?: (delta: string) => void;
 }
 
 export interface ModelUsageUpdate {

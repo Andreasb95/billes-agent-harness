@@ -466,6 +466,7 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
         case 'assistant.message_delta': {
           if (!event.agentId && !event.data.parentToolCallId && event.data.deltaContent) {
             streamedContent += event.data.deltaContent;
+            meta?.onTextDelta?.(event.data.deltaContent);
             options?.onTextDelta?.(event.data.deltaContent, meta);
           }
           break;

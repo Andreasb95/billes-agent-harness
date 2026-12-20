@@ -108,14 +108,24 @@ export async function runSystemDesignFlow(
       assertNotAborted(adapter);
       if (!skipInitialGeneration) {
         adapter.reportProgress('Solution Architect thinking...');
+        let streamedAnyDelta = false;
         const reply = await adapter.generateCompletion(messages, archTools, tier, {
           role: effectiveRole,
           sessionKey,
+          onTextDelta: (delta) => {
+            streamedAnyDelta = true;
+            adapter.streamText(delta);
+          },
         });
         messages.push({ role: 'assistant', content: reply });
         syncSessionChatMessages(session, messages);
 
-        emitText(`${reply.trim()}\n\n`);
+        if (streamedAnyDelta) {
+          session.transcript = `${session.transcript ?? ''}${reply.trim()}\n\n`;
+          adapter.streamText('\n\n');
+        } else {
+          emitText(`${reply.trim()}\n\n`);
+        }
         await persistSession(adapter, session);
       } else {
         skipInitialGeneration = false;
