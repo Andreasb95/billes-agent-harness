@@ -41,13 +41,19 @@ export interface PersistedChatMessage {
 export type FlowMode = 'sdd' | 'system-design' | 'build-on-the-go';
 
 export function normalizeFlowMode(raw?: unknown): FlowMode {
-  if (raw === 'system-design' || raw === 'build-on-the-go') return raw;
+  if (raw === 'system-design' || raw === 'build-on-the-go') {
+    return raw;
+  }
   return 'sdd';
 }
 
 export function flowModeToFlowType(mode?: FlowMode): FlowType {
-  if (mode === 'system-design') return 'System Design';
-  if (mode === 'build-on-the-go') return 'Build on the Go';
+  if (mode === 'system-design') {
+    return 'System Design';
+  }
+  if (mode === 'build-on-the-go') {
+    return 'Build on the Go';
+  }
   return 'SDD';
 }
 
@@ -172,7 +178,9 @@ function resolveHarnessRoot(): string {
 
 export function getSpecsRoot(): string {
   const envRoot = process.env.BILLES_SPECS_ROOT?.trim();
-  if (envRoot) return path.resolve(envRoot);
+  if (envRoot) {
+    return path.resolve(envRoot);
+  }
   return path.join(resolveHarnessRoot(), 'specs');
 }
 
@@ -200,7 +208,9 @@ async function migrateLegacySpecsIfNeeded(workspaceRoot: string): Promise<void> 
     return;
   }
   const jsonFiles = entries.filter((f) => f.endsWith('.json'));
-  if (jsonFiles.length === 0) return;
+  if (jsonFiles.length === 0) {
+    return;
+  }
 
   const targetDir = getSpecsDir(workspaceRoot);
   await fs.mkdir(targetDir, { recursive: true });
@@ -255,7 +265,9 @@ export async function deleteSpecSession(workspaceRoot: string, specId: string): 
     return true;
   } catch (err: unknown) {
     const nodeErr = err as { code?: string };
-    if (nodeErr.code === 'ENOENT') return false;
+    if (nodeErr.code === 'ENOENT') {
+      return false;
+    }
     throw err;
   }
 }

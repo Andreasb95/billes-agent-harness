@@ -274,7 +274,7 @@ async function runSingleDeveloperPackage(params: {
     ? `${options.orgStrategy === 'scratch-org' ? 'Scratch Org' : options.orgStrategy === 'individual-sandbox' ? 'Individual Sandbox' : 'Shared Development Sandbox Org'}: ${options.devOrg} (${options.orgStrategy === 'shared-sandbox' || !options.orgStrategy ? 'retrieve existing org files via sf_cli if not already present locally; ' : ''}always check local workspace files first — local metadata/Apex files not yet deployed to the org are valid targets, so do NOT block just because a field/class is local-only${hasSiblingMetadata ? '; note: sibling metadata-config packages may not be in the org yet until the combined validation gate runs' : ''}).`
     : 'Offline Workspace Mode (no org connected; skip sf_cli org calls).';
 
-  const skillIndexSection = await indexRoleSkills(adapter.workspaceRoot, suggestedSkills);
+  const skillIndexSection = await indexRoleSkills(adapter.workspaceRoot, suggestedSkills, { role: 'developer' });
   const isRetry = feedbackList.length > 0 || cycle > 1;
 
   const userPrompt = (
@@ -475,7 +475,9 @@ async function runSingleTesterPackage(params: {
 
   const targetDevFiles = testPkg.targetDeveloperPackages.flatMap((devId) => {
     const tracked = options.developerWorkedFilesByPackage?.get(devId);
-    if (tracked && tracked.size > 0) return Array.from(tracked);
+    if (tracked && tracked.size > 0) {
+      return Array.from(tracked);
+    }
     const devPkg = plan.developerPackages.find((p) => p.id === devId);
     return devPkg ? devPkg.allowedFiles : [];
   });
@@ -521,7 +523,7 @@ async function runSingleTesterPackage(params: {
     : 'Offline Workspace Mode (no org connected; set cliValidationExecuted=false and write complete Apex tests).';
 
   const testerSkills = Array.from(new Set([...policy.requiredSkills, ...policy.allowedOptionalSkills]));
-  const skillIndexSection = await indexRoleSkills(adapter.workspaceRoot, testerSkills);
+  const skillIndexSection = await indexRoleSkills(adapter.workspaceRoot, testerSkills, { role: 'tester' });
 
   const isRetry = feedbackList.length > 0 || cycle > 1;
   const userPrompt = (

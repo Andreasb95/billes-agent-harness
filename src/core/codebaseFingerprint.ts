@@ -15,7 +15,9 @@ export interface CodebaseFingerprint {
 }
 
 async function walkPackageFiles(dir: string, root: string, out: string[], limit = 1500): Promise<void> {
-  if (out.length >= limit) return;
+  if (out.length >= limit) {
+    return;
+  }
   let entries;
   try {
     entries = await fs.readdir(dir, { withFileTypes: true });

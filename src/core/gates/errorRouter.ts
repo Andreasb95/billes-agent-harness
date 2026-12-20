@@ -30,7 +30,9 @@ export function routeFailuresToPackages(
   const unmappedErrors: string[] = [];
 
   const packageOwnsFile = (pkgId: string, allowedFiles: string[], filePath: string): boolean => {
-    if (allowedFiles.includes(filePath)) return true;
+    if (allowedFiles.includes(filePath)) {
+      return true;
+    }
     const worked = workedFilesByPackage?.get(pkgId);
     return worked ? worked.has(filePath) : false;
   };

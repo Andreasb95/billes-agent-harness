@@ -103,7 +103,9 @@ async function collectFilesRecursively(
   results: string[],
   maxEntries: number
 ): Promise<void> {
-  if (results.length >= maxEntries) return;
+  if (results.length >= maxEntries) {
+    return;
+  }
   let entries;
   try {
     entries = await fs.readdir(dirPath, { withFileTypes: true });

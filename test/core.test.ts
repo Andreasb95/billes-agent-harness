@@ -1208,3 +1208,139 @@ test('computeContextWindowBreakdown populates detailed systemParts and per-tool 
   assert.equal(breakdown.details.toolItems.length, 2);
   assert.equal(breakdown.details.messageCounts.user, 1);
 });
+
+test('selfUpdater checks GitHub Releases and applies archive updates with dependency detection', async () => {
+  const {
+    applyGitHubReleaseUpdate,
+    checkForGitHubReleaseUpdate,
+    compareSemver,
+  } = await import('../src/core/selfUpdater.ts');
+
+  assert.ok(compareSemver('v0.2.0', '0.1.0') > 0);
+  assert.equal(compareSemver('v0.1.0', '0.1.0'), 0);
+  assert.ok(compareSemver('0.1.0', '0.1.1') < 0);
+
+  const tmpHarnessRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-self-update-'));
+  try {
+    await fs.mkdir(path.join(tmpHarnessRoot, 'dist'), { recursive: true });
+    await fs.mkdir(path.join(tmpHarnessRoot, '.agent', 'skills'), { recursive: true });
+    await fs.writeFile(path.join(tmpHarnessRoot, 'dist', 'cli.js'), 'old-cli', 'utf-8');
+    await fs.writeFile(
+      path.join(tmpHarnessRoot, 'package.json'),
+      JSON.stringify({ name: 'billes-agent-harness', version: '0.1.0', dependencies: { zod: '^4.0.0' } }),
+      'utf-8'
+    );
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('/releases/latest')) {
+        return new Response(
+          JSON.stringify({
+            tag_name: 'v0.2.0',
+            html_url: 'https://github.com/Andreasb95/billes-agent-harness/releases/tag/v0.2.0',
+            body: 'Release notes',
+            assets: [
+              {
+                name: 'billes-agent-harness-v0.2.0.tar.gz',
+                browser_download_url: 'https://example.invalid/billes-agent-harness-v0.2.0.tar.gz',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(Buffer.from('fake-tar-gz'), { status: 200 });
+    };
+
+    const check = await checkForGitHubReleaseUpdate({
+      harnessRoot: tmpHarnessRoot,
+      fetchFn: mockFetch,
+    });
+    assert.equal(check.currentVersion, '0.1.0');
+    assert.equal(check.latestVersion, '0.2.0');
+    assert.equal(check.updateAvailable, true);
+    assert.equal(check.assetName, 'billes-agent-harness-v0.2.0.tar.gz');
+
+    let installedDeps = false;
+    const result = await applyGitHubReleaseUpdate({
+      harnessRoot: tmpHarnessRoot,
+      fetchFn: mockFetch,
+      extractTarGzFn: async (_archivePath, destDir) => {
+        await fs.mkdir(path.join(destDir, 'dist'), { recursive: true });
+        await fs.mkdir(path.join(destDir, '.agent', 'skills'), { recursive: true });
+        await fs.writeFile(path.join(destDir, 'dist', 'cli.js'), 'new-cli-v0.2.0', 'utf-8');
+        await fs.writeFile(path.join(destDir, '.agent', 'skills', 'new.md'), '# New skill', 'utf-8');
+        await fs.writeFile(
+          path.join(destDir, 'package.json'),
+          JSON.stringify({
+            name: 'billes-agent-harness',
+            version: '0.2.0',
+            dependencies: { zod: '^4.1.0' },
+          }),
+          'utf-8'
+        );
+      },
+      installDepsFn: async () => {
+        installedDeps = true;
+      },
+    });
+
+    assert.equal(result.updated, true);
+    assert.equal(result.previousVersion, '0.1.0');
+    assert.equal(result.newVersion, '0.2.0');
+    assert.equal(result.dependenciesUpdated, true);
+    assert.equal(installedDeps, true);
+    assert.equal(await fs.readFile(path.join(tmpHarnessRoot, 'dist', 'cli.js'), 'utf-8'), 'new-cli-v0.2.0');
+    assert.equal(await fs.readFile(path.join(tmpHarnessRoot, '.agent', 'skills', 'new.md'), 'utf-8'), '# New skill');
+  } finally {
+    await fs.rm(tmpHarnessRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 }).catch(() => {});
+  }
+});
+
+test('agents config disables skills and appends project-specific roleInstructions', async () => {
+  const { saveHarnessConfig } = await import('../src/config/schemas/qualityConfig.ts');
+  const { indexRoleSkills, preloadRoleSkills } = await import('../src/core/skillLoader.ts');
+  const { readRoleMd } = await import('../src/core/stages/pipelineHelpers.ts');
+
+  const tmpWs = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-agents-cfg-'));
+  try {
+    await saveHarnessConfig(tmpWs, {
+      agents: {
+        disabledSkills: ['triggers'],
+        roleSkills: {
+          tester: ['flows'],
+        },
+        roleRequiredSkills: {
+          developer: ['flows'],
+        },
+        roleInstructions: {
+          developer: 'Always use Nebula Logger in Apex classes.',
+        },
+      },
+    });
+
+    const indexed = await indexRoleSkills(tmpWs, ['triggers', 'flows']);
+    assert.ok(!indexed.includes('- triggers:'));
+    assert.ok(indexed.includes('- flows:'));
+
+    const testerIndexed = await indexRoleSkills(
+      tmpWs,
+      ['platform-apex-test-generate', 'platform-soql-query'],
+      { role: 'tester' }
+    );
+    assert.ok(testerIndexed.includes('- platform-apex-test-generate:'));
+    assert.ok(!testerIndexed.includes('- platform-soql-query:'));
+    assert.ok(testerIndexed.includes('- flows:'));
+
+    const preloaded = await preloadRoleSkills(tmpWs, ['triggers', 'flows']);
+    assert.ok(!preloaded.includes('### Skill: triggers'));
+    assert.ok(preloaded.includes('### Skill: flows'));
+
+    const devPrompt = await readRoleMd(tmpWs, 'developer');
+    assert.ok(devPrompt.includes('### Skill: flows'));
+    assert.ok(devPrompt.includes('Project-Specific Role Instructions'));
+    assert.ok(devPrompt.includes('Always use Nebula Logger in Apex classes.'));
+  } finally {
+    await fs.rm(tmpWs, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 }).catch(() => {});
+  }
+});

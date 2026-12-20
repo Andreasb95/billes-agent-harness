@@ -24,11 +24,25 @@ export type NavKey =
   | 'history-prototype'
   | 'run'
   | 'sandbox'
+  | 'agents'
   | 'allowlist'
   | 'writepaths'
   | 'improvements';
 export type RunTabKey = 'feed' | 'tools' | 'overview' | 'dag' | 'tests' | 'review' | 'context';
 export type SettingsTabKey = 'provider' | 'budgets' | 'quality' | 'onepassword';
+
+export interface SkillMetaItem {
+  name: string;
+  description: string;
+}
+
+export interface RolePolicySummary {
+  requiredSkills: string[];
+  allowedOptionalSkills: string[];
+  allowedTools: string[];
+  allowedSfOperations: string[];
+  tier: string;
+}
 
 export interface ToastItem {
   id: string;
@@ -117,6 +131,8 @@ export interface AppState {
   modelOverride?: string;
   availableProviders: ConfiguredProviderOption[];
   availableModels: ProviderModelOption[];
+  availableSkills?: SkillMetaItem[];
+  rolePolicies?: Record<string, RolePolicySummary>;
   evalScenarios: EvalScenarioMeta[];
   latestEvalReport?: EvalSuiteReport;
   isEvalRunning: boolean;

@@ -25,7 +25,9 @@ export const GateModal: React.FC<GateModalProps> = ({ gate, minimized, onMinimiz
   const [selectedChoice, setSelectedChoice] = useState('');
 
   useEffect(() => {
-    if (!gate) return;
+    if (!gate) {
+      return;
+    }
     setFeedback('');
     const def = gate.defaultValue || gate.choices?.[0] || '';
     setSelectedChoice(def);
@@ -33,7 +35,9 @@ export const GateModal: React.FC<GateModalProps> = ({ gate, minimized, onMinimiz
   }, [gate?.gateId]);
 
   const isOpen = Boolean(gate && !gate.isInteractiveChat && !minimized);
-  if (!gate || gate.isInteractiveChat) return null;
+  if (!gate || gate.isInteractiveChat) {
+    return null;
+  }
 
   return (
     <Dialog.Root
@@ -163,6 +167,7 @@ interface SettingsModalProps {
   onePasswordStatus: { available: boolean; signedIn?: boolean; detail?: string } | null;
   onClose: () => void;
   onSaveConfig: (config: HarnessConfig, modelOverride?: string) => Promise<void>;
+  onRefreshModels?: (provider: string) => Promise<void>;
 }
 
 const AGENT_MODEL_ROLES: { id: string; label: string; defaultTier: string }[] = [
@@ -183,7 +188,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onePasswordStatus,
   onClose,
   onSaveConfig,
+  onRefreshModels,
 }) => {
+  const [refreshingModels, setRefreshingModels] = useState(false);
   const [tab, setTab] = useState<SettingsTabKey>('provider');
   const [provider, setProvider] = useState<string>(qualityConfig?.provider || 'copilot');
   const [model, setModel] = useState<string>(modelOverride || '');
@@ -203,8 +210,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [newOpRef, setNewOpRef] = useState('');
   const [saving, setSaving] = useState(false);
 
+  const isDirty = Boolean(
+    qualityConfig &&
+      (provider !== (qualityConfig.provider || 'copilot') ||
+        model !== (modelOverride || '') ||
+        tierFast !== (qualityConfig.models?.fast || '') ||
+        tierStandard !== (qualityConfig.models?.standard || '') ||
+        tierReasoning !== (qualityConfig.models?.reasoning || '') ||
+        JSON.stringify(roleModels) !== JSON.stringify(qualityConfig.models?.roles || {}) ||
+        Number(maxToolCalls) !== (qualityConfig.budgets?.maxToolCallsPerAgent ?? 30) ||
+        Number(maxAgentTurns) !== (qualityConfig.budgets?.maxAgentTurns ?? 25) ||
+        Number(maxCredits) !== (qualityConfig.budgets?.maxCreditsPerRun ?? 10) ||
+        JSON.stringify(qualityTools) !== JSON.stringify(qualityConfig.reviewer?.qualityTools || []) ||
+        opEnabled !== Boolean(qualityConfig.onePassword?.enabled) ||
+        opAccount !== (qualityConfig.onePassword?.account || '') ||
+        opVault !== (qualityConfig.onePassword?.vault || '') ||
+        JSON.stringify(opSecrets) !== JSON.stringify(qualityConfig.onePassword?.secrets || []))
+  );
+
   useEffect(() => {
-    if (!qualityConfig) return;
+    if (!qualityConfig) {
+      return;
+    }
     setProvider(qualityConfig.provider || 'copilot');
     setModel(modelOverride || '');
     setTierFast(qualityConfig.models?.fast || '');
@@ -311,7 +338,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   className={`settings-tab-btn${tab === t ? ' active' : ''}`}
                   onClick={() => setTab(t)}
                 >
-                  {t === 'provider' ? 'Provider & Models' : t === 'budgets' ? 'Budgets' : t === 'quality' ? 'Quality Tools' : '1Password'}
+                  {t === 'provider'
+                    ? 'Provider & Models'
+                    : t === 'budgets'
+                      ? 'Budgets'
+                      : t === 'quality'
+                        ? 'Quality Tools'
+                        : '1Password'}
                 </button>
               ))}
             </div>
@@ -326,7 +359,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <Select
                   id="providerSelect"
                   value={provider}
-                  onValueChange={setProvider}
+                  onValueChange={(nextProv) => {
+                    setProvider(nextProv);
+                    if (onRefreshModels) {
+                      void onRefreshModels(nextProv);
+                    }
+                  }}
                   options={
                     availableProviders.length > 0
                       ? availableProviders.map((p) => ({ value: p.id, label: p.label }))
@@ -341,7 +379,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 )}
               </div>
               <div>
-                <label htmlFor="modelOverrideSelect">Global Model Override (optional)</label>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                  <label htmlFor="modelOverrideSelect">Global Model Override (optional)</label>
+                  {onRefreshModels && (
+                    <button
+                      type="button"
+                      className="btn-secondary btn-sm"
+                      disabled={refreshingModels}
+                      onClick={() => {
+                        setRefreshingModels(true);
+                        void onRefreshModels(provider).finally(() => setRefreshingModels(false));
+                      }}
+                    >
+                      {refreshingModels ? 'Refreshing...' : provider === 'copilot' ? 'Refresh from Copilot' : 'Refresh models'}
+                    </button>
+                  )}
+                </div>
                 <Select
                   id="modelOverrideSelect"
                   value={model}
@@ -561,7 +614,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 onClick={() => {
                   const envVar = newOpEnvVar.trim();
                   const ref = newOpRef.trim();
-                  if (!envVar || !ref) return;
+                  if (!envVar || !ref) {
+                    return;
+                  }
                   setOpSecrets((prev) => [...prev.filter((s) => s.envVar !== envVar), { envVar, ref }]);
                   setNewOpEnvVar('');
                   setNewOpRef('');
@@ -594,12 +649,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
 
           <div className="app-modal-footer">
+            {isDirty && (
+              <span className="pill pill-open" style={{ marginRight: 'auto', fontSize: '0.72rem' }}>
+                Unsaved changes
+              </span>
+            )}
             <Dialog.Close asChild>
               <button type="button" className="btn-secondary btn-sm" disabled={saving}>
                 Cancel
               </button>
             </Dialog.Close>
-            <button id="saveSettingsBtn" className="btn-primary btn-sm btn-with-icon" type="button" disabled={saving} onClick={() => void handleSave()}>
+            <button
+              id="saveSettingsBtn"
+              className="btn-primary btn-sm btn-with-icon"
+              type="button"
+              disabled={saving || !isDirty}
+              onClick={() => void handleSave()}
+            >
               <Check size={14} strokeWidth={2.2} aria-hidden="true" />
               <span>{saving ? 'Saving...' : 'Save Settings'}</span>
             </button>

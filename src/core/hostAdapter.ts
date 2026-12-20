@@ -1,3 +1,4 @@
+import type { z } from 'zod';
 import type { ContextWindowBreakdown } from './contextWindow';
 import type { WorkflowUsageSummary } from './usageTracker';
 
@@ -10,6 +11,8 @@ export interface ToolDefinition {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  /** Optional Zod schema for runtime argument validation and SDK `defineTool` integration. */
+  zodSchema?: z.ZodType<unknown>;
   execute: (args: unknown) => Promise<unknown>;
 }
 

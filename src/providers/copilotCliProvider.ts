@@ -1,4 +1,14 @@
-import { CopilotClient, ModelInfo, SandboxConfig, ToolResultObject, approveAll } from '@github/copilot-sdk';
+import {
+  CopilotClient,
+  ModelInfo,
+  SandboxConfig,
+  SessionEvent,
+  Tool,
+  ToolResultObject,
+  approveAll,
+  defineTool,
+} from '@github/copilot-sdk';
+import { z } from 'zod';
 import { CopilotSandboxConfig, DEFAULT_COPILOT_SANDBOX_CONFIG } from '../config/schemas/qualityConfig';
 import { ContextWindowBreakdown, computeContextWindowBreakdown, estimateTokens } from '../core/contextWindow';
 import { ChatMessage, CompletionMeta, ToolDefinition } from '../core/hostAdapter';
@@ -38,6 +48,9 @@ export interface CopilotCliProviderOptions {
   onModelSelected?: (event: ModelSelectionEvent) => void;
   onUsage?: (event: UsageReportedEvent) => void;
   onContextWindow?: (breakdown: ContextWindowBreakdown) => void;
+  onTextDelta?: (delta: string, meta?: CompletionMeta) => void;
+  /** Optional factory for injecting a mock/custom CopilotClient (useful for testing). */
+  clientFactory?: () => Pick<CopilotClient, 'start' | 'listModels' | 'createSession' | 'stop' | 'forceStop'>;
 }
 
 /**
@@ -95,6 +108,59 @@ export function buildCopilotSdkSandboxConfig(cfg?: CopilotSandboxConfig): Sandbo
   };
 }
 
+export function buildSdkTools(
+  tools: ToolDefinition[],
+  onToolTokens: (tokens: number) => void
+): Tool<unknown>[] {
+  return tools.map((t) => {
+    const runtimeSchema: z.ZodType<unknown> =
+      t.zodSchema ??
+      (t.inputSchema?.type === 'object' ? z.record(z.string(), z.unknown()) : z.unknown());
+
+    return defineTool<unknown>(t.name, {
+      description: t.description,
+      parameters: t.inputSchema,
+      handler: async (args: unknown): Promise<ToolResultObject | unknown> => {
+        const parsed = runtimeSchema.safeParse(args);
+        if (!parsed.success) {
+          const errMsg = `Invalid tool arguments for "${t.name}": ${parsed.error.issues
+            .map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`)
+            .join('; ')}`;
+          onToolTokens(estimateTokens(errMsg));
+          return {
+            textResultForLlm: errMsg,
+            resultType: 'failure',
+            error: errMsg,
+          } satisfies ToolResultObject;
+        }
+
+        try {
+          const res = await t.execute(parsed.data);
+          const text = typeof res === 'string' ? res : JSON.stringify(res);
+          onToolTokens(estimateTokens(text));
+          if (res && typeof res === 'object' && 'error' in res && (res as { error?: unknown }).error) {
+            const errText = String((res as { error: unknown }).error);
+            return {
+              textResultForLlm: text,
+              resultType: 'failure',
+              error: errText,
+            } satisfies ToolResultObject;
+          }
+          return res;
+        } catch (err: unknown) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          onToolTokens(estimateTokens(errMsg));
+          return {
+            textResultForLlm: errMsg,
+            resultType: 'failure',
+            error: errMsg,
+          } satisfies ToolResultObject;
+        }
+      },
+    });
+  });
+}
+
 const TIER_PREFERENCES: Record<'fast' | 'standard' | 'reasoning', string[]> = {
   fast: ['gpt-4o-mini', 'gpt-4.1-mini', 'claude-haiku-4.5', 'gpt-4o', 'gpt-4.1'],
   standard: ['claude-sonnet-4.5', 'claude-sonnet-4', 'gpt-4.1', 'gpt-4o', 'claude-sonnet-4.6'],
@@ -116,7 +182,9 @@ function pickModelFromList(
 ): string | undefined {
   const enabled = models.filter((m) => m.policy?.state !== 'disabled');
   const pool = enabled.length > 0 ? enabled : models;
-  if (pool.length === 0) return undefined;
+  if (pool.length === 0) {
+    return undefined;
+  }
 
   const availableIds = new Set(pool.map((m) => m.id));
   for (const candidate of TIER_PREFERENCES[tier]) {
@@ -138,11 +206,110 @@ export interface CopilotCliCompletionFn {
   dispose: () => Promise<void>;
 }
 
+type CopilotClientLike = Pick<CopilotClient, 'start' | 'listModels' | 'createSession' | 'stop' | 'forceStop'>;
+type CopilotSessionLike = Awaited<ReturnType<CopilotClient['createSession']>>;
+
+function splitChatMessages(messages: ChatMessage[]): {
+  systemContent: string;
+  prompt: string;
+  latestUserPrompt: string;
+} {
+  const systemParts: string[] = [];
+  const conversationParts: string[] = [];
+  let latestUserPrompt = '';
+
+  for (const m of messages) {
+    if (m.role === 'system') {
+      systemParts.push(m.content);
+    } else {
+      if (m.role === 'user') {
+        latestUserPrompt = m.content;
+      }
+      conversationParts.push(`[${m.role.toUpperCase()}]\n${m.content}`);
+    }
+  }
+
+  const prompt = conversationParts.join('\n\n');
+  return {
+    systemContent: systemParts.join('\n\n').trim(),
+    prompt,
+    latestUserPrompt: latestUserPrompt || prompt,
+  };
+}
+
+function createSettledPromise(): {
+  promise: Promise<void>;
+  resolve: () => void;
+  reject: (err: Error) => void;
+} {
+  let settled = false;
+  let resolveFn!: () => void;
+  let rejectFn!: (err: Error) => void;
+
+  const promise = new Promise<void>((resolve, reject) => {
+    resolveFn = () => {
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
+    };
+    rejectFn = (err: Error) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    };
+  });
+
+  return { promise, resolve: resolveFn, reject: rejectFn };
+}
+
+function reportUsageAndContext(params: {
+  event: Extract<SessionEvent, { type: 'assistant.usage' }>;
+  modelId?: string;
+  meta?: CompletionMeta;
+  messages: ChatMessage[];
+  tools: ToolDefinition[];
+  toolResultsTokens: number;
+  options?: CopilotCliProviderOptions;
+}): void {
+  const { event, modelId, meta, messages, tools, toolResultsTokens, options } = params;
+  const d = event.data;
+  const role = meta?.role ?? 'unknown';
+  const usedModel = d.model || modelId || 'fusion';
+  const inputTokens = d.inputTokens ?? 0;
+
+  options?.onUsage?.({
+    role,
+    packageId: meta?.packageId,
+    model: usedModel,
+    inputTokens,
+    cacheReadTokens: d.cacheReadTokens ?? 0,
+    cacheWriteTokens: d.cacheWriteTokens ?? 0,
+    outputTokens: d.outputTokens ?? 0,
+    aiCredits: d.cost ?? 0,
+    maxPromptTokens: d.maxPromptTokens,
+  });
+
+  options?.onContextWindow?.(
+    computeContextWindowBreakdown({
+      role,
+      packageId: meta?.packageId,
+      model: usedModel,
+      messages,
+      tools,
+      toolResultsTokens,
+      actualInputTokens: inputTokens > 0 ? inputTokens : undefined,
+      maxPromptTokens: d.maxPromptTokens,
+    })
+  );
+}
+
 export function createCopilotCliProvider(options?: CopilotCliProviderOptions): CopilotCliCompletionFn {
-  const client = new CopilotClient();
+  const client: CopilotClientLike = options?.clientFactory ? options.clientFactory() : new CopilotClient();
   let startPromise: Promise<void> | undefined;
   let cachedModels: ModelInfo[] | undefined;
-  const activeSessions = new Map<string, Awaited<ReturnType<CopilotClient['createSession']>>>();
+  const activeSessions = new Map<string, CopilotSessionLike>();
 
   async function ensureStartedAndListModels(): Promise<ModelInfo[]> {
     if (!startPromise) {
@@ -184,7 +351,9 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
     if (tier === 'fast') {
       const models = await ensureStartedAndListModels();
       const fastPick = pickModelFromList(models, 'fast');
-      if (fastPick) return fastPick;
+      if (fastPick) {
+        return fastPick;
+      }
     }
 
     // Default standard/reasoning to Copilot Fusion unless disabled
@@ -194,6 +363,175 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
 
     const models = await ensureStartedAndListModels();
     return pickModelFromList(models, tier);
+  }
+
+  async function getOrCreateSession(params: {
+    sessionKey?: string;
+    modelId?: string;
+    tier: 'fast' | 'standard' | 'reasoning';
+    systemContent: string;
+    tools: ToolDefinition[];
+    onToolTokens: (tokens: number) => void;
+  }): Promise<{ session: CopilotSessionLike; isExisting: boolean }> {
+    const existingSession = params.sessionKey ? activeSessions.get(params.sessionKey) : undefined;
+    if (existingSession) {
+      return { session: existingSession, isExisting: true };
+    }
+
+    const fusionTier =
+      params.modelId === 'fusion' ? (params.tier === 'reasoning' ? 'high' : 'standard') : undefined;
+
+    try {
+      const sandboxConfig = buildCopilotSdkSandboxConfig(options?.sandbox);
+      const session = await client.createSession({
+        ...(params.modelId ? { model: params.modelId } : {}),
+        ...(fusionTier ? { fusionTier } : {}),
+        ...(options?.workingDirectory ? { workingDirectory: options.workingDirectory } : {}),
+        ...(params.systemContent ? { systemMessage: { mode: 'append', content: params.systemContent } } : {}),
+        streaming: true,
+        sandboxConfig,
+        availableTools: params.tools.map((t) => t.name),
+        infiniteSessions: { enabled: false },
+        onPermissionRequest: approveAll,
+        tools: buildSdkTools(params.tools, params.onToolTokens),
+      });
+      if (params.sessionKey) {
+        activeSessions.set(params.sessionKey, session);
+      }
+      return { session, isExisting: false };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('Could not resolve @github/copilot-sdk-')) {
+        throw new Error(
+          `${msg}\n\nNote: If you ran dist/cli.js from inside an installed VS Code .vsix directory (which omits node_modules), run the CLI from your Salesforce DX project using the repo's dist/cli.js (where node_modules/@github/copilot-sdk-* is installed), or run "npm install" in the harness directory.`
+        );
+      }
+      throw err;
+    }
+  }
+
+  async function executeSessionTurn(params: {
+    session: CopilotSessionLike;
+    sessionKey?: string;
+    modelId?: string;
+    turnPrompt: string;
+    messages: ChatMessage[];
+    tools: ToolDefinition[];
+    getToolResultsTokens: () => number;
+    meta?: CompletionMeta;
+    effectiveSignal?: AbortSignal;
+  }): Promise<string> {
+    const { session, sessionKey, modelId, turnPrompt, messages, tools, getToolResultsTokens, meta, effectiveSignal } =
+      params;
+
+    let turnCount = 0;
+    let abortReasonError: Error | undefined;
+    let streamedContent = '';
+    let finalContent: string | undefined;
+    const idleWait = createSettledPromise();
+
+    const failTurn = (err: Error, shouldAbortSession = true) => {
+      abortReasonError = err;
+      if (shouldAbortSession) {
+        void session.abort().catch(() => {});
+      }
+      idleWait.reject(err);
+    };
+
+    const unsubscribe = session.on((event: SessionEvent) => {
+      switch (event.type) {
+        case 'assistant.turn_start': {
+          turnCount += 1;
+          if (options?.maxAgentTurns !== undefined && turnCount > options.maxAgentTurns) {
+            failTurn(new Error(`Agent turn budget exceeded (${turnCount} > ${options.maxAgentTurns} turns).`));
+          }
+          break;
+        }
+        case 'assistant.usage': {
+          try {
+            reportUsageAndContext({
+              event,
+              modelId,
+              meta,
+              messages,
+              tools,
+              toolResultsTokens: getToolResultsTokens(),
+              options,
+            });
+          } catch (err: unknown) {
+            failTurn(err instanceof Error ? err : new Error(String(err)));
+          }
+          break;
+        }
+        case 'assistant.message_delta': {
+          if (!event.agentId && !event.data.parentToolCallId && event.data.deltaContent) {
+            streamedContent += event.data.deltaContent;
+            options?.onTextDelta?.(event.data.deltaContent, meta);
+          }
+          break;
+        }
+        case 'assistant.message': {
+          if (!event.agentId) {
+            finalContent = event.data.content;
+          }
+          break;
+        }
+        case 'session.error': {
+          const errData = event.data;
+          idleWait.reject(
+            abortReasonError ?? new Error(errData.message || `Copilot session error (${errData.errorType})`)
+          );
+          break;
+        }
+        case 'session.idle': {
+          if (abortReasonError) {
+            idleWait.reject(abortReasonError);
+          } else {
+            idleWait.resolve();
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    });
+
+    const timeoutMs = options?.timeoutMs ?? 3_600_000;
+    const timeoutHandle = setTimeout(() => {
+      failTurn(new Error(`Copilot session timed out after ${timeoutMs}ms.`));
+    }, timeoutMs);
+    timeoutHandle.unref?.();
+
+    let onSignalAbort: (() => void) | undefined;
+    if (effectiveSignal) {
+      onSignalAbort = () => failTurn(new PipelineAbortedError('Workflow aborted by user.'));
+      if (effectiveSignal.aborted) {
+        onSignalAbort();
+      } else {
+        effectiveSignal.addEventListener('abort', onSignalAbort, { once: true });
+      }
+    }
+
+    try {
+      await session.send({ prompt: turnPrompt });
+      await idleWait.promise;
+      if (abortReasonError) {
+        throw abortReasonError;
+      }
+      return finalContent ?? streamedContent;
+    } finally {
+      clearTimeout(timeoutHandle);
+      if (effectiveSignal && onSignalAbort) {
+        effectiveSignal.removeEventListener('abort', onSignalAbort);
+      }
+      unsubscribe();
+      if (!sessionKey || effectiveSignal?.aborted) {
+        if (sessionKey) {
+          activeSessions.delete(sessionKey);
+        }
+        await session.disconnect().catch(() => {});
+      }
+    }
   }
 
   const generateCompletion: CopilotCliCompletionFn = async function generateCompletion(
@@ -217,175 +555,32 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
       meta,
     });
 
-    const systemParts: string[] = [];
-    const conversationParts: string[] = [];
-    for (const m of messages) {
-      if (m.role === 'system') {
-        systemParts.push(m.content);
-      } else {
-        conversationParts.push(`[${m.role.toUpperCase()}]\n${m.content}`);
-      }
-    }
-    const systemContent = systemParts.join('\n\n').trim();
-    const prompt = conversationParts.join('\n\n');
+    const { systemContent, prompt, latestUserPrompt } = splitChatMessages(messages);
     let toolResultsTokens = 0;
 
     const runWithModel = async (modelId?: string): Promise<string> => {
-      const sessionKey = meta?.sessionKey;
-      const existingSession = sessionKey ? activeSessions.get(sessionKey) : undefined;
-      let session = existingSession;
-      const fusionTier = modelId === 'fusion' ? (tier === 'reasoning' ? 'high' : 'standard') : undefined;
-      if (!session) {
-        try {
-          const sandboxConfig = buildCopilotSdkSandboxConfig(options?.sandbox);
-          session = await client.createSession({
-            ...(modelId ? { model: modelId } : {}),
-            ...(fusionTier ? { fusionTier } : {}),
-            ...(options?.workingDirectory ? { workingDirectory: options.workingDirectory } : {}),
-            ...(systemContent ? { systemMessage: { mode: 'replace', content: systemContent } } : {}),
-            sandboxConfig,
-            availableTools: tools.map((t) => t.name),
-            infiniteSessions: { enabled: false },
-            onPermissionRequest: approveAll,
-            tools: tools.map((t) => ({
-              name: t.name,
-              description: t.description,
-              parameters: t.inputSchema,
-              handler: async (args: unknown): Promise<ToolResultObject | unknown> => {
-                try {
-                  const res = await t.execute(args);
-                  const text = typeof res === 'string' ? res : JSON.stringify(res);
-                  toolResultsTokens += estimateTokens(text);
-                  if (res && typeof res === 'object' && 'error' in res && (res as { error?: unknown }).error) {
-                    const errText = String((res as { error: unknown }).error);
-                    return {
-                      textResultForLlm: text,
-                      resultType: 'failure',
-                      error: errText,
-                    } satisfies ToolResultObject;
-                  }
-                  return res;
-                } catch (err: unknown) {
-                  const errMsg = err instanceof Error ? err.message : String(err);
-                  toolResultsTokens += estimateTokens(errMsg);
-                  return {
-                    textResultForLlm: errMsg,
-                    resultType: 'failure',
-                    error: errMsg,
-                  } satisfies ToolResultObject;
-                }
-              },
-            })),
-          });
-          if (sessionKey) {
-            activeSessions.set(sessionKey, session);
-          }
-        } catch (err: unknown) {
-          const msg = err instanceof Error ? err.message : String(err);
-          if (msg.includes('Could not resolve @github/copilot-sdk-')) {
-            throw new Error(
-              `${msg}\n\nNote: If you ran dist/cli.js from inside an installed VS Code .vsix directory (which omits node_modules), run the CLI from your Salesforce DX project using the repo's dist/cli.js (where node_modules/@github/copilot-sdk-* is installed), or run "npm install" in the harness directory.`
-            );
-          }
-          throw err;
-        }
-      }
-
-      let turnCount = 0;
-      let abortReasonError: Error | undefined;
-
-      const unsubscribeTurn = session.on('assistant.turn_start', () => {
-        turnCount += 1;
-        if (options?.maxAgentTurns !== undefined && turnCount > options.maxAgentTurns) {
-          abortReasonError = new Error(
-            `Agent turn budget exceeded (${turnCount} > ${options.maxAgentTurns} turns).`
-          );
-          void session.abort().catch(() => {});
-        }
+      const { session, isExisting } = await getOrCreateSession({
+        sessionKey: meta?.sessionKey,
+        modelId,
+        tier,
+        systemContent,
+        tools,
+        onToolTokens: (tokens) => {
+          toolResultsTokens += tokens;
+        },
       });
 
-      const unsubscribeUsage = session.on('assistant.usage', (event) => {
-        const d = event.data;
-        const role = meta?.role ?? 'unknown';
-        const usedModel = d.model || modelId || 'fusion';
-        const inputTokens = d.inputTokens ?? 0;
-        const cacheReadTokens = d.cacheReadTokens ?? 0;
-        const cacheWriteTokens = d.cacheWriteTokens ?? 0;
-        const outputTokens = d.outputTokens ?? 0;
-        const aiCredits = d.cost ?? 0;
-
-        try {
-          options?.onUsage?.({
-            role,
-            packageId: meta?.packageId,
-            model: usedModel,
-            inputTokens,
-            cacheReadTokens,
-            cacheWriteTokens,
-            outputTokens,
-            aiCredits,
-            maxPromptTokens: d.maxPromptTokens,
-          });
-        } catch (err: unknown) {
-          abortReasonError = err instanceof Error ? err : new Error(String(err));
-          void session.abort().catch(() => {});
-        }
-
-        options?.onContextWindow?.(
-          computeContextWindowBreakdown({
-            role,
-            packageId: meta?.packageId,
-            model: usedModel,
-            messages,
-            tools,
-            toolResultsTokens,
-            actualInputTokens: inputTokens > 0 ? inputTokens : undefined,
-            maxPromptTokens: d.maxPromptTokens,
-          })
-        );
+      return executeSessionTurn({
+        session,
+        sessionKey: meta?.sessionKey,
+        modelId,
+        turnPrompt: isExisting ? latestUserPrompt : prompt,
+        messages,
+        tools,
+        getToolResultsTokens: () => toolResultsTokens,
+        meta,
+        effectiveSignal,
       });
-
-      const turnPrompt = existingSession
-        ? [...messages].reverse().find((m) => m.role === 'user')?.content ?? prompt
-        : prompt;
-
-      let onSignalAbort: (() => void) | undefined;
-      const signalAbortPromise = effectiveSignal
-        ? new Promise<never>((_, reject) => {
-            onSignalAbort = () => {
-              const err = new PipelineAbortedError('Workflow aborted by user.');
-              abortReasonError = err;
-              void session?.abort().catch(() => {});
-              reject(err);
-            };
-            if (effectiveSignal.aborted) {
-              onSignalAbort();
-            } else {
-              effectiveSignal.addEventListener('abort', onSignalAbort, { once: true });
-            }
-          })
-        : undefined;
-
-      try {
-        const sendPromise = session.sendAndWait({ prompt: turnPrompt }, options?.timeoutMs ?? 3_600_000);
-        const result = signalAbortPromise
-          ? await Promise.race([sendPromise, signalAbortPromise])
-          : await sendPromise;
-        if (abortReasonError) {
-          throw abortReasonError;
-        }
-        return result?.data.content ?? '';
-      } finally {
-        if (effectiveSignal && onSignalAbort) {
-          effectiveSignal.removeEventListener('abort', onSignalAbort);
-        }
-        unsubscribeTurn();
-        unsubscribeUsage();
-        if (!sessionKey || effectiveSignal?.aborted) {
-          if (sessionKey) activeSessions.delete(sessionKey);
-          await session.disconnect().catch(() => {});
-        }
-      }
     };
 
     try {
@@ -405,7 +600,9 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
 
   generateCompletion.closeSession = async (sessionKey: string) => {
     const session = activeSessions.get(sessionKey);
-    if (!session) return;
+    if (!session) {
+      return;
+    }
     activeSessions.delete(sessionKey);
     await session.disconnect().catch(() => {});
   };
@@ -415,7 +612,9 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
       activeSessions.delete(key);
       await session.disconnect().catch(() => {});
     }
-    if (!startPromise) return;
+    if (!startPromise) {
+      return;
+    }
     try {
       const result = await Promise.race([
         client.stop().then(() => 'stopped' as const),

@@ -20,7 +20,9 @@ function makeMomentId(): string {
 
 function truncate(text: string, maxLen = 600): string {
   const clean = text.trim();
-  if (clean.length <= maxLen) return clean;
+  if (clean.length <= maxLen) {
+    return clean;
+  }
   return `${clean.slice(0, maxLen - 3)}...`;
 }
 
@@ -174,7 +176,9 @@ export function collectFrictionFromSession(
   ) => {
     // Avoid obvious duplicates when live moments already captured the exact summary
     const normSummary = summary.trim().toLowerCase();
-    if (moments.some((m) => m.summary.trim().toLowerCase() === normSummary)) return;
+    if (moments.some((m) => m.summary.trim().toLowerCase() === normSummary)) {
+      return;
+    }
     moments.push({
       id: makeMomentId(),
       stage,

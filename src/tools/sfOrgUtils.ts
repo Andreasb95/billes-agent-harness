@@ -101,7 +101,9 @@ export async function createEphemeralScratchOrg(
 }
 
 export async function deleteEphemeralScratchOrg(workspaceRoot: string, targetOrg: string): Promise<void> {
-  if (!ORG_ALIAS_REGEX.test(targetOrg)) return;
+  if (!ORG_ALIAS_REGEX.test(targetOrg)) {
+    return;
+  }
   await execSf(['org', 'delete', 'scratch', '--target-org', targetOrg, '--no-prompt', '--json'], workspaceRoot, 120_000).catch(
     () => {}
   );
@@ -109,7 +111,9 @@ export async function deleteEphemeralScratchOrg(workspaceRoot: string, targetOrg
 
 export async function listAuthenticatedOrgs(workspaceRoot: string): Promise<SfOrgInfo[]> {
   const res = await execSf(['org', 'list', '--json'], workspaceRoot, 60_000);
-  if (!res.stdout.trim()) return [];
+  if (!res.stdout.trim()) {
+    return [];
+  }
 
   try {
     const parsed = JSON.parse(res.stdout) as {

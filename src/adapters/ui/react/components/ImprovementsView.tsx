@@ -75,9 +75,13 @@ function ChangeKindIcon({ kind, size = 16 }: { kind: ChangeKind; size?: number }
 }
 
 function formatShortDate(iso?: string): string {
-  if (!iso) return '';
+  if (!iso) {
+    return '';
+  }
   const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '';
+  if (Number.isNaN(d.getTime())) {
+    return '';
+  }
   return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
 
@@ -112,12 +116,20 @@ export const ImprovementsView: React.FC<ImprovementsViewProps> = ({
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     const list = proposals.filter((p) => {
-      if (statusFilter !== 'all' && p.status !== statusFilter) return false;
-      if (typeFilter !== 'all' && p.targetType !== typeFilter) return false;
-      if (flowFilter !== 'all' && p.source.flowType !== flowFilter) return false;
+      if (statusFilter !== 'all' && p.status !== statusFilter) {
+        return false;
+      }
+      if (typeFilter !== 'all' && p.targetType !== typeFilter) {
+        return false;
+      }
+      if (flowFilter !== 'all' && p.source.flowType !== flowFilter) {
+        return false;
+      }
       if (q) {
         const hay = `${p.title} ${p.summary} ${p.problemDescription} ${p.proposedChange} ${p.targetName || ''}`.toLowerCase();
-        if (!hay.includes(q)) return false;
+        if (!hay.includes(q)) {
+          return false;
+        }
       }
       return true;
     });
@@ -125,7 +137,9 @@ export const ImprovementsView: React.FC<ImprovementsViewProps> = ({
       if (sortBy === 'priority') {
         const pa = PRIORITY_RANK[a.priority] ?? 9;
         const pb = PRIORITY_RANK[b.priority] ?? 9;
-        if (pa !== pb) return pa - pb;
+        if (pa !== pb) {
+          return pa - pb;
+        }
       }
       return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
     });
@@ -139,9 +153,13 @@ export const ImprovementsView: React.FC<ImprovementsViewProps> = ({
   const matchingSpec = selected ? specs.find((s) => s.id === selected.source.runId) : undefined;
 
   useEffect(() => {
-    if (!selected) return;
+    if (!selected) {
+      return;
+    }
     const handleKey = (e: KeyboardEvent) => {
-      if (document.activeElement?.tagName === 'INPUT') return;
+      if (document.activeElement?.tagName === 'INPUT') {
+        return;
+      }
       if (e.key === 'ArrowRight' && selectedIndex >= 0 && selectedIndex < filtered.length - 1) {
         setRejectionNote('');
         setModalProposalId(filtered[selectedIndex + 1].id);

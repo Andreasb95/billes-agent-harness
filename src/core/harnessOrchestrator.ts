@@ -80,7 +80,9 @@ export async function runHarnessPipeline(
   try {
     // Stage 1: Business Developer -> ArchitectBrief
     const brief = await runBusinessDeveloperStage(ctx, effectiveRequest);
-    if (!brief) return;
+    if (!brief) {
+      return;
+    }
     await saveStepCheckpoint(adapter.workspaceRoot, session, {
       stage: 'business-developer',
       role: 'business-developer',
@@ -89,7 +91,9 @@ export async function runHarnessPipeline(
 
     // Stage 2: Solution Architect -> SwarmPlan
     const plan = await runArchitectStage(ctx, brief);
-    if (!plan) return;
+    if (!plan) {
+      return;
+    }
     await saveStepCheckpoint(adapter.workspaceRoot, session, {
       stage: 'architect',
       role: 'architect',

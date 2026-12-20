@@ -89,13 +89,21 @@ function sanitizeRelativeSourceDir(workspaceRoot: string, sourceDir: string): st
 }
 
 async function resolveEntryKind(fullPath: string, entry: Dirent): Promise<'dir' | 'file' | 'other'> {
-  if (entry.isDirectory()) return 'dir';
-  if (entry.isFile()) return 'file';
+  if (entry.isDirectory()) {
+    return 'dir';
+  }
+  if (entry.isFile()) {
+    return 'file';
+  }
   if (entry.isSymbolicLink()) {
     try {
       const stat = await fs.stat(fullPath);
-      if (stat.isDirectory()) return 'dir';
-      if (stat.isFile()) return 'file';
+      if (stat.isDirectory()) {
+        return 'dir';
+      }
+      if (stat.isFile()) {
+        return 'file';
+      }
     } catch {
       return 'other';
     }
@@ -204,7 +212,9 @@ async function markPathAsRetrieved(
   relPath: string,
   retrievedFiles?: Set<string>
 ): Promise<void> {
-  if (!retrievedFiles) return;
+  if (!retrievedFiles) {
+    return;
+  }
   const clean = relPath.replace(/\\/g, '/');
   retrievedFiles.add(clean);
 

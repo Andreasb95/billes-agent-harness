@@ -71,7 +71,9 @@ export async function executeAgentTool(
 }
 
 function parseRetryAfterMs(headerVal: string | null): number | undefined {
-  if (!headerVal) return undefined;
+  if (!headerVal) {
+    return undefined;
+  }
   const seconds = Number(headerVal);
   if (Number.isFinite(seconds) && seconds >= 0) {
     return Math.min(30_000, Math.round(seconds * 1000));
@@ -84,7 +86,9 @@ function parseRetryAfterMs(headerVal: string | null): number | undefined {
 }
 
 async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0) return;
+  if (ms <= 0) {
+    return;
+  }
   if (signal?.aborted) {
     throw signal.reason instanceof Error ? signal.reason : new Error('Request aborted.');
   }

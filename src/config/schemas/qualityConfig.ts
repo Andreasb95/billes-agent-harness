@@ -214,6 +214,15 @@ export const DEFAULT_COPILOT_SANDBOX_CONFIG = {
   docker: { ...DEFAULT_DOCKER_SANDBOX_CONFIG },
 };
 
+export const AgentsConfigSchema = z.object({
+  disabledSkills: z.array(z.string().min(1)).default([]),
+  roleSkills: z.record(z.string(), z.array(z.string().min(1))).default({}),
+  roleRequiredSkills: z.record(z.string(), z.array(z.string().min(1))).default({}),
+  roleInstructions: z.record(z.string(), z.string()).default({}),
+});
+
+export type AgentsConfig = z.infer<typeof AgentsConfigSchema>;
+
 export const HarnessConfigSchema = z
   .object({
     provider: LlmProviderNameSchema.default('copilot'),
@@ -225,6 +234,7 @@ export const HarnessConfigSchema = z
     onePassword: OnePasswordConfigSchema.optional(),
     validation: ValidationConfigSchema.default({ ...DEFAULT_VALIDATION_CONFIG }),
     sandbox: CopilotSandboxConfigSchema.default({ ...DEFAULT_COPILOT_SANDBOX_CONFIG }),
+    agents: AgentsConfigSchema.optional(),
     reviewer: z
       .object({
         qualityTools: z.array(QualityToolConfigSchema).default([]),
@@ -291,7 +301,9 @@ async function readOptionalJsonFile<T>(
     raw = await fs.readFile(filePath, 'utf-8');
   } catch (err: unknown) {
     const nodeErr = err as { code?: string };
-    if (nodeErr.code === 'ENOENT') return undefined;
+    if (nodeErr.code === 'ENOENT') {
+      return undefined;
+    }
     throw err;
   }
   let parsed: unknown;

@@ -23,11 +23,19 @@ export function shouldAutoResolveBlockers(
   blocked: DeveloperHandover[],
   previousGuidance?: Map<string, string[]>
 ): boolean {
-  if (blocked.length === 0) return false;
+  if (blocked.length === 0) {
+    return false;
+  }
   for (const h of blocked) {
-    if (!h.blockers || h.blockers.length === 0) return false;
-    if (h.blockers.some((b) => b.category === 'business-rule')) return false;
-    if ((previousGuidance?.get(h.packageId)?.length ?? 0) > 0) return false;
+    if (!h.blockers || h.blockers.length === 0) {
+      return false;
+    }
+    if (h.blockers.some((b) => b.category === 'business-rule')) {
+      return false;
+    }
+    if ((previousGuidance?.get(h.packageId)?.length ?? 0) > 0) {
+      return false;
+    }
   }
   return true;
 }
@@ -59,7 +67,9 @@ export function formatArchitectBlockerResponse(raw: string): string {
     }
 
     const renderPackages = (title: string, pkgs: unknown) => {
-      if (!Array.isArray(pkgs) || pkgs.length === 0) return;
+      if (!Array.isArray(pkgs) || pkgs.length === 0) {
+        return;
+      }
       lines.push('', `#### ${title}`);
       for (const p of pkgs) {
         if (!p || typeof p !== 'object') continue;

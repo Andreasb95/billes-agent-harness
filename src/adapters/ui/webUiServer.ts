@@ -1,6 +1,7 @@
 import * as fs from 'node:fs/promises';
 import * as http from 'node:http';
 import * as path from 'node:path';
+import { ROLE_POLICIES } from '../../config/agentPolicies';
 import {
   loadHarnessConfig,
   saveAllowedHostsConfig,
@@ -9,6 +10,7 @@ import {
 } from '../../config/schemas/qualityConfig';
 import { checkDockerAvailability } from '../../core/dockerSandbox';
 import { listStepCheckpoints } from '../../core/checkpointStore';
+import { applyGitHubReleaseUpdate, checkForGitHubReleaseUpdate } from '../../core/selfUpdater';
 import { ContextWindowBreakdown } from '../../core/contextWindow';
 import { evaluateRunFriction } from '../../core/evaluationAgent';
 import { collectFrictionFromSession, createLiveFrictionTracker } from '../../core/frictionCollector';
@@ -25,6 +27,7 @@ import {
   listRollbackSnapshots,
 } from '../../core/rollbackSnapshot';
 import { runSkillEvalGate } from '../../core/skillEvalGate';
+import { discoverSkills, listSkillResources, loadSkillContent } from '../../core/skillLoader';
 import { createRunTelemetryWiring, launchCoordinatedRun } from '../shared/runSessionCoordinator';
 import { ApplySkillResult, applyImprovementProposal } from '../../core/skillApplier';
 import {
@@ -91,12 +94,16 @@ async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, u
     chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
   }
   const raw = Buffer.concat(chunks).toString('utf-8').trim();
-  if (!raw) return {};
+  if (!raw) {
+    return {};
+  }
   return JSON.parse(raw) as Record<string, unknown>;
 }
 
 function parseAttachedFiles(rawFiles: unknown): AttachedContextFile[] {
-  if (!Array.isArray(rawFiles)) return [];
+  if (!Array.isArray(rawFiles)) {
+    return [];
+  }
   return rawFiles
     .filter(
       (f): f is { name: string; content: string } =>
@@ -122,22 +129,24 @@ async function buildWorkspaceContext(
       .catch(() => {});
   }
 
-  const [orgs, gitRepo, specs, hasSfdxProject, qualityConfig, latestEvalReport, improvements] = await Promise.all([
-    cachedOrgs !== undefined
-      ? Promise.resolve(cachedOrgs)
-      : onOrgsRefreshed
-        ? Promise.resolve([])
-        : listAuthenticatedOrgs(workspaceRoot).catch(() => []),
-    isGitRepo(workspaceRoot).catch(() => false),
-    listSpecSessions(workspaceRoot).catch(() => []),
-    fs
-      .access(path.join(workspaceRoot, 'sfdx-project.json'))
-      .then(() => true)
-      .catch(() => false),
-    loadHarnessConfig(workspaceRoot).catch(() => ({ reviewer: { qualityTools: [] } })),
-    loadLatestEvalReport(workspaceRoot),
-    listImprovementProposals(workspaceRoot).catch(() => []),
-  ]);
+  const [orgs, gitRepo, specs, hasSfdxProject, qualityConfig, latestEvalReport, improvements, availableSkills] =
+    await Promise.all([
+      cachedOrgs !== undefined
+        ? Promise.resolve(cachedOrgs)
+        : onOrgsRefreshed
+          ? Promise.resolve([])
+          : listAuthenticatedOrgs(workspaceRoot).catch(() => []),
+      isGitRepo(workspaceRoot).catch(() => false),
+      listSpecSessions(workspaceRoot).catch(() => []),
+      fs
+        .access(path.join(workspaceRoot, 'sfdx-project.json'))
+        .then(() => true)
+        .catch(() => false),
+      loadHarnessConfig(workspaceRoot).catch(() => ({ reviewer: { qualityTools: [] } })),
+      loadLatestEvalReport(workspaceRoot),
+      listImprovementProposals(workspaceRoot).catch(() => []),
+      discoverSkills(workspaceRoot).catch(() => []),
+    ]);
 
   const [branches, currentBranch] = gitRepo
     ? await Promise.all([
@@ -166,6 +175,8 @@ async function buildWorkspaceContext(
     modelOverride,
     availableProviders,
     availableModels,
+    availableSkills,
+    rolePolicies: ROLE_POLICIES,
     evalScenarios: getEvalScenariosMeta(),
     latestEvalReport,
     improvements,
@@ -449,6 +460,16 @@ export async function startWebUiServer(
         return sendJson(res, 200, { theme });
       }
 
+      if (method === 'GET' && urlPath === '/api/update/check') {
+        const status = await checkForGitHubReleaseUpdate();
+        return sendJson(res, 200, status);
+      }
+
+      if (method === 'POST' && urlPath === '/api/update/apply') {
+        const result = await applyGitHubReleaseUpdate();
+        return sendJson(res, 200, result);
+      }
+
       if (method === 'GET' && urlPath === '/api/context') {
         const ctx = await buildWorkspaceContext(
           currentWorkspaceRoot,
@@ -521,6 +542,23 @@ export async function startWebUiServer(
       if (method === 'GET' && urlPath === '/api/sandbox/docker-check') {
         const status = await checkDockerAvailability();
         return sendJson(res, 200, status);
+      }
+
+      if (method === 'GET' && urlPath === '/api/skills/content') {
+        const name = (parsedUrl.searchParams.get('name') ?? '').trim();
+        const subFile = (parsedUrl.searchParams.get('file') ?? '').trim() || undefined;
+        if (!name) {
+          return sendJson(res, 400, { error: 'Missing "name" query parameter.' });
+        }
+        try {
+          const [content, resources] = await Promise.all([
+            loadSkillContent(currentWorkspaceRoot, name, subFile),
+            listSkillResources(currentWorkspaceRoot, name).catch(() => []),
+          ]);
+          return sendJson(res, 200, { name, file: subFile ?? 'SKILL.md', content, resources });
+        } catch (err: unknown) {
+          return sendJson(res, 404, { error: err instanceof Error ? err.message : String(err) });
+        }
       }
 
       if (method === 'GET' && urlPath === '/api/models') {

@@ -26,15 +26,25 @@ async function hashFileIfPresent(fullPath: string): Promise<string | undefined> 
 export function inferMetadataComponentSpec(relFile: string): string | undefined {
   const norm = relFile.replace(/\\/g, '/');
   const cls = norm.match(/\/classes\/([A-Za-z0-9_]+)\.cls$/);
-  if (cls) return `ApexClass:${cls[1]}`;
+  if (cls) {
+    return `ApexClass:${cls[1]}`;
+  }
   const trg = norm.match(/\/triggers\/([A-Za-z0-9_]+)\.trigger$/);
-  if (trg) return `ApexTrigger:${trg[1]}`;
+  if (trg) {
+    return `ApexTrigger:${trg[1]}`;
+  }
   const flow = norm.match(/\/flows\/([A-Za-z0-9_-]+)\.flow-meta\.xml$/);
-  if (flow) return `Flow:${flow[1]}`;
+  if (flow) {
+    return `Flow:${flow[1]}`;
+  }
   const perm = norm.match(/\/permissionsets\/([A-Za-z0-9_]+)\.permissionset-meta\.xml$/);
-  if (perm) return `PermissionSet:${perm[1]}`;
+  if (perm) {
+    return `PermissionSet:${perm[1]}`;
+  }
   const lwc = norm.match(/\/lwc\/([A-Za-z0-9_]+)\//);
-  if (lwc) return `LightningComponentBundle:${lwc[1]}`;
+  if (lwc) {
+    return `LightningComponentBundle:${lwc[1]}`;
+  }
   return undefined;
 }
 

@@ -48,9 +48,13 @@ function toMetricsSnapshot(report: EvalSuiteReport): EvalGateMetricsSnapshot {
 export function inferEvalScenarioForProposal(proposal: ImprovementProposal): string {
   const text = `${proposal.targetName ?? ''} ${proposal.title} ${proposal.summary} ${proposal.source.featureTitle ?? ''}`.toLowerCase();
   for (const s of EVAL_SCENARIOS) {
-    if (text.includes(s.id.toLowerCase())) return s.id;
+    if (text.includes(s.id.toLowerCase())) {
+      return s.id;
+    }
     const words = s.id.split('-').filter((w) => w.length >= 4);
-    if (words.some((w) => text.includes(w))) return s.id;
+    if (words.some((w) => text.includes(w))) {
+      return s.id;
+    }
   }
   return EVAL_SCENARIOS[0].id;
 }

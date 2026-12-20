@@ -52,17 +52,25 @@ function getDomainIcon(domain: string) {
 }
 
 function formatDuration(ms: number): string {
-  if (ms < 1000) return `${ms}ms`;
+  if (ms < 1000) {
+    return `${ms}ms`;
+  }
   const sec = ms / 1000;
-  if (sec < 60) return `${sec.toFixed(1)}s`;
+  if (sec < 60) {
+    return `${sec.toFixed(1)}s`;
+  }
   const min = Math.floor(sec / 60);
   const rem = Math.round(sec % 60);
   return `${min}m ${rem}s`;
 }
 
 function getScoreTone(score: number): 'good' | 'warn' | 'bad' {
-  if (score >= 80) return 'good';
-  if (score >= 50) return 'warn';
+  if (score >= 80) {
+    return 'good';
+  }
+  if (score >= 50) {
+    return 'warn';
+  }
   return 'bad';
 }
 
@@ -88,7 +96,9 @@ export const EvalsView: React.FC<EvalsViewProps> = ({
   }, [evalScenarios]);
 
   const visibleScenarios = useMemo(() => {
-    if (domainFilter === 'all') return evalScenarios;
+    if (domainFilter === 'all') {
+      return evalScenarios;
+    }
     return evalScenarios.filter((s) => s.domain === domainFilter);
   }, [evalScenarios, domainFilter]);
 
@@ -438,7 +448,9 @@ export const EvalsView: React.FC<EvalsViewProps> = ({
     </div>
   );
 
-  if (embedded) return content;
+  if (embedded) {
+    return content;
+  }
 
   return (
     <section id="view-evals" className="view-section active">

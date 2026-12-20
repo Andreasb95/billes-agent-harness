@@ -241,7 +241,9 @@ function createVsCodeHostAdapter(
           outputTokens: estimateTokens(text),
         });
 
-        if (calls.length === 0) return text;
+        if (calls.length === 0) {
+          return text;
+        }
 
         lmMessages.push(vscode.LanguageModelChatMessage.Assistant(calls));
         const results: vscode.LanguageModelToolResultPart[] = [];
@@ -330,7 +332,9 @@ export function activate(context: vscode.ExtensionContext) {
       ['Run tests (Developer + Tester)', 'Skip tests (--skip-tests)'],
       { title: 'Test Phase Mode', placeHolder: 'Choose whether to run Tester swarm & Apex tests', ignoreFocusOut: true }
     );
-    if (!testPhaseChoice) return;
+    if (!testPhaseChoice) {
+      return;
+    }
     const skipTests = testPhaseChoice.startsWith('Skip');
 
     outputChannel.show(true);
@@ -531,7 +535,9 @@ export function activate(context: vscode.ExtensionContext) {
         const resumeSpecId =
           typeof msg.resumeSpecId === 'string' && msg.resumeSpecId.trim() ? msg.resumeSpecId.trim() : undefined;
         const featureRequest = String(msg.featureRequest ?? '').trim();
-        if (!featureRequest && !resumeSpecId) return;
+        if (!featureRequest && !resumeSpecId) {
+          return;
+        }
 
         const attachedFiles: AttachedContextFile[] = Array.isArray(msg.attachedFiles)
           ? msg.attachedFiles

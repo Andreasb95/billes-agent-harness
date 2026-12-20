@@ -20,7 +20,9 @@ export async function resolveUnansweredOpenQuestions(
   questions: OpenQuestion[]
 ): Promise<boolean> {
   const unanswered = questions.filter((q) => !q.selectedAnswer);
-  if (unanswered.length === 0) return false;
+  if (unanswered.length === 0) {
+    return false;
+  }
 
   let changed = false;
   for (const q of unanswered) {
@@ -156,7 +158,15 @@ export async function runArchitectStage(
     )
   );
 
-  const allowedSkillSet = new Set(archPolicy.allowedOptionalSkills);
+  const defaultArchSkills = [...archPolicy.requiredSkills, ...archPolicy.allowedOptionalSkills];
+  const configuredArchSkills = harnessConfig.agents?.roleSkills?.architect;
+  const disabledSet = new Set(harnessConfig.agents?.disabledSkills ?? []);
+  const allowedSkillSet = new Set(
+    (configuredArchSkills !== undefined
+      ? [...archPolicy.requiredSkills, ...configuredArchSkills]
+      : defaultArchSkills
+    ).filter((s) => archPolicy.requiredSkills.includes(s) || !disabledSet.has(s))
+  );
   const filteredSkillIndex = skillIndex
     .split('\n')
     .filter((line) => {

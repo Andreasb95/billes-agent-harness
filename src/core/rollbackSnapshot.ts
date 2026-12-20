@@ -27,7 +27,9 @@ export interface SandboxConflictCheckResult {
 
 export function getRollbackDir(workspaceRoot: string, runId?: string): string {
   const base = path.join(workspaceRoot, '.harness', 'rollback');
-  if (!runId) return base;
+  if (!runId) {
+    return base;
+  }
   return path.join(base, runId.replace(/[^a-zA-Z0-9._-]/g, '_'));
 }
 

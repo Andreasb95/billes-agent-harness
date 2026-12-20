@@ -35,19 +35,25 @@ export async function getCurrentBranch(workspaceRoot: string): Promise<string | 
   const res = await execGit(['rev-parse', '--abbrev-ref', 'HEAD'], workspaceRoot);
   if (res.exitCode === 0) {
     const branch = res.stdout.trim();
-    if (branch) return branch;
+    if (branch) {
+      return branch;
+    }
   }
   const sym = await execGit(['symbolic-ref', '--short', 'HEAD'], workspaceRoot);
   if (sym.exitCode === 0) {
     const branch = sym.stdout.trim();
-    if (branch) return branch;
+    if (branch) {
+      return branch;
+    }
   }
   return undefined;
 }
 
 export async function listGitBranches(workspaceRoot: string): Promise<string[]> {
   const res = await execGit(['branch', '--format=%(refname:short)'], workspaceRoot);
-  if (res.exitCode !== 0) return [];
+  if (res.exitCode !== 0) {
+    return [];
+  }
   return res.stdout
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -69,7 +75,9 @@ export async function createFeatureBranch(
   const hasHead = (await execGit(['rev-parse', '--verify', 'HEAD'], workspaceRoot)).exitCode === 0;
   if (!hasHead) {
     const current = await getCurrentBranch(workspaceRoot);
-    if (current === newBranch) return;
+    if (current === newBranch) {
+      return;
+    }
     const orphanCreate = await execGit(['checkout', '-b', newBranch], workspaceRoot);
     if (orphanCreate.exitCode !== 0) {
       throw new Error(
@@ -243,7 +251,9 @@ export function buildComparePrUrl(
   headBranch: string
 ): string | undefined {
   const trimmed = remoteUrl.trim().replace(/\.git$/, '');
-  if (!trimmed) return undefined;
+  if (!trimmed) {
+    return undefined;
+  }
 
   let webUrl: string | undefined;
   const sshMatch = trimmed.match(/^git@([^:]+):(.+)$/);
@@ -252,7 +262,9 @@ export function buildComparePrUrl(
   } else if (trimmed.startsWith('https://') || trimmed.startsWith('http://')) {
     webUrl = trimmed;
   }
-  if (!webUrl) return undefined;
+  if (!webUrl) {
+    return undefined;
+  }
 
   if (webUrl.includes('github.com')) {
     if (baseBranch && baseBranch !== headBranch) {
@@ -420,7 +432,9 @@ export function createGitInspectTool(workspaceRoot: string): ToolDefinition {
     inputSchema: { type: 'object', properties: {} },
     execute: async () => {
       const repo = await isGitRepo(workspaceRoot);
-      if (!repo) return { isGitRepo: false };
+      if (!repo) {
+        return { isGitRepo: false };
+      }
       const [currentBranch, branches, statusRes] = await Promise.all([
         getCurrentBranch(workspaceRoot),
         listGitBranches(workspaceRoot),
@@ -451,7 +465,9 @@ export function createGitDiffTool(workspaceRoot: string, defaultBaseBranch?: str
     execute: async (rawArgs) => {
       const { baseBranch, statOnly, filePath } = GitDiffInputSchema.parse(rawArgs ?? {});
       const repo = await isGitRepo(workspaceRoot);
-      if (!repo) return 'Workspace is not a Git repository; inspect files directly with read_project_file.';
+      if (!repo) {
+        return 'Workspace is not a Git repository; inspect files directly with read_project_file.';
+      }
       return await getGitDiff(workspaceRoot, baseBranch ?? defaultBaseBranch, { statOnly, filePath });
     },
   };

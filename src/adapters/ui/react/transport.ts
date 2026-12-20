@@ -18,7 +18,9 @@ export function getTransport(): 'http' | 'vscode' {
 }
 
 function getVscodeApi() {
-  if (cachedVscodeApi) return cachedVscodeApi;
+  if (cachedVscodeApi) {
+    return cachedVscodeApi;
+  }
   if (typeof window !== 'undefined' && typeof window.acquireVsCodeApi === 'function') {
     cachedVscodeApi = window.acquireVsCodeApi();
   }

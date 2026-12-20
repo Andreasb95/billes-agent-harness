@@ -87,7 +87,9 @@ interface ChatTurn {
 
 function parseChatTurns(md: string): ChatTurn[] {
   const text = String(md || '');
-  if (!text.trim()) return [];
+  if (!text.trim()) {
+    return [];
+  }
   const parts = text.split(/(?:^|\n)\*\*You:\*\*\s*/);
   if (parts.length <= 1 && !text.startsWith('**You:**')) {
     return [{ role: 'assistant', content: text.trim() }];
@@ -156,7 +158,9 @@ export const RunView: React.FC<RunViewProps> = ({
   const isWaitingChat = Boolean(isChatMode && activeGate?.isInteractiveChat && activeGate.kind === 'review');
 
   const handleContainerScroll = (el: HTMLDivElement | null) => {
-    if (!el) return;
+    if (!el) {
+      return;
+    }
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     if (distanceFromBottom > 48 && autoScroll) {
       setAutoScroll(false);
@@ -201,13 +205,23 @@ export const RunView: React.FC<RunViewProps> = ({
   const filteredActivities = useMemo(() => {
     const q = feedSearch.trim().toLowerCase();
     return agentActivities.filter((a) => {
-      if (feedRole !== 'all' && a.role !== feedRole) return false;
-      if (feedKind === 'milestones' && a.kind !== 'status' && a.kind !== 'package') return false;
-      if (feedKind === 'tools' && a.kind !== 'tool') return false;
-      if (feedKind === 'errors' && a.status !== 'error') return false;
+      if (feedRole !== 'all' && a.role !== feedRole) {
+        return false;
+      }
+      if (feedKind === 'milestones' && a.kind !== 'status' && a.kind !== 'package') {
+        return false;
+      }
+      if (feedKind === 'tools' && a.kind !== 'tool') {
+        return false;
+      }
+      if (feedKind === 'errors' && a.status !== 'error') {
+        return false;
+      }
       if (q) {
         const hay = `${a.role} ${a.title} ${a.detail || ''} ${a.packageId || ''}`.toLowerCase();
-        if (!hay.includes(q)) return false;
+        if (!hay.includes(q)) {
+          return false;
+        }
       }
       return true;
     });
@@ -216,7 +230,9 @@ export const RunView: React.FC<RunViewProps> = ({
   const errorCount = agentActivities.filter((a) => a.status === 'error').length;
 
   const handleAddChatFiles = async (fileList: FileList | null) => {
-    if (!fileList) return;
+    if (!fileList) {
+      return;
+    }
     const next: AttachedFileItem[] = [...chatFiles];
     for (const f of Array.from(fileList)) {
       if (f.size > 2 * 1024 * 1024) {
@@ -231,14 +247,22 @@ export const RunView: React.FC<RunViewProps> = ({
 
   const getChatFileIcon = (name: string) => {
     const ext = name.split('.').pop()?.toLowerCase();
-    if (ext === 'json') return <FileJson size={13} strokeWidth={2} aria-hidden="true" />;
-    if (ext === 'csv' || ext === 'tsv') return <FileSpreadsheet size={13} strokeWidth={2} aria-hidden="true" />;
-    if (ext === 'xml') return <FileCode2 size={13} strokeWidth={2} aria-hidden="true" />;
+    if (ext === 'json') {
+      return <FileJson size={13} strokeWidth={2} aria-hidden="true" />;
+    }
+    if (ext === 'csv' || ext === 'tsv') {
+      return <FileSpreadsheet size={13} strokeWidth={2} aria-hidden="true" />;
+    }
+    if (ext === 'xml') {
+      return <FileCode2 size={13} strokeWidth={2} aria-hidden="true" />;
+    }
     return <FileText size={13} strokeWidth={2} aria-hidden="true" />;
   };
 
   const submitChat = () => {
-    if (!isWaitingChat || !activeGate) return;
+    if (!isWaitingChat || !activeGate) {
+      return;
+    }
     const trimmed = chatText.trim();
     if (!trimmed && chatFiles.length === 0) {
       chatInputRef.current?.focus();
@@ -659,13 +683,17 @@ export const RunView: React.FC<RunViewProps> = ({
                     <div
                       className={`chat-composer-box${chatDragOver ? ' drag-over' : ''}`}
                       onDragOver={(e) => {
-                        if (!isWaitingChat) return;
+                        if (!isWaitingChat) {
+                          return;
+                        }
                         e.preventDefault();
                         setChatDragOver(true);
                       }}
                       onDragLeave={() => setChatDragOver(false)}
                       onDrop={(e) => {
-                        if (!isWaitingChat) return;
+                        if (!isWaitingChat) {
+                          return;
+                        }
                         e.preventDefault();
                         setChatDragOver(false);
                         void handleAddChatFiles(e.dataTransfer?.files ?? null);
@@ -923,7 +951,9 @@ export const RunView: React.FC<RunViewProps> = ({
                   </div>
                   {selectedDagPkgId && (() => {
                     const pkg = plan.developerPackages.find((p) => p.id === selectedDagPkgId);
-                    if (!pkg) return null;
+                    if (!pkg) {
+                      return null;
+                    }
                     const st = packageStatuses.find((p) => p.packageId === pkg.id);
                     return (
                       <div className="subcard dag-detail-panel">

@@ -26,19 +26,27 @@ const DEFAULT_TIER_MODELS: Record<DirectApiProviderKind, Record<'fast' | 'standa
 };
 
 function resolveApiKey(provider: DirectApiProviderKind, explicit?: string): string {
-  if (explicit?.trim()) return explicit.trim();
+  if (explicit?.trim()) {
+    return explicit.trim();
+  }
   if (provider === 'anthropic') {
     const k = process.env.ANTHROPIC_API_KEY?.trim();
-    if (k) return k;
+    if (k) {
+      return k;
+    }
     throw new Error('Missing ANTHROPIC_API_KEY environment variable for provider "anthropic".');
   }
   if (provider === 'openai') {
     const k = process.env.OPENAI_API_KEY?.trim();
-    if (k) return k;
+    if (k) {
+      return k;
+    }
     throw new Error('Missing OPENAI_API_KEY environment variable for provider "openai".');
   }
   const k = (process.env.GEMINI_API_KEY ?? process.env.GOOGLE_API_KEY)?.trim();
-  if (k) return k;
+  if (k) {
+    return k;
+  }
   throw new Error('Missing GEMINI_API_KEY (or GOOGLE_API_KEY) environment variable for provider "gemini".');
 }
 
@@ -49,13 +57,21 @@ function resolveDirectModel(
   role?: string
 ): string {
   const cfgRole = role ? options.tierModels?.roles?.[role]?.trim() : undefined;
-  if (cfgRole) return cfgRole;
+  if (cfgRole) {
+    return cfgRole;
+  }
   const envTier = process.env[`BILLES_MODEL_${tier.toUpperCase()}`]?.trim();
-  if (envTier) return envTier;
+  if (envTier) {
+    return envTier;
+  }
   const cfgTier = options.tierModels?.[tier]?.trim();
-  if (cfgTier) return cfgTier;
+  if (cfgTier) {
+    return cfgTier;
+  }
   const explicit = (options.modelOverride ?? process.env.BILLES_MODEL)?.trim();
-  if (explicit) return explicit;
+  if (explicit) {
+    return explicit;
+  }
   return DEFAULT_TIER_MODELS[provider][tier];
 }
 

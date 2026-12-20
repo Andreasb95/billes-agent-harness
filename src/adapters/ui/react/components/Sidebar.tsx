@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Bot,
   Box,
   ChevronRight,
+  Download,
   Folder,
   Globe,
   Hammer,
@@ -38,6 +40,9 @@ interface SidebarProps {
   onToggleCollapse: () => void;
   onToggleTheme: () => void;
   onOpenSettings: () => void;
+  updateAvailableVersion?: string;
+  isUpdating?: boolean;
+  onApplyUpdate?: () => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = React.memo(({
@@ -58,6 +63,9 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   onToggleCollapse,
   onToggleTheme,
   onOpenSettings,
+  updateAvailableVersion,
+  isUpdating,
+  onApplyUpdate,
 }) => {
   const sandboxLabel = sandboxMode === 'docker' ? 'Docker' : sandboxMode === 'none' ? 'Host' : 'Copilot';
   const isSandboxSection = activeNav === 'sandbox' || activeNav === 'allowlist' || activeNav === 'writepaths';
@@ -108,6 +116,21 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
           <button type="button" className={`nav-item${activeNav === 'run' ? ' active' : ''}`} data-nav="run" title="Active Run" onClick={() => onNavigate('run')}>
             <Terminal size={16} strokeWidth={1.8} aria-hidden="true" />
             <span className="nav-label">Active Run</span>
+            {isRunning && (
+              <span
+                className="status-dot running"
+                title={liveStatus || 'Run in progress'}
+                aria-label="Run in progress"
+                style={{
+                  width: 8,
+                  height: 8,
+                  borderRadius: '50%',
+                  backgroundColor: 'var(--accent-primary, #3b82f6)',
+                  marginLeft: 'auto',
+                  flexShrink: 0,
+                }}
+              />
+            )}
           </button>
           <button type="button" className={`nav-item${activeNav === 'history' ? ' active' : ''}`} data-nav="history" title="Spec History" onClick={() => onNavigate('history')}>
             <History size={16} strokeWidth={1.8} aria-hidden="true" />
@@ -139,6 +162,24 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
 
         <div className="nav-group">
           <div className="nav-group-label">Configuration</div>
+          {typeof window !== 'undefined' &&
+            new URLSearchParams(window.location.search).get('experimental') === '1' && (
+              <button
+                type="button"
+                className={`nav-item${activeNav === 'agents' ? ' active' : ''}`}
+                data-nav="agents"
+                title="Agents & Skills (Experimental)"
+                onClick={() => onNavigate('agents')}
+              >
+                <Bot size={16} strokeWidth={1.8} aria-hidden="true" />
+                <span className="nav-label" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  Agents &amp; Skills
+                </span>
+                <span className="nav-badge" style={{ fontSize: '0.58rem', padding: '1px 5px', flexShrink: 0 }}>
+                  Experimental
+                </span>
+              </button>
+            )}
           <button
             type="button"
             className={`nav-item${activeNav === 'sandbox' ? ' active' : ''}`}
@@ -203,6 +244,21 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
       </nav>
 
       <div className="sidebar-footer">
+        {updateAvailableVersion && onApplyUpdate && (
+          <button
+            id="applyUpdateBtn"
+            className="sidebar-footer-btn"
+            type="button"
+            disabled={isUpdating}
+            title={`Update to v${updateAvailableVersion} from GitHub Releases`}
+            onClick={onApplyUpdate}
+          >
+            <Download size={16} strokeWidth={1.8} aria-hidden="true" />
+            <span className="sidebar-footer-text">
+              {isUpdating ? 'Updating...' : `Update v${updateAvailableVersion}`}
+            </span>
+          </button>
+        )}
         <button id="settingsBtn" className="sidebar-footer-btn" type="button" title="Settings" onClick={onOpenSettings}>
           <Settings size={16} strokeWidth={1.8} aria-hidden="true" />
           <span className="sidebar-footer-text">Settings</span>

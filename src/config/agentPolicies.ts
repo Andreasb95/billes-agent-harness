@@ -169,7 +169,9 @@ export interface TierResolutionOptions {
 
 export function resolveEffectiveTier(role: SddRole, options?: TierResolutionOptions): ModelTier {
   const baseTier = ROLE_POLICIES[role].tier;
-  if (role === 'deploy-manager') return 'fast';
+  if (role === 'deploy-manager') {
+    return 'fast';
+  }
 
   const complexity = options?.complexity ?? 'medium';
   const isRetry = Boolean(options?.hasRetryFeedback) || (options?.cycle !== undefined && options.cycle > 1);
@@ -182,7 +184,9 @@ export function resolveEffectiveTier(role: SddRole, options?: TierResolutionOpti
   }
 
   if (role === 'reviewer') {
-    if (complexity === 'low' && !isRetry) return 'standard';
+    if (complexity === 'low' && !isRetry) {
+      return 'standard';
+    }
     return 'reasoning';
   }
 
@@ -190,7 +194,9 @@ export function resolveEffectiveTier(role: SddRole, options?: TierResolutionOpti
     if (isRetry) {
       return complexity === 'low' ? 'standard' : 'reasoning';
     }
-    if (complexity === 'low') return 'fast';
+    if (complexity === 'low') {
+      return 'fast';
+    }
     if (complexity === 'medium') {
       return options?.specialty === 'metadata-config' ? 'fast' : 'standard';
     }
@@ -203,8 +209,12 @@ export function resolveEffectiveTier(role: SddRole, options?: TierResolutionOpti
     if (isRetry) {
       return complexity === 'low' ? 'standard' : 'reasoning';
     }
-    if (complexity === 'low') return 'fast';
-    if (complexity === 'high') return 'reasoning';
+    if (complexity === 'low') {
+      return 'fast';
+    }
+    if (complexity === 'high') {
+      return 'reasoning';
+    }
     return 'standard';
   }
 

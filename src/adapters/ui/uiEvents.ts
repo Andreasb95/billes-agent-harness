@@ -84,6 +84,17 @@ export type UiEvent =
       modelOverride?: string;
       availableProviders?: ConfiguredProviderOption[];
       availableModels?: ProviderModelOption[];
+      availableSkills?: Array<{ name: string; description: string }>;
+      rolePolicies?: Record<
+        string,
+        {
+          requiredSkills: string[];
+          allowedOptionalSkills: string[];
+          allowedTools: string[];
+          allowedSfOperations: string[];
+          tier: string;
+        }
+      >;
       evalScenarios?: EvalScenarioMeta[];
       latestEvalReport?: EvalSuiteReport;
       improvements?: ImprovementProposal[];

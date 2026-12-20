@@ -4,6 +4,7 @@ import { ROLE_POLICIES, SddRole } from '../../config/agentPolicies';
 import { HarnessConfig, loadHarnessConfig } from '../../config/schemas/qualityConfig';
 import { extractJsonString } from '../../utils/jsonExtractor';
 import { resolveAgentFile } from '../agentAssets';
+import { preloadRoleSkills } from '../skillLoader';
 import { findCheckpointForTarget, restoreStepCheckpoint } from '../checkpointStore';
 import { buildCodebaseFingerprint } from '../codebaseFingerprint';
 import { ChatMessage, CompletionMeta, GateMeta, IdeHostAdapter, ReviewGateResult, ToolDefinition } from '../hostAdapter';
@@ -46,7 +47,9 @@ export interface PipelineContext {
  * Formats attached reference files into a bounded prompt section.
  */
 export function formatAttachedFilesSection(files: AttachedContextFile[]): string {
-  if (files.length === 0) return '';
+  if (files.length === 0) {
+    return '';
+  }
   const MAX_CHARS_PER_FILE = 20_000;
   const parts = files.map((file) => {
     const content =
@@ -63,7 +66,24 @@ export function formatAttachedFilesSection(files: AttachedContextFile[]): string
  */
 export async function readRoleMd(workspaceRoot: string, role: SddRole): Promise<string> {
   const rolePath = await resolveAgentFile(workspaceRoot, 'roles', `${role}.md`);
-  return fs.readFile(rolePath, 'utf-8');
+  let prompt = await fs.readFile(rolePath, 'utf-8');
+  try {
+    const cfg = await loadHarnessConfig(workspaceRoot);
+    const userRequired = cfg.agents?.roleRequiredSkills?.[role] ?? [];
+    if (userRequired.length > 0) {
+      const preloaded = await preloadRoleSkills(workspaceRoot, userRequired, { disabledSkills: [] });
+      if (preloaded) {
+        prompt = `${prompt}\n\n${preloaded}`;
+      }
+    }
+    const extra = cfg.agents?.roleInstructions?.[role]?.trim();
+    if (extra) {
+      prompt = `${prompt}\n\n## Project-Specific Role Instructions\n${extra}\n`;
+    }
+  } catch {
+    // Ignore missing/invalid config when reading base role prompt
+  }
+  return prompt;
 }
 
 /**
@@ -102,8 +122,12 @@ export interface InitPipelineContextOptions {
  * discovered skills when no role is forced. Missing skills never block execution.
  */
 export function filterSkillIndexForRole(skillIndex: string, role?: SddRole): string {
-  if (!skillIndex.trim()) return '';
-  if (!role) return skillIndex;
+  if (!skillIndex.trim()) {
+    return '';
+  }
+  if (!role) {
+    return skillIndex;
+  }
   const policy = ROLE_POLICIES[role];
   const allowed = new Set([...policy.requiredSkills, ...policy.allowedOptionalSkills]);
   return skillIndex
@@ -117,7 +141,9 @@ export function filterSkillIndexForRole(skillIndex: string, role?: SddRole): str
 
 export function applyResumeTargetToSession(session: SpecSession, resumeFrom: string): string | undefined {
   const target = resumeFrom.trim().toLowerCase();
-  if (!target) return undefined;
+  if (!target) {
+    return undefined;
+  }
   if (target === 'business-developer') {
     session.currentStage = 'business-developer';
     session.briefApproved = false;

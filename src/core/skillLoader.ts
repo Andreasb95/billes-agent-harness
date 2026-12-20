@@ -1,5 +1,7 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { ROLE_POLICIES, SddRole } from '../config/agentPolicies';
+import { AgentsConfig, loadHarnessConfig } from '../config/schemas/qualityConfig';
 import { getAgentSearchDirs } from './agentAssets';
 
 export interface SkillMeta {
@@ -169,14 +171,55 @@ export async function loadSkillContent(
   ].join('\n');
 }
 
+export function resolveEffectiveRoleSkills(
+  role: SddRole | undefined,
+  defaultSkills: string[],
+  agentsCfg?: Pick<AgentsConfig, 'disabledSkills' | 'roleSkills' | 'roleRequiredSkills'>
+): string[] {
+  const disabled = new Set(agentsCfg?.disabledSkills ?? []);
+  const codeRequired = role ? ROLE_POLICIES[role].requiredSkills : [];
+  const userRequired = role ? agentsCfg?.roleRequiredSkills?.[role] ?? [] : [];
+  const allRequired = [...codeRequired, ...userRequired];
+  const requiredSet = new Set(allRequired);
+  const customRoleList = role ? agentsCfg?.roleSkills?.[role] : undefined;
+  const baseList =
+    customRoleList !== undefined ? [...allRequired, ...customRoleList] : [...allRequired, ...defaultSkills];
+  const unique = Array.from(new Set(baseList));
+  return unique.filter((name) => requiredSet.has(name) || !disabled.has(name));
+}
+
+async function resolveEnabledSkillNames(
+  workspaceRoot: string,
+  skillNames: string[],
+  options?: { disabledSkills?: string[]; role?: SddRole }
+): Promise<string[]> {
+  if (options?.disabledSkills) {
+    const disabled = new Set(options.disabledSkills);
+    return skillNames.filter((name) => !disabled.has(name));
+  }
+  try {
+    const cfg = await loadHarnessConfig(workspaceRoot);
+    return resolveEffectiveRoleSkills(options?.role, skillNames, cfg.agents);
+  } catch {
+    return skillNames;
+  }
+}
+
 /**
  * Preloads SKILL.md + bundled file manifest for a list of skills,
  * avoiding eager loading of bundled sub-files until requested via `load_skill`.
  */
-export async function preloadRoleSkills(workspaceRoot: string, skillNames: string[]): Promise<string> {
-  if (skillNames.length === 0) return '';
+export async function preloadRoleSkills(
+  workspaceRoot: string,
+  skillNames: string[],
+  options?: { disabledSkills?: string[]; role?: SddRole }
+): Promise<string> {
+  const enabledNames = await resolveEnabledSkillNames(workspaceRoot, skillNames, options);
+  if (enabledNames.length === 0) {
+    return '';
+  }
   const loaded: string[] = [];
-  for (const name of skillNames) {
+  for (const name of enabledNames) {
     try {
       const content = await loadSkillContent(workspaceRoot, name);
       loaded.push(`### Skill: ${name}\n\n${content}`);
@@ -184,7 +227,9 @@ export async function preloadRoleSkills(workspaceRoot: string, skillNames: strin
       // Skip missing skills gracefully
     }
   }
-  if (loaded.length === 0) return '';
+  if (loaded.length === 0) {
+    return '';
+  }
   return `## Preloaded Skills\n\n${loaded.join('\n\n---\n\n')}`;
 }
 
@@ -192,18 +237,27 @@ export async function preloadRoleSkills(workspaceRoot: string, skillNames: strin
  * Returns a compact index (name + description) for a role's skills so the agent
  * can lazy-load full SKILL.md instructions on demand via `load_skill`.
  */
-export async function indexRoleSkills(workspaceRoot: string, skillNames: string[]): Promise<string> {
-  if (skillNames.length === 0) return '';
+export async function indexRoleSkills(
+  workspaceRoot: string,
+  skillNames: string[],
+  options?: { disabledSkills?: string[]; role?: SddRole }
+): Promise<string> {
+  const enabledNames = await resolveEnabledSkillNames(workspaceRoot, skillNames, options);
+  if (enabledNames.length === 0) {
+    return '';
+  }
   const discovered = await discoverSkills(workspaceRoot);
   const byName = new Map(discovered.map((s) => [s.name, s]));
   const lines: string[] = [];
-  for (const name of skillNames) {
+  for (const name of enabledNames) {
     const meta = byName.get(name);
     if (meta) {
       lines.push(`- ${meta.name}: ${meta.description}`);
     }
   }
-  if (lines.length === 0) return '';
+  if (lines.length === 0) {
+    return '';
+  }
   return [
     '## Available Skills (lazy-load via load_skill only when needed)',
     ...lines,

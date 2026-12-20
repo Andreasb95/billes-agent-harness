@@ -98,7 +98,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return allItems;
+    if (!q) {
+      return allItems;
+    }
     return allItems.filter(
       (item) =>
         item.label.toLowerCase().includes(q) ||
@@ -112,7 +114,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   }, [query]);
 
   const runItem = (item: CommandItem | undefined) => {
-    if (!item) return;
+    if (!item) {
+      return;
+    }
     onOpenChange(false);
     item.onSelect();
   };

@@ -47,6 +47,9 @@ export const SandboxView: React.FC<SandboxViewProps> = ({
 
   useEffect(() => {
     void loadRollbacks();
+    if (dockerStatus === null) {
+      void onCheckDocker().catch(() => {});
+    }
   }, []);
 
   const handleRollback = async (runId: string, dryRun: boolean) => {
@@ -65,7 +68,9 @@ export const SandboxView: React.FC<SandboxViewProps> = ({
   };
 
   useEffect(() => {
-    if (!sb) return;
+    if (!sb) {
+      return;
+    }
     setMode(sb.mode || 'none');
     setCopilotEnabled(sb.enabled ?? false);
     if (sb.docker) {
@@ -108,6 +113,19 @@ export const SandboxView: React.FC<SandboxViewProps> = ({
     }
   };
 
+  const activeProvider = qualityConfig?.provider || 'copilot';
+  const copilotUnavailable = activeProvider !== 'copilot';
+  const copilotDisabled = copilotUnavailable && mode !== 'copilot';
+  const copilotUnavailableReason = `Requires Copilot provider (current: ${activeProvider})`;
+
+  const dockerUnavailable = dockerStatus !== null && !dockerStatus.available;
+  const dockerDisabled = dockerUnavailable && mode !== 'docker';
+  const disabledCardStyle: React.CSSProperties = {
+    opacity: 0.48,
+    cursor: 'not-allowed',
+    filter: 'grayscale(0.6)',
+  };
+
   return (
     <section id="view-sandbox" className="view-section active">
       <div className="card">
@@ -117,16 +135,33 @@ export const SandboxView: React.FC<SandboxViewProps> = ({
         </div>
 
         <div className="flow-cards-grid" id="sandboxModeCards">
-          <button type="button" className={`flow-mode-card${mode === 'copilot' ? ' active' : ''}`} data-sandbox-mode="copilot" onClick={() => setMode('copilot')}>
+          <button
+            type="button"
+            className={`flow-mode-card${mode === 'copilot' ? ' active' : ''}`}
+            data-sandbox-mode="copilot"
+            disabled={copilotDisabled}
+            aria-disabled={copilotDisabled}
+            title={copilotUnavailable ? copilotUnavailableReason : 'Copilot SDK Sandbox'}
+            style={copilotDisabled ? disabledCardStyle : undefined}
+            onClick={() => {
+              if (!copilotDisabled) {
+                setMode('copilot');
+              }
+            }}
+          >
             <div className="flow-card-top">
               <div className="flow-card-icon">
                 <Shield size={18} strokeWidth={1.9} aria-hidden="true" />
               </div>
-              <span className="pill pill-open">OS Sandbox</span>
+              <span className={`pill ${copilotUnavailable ? 'pill-aborted' : 'pill-open'}`}>
+                {copilotUnavailable ? 'Unavailable' : 'OS Sandbox'}
+              </span>
             </div>
             <div>
               <h3 className="flow-card-title">Copilot SDK Sandbox</h3>
-              <p className="flow-card-sub">Built-in OS isolation</p>
+              <p className="flow-card-sub">
+                {copilotUnavailable ? copilotUnavailableReason : 'Built-in OS isolation'}
+              </p>
             </div>
             <ul className="flow-card-points">
               <li>Built into <code>@github/copilot-sdk</code></li>
@@ -134,16 +169,39 @@ export const SandboxView: React.FC<SandboxViewProps> = ({
               <li>Confines MCP, LSP &amp; extension processes</li>
             </ul>
           </button>
-          <button type="button" className={`flow-mode-card${mode === 'docker' ? ' active' : ''}`} data-sandbox-mode="docker" onClick={() => setMode('docker')}>
+          <button
+            type="button"
+            className={`flow-mode-card${mode === 'docker' ? ' active' : ''}`}
+            data-sandbox-mode="docker"
+            disabled={dockerDisabled}
+            aria-disabled={dockerDisabled}
+            title={
+              dockerUnavailable
+                ? dockerStatus?.detail || 'Docker is not installed or daemon is not running.'
+                : 'Docker Container'
+            }
+            style={dockerDisabled ? disabledCardStyle : undefined}
+            onClick={() => {
+              if (!dockerDisabled) {
+                setMode('docker');
+              }
+            }}
+          >
             <div className="flow-card-top">
               <div className="flow-card-icon">
                 <Box size={18} strokeWidth={1.9} aria-hidden="true" />
               </div>
-              <span className="pill pill-open">Container</span>
+              <span className={`pill ${dockerUnavailable ? 'pill-aborted' : 'pill-open'}`}>
+                {dockerUnavailable ? 'Unavailable' : 'Container'}
+              </span>
             </div>
             <div>
               <h3 className="flow-card-title">Docker Container</h3>
-              <p className="flow-card-sub">Full container isolation</p>
+              <p className="flow-card-sub">
+                {dockerUnavailable
+                  ? dockerStatus?.detail || 'Docker not installed or not running'
+                  : 'Full container isolation'}
+              </p>
             </div>
             <ul className="flow-card-points">
               <li>Runs inside an isolated Docker image</li>

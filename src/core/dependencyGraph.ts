@@ -73,7 +73,9 @@ function addNode(graph: MetadataDependencyGraph, node: MetadataNode): void {
 }
 
 function addEdge(graph: MetadataDependencyGraph, edge: DependencyEdge): void {
-  if (edge.from === edge.to) return;
+  if (edge.from === edge.to) {
+    return;
+  }
   const dup = graph.edges.some((e) => e.from === edge.from && e.to === edge.to && e.kind === edge.kind);
   if (!dup) {
     graph.edges.push(edge);
@@ -274,7 +276,9 @@ export async function enrichGraphFromToolingApi(
     .map((n) => n.replace(/[^A-Za-z0-9_]/g, ''))
     .filter(Boolean)
     .slice(0, 20);
-  if (safeNames.length === 0) return 0;
+  if (safeNames.length === 0) {
+    return 0;
+  }
 
   const inClause = safeNames.map((n) => `'${n}'`).join(', ');
   const soql =
@@ -288,7 +292,9 @@ export async function enrichGraphFromToolingApi(
     25_000
   ).catch(() => ({ exitCode: 1, stdout: '', stderr: '' }));
 
-  if (res.exitCode !== 0 || !res.stdout) return 0;
+  if (res.exitCode !== 0 || !res.stdout) {
+    return 0;
+  }
 
   try {
     const parsed = JSON.parse(res.stdout) as {

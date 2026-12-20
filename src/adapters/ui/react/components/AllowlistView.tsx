@@ -14,7 +14,9 @@ export const AllowlistView: React.FC<AllowlistViewProps> = ({ qualityConfig, onS
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    if (!sb) return;
+    if (!sb) {
+      return;
+    }
     setAllowedHosts(sb.allowedHosts || []);
   }, [sb]);
 
@@ -22,7 +24,9 @@ export const AllowlistView: React.FC<AllowlistViewProps> = ({ qualityConfig, onS
 
   const addItems = (raw: string) => {
     const incoming = parseCsv(raw);
-    if (incoming.length === 0) return;
+    if (incoming.length === 0) {
+      return;
+    }
     setAllowedHosts((prev) => {
       const next = [...prev];
       for (const item of incoming) {

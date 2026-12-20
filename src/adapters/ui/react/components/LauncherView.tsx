@@ -80,7 +80,9 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
   });
 
   const handleAddFiles = async (fileList: FileList | null) => {
-    if (!fileList || fileList.length === 0) return;
+    if (!fileList || fileList.length === 0) {
+      return;
+    }
     const MAX_FILE_BYTES = 2 * 1024 * 1024;
     const loaded: AttachedFileItem[] = [];
     for (const file of Array.from(fileList)) {
@@ -91,7 +93,9 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
       const content = await file.text();
       loaded.push({ name: file.name, content });
     }
-    if (loaded.length === 0) return;
+    if (loaded.length === 0) {
+      return;
+    }
     setAttachedFiles((prev) => {
       const next = [...prev];
       for (const item of loaded) {
@@ -124,9 +128,15 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
 
   const getFileIcon = (name: string) => {
     const ext = name.split('.').pop()?.toLowerCase();
-    if (ext === 'json') return <FileJson size={15} strokeWidth={1.9} aria-hidden="true" />;
-    if (ext === 'csv' || ext === 'tsv') return <FileSpreadsheet size={15} strokeWidth={1.9} aria-hidden="true" />;
-    if (ext === 'xml') return <FileCode2 size={15} strokeWidth={1.9} aria-hidden="true" />;
+    if (ext === 'json') {
+      return <FileJson size={15} strokeWidth={1.9} aria-hidden="true" />;
+    }
+    if (ext === 'csv' || ext === 'tsv') {
+      return <FileSpreadsheet size={15} strokeWidth={1.9} aria-hidden="true" />;
+    }
+    if (ext === 'xml') {
+      return <FileCode2 size={15} strokeWidth={1.9} aria-hidden="true" />;
+    }
     return <FileText size={15} strokeWidth={1.9} aria-hidden="true" />;
   };
 
@@ -250,9 +260,15 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
                   const key = o.alias || o.username;
                   const getFileIcon = (name: string) => {
     const ext = name.split('.').pop()?.toLowerCase();
-    if (ext === 'json') return <FileJson size={15} strokeWidth={1.9} aria-hidden="true" />;
-    if (ext === 'csv' || ext === 'tsv') return <FileSpreadsheet size={15} strokeWidth={1.9} aria-hidden="true" />;
-    if (ext === 'xml') return <FileCode2 size={15} strokeWidth={1.9} aria-hidden="true" />;
+    if (ext === 'json') {
+      return <FileJson size={15} strokeWidth={1.9} aria-hidden="true" />;
+    }
+    if (ext === 'csv' || ext === 'tsv') {
+      return <FileSpreadsheet size={15} strokeWidth={1.9} aria-hidden="true" />;
+    }
+    if (ext === 'xml') {
+      return <FileCode2 size={15} strokeWidth={1.9} aria-hidden="true" />;
+    }
     return <FileText size={15} strokeWidth={1.9} aria-hidden="true" />;
   };
 

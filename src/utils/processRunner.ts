@@ -64,8 +64,12 @@ async function resolveWindowsCommand(command: string): Promise<{ kind: 'direct' 
   }
 
   const lower = command.toLowerCase();
-  if (lower.endsWith('.exe')) return { kind: 'direct', path: command };
-  if (lower.endsWith('.cmd') || lower.endsWith('.bat')) return { kind: 'cmd', path: command };
+  if (lower.endsWith('.exe')) {
+    return { kind: 'direct', path: command };
+  }
+  if (lower.endsWith('.cmd') || lower.endsWith('.bat')) {
+    return { kind: 'cmd', path: command };
+  }
 
   const pathEntries = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
   for (const dir of pathEntries) {

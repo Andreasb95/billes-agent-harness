@@ -111,7 +111,9 @@ const PRIORITY_RANK: Record<ProposalPriority, number> = {
 export function sortProposals(proposals: ImprovementProposal[]): ImprovementProposal[] {
   return [...proposals].sort((a, b) => {
     const prioDiff = (PRIORITY_RANK[b.priority] ?? 0) - (PRIORITY_RANK[a.priority] ?? 0);
-    if (prioDiff !== 0) return prioDiff;
+    if (prioDiff !== 0) {
+      return prioDiff;
+    }
     return b.createdAt.localeCompare(a.createdAt);
   });
 }
@@ -122,7 +124,9 @@ export async function listImprovementProposals(
   try {
     const raw = await fs.readFile(getProposalsFilePath(workspaceRoot), 'utf-8');
     const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
     return sortProposals(parsed as ImprovementProposal[]);
   } catch {
     return [];
@@ -176,7 +180,9 @@ export async function updateImprovementProposalStatus(
 ): Promise<ImprovementProposal | undefined> {
   const proposals = await listImprovementProposals(workspaceRoot);
   const idx = proposals.findIndex((p) => p.id === proposalId);
-  if (idx === -1) return undefined;
+  if (idx === -1) {
+    return undefined;
+  }
 
   const updated: ImprovementProposal = {
     ...proposals[idx],
@@ -204,7 +210,9 @@ export async function updateImprovementProposalEvalGate(
 ): Promise<ImprovementProposal | undefined> {
   const proposals = await listImprovementProposals(workspaceRoot);
   const idx = proposals.findIndex((p) => p.id === proposalId);
-  if (idx === -1) return undefined;
+  if (idx === -1) {
+    return undefined;
+  }
 
   const updated: ImprovementProposal = {
     ...proposals[idx],

@@ -140,7 +140,9 @@ export async function findCheckpointForTarget(
 ): Promise<StepCheckpoint | undefined> {
   const checkpoints = await listStepCheckpoints(workspaceRoot, specId);
   const norm = target.trim().toLowerCase();
-  if (!norm) return undefined;
+  if (!norm) {
+    return undefined;
+  }
 
   for (let i = checkpoints.length - 1; i >= 0; i--) {
     const cp = checkpoints[i];

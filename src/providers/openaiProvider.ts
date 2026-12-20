@@ -74,7 +74,9 @@ export async function runOpenAiLoop(p: LoopParams): Promise<string> {
     });
 
     const msg = data.choices?.[0]?.message;
-    if (!msg) return '';
+    if (!msg) {
+      return '';
+    }
     const calls = msg.tool_calls ?? [];
     if (calls.length === 0) {
       return msg.content ?? '';

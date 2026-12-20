@@ -19,7 +19,9 @@ export async function loadRoleReferences(
   referenceNames: string[],
   inlineReferences?: string[]
 ): Promise<string> {
-  if (referenceNames.length === 0) return '';
+  if (referenceNames.length === 0) {
+    return '';
+  }
 
   const inlineSet = new Set(inlineReferences ?? referenceNames);
   const toEmbed = referenceNames.filter((name) => inlineSet.has(name));

@@ -16,10 +16,16 @@ export function assertNotAborted(adapter: IdeHostAdapter): void {
 let toolCallCounter = 0;
 
 function summarizeToolArgs(toolName: string, args: unknown): string {
-  if (!args || typeof args !== 'object') return toolName;
+  if (!args || typeof args !== 'object') {
+    return toolName;
+  }
   const obj = args as Record<string, unknown>;
-  if (typeof obj.path === 'string') return obj.path;
-  if (typeof obj.filePath === 'string') return obj.filePath;
+  if (typeof obj.path === 'string') {
+    return obj.path;
+  }
+  if (typeof obj.filePath === 'string') {
+    return obj.filePath;
+  }
   if (typeof obj.skillName === 'string') {
     return typeof obj.subPath === 'string' && obj.subPath ? `${obj.skillName}/${obj.subPath}` : obj.skillName;
   }
@@ -27,8 +33,12 @@ function summarizeToolArgs(toolName: string, args: unknown): string {
     const extra = typeof obj.sobject === 'string' ? ` ${obj.sobject}` : typeof obj.sourceDir === 'string' ? ` ${obj.sourceDir}` : '';
     return `${obj.operation}${extra}`;
   }
-  if (typeof obj.toolId === 'string') return obj.toolId;
-  if (typeof obj.query === 'string') return obj.query.slice(0, 60);
+  if (typeof obj.toolId === 'string') {
+    return obj.toolId;
+  }
+  if (typeof obj.query === 'string') {
+    return obj.query.slice(0, 60);
+  }
   return toolName;
 }
 

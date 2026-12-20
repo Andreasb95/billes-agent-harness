@@ -540,3 +540,119 @@ test('HarnessConfigSchema validates onePassword secrets and listAvailableModelsF
   const geminiModels = await listAvailableModelsForProvider('gemini');
   assert.ok(geminiModels.some((m) => m.id === 'gemini-2.5-pro'));
 });
+
+test('copilotCliProvider follows Copilot SDK best practices (defineTool + Zod, append mode, streaming, session.idle, session.error, cleanup)', async () => {
+  const { z } = await import('zod');
+  const { buildSdkTools, createCopilotCliProvider } = await import('../src/providers/copilotCliProvider.ts');
+
+  // 1. defineTool + Zod runtime validation
+  const zodSchema = z.object({ count: z.number().int().positive() });
+  const sdkTools = buildSdkTools(
+    [
+      {
+        name: 'sample_tool',
+        description: 'Sample tool',
+        inputSchema: { type: 'object', properties: { count: { type: 'number' } }, required: ['count'] },
+        zodSchema,
+        execute: async (args) => `ok:${(args as { count: number }).count}`,
+      },
+    ],
+    () => {}
+  );
+  assert.equal(sdkTools.length, 1);
+  assert.equal(sdkTools[0].name, 'sample_tool');
+  const invalidRes = await sdkTools[0].handler!({ count: -1 }, {
+    sessionId: 's1',
+    toolCallId: 'tc1',
+    toolName: 'sample_tool',
+    arguments: { count: -1 },
+  });
+  assert.equal((invalidRes as { resultType?: string }).resultType, 'failure');
+  const validRes = await sdkTools[0].handler!({ count: 3 }, {
+    sessionId: 's1',
+    toolCallId: 'tc2',
+    toolName: 'sample_tool',
+    arguments: { count: 3 },
+  });
+  assert.equal(validRes, 'ok:3');
+
+  // 2. Session lifecycle: append systemMessage, streaming deltas + final message, session.idle, session.error, cleanup
+  let capturedConfig: Record<string, unknown> | undefined;
+  let unsubscribedCount = 0;
+  let disconnectedCount = 0;
+  let shouldEmitError = false;
+  let listener: ((event: unknown) => void) | undefined;
+
+  const mockClient = {
+    start: async () => {},
+    listModels: async () => [],
+    stop: async () => {},
+    forceStop: async () => {},
+    createSession: async (cfg: Record<string, unknown>) => {
+      capturedConfig = cfg;
+      return {
+        on: (cb: (event: unknown) => void) => {
+          listener = cb;
+          return () => {
+            unsubscribedCount += 1;
+            listener = undefined;
+          };
+        },
+        send: async () => {
+          queueMicrotask(() => {
+            if (shouldEmitError) {
+              listener?.({ type: 'session.error', data: { errorType: 'query', message: 'boom' } });
+              return;
+            }
+            listener?.({ type: 'assistant.message_delta', data: { deltaContent: 'Hello ', messageId: 'm1' } });
+            listener?.({ type: 'assistant.message_delta', data: { deltaContent: 'world', messageId: 'm1' } });
+            listener?.({ type: 'assistant.message', data: { content: 'Hello world', messageId: 'm1' } });
+            listener?.({ type: 'session.idle', data: {} });
+          });
+          return 'm1';
+        },
+        abort: async () => {},
+        disconnect: async () => {
+          disconnectedCount += 1;
+        },
+      };
+    },
+  };
+
+  const deltas: string[] = [];
+  const provider = createCopilotCliProvider({
+    modelOverride: 'gpt-4.1',
+    onTextDelta: (d) => deltas.push(d),
+    clientFactory: () => mockClient as never,
+  });
+
+  try {
+    const out = await provider(
+      [
+        { role: 'system', content: 'Guardrail-preserving instructions' },
+        { role: 'user', content: 'Say hi' },
+      ],
+      [],
+      'standard'
+    );
+    assert.equal(out, 'Hello world');
+    assert.deepEqual(deltas, ['Hello ', 'world']);
+    assert.equal(capturedConfig?.streaming, true);
+    assert.deepEqual(capturedConfig?.systemMessage, {
+      mode: 'append',
+      content: 'Guardrail-preserving instructions',
+    });
+    assert.equal(unsubscribedCount, 1);
+    assert.equal(disconnectedCount, 1);
+
+    shouldEmitError = true;
+    await assert.rejects(
+      () => provider([{ role: 'user', content: 'Trigger error' }], [], 'standard'),
+      /boom/
+    );
+    assert.equal(unsubscribedCount, 2);
+    assert.equal(disconnectedCount, 2);
+  } finally {
+    await provider.dispose();
+  }
+});

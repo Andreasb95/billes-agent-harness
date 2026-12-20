@@ -19,13 +19,27 @@ export type { UiEvent } from './uiEvents';
 
 function inferStageIndex(status: string): number {
   const s = status.toLowerCase();
-  if (s.includes('business developer')) return 0;
-  if (s.includes('architect') || s.includes('branch')) return 1;
-  if (s.includes('shared sandbox')) return 2;
-  if (s.includes('developer') || s.includes('compiling')) return 3;
-  if (s.includes('tester') || s.includes('validation') || s.includes('apex tests')) return 4;
-  if (s.includes('reviewer') || s.includes('quality') || s.includes('pushing')) return 5;
-  if (s.includes('deploy')) return 6;
+  if (s.includes('business developer')) {
+    return 0;
+  }
+  if (s.includes('architect') || s.includes('branch')) {
+    return 1;
+  }
+  if (s.includes('shared sandbox')) {
+    return 2;
+  }
+  if (s.includes('developer') || s.includes('compiling')) {
+    return 3;
+  }
+  if (s.includes('tester') || s.includes('validation') || s.includes('apex tests')) {
+    return 4;
+  }
+  if (s.includes('reviewer') || s.includes('quality') || s.includes('pushing')) {
+    return 5;
+  }
+  if (s.includes('deploy')) {
+    return 6;
+  }
   return -1;
 }
 
@@ -166,7 +180,9 @@ export class WebUiHostAdapter implements IdeHostAdapter {
 
   resolveGate(gateId: string, value: unknown): boolean {
     const resolver = this.pendingGates.get(gateId);
-    if (!resolver) return false;
+    if (!resolver) {
+      return false;
+    }
     this.pendingGates.delete(gateId);
     this.emitEvent({ type: 'gate_resolved', gateId });
     resolver(value);

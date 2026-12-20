@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { CommandPalette } from './components/CommandPalette';
 import { GateModal, SettingsModal } from './components/Modals';
+import { AgentsSkillsView } from './components/AgentsSkillsView';
 import { AllowlistView } from './components/AllowlistView';
 import { WritePathsView } from './components/WritePathsView';
 import { HistoryView } from './components/HistoryView';
@@ -93,6 +94,8 @@ export const App: React.FC = () => {
   const [projectBarOpen, setProjectBarOpen] = useState(false);
   const [isStopping, setIsStopping] = useState(false);
   const [cmdkOpen, setCmdkOpen] = useState(false);
+  const [updateAvailableVersion, setUpdateAvailableVersion] = useState<string | undefined>(undefined);
+  const [isUpdating, setIsUpdating] = useState(false);
 
   const showToast = useCallback((message: string, variant: ToastItem['variant'] = 'info') => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -101,6 +104,72 @@ export const App: React.FC = () => {
       setState((prev) => ({ ...prev, toasts: prev.toasts.filter((t) => t.id !== id) }));
     }, 3200);
   }, []);
+
+  const refreshLiveModels = useCallback(async (targetProvider?: string) => {
+    if (getTransport() !== 'http') {
+      return;
+    }
+    const prov = targetProvider || state.qualityConfig?.provider || 'copilot';
+    try {
+      const res = await fetchFromHost<{ provider?: string; models?: AppState['availableModels'] }>(
+        `/api/models?provider=${encodeURIComponent(prov)}&live=${prov === 'copilot' ? 'true' : 'false'}`
+      );
+      if (res?.models && res.models.length > 0) {
+        setState((prev) => ({ ...prev, availableModels: res.models! }));
+      }
+    } catch {
+      // Fall back to static models silently if Copilot CLI is unavailable
+    }
+  }, [state.qualityConfig?.provider]);
+
+  useEffect(() => {
+    if (getTransport() !== 'http') {
+      return;
+    }
+    const activeProv = state.qualityConfig?.provider || 'copilot';
+    if (activeProv === 'copilot') {
+      void refreshLiveModels('copilot');
+    }
+  }, [state.qualityConfig?.provider, refreshLiveModels]);
+
+  useEffect(() => {
+    if (getTransport() !== 'http') {
+      return;
+    }
+    let cancelled = false;
+    void fetchFromHost<{ updateAvailable?: boolean; latestVersion?: string }>('/api/update/check')
+      .then((res) => {
+        if (!cancelled && res?.updateAvailable && res.latestVersion) {
+          setUpdateAvailableVersion(res.latestVersion);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleApplyUpdate = async () => {
+    if (getTransport() !== 'http' || isUpdating) {
+      return;
+    }
+    setIsUpdating(true);
+    try {
+      const res = await fetchFromHost<{ updated?: boolean; message?: string; error?: string }>('/api/update/apply', {
+        method: 'POST',
+      });
+      if (res?.error) {
+        showToast(res.error, 'error');
+        return;
+      }
+      setUpdateAvailableVersion(undefined);
+      showToast(`${res?.message ?? 'Updated.'} Restart the UI to load the new version.`, 'success');
+    } catch (err: unknown) {
+      showToast(err instanceof Error ? err.message : 'Update failed.', 'error');
+    } finally {
+      setIsUpdating(false);
+    }
+  };
 
   useEffect(() => {
     document.body.classList.toggle('sidebar-collapsed', state.sidebarCollapsed);
@@ -163,6 +232,8 @@ export const App: React.FC = () => {
             modelOverride: ev.modelOverride,
             availableProviders: ev.availableProviders || prev.availableProviders,
             availableModels: ev.availableModels || prev.availableModels,
+            availableSkills: (ev.availableSkills as AppState['availableSkills']) ?? prev.availableSkills,
+            rolePolicies: (ev.rolePolicies as AppState['rolePolicies']) ?? prev.rolePolicies,
             evalScenarios: ev.evalScenarios || prev.evalScenarios,
             latestEvalReport: ev.latestEvalReport ?? prev.latestEvalReport,
             improvements: ev.improvements || prev.improvements,
@@ -421,7 +492,9 @@ export const App: React.FC = () => {
   }, [navigateTo]);
 
   const handleSetWorkspace = async (root: string) => {
-    if (getTransport() === 'vscode') return;
+    if (getTransport() === 'vscode') {
+      return;
+    }
     try {
       const ctx = await fetchFromHost<Record<string, unknown>>('/api/workspace', {
         method: 'POST',
@@ -435,7 +508,9 @@ export const App: React.FC = () => {
   };
 
   const handleBrowseFolder = async () => {
-    if (getTransport() === 'vscode') return;
+    if (getTransport() === 'vscode') {
+      return;
+    }
     try {
       const res = await fetchFromHost<{ cancelled?: boolean } & Record<string, unknown>>('/api/browse-folder', {
         method: 'POST',
@@ -597,6 +672,9 @@ export const App: React.FC = () => {
           onToggleCollapse={toggleSidebarCollapse}
           onToggleTheme={toggleTheme}
           onOpenSettings={handleOpenSettings}
+          updateAvailableVersion={updateAvailableVersion}
+          isUpdating={isUpdating}
+          onApplyUpdate={handleApplyUpdate}
         />
 
         <div className="main-wrapper">
@@ -804,6 +882,38 @@ export const App: React.FC = () => {
               />
             )}
 
+            {state.activeNav === 'agents' && (
+              <AgentsSkillsView
+                qualityConfig={state.qualityConfig}
+                availableModels={state.availableModels}
+                availableSkills={state.availableSkills}
+                rolePolicies={state.rolePolicies}
+                onSaveFlowConfig={async (agents, roleModels) => {
+                  const baseCfg = state.qualityConfig || ({} as HarnessConfig);
+                  const existingModels = baseCfg.models || {};
+                  const hasAnyModelCfg =
+                    Boolean(existingModels.fast) ||
+                    Boolean(existingModels.standard) ||
+                    Boolean(existingModels.reasoning) ||
+                    Object.keys(roleModels).length > 0;
+                  const nextModels = hasAnyModelCfg
+                    ? {
+                        ...(existingModels.fast ? { fast: existingModels.fast } : {}),
+                        ...(existingModels.standard ? { standard: existingModels.standard } : {}),
+                        ...(existingModels.reasoning ? { reasoning: existingModels.reasoning } : {}),
+                        ...(Object.keys(roleModels).length > 0 ? { roles: roleModels } : {}),
+                      }
+                    : undefined;
+                  const nextCfg: HarnessConfig = {
+                    ...baseCfg,
+                    models: nextModels,
+                    agents,
+                  };
+                  await handleSaveConfig(nextCfg, state.modelOverride);
+                }}
+              />
+            )}
+
             {state.activeNav === 'sandbox' && (
               <SandboxView
                 qualityConfig={state.qualityConfig}
@@ -895,6 +1005,7 @@ export const App: React.FC = () => {
         onePasswordStatus={state.onePasswordStatus}
         onClose={() => setState((p) => ({ ...p, settingsOpen: false }))}
         onSaveConfig={handleSaveConfig}
+        onRefreshModels={refreshLiveModels}
       />
 
       <CommandPalette

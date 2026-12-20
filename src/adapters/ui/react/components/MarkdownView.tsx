@@ -73,7 +73,9 @@ export function renderMarkdownToHtml(md: string): string {
   };
 
   const flushTable = () => {
-    if (tableRows.length === 0) return;
+    if (tableRows.length === 0) {
+      return;
+    }
     let html = '<table><thead><tr>';
     const headers = tableRows[0];
     headers.forEach((h) => {
@@ -201,11 +203,17 @@ export const MarkdownView: React.FC<{ content: string; className?: string; isStr
     const html = useMemo(() => renderMarkdownToHtml(throttledContent), [throttledContent]);
 
     useEffect(() => {
-      if (isStreaming) return;
+      if (isStreaming) {
+        return;
+      }
       const el = ref.current;
-      if (!el || typeof window === 'undefined' || !window.mermaid) return;
+      if (!el || typeof window === 'undefined' || !window.mermaid) {
+        return;
+      }
       const nodes = el.querySelectorAll('.mermaid:not([data-processed="true"])');
-      if (!nodes || nodes.length === 0) return;
+      if (!nodes || nodes.length === 0) {
+        return;
+      }
       try {
         const theme = document.documentElement.getAttribute('data-theme') === 'light' ? 'default' : 'dark';
         window.mermaid.initialize({ startOnLoad: false, theme, securityLevel: 'loose' });

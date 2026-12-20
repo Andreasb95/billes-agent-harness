@@ -247,19 +247,27 @@ export async function runEvalSuite(options?: RunEvalSuiteOptions): Promise<{
           }
         },
         requestApproval: async (_title: string, _desc: string, opts?: ApprovalOptions) => {
-          if (opts?.gateMeta?.isDeployGate) return false;
+          if (opts?.gateMeta?.isDeployGate) {
+            return false;
+          }
           return true;
         },
         requestReviewGate: async (_title: string, _desc: string, opts?: ApprovalOptions) => {
-          if (opts?.gateMeta?.isDeployGate) return { action: 'cancel' };
+          if (opts?.gateMeta?.isDeployGate) {
+            return { action: 'cancel' };
+          }
           return { action: 'approve' };
         },
         promptInput: async (_title, _prompt, promptOpts) => {
           if (!options?.devOrg && promptOpts?.choices?.includes(SKIP_ORG_CHOICE)) {
             return SKIP_ORG_CHOICE;
           }
-          if (promptOpts?.defaultValue) return promptOpts.defaultValue;
-          if (promptOpts?.choices && promptOpts.choices.length > 0) return promptOpts.choices[0];
+          if (promptOpts?.defaultValue) {
+            return promptOpts.defaultValue;
+          }
+          if (promptOpts?.choices && promptOpts.choices.length > 0) {
+            return promptOpts.choices[0];
+          }
           return SKIP_ORG_CHOICE;
         },
         generateCompletion: async (
@@ -386,7 +394,9 @@ export async function loadLatestEvalReport(workspaceRoot: string): Promise<EvalS
   const dir = path.join(workspaceRoot, '.harness', 'evals');
   try {
     const files = (await fs.readdir(dir)).filter((f) => f.startsWith('eval-') && f.endsWith('.json')).sort().reverse();
-    if (files.length === 0) return undefined;
+    if (files.length === 0) {
+      return undefined;
+    }
     const raw = await fs.readFile(path.join(dir, files[0]), 'utf-8');
     return JSON.parse(raw) as EvalSuiteReport;
   } catch {

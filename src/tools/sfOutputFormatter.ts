@@ -15,12 +15,16 @@ export function parseJsonOrText(stdout: string, stderr: string, exitCode: number
 }
 
 export function compressSoqlResult(parsed: unknown, maxRecords = 50): unknown {
-  if (!parsed || typeof parsed !== 'object') return parsed;
+  if (!parsed || typeof parsed !== 'object') {
+    return parsed;
+  }
   const obj = parsed as {
     status?: number;
     result?: { totalSize?: number; done?: boolean; records?: Array<Record<string, unknown>> };
   };
-  if (!obj.result?.records || !Array.isArray(obj.result.records)) return parsed;
+  if (!obj.result?.records || !Array.isArray(obj.result.records)) {
+    return parsed;
+  }
 
   const cleaned = obj.result.records.slice(0, maxRecords).map((rec) => {
     const { attributes: _attr, ...rest } = rec;
@@ -36,7 +40,9 @@ export function compressSoqlResult(parsed: unknown, maxRecords = 50): unknown {
 }
 
 export function compressDeployValidationResult(parsed: unknown): unknown {
-  if (!parsed || typeof parsed !== 'object') return parsed;
+  if (!parsed || typeof parsed !== 'object') {
+    return parsed;
+  }
   const obj = parsed as {
     status?: number;
     message?: string;
@@ -56,7 +62,9 @@ export function compressDeployValidationResult(parsed: unknown): unknown {
       };
     };
   };
-  if (!obj.result) return parsed;
+  if (!obj.result) {
+    return parsed;
+  }
   const r = obj.result;
   return {
     status: obj.status,
@@ -78,7 +86,9 @@ export function compressDeployValidationResult(parsed: unknown): unknown {
 }
 
 export function compressApexTestResult(parsed: unknown): unknown {
-  if (!parsed || typeof parsed !== 'object') return parsed;
+  if (!parsed || typeof parsed !== 'object') {
+    return parsed;
+  }
   const obj = parsed as {
     status?: number;
     message?: string;
@@ -87,7 +97,9 @@ export function compressApexTestResult(parsed: unknown): unknown {
       tests?: Array<{ FullName?: string; Outcome?: string; Message?: string; StackTrace?: string }>;
     };
   };
-  if (!obj.result?.tests) return parsed;
+  if (!obj.result?.tests) {
+    return parsed;
+  }
   const failures = obj.result.tests
     .filter((t) => t.Outcome && t.Outcome !== 'Pass')
     .slice(0, 30);

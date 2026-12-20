@@ -13,6 +13,7 @@ import { createUnifiedLlmProvider, resolveProviderName } from '../../providers/p
 import { loadLastWorkspaceRoot, saveLastWorkspaceRoot } from '../../core/uiStateStore';
 import { startWebUiServer } from '../ui/webUiServer';
 import { startMcpServer } from '../mcp/mcpServer';
+import { applyGitHubReleaseUpdate, checkForGitHubReleaseUpdate } from '../../core/selfUpdater';
 import { CliHostAdapter } from './cliHostAdapter';
 
 function getFlagValue(args: string[], flag: string): string | undefined {
@@ -54,9 +55,34 @@ async function main() {
         '  billes-harness eval               Run the 6-scenario Billes Agent Harness benchmark evaluation suite',
         '  billes-harness eval --replay <p>  Re-run a recorded run against evals with current model/skills',
         '  billes-harness eval --list        List all available Salesforce benchmark scenarios',
+        '  billes-harness update [--check]   Check for and install the latest GitHub Release',
         '  billes-harness                    Start in interactive terminal mode',
       ].join('\n')
     );
+    return;
+  }
+
+  if (args[0] === 'update') {
+    const checkOnly = args.includes('--check');
+    if (checkOnly) {
+      const status = await checkForGitHubReleaseUpdate();
+      if (status.updateAvailable) {
+        console.log(
+          `Update available: v${status.currentVersion} -> v${status.latestVersion} (${status.releaseUrl})`
+        );
+        console.log('Run "billes-harness update" to install.');
+      } else {
+        console.log(`Billes Agent Harness is up to date (v${status.currentVersion}).`);
+      }
+      return;
+    }
+
+    console.log('Checking GitHub Releases for updates...');
+    const result = await applyGitHubReleaseUpdate();
+    console.log(result.message);
+    if (result.dependenciesUpdated) {
+      console.log('Updated production dependencies via npm install --omit=dev.');
+    }
     return;
   }
 

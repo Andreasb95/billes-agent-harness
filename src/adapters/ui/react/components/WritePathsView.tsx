@@ -14,7 +14,9 @@ export const WritePathsView: React.FC<WritePathsViewProps> = ({ qualityConfig, o
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    if (!sb) return;
+    if (!sb) {
+      return;
+    }
     setReadwritePaths(sb.readwritePaths || []);
   }, [sb]);
 
@@ -22,7 +24,9 @@ export const WritePathsView: React.FC<WritePathsViewProps> = ({ qualityConfig, o
 
   const addItems = (raw: string) => {
     const incoming = parseCsv(raw);
-    if (incoming.length === 0) return;
+    if (incoming.length === 0) {
+      return;
+    }
     setReadwritePaths((prev) => {
       const next = [...prev];
       for (const item of incoming) {

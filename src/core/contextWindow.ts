@@ -39,14 +39,18 @@ export interface ContextWindowBreakdown {
  * Rough token estimator (~4 chars per token).
  */
 export function estimateTokens(text: string): number {
-  if (!text) return 0;
+  if (!text) {
+    return 0;
+  }
   return Math.ceil(text.length / 4);
 }
 
 function splitSystemContentParts(messages: ChatMessage[]): ContextWindowDetailItem[] {
   const parts: ContextWindowDetailItem[] = [];
   const systemMsgs = messages.filter((m) => m.role === 'system');
-  if (systemMsgs.length === 0) return parts;
+  if (systemMsgs.length === 0) {
+    return parts;
+  }
 
   const combined = systemMsgs.map((m) => m.content).join('\n\n');
   const lines = combined.split(/\r?\n/);
@@ -55,7 +59,9 @@ function splitSystemContentParts(messages: ChatMessage[]): ContextWindowDetailIt
 
   const flush = () => {
     const text = buffer.join('\n').trim();
-    if (!text) return;
+    if (!text) {
+      return;
+    }
     const tokens = estimateTokens(text);
     const existing = parts.find((p) => p.name === currentLabel);
     if (existing) existing.tokens += tokens;
