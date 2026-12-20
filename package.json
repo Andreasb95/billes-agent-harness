@@ -11,7 +11,7 @@
   },
   "engines": {
     "vscode": "^1.98.0",
-    "node": ">=20.0.0"
+    "node": ">=26.0.0"
   },
   "categories": [
     "AI",
@@ -75,7 +75,7 @@
     "build:prod": "node esbuild.config.mjs --production",
     "watch": "node esbuild.config.mjs --watch",
     "typecheck": "tsc --noEmit",
-    "test": "node esbuild.config.mjs && esbuild test/*.test.ts --bundle --platform=node --target=node20 --format=cjs --outdir=dist/tests --out-extension:.js=.cjs && node --test dist/tests/*.test.cjs",
+    "test": "node esbuild.config.mjs && esbuild test/*.test.ts --bundle --platform=node --target=node26 --format=cjs --outdir=dist/tests --out-extension:.js=.cjs && node --test dist/tests/*.test.cjs",
     "sync:skills": "node scripts/sync-sf-skills.mjs",
     "vscode:prepublish": "npm run build:prod",
     "package:vsix": "npx @vscode/vsce package --no-dependencies",

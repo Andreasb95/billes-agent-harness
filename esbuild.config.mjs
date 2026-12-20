@@ -7,7 +7,7 @@ const isProduction = process.argv.includes('--production');
 const sharedConfig = {
   bundle: true,
   platform: 'node',
-  target: 'node20',
+  target: 'node26',
   format: 'cjs',
   sourcemap: !isProduction,
   minify: isProduction,
@@ -30,7 +30,7 @@ const targets = [
   {
     bundle: true,
     platform: 'browser',
-    target: 'es2022',
+    target: 'es2024',
     format: 'iife',
     sourcemap: false,
     minify: isProduction,
