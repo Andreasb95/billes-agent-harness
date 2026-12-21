@@ -1,27 +1,20 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import * as Dialog from '@radix-ui/react-dialog';
+import React, { useMemo, useState } from 'react';
 import {
-  Activity,
-  AlertCircle,
+  ArrowUpRight,
   Check,
-  ChevronLeft,
-  ChevronRight,
-  Code2,
+  ChevronDown,
   Copy,
   FilePlus2,
   GitBranch,
   Lightbulb,
   PenLine,
+  RefreshCw,
   RotateCcw,
   Search,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
-  RefreshCw,
   X,
-  Zap,
-  CheckCircle2,
-  ArrowUpRight,
 } from 'lucide-react';
 import { ImprovementProposal, SpecSummary } from '../types';
 import { MarkdownView } from './MarkdownView';
@@ -30,7 +23,11 @@ interface ImprovementsViewProps {
   proposals: ImprovementProposal[];
   specs?: SpecSummary[];
   onRefresh: () => void;
-  onUpdateStatus: (id: string, status: 'new' | 'accepted' | 'rejected' | 'implemented', rejectionNote?: string) => Promise<void>;
+  onUpdateStatus: (
+    id: string,
+    status: 'new' | 'accepted' | 'rejected' | 'implemented',
+    rejectionNote?: string
+  ) => Promise<void>;
   onViewSpec?: (id: string) => void;
   onToast?: (msg: string, variant?: 'info' | 'success' | 'error') => void;
 }
@@ -48,7 +45,7 @@ function getChangeMeta(p: ImprovementProposal): {
     return { kind: 'create', badgeText: 'New Skill', targetName: p.targetName };
   }
   if (p.skillAction === 'update' || p.targetType === 'skill') {
-    return { kind: 'update', badgeText: 'Update Existing Skill', targetName: p.targetName };
+    return { kind: 'update', badgeText: 'Skill Update', targetName: p.targetName };
   }
   if (p.targetType === 'guardrail') {
     return { kind: 'guardrail', badgeText: 'Guardrail', targetName: p.targetName };
@@ -59,7 +56,7 @@ function getChangeMeta(p: ImprovementProposal): {
   return { kind: 'prompt', badgeText: 'Agent Prompt', targetName: p.targetName };
 }
 
-function ChangeKindIcon({ kind, size = 16 }: { kind: ChangeKind; size?: number }) {
+function ChangeKindIcon({ kind, size = 14 }: { kind: ChangeKind; size?: number }) {
   switch (kind) {
     case 'create':
       return <FilePlus2 size={size} strokeWidth={1.9} aria-hidden="true" />;
@@ -75,13 +72,9 @@ function ChangeKindIcon({ kind, size = 16 }: { kind: ChangeKind; size?: number }
 }
 
 function formatShortDate(iso?: string): string {
-  if (!iso) {
-    return '';
-  }
+  if (!iso) return '';
   const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) {
-    return '';
-  }
+  if (Number.isNaN(d.getTime())) return '';
   return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
 
@@ -99,8 +92,9 @@ export const ImprovementsView: React.FC<ImprovementsViewProps> = ({
   const [flowFilter, setFlowFilter] = useState('all');
   const [sortBy, setSortBy] = useState<'priority' | 'newest'>('priority');
   const [showFilters, setShowFilters] = useState(false);
-  const [modalProposalId, setModalProposalId] = useState<string | null>(null);
-  const [rejectionNote, setRejectionNote] = useState('');
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [rejectingId, setRejectingId] = useState<string | null>(null);
+  const [rejectionNotes, setRejectionNotes] = useState<Record<string, string>>({});
   const [updatingId, setUpdatingId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
@@ -115,20 +109,12 @@ export const ImprovementsView: React.FC<ImprovementsViewProps> = ({
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     const list = proposals.filter((p) => {
-      if (statusFilter !== 'all' && p.status !== statusFilter) {
-        return false;
-      }
-      if (typeFilter !== 'all' && p.targetType !== typeFilter) {
-        return false;
-      }
-      if (flowFilter !== 'all' && p.source.flowType !== flowFilter) {
-        return false;
-      }
+      if (statusFilter !== 'all' && p.status !== statusFilter) return false;
+      if (typeFilter !== 'all' && p.targetType !== typeFilter) return false;
+      if (flowFilter !== 'all' && p.source.flowType !== flowFilter) return false;
       if (q) {
         const hay = `${p.title} ${p.summary} ${p.problemDescription} ${p.proposedChange} ${p.targetName || ''}`.toLowerCase();
-        if (!hay.includes(q)) {
-          return false;
-        }
+        if (!hay.includes(q)) return false;
       }
       return true;
     });
@@ -136,45 +122,17 @@ export const ImprovementsView: React.FC<ImprovementsViewProps> = ({
       if (sortBy === 'priority') {
         const pa = PRIORITY_RANK[a.priority] ?? 9;
         const pb = PRIORITY_RANK[b.priority] ?? 9;
-        if (pa !== pb) {
-          return pa - pb;
-        }
+        if (pa !== pb) return pa - pb;
       }
       return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
     });
   }, [proposals, search, statusFilter, typeFilter, flowFilter, sortBy]);
 
-  const selected = useMemo(
-    () => (modalProposalId ? proposals.find((p) => p.id === modalProposalId) || null : null),
-    [modalProposalId, proposals]
-  );
-  const selectedIndex = selected ? filtered.findIndex((p) => p.id === selected.id) : -1;
-  const matchingSpec = selected ? specs.find((s) => s.id === selected.source.runId) : undefined;
-
-  useEffect(() => {
-    if (!selected) {
-      return;
-    }
-    const handleKey = (e: KeyboardEvent) => {
-      if (document.activeElement?.tagName === 'INPUT') {
-        return;
-      }
-      if (e.key === 'ArrowRight' && selectedIndex >= 0 && selectedIndex < filtered.length - 1) {
-        setRejectionNote('');
-        setModalProposalId(filtered[selectedIndex + 1].id);
-      } else if (e.key === 'ArrowLeft' && selectedIndex > 0) {
-        setRejectionNote('');
-        setModalProposalId(filtered[selectedIndex - 1].id);
-      }
-    };
-    window.addEventListener('keydown', handleKey);
-    return () => window.removeEventListener('keydown', handleKey);
-  }, [selected, selectedIndex, filtered]);
-
-  const openModal = (p: ImprovementProposal) => {
-    setRejectionNote('');
-    setModalProposalId(p.id);
-  };
+  // Auto-expand first item if nothing explicitly toggled and there are items
+  const activeExpandedId = useMemo(() => {
+    if (expandedId !== null) return expandedId;
+    return filtered.length > 0 ? filtered[0].id : null;
+  }, [expandedId, filtered]);
 
   const handleStatusChange = async (
     id: string,
@@ -185,113 +143,100 @@ export const ImprovementsView: React.FC<ImprovementsViewProps> = ({
     try {
       await onUpdateStatus(id, status, note);
       if (status === 'rejected') {
-        setRejectionNote('');
-        setModalProposalId(null);
+        setRejectingId(null);
       }
     } finally {
       setUpdatingId(null);
     }
   };
 
+  const handleCopy = async (id: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(id);
+      onToast?.('Copied proposed change', 'success');
+      setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1800);
+    } catch {
+      onToast?.('Could not copy to clipboard', 'error');
+    }
+  };
+
   const hasActiveFilter = statusFilter !== 'all' || typeFilter !== 'all' || flowFilter !== 'all' || search.trim() !== '';
+  const implementedTotal = statusCounts.implemented + statusCounts.accepted;
 
   return (
     <section id="view-improvements" className="view-section active">
-      <div className="run-telemetry-strip">
-        <div className="telemetry-metric">
-          <span className="telemetry-label">New</span>
-          <span className="telemetry-value">{statusCounts.new}</span>
-        </div>
-        <div className="telemetry-metric">
-          <span className="telemetry-label">Accepted</span>
-          <span className="telemetry-value">{statusCounts.accepted}</span>
-        </div>
-        <div className="telemetry-metric">
-          <span className="telemetry-label">Implemented</span>
-          <span className="telemetry-value" style={{ color: 'var(--status-success-text)' }}>{statusCounts.implemented}</span>
-        </div>
-        <div className="telemetry-metric">
-          <span className="telemetry-label">Rejected</span>
-          <span className="telemetry-value">{statusCounts.rejected}</span>
-        </div>
-      </div>
-
-      <div className="imp-shell">
-        {/* Top Header */}
-        <div className="imp-page-head">
-          <div className="imp-page-head-left">
-            <div className="imp-page-icon" aria-hidden="true">
-              <Sparkles size={18} strokeWidth={2} />
-            </div>
-            <div>
-              <h2 className="imp-page-title">Identified Improvements</h2>
-              <p className="imp-page-sub">Review post-run skill updates, new skills, and friction insights.</p>
-            </div>
-          </div>
-
-          <div className="imp-topbar-controls">
-            <div className="imp-search-wrap">
-              <Search className="imp-search-icon" size={14} strokeWidth={2} aria-hidden="true" />
-              <input
-                id="impSearchInput"
-                className="imp-search-compact"
-                type="search"
-                placeholder="Search changes..."
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-              />
+      <div className="imp-min-container">
+        {/* Minimal Top Bar: Underline Queue Tabs + Quiet Controls */}
+        <div className="imp-min-header">
+          <div className="imp-min-top-row">
+            <div className="imp-min-tabs" role="tablist" aria-label="Improvement queues">
+              {([
+                { id: 'new', label: 'Pending', count: statusCounts.new },
+                { id: 'implemented', label: 'Applied', count: statusCounts.implemented },
+                { id: 'accepted', label: 'Accepted', count: statusCounts.accepted },
+                { id: 'rejected', label: 'Dismissed', count: statusCounts.rejected },
+                { id: 'all', label: 'All', count: statusCounts.all },
+              ] as const).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={statusFilter === tab.id}
+                  className={`imp-min-tab${statusFilter === tab.id ? ' active' : ''}`}
+                  onClick={() => {
+                    setStatusFilter(tab.id);
+                    setExpandedId(null);
+                  }}
+                >
+                  <span>{tab.label}</span>
+                  <span className="imp-min-tab-count">({tab.count})</span>
+                </button>
+              ))}
             </div>
 
-            <button
-              type="button"
-              className={`imp-ghost-btn${showFilters ? ' active' : ''}`}
-              onClick={() => setShowFilters((v) => !v)}
-              title="Toggle filters and sorting"
-            >
-              <SlidersHorizontal size={13} strokeWidth={2} aria-hidden="true" />
-              <span>Filter</span>
-            </button>
-
-            <button id="impRefreshBtn" className="imp-ghost-btn" type="button" onClick={onRefresh} title="Refresh proposals">
-              <RefreshCw size={13} strokeWidth={2} aria-hidden="true" />
-              <span>Refresh</span>
-            </button>
-          </div>
-        </div>
-
-        {/* Segmented Control */}
-        <div className="imp-segmented-bar">
-          <div className="imp-segmented-group" role="tablist" aria-label="Filter proposals by status">
-            {([
-              { id: 'new', label: 'New', dot: 'status-new' },
-              { id: 'accepted', label: 'Accepted', dot: 'status-accepted' },
-              { id: 'implemented', label: 'Implemented', dot: 'status-implemented' },
-              { id: 'rejected', label: 'Rejected', dot: 'status-rejected' },
-              { id: 'all', label: 'All', dot: '' },
-            ] as const).map((tab) => (
+            <div className="imp-min-actions">
+              <div className="imp-min-search-wrap">
+                <Search className="imp-min-search-icon" size={13} strokeWidth={2} aria-hidden="true" />
+                <input
+                  id="impSearchInput"
+                  className="imp-min-search"
+                  type="search"
+                  placeholder="Filter queue..."
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                />
+              </div>
               <button
-                key={tab.id}
                 type="button"
-                role="tab"
-                aria-selected={statusFilter === tab.id}
-                className={`imp-seg-tab${statusFilter === tab.id ? ' active' : ''}`}
-                onClick={() => setStatusFilter(tab.id)}
+                className={`imp-min-ghost-btn${showFilters ? ' active' : ''}`}
+                onClick={() => setShowFilters((v) => !v)}
+                title="Toggle filters and sorting"
               >
-                {tab.dot && <span className={`imp-status-dot ${tab.dot}`} />}
-                <span>{tab.label}</span>
-                <span className="imp-seg-count">{statusCounts[tab.id]}</span>
+                <SlidersHorizontal size={13} strokeWidth={2} aria-hidden="true" />
+                <span>Filter</span>
               </button>
-            ))}
+              <button
+                id="impRefreshBtn"
+                className="imp-min-refresh-btn"
+                type="button"
+                onClick={onRefresh}
+                title="Refresh proposals"
+              >
+                <RefreshCw size={13} strokeWidth={2} aria-hidden="true" />
+                <span>Refresh</span>
+              </button>
+            </div>
           </div>
 
-          <span className="imp-result-hint">
-            {filtered.length} {filtered.length === 1 ? 'item' : 'items'}
-          </span>
+          <p className="imp-min-quiet-line mono">
+            {statusCounts.new} pending &middot; {implementedTotal} applied &middot; {statusCounts.rejected} dismissed &middot; showing {filtered.length} {filtered.length === 1 ? 'item' : 'items'}
+          </p>
         </div>
 
         {/* Collapsible Extra Filters */}
         {showFilters && (
-          <div className="imp-filters-row imp-filters-compact">
+          <div className="imp-filters-row imp-filters-compact" style={{ marginBottom: 12 }}>
             <select id="impTypeFilter" value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)}>
               <option value="all">All Targets</option>
               <option value="skill">Skill</option>
@@ -305,33 +250,37 @@ export const ImprovementsView: React.FC<ImprovementsViewProps> = ({
               <option value="System Design">System Design</option>
               <option value="Build on the Go">Build on the Go</option>
             </select>
-            <select id="impSortSelect" aria-label="Sort proposals" value={sortBy} onChange={(e) => setSortBy(e.target.value as 'priority' | 'newest')}>
+            <select
+              id="impSortSelect"
+              aria-label="Sort proposals"
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as 'priority' | 'newest')}
+            >
               <option value="priority">Sort: Priority</option>
               <option value="newest">Sort: Newest</option>
             </select>
           </div>
         )}
 
-        {/* Unified 2026 Hairline List */}
-        <div id="improvementsList" className="imp-surface-list">
+        {/* Hairline Accordion List */}
+        <div id="improvementsList" className="imp-min-queue">
           {filtered.length === 0 ? (
             <div className="imp-empty-minimal">
               <div className="imp-empty-icon" aria-hidden="true">
                 <Lightbulb size={22} strokeWidth={1.7} />
               </div>
               <div className="imp-empty-title">
-                {proposals.length === 0 ? 'No Identified Changes Yet' : 'No Matching Changes'}
+                {proposals.length === 0 ? 'No improvement proposals yet' : 'No proposals match these filters'}
               </div>
               <div className="imp-empty-desc">
                 {proposals.length === 0
                   ? 'After a workflow completes, the evaluation agent automatically detects friction and suggests new skills or updates here.'
-                  : `Nothing matches your current filter (${statusCounts.all} total in inbox).`}
+                  : 'Try clearing your search or switching to another status tab.'}
               </div>
-              {proposals.length > 0 && hasActiveFilter && (
+              {hasActiveFilter && (
                 <button
                   type="button"
                   className="btn-secondary btn-sm"
-                  style={{ marginTop: 10 }}
                   onClick={() => {
                     setStatusFilter('all');
                     setTypeFilter('all');
@@ -339,357 +288,206 @@ export const ImprovementsView: React.FC<ImprovementsViewProps> = ({
                     setSearch('');
                   }}
                 >
-                  View All ({proposals.length})
+                  Reset filters
                 </button>
               )}
             </div>
           ) : (
-            filtered.map((p) => {
+            filtered.map((p, idx) => {
               const meta = getChangeMeta(p);
-              const dateLabel = formatShortDate(p.createdAt);
+              const isExpanded = activeExpandedId === p.id;
+              const isBusy = updatingId === p.id;
+              const matchingSpec = specs.find((s) => s.id === p.source.runId);
+              const shortCode = `IMP-${String(proposals.length - idx).padStart(3, '0')}`;
+              const dotClass =
+                p.priority === 'high'
+                  ? 'high'
+                  : p.priority === 'medium'
+                    ? 'medium'
+                    : 'low';
+
               return (
-                <button
+                <article
                   key={p.id}
-                  type="button"
-                  className="imp-row"
-                  onClick={() => openModal(p)}
+                  className={`imp-min-row${isExpanded ? ' expanded' : ''}`}
+                  data-expanded={isExpanded ? 'true' : 'false'}
                 >
-                  <div className={`imp-row-glyph kind-${meta.kind}`}>
-                    <ChangeKindIcon kind={meta.kind} size={16} />
-                  </div>
-
-                  <div className="imp-row-body">
-                    <div className="imp-row-top">
-                      <span className="imp-row-title">{p.title}</span>
-                      {p.priority === 'high' && (
-                        <span className="imp-prio-pill" title="High priority">
-                          <span className="imp-prio-dot" />
-                          High
+                  <div className="imp-min-row-head">
+                    <button
+                      type="button"
+                      className="imp-min-toggle"
+                      aria-expanded={isExpanded}
+                      onClick={() => setExpandedId(isExpanded ? '' : p.id)}
+                    >
+                      <span className={`imp-min-dot ${dotClass}`} aria-hidden="true" />
+                      <div className="imp-min-row-text">
+                        <div className="imp-min-title-line">
+                          <span className="imp-min-id mono">{shortCode}</span>
+                          <span className="imp-min-title">{p.title}</span>
+                          <span className="imp-min-kind-pill">
+                            <ChangeKindIcon kind={meta.kind} size={12} />
+                            <span>{meta.badgeText}</span>
+                          </span>
+                        </div>
+                        <span className="imp-min-meta mono">
+                          {meta.targetName ? `${meta.targetName} · ` : ''}
+                          {p.source.flowType}
+                          {p.source.featureTitle ? ` · ${p.source.featureTitle}` : ''}
+                          {p.createdAt ? ` · ${formatShortDate(p.createdAt)}` : ''}
                         </span>
-                      )}
-                    </div>
+                      </div>
+                    </button>
 
-                    <div className="imp-row-meta">
-                      <span className={`imp-kind-label kind-${meta.kind}`}>{meta.badgeText}</span>
-                      {meta.targetName && (
-                        <>
-                          <span className="imp-meta-dot" />
-                          <span className="imp-target-mono">{meta.targetName}</span>
-                        </>
+                    <div className="imp-min-row-controls">
+                      {p.status !== 'implemented' && p.status !== 'rejected' && (
+                        <div className="imp-min-quick-actions">
+                          <button
+                            type="button"
+                            className="imp-min-icon-btn reject"
+                            title="Dismiss"
+                            aria-label={`Dismiss ${p.title}`}
+                            disabled={isBusy}
+                            onClick={() => {
+                              setExpandedId(p.id);
+                              setRejectingId(rejectingId === p.id ? null : p.id);
+                            }}
+                          >
+                            <X size={14} strokeWidth={2.1} aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            className="imp-min-icon-btn approve"
+                            title={
+                              p.skillAction === 'create'
+                                ? 'Create New Skill'
+                                : p.skillAction === 'update'
+                                  ? '+ Add to Existing Skill'
+                                  : 'Approve & Apply'
+                            }
+                            aria-label={`Approve ${p.title}`}
+                            disabled={isBusy}
+                            onClick={() => void handleStatusChange(p.id, 'accepted')}
+                          >
+                            <Check size={14} strokeWidth={2.3} aria-hidden="true" />
+                          </button>
+                        </div>
                       )}
-                      <span className="imp-meta-dot" />
-                      <span>{p.source.flowType}</span>
-                      {dateLabel && (
-                        <>
-                          <span className="imp-meta-dot" />
-                          <span>{dateLabel}</span>
-                        </>
+                      {p.status === 'rejected' && (
+                        <button
+                          type="button"
+                          className="imp-min-ghost-btn"
+                          disabled={isBusy}
+                          onClick={() => void handleStatusChange(p.id, 'new')}
+                        >
+                          <RotateCcw size={12} />
+                          <span>Reopen</span>
+                        </button>
                       )}
+                      <button
+                        type="button"
+                        className="imp-min-chevron-btn"
+                        aria-label={`Toggle details for ${p.title}`}
+                        onClick={() => setExpandedId(isExpanded ? '' : p.id)}
+                      >
+                        <ChevronDown
+                          size={15}
+                          className={`imp-min-chevron${isExpanded ? ' open' : ''}`}
+                          aria-hidden="true"
+                        />
+                      </button>
                     </div>
                   </div>
 
-                  <div className="imp-row-end">
-                    <span className={`imp-status-chip status-${p.status}`}>
-                      <span className={`imp-status-dot status-${p.status}`} />
-                      {p.status}
-                    </span>
-                    <ChevronRight className="imp-row-chevron" size={16} strokeWidth={2} aria-hidden="true" />
-                  </div>
-                </button>
+                  {isExpanded && (
+                    <div className="imp-min-details">
+                      {/* Quiet Left-Border Rationale */}
+                      <div className={`imp-min-rationale ${dotClass}`}>
+                        <div className="imp-min-rationale-head">
+                          <span className="imp-min-kicker">Why proposed</span>
+                          <span className="imp-min-confidence mono">
+                            Priority: {p.priority} &middot; Status: {p.status}
+                          </span>
+                        </div>
+                        <p className="imp-min-summary">{p.summary}</p>
+                        {p.problemDescription && (
+                          <details className="imp-min-evidence-details">
+                            <summary className="imp-min-evidence-summary">
+                              View problem description &amp; run context
+                            </summary>
+                            <div className="imp-min-evidence-box">
+                              <MarkdownView content={p.problemDescription} />
+                              {matchingSpec && onViewSpec && (
+                                <button
+                                  type="button"
+                                  className="imp-min-source-link"
+                                  onClick={() => onViewSpec(matchingSpec.id)}
+                                >
+                                  <span>Open source run ({matchingSpec.featureTitle || matchingSpec.id})</span>
+                                  <ArrowUpRight size={12} />
+                                </button>
+                              )}
+                            </div>
+                          </details>
+                        )}
+                      </div>
+
+                      {/* Quiet Inline Diff / Proposed Change */}
+                      {p.proposedChange && (
+                        <div className="imp-min-diff-wrap">
+                          <div className="imp-min-diff-head">
+                            <span className="mono">Proposed change{meta.targetName ? ` → ${meta.targetName}` : ''}</span>
+                            <button
+                              type="button"
+                              className="imp-min-copy-btn"
+                              onClick={() => void handleCopy(p.id, p.proposedChange)}
+                            >
+                              {copiedId === p.id ? <Check size={12} /> : <Copy size={12} />}
+                              <span>{copiedId === p.id ? 'Copied' : 'Copy'}</span>
+                            </button>
+                          </div>
+                          <pre className="imp-min-diff-pre mono">{p.proposedChange}</pre>
+                        </div>
+                      )}
+
+                      {p.appliedSkillPath && (
+                        <div className="imp-min-applied-note mono">
+                          Applied to: {p.appliedSkillPath}
+                        </div>
+                      )}
+
+                      {rejectingId === p.id && (
+                        <div className="imp-min-reject-bar">
+                          <input
+                            type="text"
+                            placeholder="Optional dismissal note..."
+                            value={rejectionNotes[p.id] || ''}
+                            onChange={(e) =>
+                              setRejectionNotes((prev) => ({ ...prev, [p.id]: e.target.value }))
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                void handleStatusChange(p.id, 'rejected', rejectionNotes[p.id]);
+                              }
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="btn-danger btn-sm"
+                            disabled={isBusy}
+                            onClick={() => void handleStatusChange(p.id, 'rejected', rejectionNotes[p.id])}
+                          >
+                            Confirm Dismiss
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </article>
               );
             })
           )}
         </div>
       </div>
-
-      {/* Radix UI Accessible Modal */}
-      <Dialog.Root
-        open={Boolean(selected)}
-        onOpenChange={(isOpen) => {
-          if (!isOpen) setModalProposalId(null);
-        }}
-      >
-        <Dialog.Portal>
-          <Dialog.Overlay className="imp-radix-overlay" />
-          {selected && (() => {
-            const meta = getChangeMeta(selected);
-            return (
-              <Dialog.Content className="imp-radix-content" aria-describedby={undefined}>
-                <div className="imp-modal-header">
-                  <div className="imp-modal-head-left">
-                    <div className={`imp-row-glyph imp-modal-glyph kind-${meta.kind}`}>
-                      <ChangeKindIcon kind={meta.kind} size={20} />
-                    </div>
-                    <div className="imp-modal-title-wrap">
-                      <div className="imp-modal-badges">
-                        <span className={`imp-change-badge kind-${meta.kind}`}>
-                          <ChangeKindIcon kind={meta.kind} size={12} />
-                          <span>{meta.badgeText}</span>
-                        </span>
-                        {meta.targetName && <code className="imp-target-chip">{meta.targetName}</code>}
-                        <span className={`imp-status-chip status-${selected.status}`}>
-                          <span className={`imp-status-dot status-${selected.status}`} />
-                          {selected.status}
-                        </span>
-                        {selected.priority === 'high' && (
-                          <span className="imp-prio-pill">
-                            <span className="imp-prio-dot" />
-                            High Priority
-                          </span>
-                        )}
-                      </div>
-                      <Dialog.Title className="imp-modal-title">{selected.title}</Dialog.Title>
-                      <div className="imp-detail-submeta">
-                        <span className="imp-submeta-item">
-                          <Zap size={12} strokeWidth={2} aria-hidden="true" />
-                          {selected.source.flowType}
-                        </span>
-                        {selected.source.stage && (
-                          <>
-                            <span>&middot;</span>
-                            <span>Stage: {selected.source.stage}</span>
-                          </>
-                        )}
-                        <span>&middot;</span>
-                        <span>
-                          Run:{' '}
-                          {matchingSpec && onViewSpec ? (
-                            <button
-                              type="button"
-                              className="imp-run-link"
-                              onClick={() => {
-                                setModalProposalId(null);
-                                onViewSpec(matchingSpec.id);
-                              }}
-                            >
-                              <span>{selected.source.runId}</span>
-                              <ArrowUpRight size={12} strokeWidth={2} aria-hidden="true" />
-                            </button>
-                          ) : (
-                            <code>{selected.source.runId}</code>
-                          )}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="imp-modal-nav">
-                    {filtered.length > 1 && selectedIndex >= 0 && (
-                      <div className="imp-modal-pager" title="Use Left/Right arrow keys to navigate">
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          disabled={selectedIndex <= 0}
-                          onClick={() => openModal(filtered[selectedIndex - 1])}
-                          aria-label="Previous proposal"
-                        >
-                          <ChevronLeft size={15} strokeWidth={2} />
-                        </button>
-                        <span className="imp-pager-count">{selectedIndex + 1} / {filtered.length}</span>
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          disabled={selectedIndex >= filtered.length - 1}
-                          onClick={() => openModal(filtered[selectedIndex + 1])}
-                          aria-label="Next proposal"
-                        >
-                          <ChevronRight size={15} strokeWidth={2} />
-                        </button>
-                      </div>
-                    )}
-                    <Dialog.Close asChild>
-                      <button
-                        type="button"
-                        className="icon-btn imp-close-btn"
-                        aria-label="Close modal (Esc)"
-                        title="Close (Esc)"
-                      >
-                        <X size={18} strokeWidth={2} />
-                      </button>
-                    </Dialog.Close>
-                  </div>
-                </div>
-
-                <div className="imp-modal-body">
-                  {selected.status === 'rejected' && selected.rejectionNote && (
-                    <div className="imp-rejection-note">
-                      <strong>Rejection note:</strong> {selected.rejectionNote}
-                    </div>
-                  )}
-
-                  <div className="imp-modal-section">
-                    <div className="imp-section-head">
-                      <AlertCircle size={14} strokeWidth={2} aria-hidden="true" />
-                      <span>Why This Change Was Identified</span>
-                    </div>
-                    <p className="imp-problem-text">{selected.problemDescription}</p>
-                  </div>
-
-                  {selected.frictionMoments.length > 0 && (
-                    <details className="imp-evidence-card" open={selected.frictionMoments.length <= 2}>
-                      <summary className="imp-section-head">
-                        <Activity size={14} strokeWidth={2} aria-hidden="true" />
-                        <span>Captured Friction Evidence</span>
-                        <span className="imp-seg-count">{selected.frictionMoments.length}</span>
-                      </summary>
-                      <div className="imp-moments-list" style={{ marginTop: 10 }}>
-                        {selected.frictionMoments.map((m) => (
-                          <div key={m.id} className="imp-moment-item">
-                            <div className="imp-moment-head">
-                              <span>{m.kind}{m.role ? ` · ${m.role}` : ''} ({m.stage})</span>
-                              <span>{new Date(m.timestamp).toLocaleTimeString()}</span>
-                            </div>
-                            <div style={{ fontSize: '0.83rem', fontWeight: 500 }}>{m.summary}</div>
-                            {m.evidence && <pre className="imp-moment-evidence">{m.evidence}</pre>}
-                          </div>
-                        ))}
-                      </div>
-                    </details>
-                  )}
-
-                  <div className="imp-modal-section">
-                    <div className="imp-patch-header">
-                      <div className="imp-section-head" style={{ margin: 0 }}>
-                        <Code2 size={14} strokeWidth={2} aria-hidden="true" />
-                        <span>Proposed Change</span>
-                      </div>
-                      <button
-                        type="button"
-                        className="imp-ghost-btn"
-                        onClick={() => {
-                          navigator.clipboard
-                            ?.writeText(selected.proposedChange || '')
-                            .then(() => {
-                              setCopiedId(selected.id);
-                              setTimeout(() => setCopiedId((cur) => (cur === selected.id ? null : cur)), 1500);
-                              onToast?.('Proposed change copied.', 'success');
-                            })
-                            .catch(() => {});
-                        }}
-                      >
-                        {copiedId === selected.id ? (
-                          <>
-                            <Check size={12} strokeWidth={2.4} />
-                            <span>Copied</span>
-                          </>
-                        ) : (
-                          <>
-                            <Copy size={12} strokeWidth={2} />
-                            <span>Copy</span>
-                          </>
-                        )}
-                      </button>
-                    </div>
-                    <div className="imp-patch-block" style={{ marginTop: 8 }}>
-                      <MarkdownView content={selected.proposedChange} />
-                    </div>
-                  </div>
-
-                  {selected.evalGateResult && (
-                    <div className="imp-modal-section" style={{ marginTop: 14 }}>
-                      <div className="imp-section-head">
-                        <Activity size={14} strokeWidth={2} aria-hidden="true" />
-                        <span>Eval-Gating Scorecard Diff ({selected.evalGateResult.scenarioId})</span>
-                      </div>
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginTop: 8 }}>
-                        <div style={{ padding: 10, borderRadius: 8, border: '1px solid var(--border-subtle)', background: 'var(--bg-subtle)' }}>
-                          <div style={{ fontWeight: 600, fontSize: '0.82rem', marginBottom: 4 }}>Baseline (Before)</div>
-                          <div style={{ fontSize: '0.8rem' }}>Status: {selected.evalGateResult.baseline.passed ? 'PASS' : 'FAIL'}</div>
-                          <div style={{ fontSize: '0.8rem' }}>Score: {selected.evalGateResult.baseline.score}/100</div>
-                          <div style={{ fontSize: '0.8rem' }}>LLM Calls: {selected.evalGateResult.baseline.llmCalls}</div>
-                          <div style={{ fontSize: '0.8rem' }}>Tokens: {selected.evalGateResult.baseline.totalTokens}</div>
-                          <div style={{ fontSize: '0.8rem' }}>Time: {(selected.evalGateResult.baseline.durationMs / 1000).toFixed(1)}s</div>
-                        </div>
-                        <div style={{ padding: 10, borderRadius: 8, border: '1px solid var(--border-subtle)', background: 'var(--bg-subtle)' }}>
-                          <div style={{ fontWeight: 600, fontSize: '0.82rem', marginBottom: 4 }}>
-                            Candidate (With Skill) {selected.evalGateResult.delta.improved ? '· IMPROVED' : ''}
-                          </div>
-                          <div style={{ fontSize: '0.8rem' }}>Status: {selected.evalGateResult.candidate.passed ? 'PASS' : 'FAIL'}</div>
-                          <div style={{ fontSize: '0.8rem' }}>
-                            Score: {selected.evalGateResult.candidate.score}/100 (
-                            {selected.evalGateResult.delta.scoreDelta >= 0 ? '+' : ''}
-                            {selected.evalGateResult.delta.scoreDelta})
-                          </div>
-                          <div style={{ fontSize: '0.8rem' }}>LLM Calls: {selected.evalGateResult.candidate.llmCalls}</div>
-                          <div style={{ fontSize: '0.8rem' }}>Tokens: {selected.evalGateResult.candidate.totalTokens}</div>
-                          <div style={{ fontSize: '0.8rem' }}>Time: {(selected.evalGateResult.candidate.durationMs / 1000).toFixed(1)}s</div>
-                        </div>
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                <div className="imp-modal-footer">
-                  <div className="imp-footer-primary">
-                    {selected.status !== 'implemented' && (
-                      <button
-                        type="button"
-                        className="btn-success btn-sm imp-icon-action"
-                        disabled={updatingId === selected.id || selected.status === 'accepted'}
-                        onClick={() => void handleStatusChange(selected.id, 'accepted')}
-                      >
-                        <Check size={14} strokeWidth={2.3} aria-hidden="true" />
-                        <span>
-                          {updatingId === selected.id
-                            ? 'Applying...'
-                            : selected.skillAction === 'create'
-                              ? 'Create New Skill'
-                              : selected.skillAction === 'update'
-                                ? '+ Add to Existing Skill'
-                                : 'Accept Change'}
-                        </span>
-                      </button>
-                    )}
-
-                    {selected.status === 'accepted' && (
-                      <button
-                        type="button"
-                        className="btn-primary btn-sm imp-icon-action"
-                        disabled={updatingId === selected.id}
-                        onClick={() => void handleStatusChange(selected.id, 'implemented')}
-                      >
-                        <CheckCircle2 size={14} strokeWidth={2.2} aria-hidden="true" />
-                        <span>Mark Implemented</span>
-                      </button>
-                    )}
-
-                    {(selected.status === 'rejected' || selected.status === 'accepted') && (
-                      <button
-                        type="button"
-                        className="btn-secondary btn-sm imp-icon-action"
-                        disabled={updatingId === selected.id}
-                        onClick={() => void handleStatusChange(selected.id, 'new')}
-                      >
-                        <RotateCcw size={13} strokeWidth={2} aria-hidden="true" />
-                        <span>Reopen</span>
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="imp-footer-reject">
-                    <input
-                      type="text"
-                      className="imp-reject-input"
-                      placeholder="Reason for rejecting (optional)..."
-                      value={rejectionNote}
-                      onChange={(e) => setRejectionNote(e.target.value)}
-                    />
-                    <button
-                      type="button"
-                      className="btn-danger btn-sm imp-icon-action"
-                      disabled={updatingId === selected.id || selected.status === 'rejected'}
-                      onClick={() => void handleStatusChange(selected.id, 'rejected', rejectionNote.trim() || undefined)}
-                    >
-                      <X size={14} strokeWidth={2.2} aria-hidden="true" />
-                      <span>Reject</span>
-                    </button>
-                  </div>
-                </div>
-              </Dialog.Content>
-            );
-          })()}
-        </Dialog.Portal>
-      </Dialog.Root>
     </section>
   );
 };
