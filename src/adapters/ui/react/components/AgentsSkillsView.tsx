@@ -379,6 +379,21 @@ export const AgentsSkillsView: React.FC<AgentsSkillsViewProps> = ({
   if (!activeAgentId) {
     return (
       <section id="view-agents" className="view-section active">
+        <div className="run-telemetry-strip" style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' }}>
+          <div className="telemetry-metric">
+            <span className="telemetry-label">Pipeline Roles</span>
+            <span className="telemetry-value">{FLOW_ROLES.length}</span>
+          </div>
+          <div className="telemetry-metric">
+            <span className="telemetry-label">Available Skills</span>
+            <span className="telemetry-value">{availableSkills.length}</span>
+          </div>
+          <div className="telemetry-metric">
+            <span className="telemetry-label">Active Provider</span>
+            <span className="telemetry-value">{qualityConfig?.provider || 'copilot'}</span>
+          </div>
+        </div>
+
         <div className="card" style={{ padding: 18 }}>
           <div
             style={{

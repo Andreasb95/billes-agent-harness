@@ -2,11 +2,11 @@ export function getTokenStyles(): string {
   return `  :root,
   :root[data-theme="dark"] {
     --bg-app: #090d16;
-    --bg-sidebar: #0d1320;
+    --bg-sidebar: #0d1321;
     --bg-surface: #111827;
     --bg-surface-2: #1a2333;
     --bg-surface-3: #232f44;
-    --bg-input: #0c121e;
+    --bg-input: #111827;
     --bg-code: #0a0f1a;
     --bg-overlay: rgba(2, 6, 23, 0.78);
 
@@ -20,9 +20,9 @@ export function getTokenStyles(): string {
     --accent: #0ea5e9;
     --accent-hover: #38bdf8;
     --accent-soft: rgba(14, 165, 233, 0.14);
-    --accent-border: rgba(14, 165, 233, 0.4);
+    --accent-border: rgba(14, 165, 233, 0.42);
     --accent-text: #38bdf8;
-    --accent-contrast: #ffffff;
+    --accent-contrast: #090d16;
 
     --status-success: #22c55e;
     --status-success-bg: rgba(34, 197, 94, 0.16);
@@ -71,9 +71,12 @@ export function getTokenStyles(): string {
     --warn: var(--status-warn);
     --danger: var(--status-danger);
     --purple: var(--status-purple);
-    --radius: 10px;
+    --radius: 8px;
     --sidebar-width: 264px;
     --topbar-height: 56px;
+    --font-display: "Red Hat Text", "Instrument Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --font-sans: "Instrument Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --font-mono: "Spline Sans Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   }
 
   :root[data-theme="light"] {
@@ -258,15 +261,19 @@ export function getTokenStyles(): string {
   html, body { height: 100%; }
   body {
     margin: 0;
-    font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-family: var(--font-sans);
     background: var(--bg-app);
     color: var(--text-primary);
     line-height: 1.5;
     font-size: 14px;
     -webkit-font-smoothing: antialiased;
   }
-  code, pre, .mono {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  h1, h2, h3, .topbar-title, .brand-name {
+    font-family: var(--font-display);
+  }
+  code, pre, .mono, .tabular-nums {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
   }
 `;
 }

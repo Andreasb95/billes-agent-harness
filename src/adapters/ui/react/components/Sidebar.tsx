@@ -39,6 +39,10 @@ interface SidebarProps {
   onNewFlow: () => void;
   onToggleCollapse: () => void;
   onToggleTheme: () => void;
+  onSetTheme?: (theme: 'light' | 'dark' | 'cyberpunk') => void;
+  workspaceRoot?: string;
+  currentBranch?: string;
+  orgsCount?: number;
   onOpenSettings: () => void;
   updateAvailableVersion?: string;
   isUpdating?: boolean;
@@ -62,12 +66,18 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   onNewFlow,
   onToggleCollapse,
   onToggleTheme,
+  onSetTheme,
+  workspaceRoot,
+  currentBranch,
+  orgsCount = 0,
   onOpenSettings,
   updateAvailableVersion,
   isUpdating,
   onApplyUpdate,
 }) => {
   const sandboxLabel = sandboxMode === 'docker' ? 'Docker' : sandboxMode === 'none' ? 'Host' : 'Copilot';
+  const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
+  const shortcutLabel = isMac ? '⌘K' : 'Ctrl+K';
   const isSandboxSection = activeNav === 'sandbox' || activeNav === 'allowlist' || activeNav === 'writepaths';
   const [sandboxMenuOpen, setSandboxMenuOpen] = useState(isSandboxSection);
 
@@ -85,7 +95,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             </div>
             <div className="brand-text">
               <span className="brand-name">Billes Agent Harness</span>
-              <span className="brand-sub">Multi-Agent Salesforce</span>
+              <span className="brand-sub">Multi-Agent Dev Harness</span>
             </div>
           </div>
           <button
@@ -259,10 +269,13 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             </span>
           </button>
         )}
-        <button id="settingsBtn" className="sidebar-footer-btn" type="button" title="Settings" onClick={onOpenSettings}>
-          <Settings size={16} strokeWidth={1.8} aria-hidden="true" />
-          <span className="sidebar-footer-text">Settings</span>
-        </button>
+        <div className="sidebar-footer-row">
+          <button id="settingsBtn" className="sidebar-footer-btn" type="button" title="Settings" onClick={onOpenSettings}>
+            <Settings size={16} strokeWidth={1.8} aria-hidden="true" />
+            <span className="sidebar-footer-text">Settings</span>
+          </button>
+          <span className="kbd-chip" title={`Command Palette (${shortcutLabel})`}>{shortcutLabel}</span>
+        </div>
         <button
           id="themeToggleBtn"
           className="sidebar-footer-btn"

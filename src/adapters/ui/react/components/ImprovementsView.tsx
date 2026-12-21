@@ -103,7 +103,6 @@ export const ImprovementsView: React.FC<ImprovementsViewProps> = ({
   const [rejectionNote, setRejectionNote] = useState('');
   const [updatingId, setUpdatingId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [testingEvalId, setTestingEvalId] = useState<string | null>(null);
 
   const statusCounts = useMemo(() => {
     const counts = { all: proposals.length, new: 0, accepted: 0, implemented: 0, rejected: 0 };
@@ -177,33 +176,6 @@ export const ImprovementsView: React.FC<ImprovementsViewProps> = ({
     setModalProposalId(p.id);
   };
 
-  const handleTestEvalGate = async (id: string) => {
-    setTestingEvalId(id);
-    try {
-      const res = await fetch('/api/improvements/eval-gate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        onToast?.(data?.error || 'Eval-gating failed', 'error');
-      } else {
-        onToast?.(
-          data.evalGateResult?.delta?.improved
-            ? `Eval-Gate PASSED (${data.evalGateResult.baseline.score} -> ${data.evalGateResult.candidate.score})`
-            : `Eval-Gate completed (${data.evalGateResult?.baseline?.score ?? 0} -> ${data.evalGateResult?.candidate?.score ?? 0})`,
-          data.evalGateResult?.delta?.improved ? 'success' : 'info'
-        );
-        onRefresh();
-      }
-    } catch (err) {
-      onToast?.(err instanceof Error ? err.message : 'Eval-gating failed', 'error');
-    } finally {
-      setTestingEvalId(null);
-    }
-  };
-
   const handleStatusChange = async (
     id: string,
     status: 'new' | 'accepted' | 'rejected' | 'implemented',
@@ -225,6 +197,25 @@ export const ImprovementsView: React.FC<ImprovementsViewProps> = ({
 
   return (
     <section id="view-improvements" className="view-section active">
+      <div className="run-telemetry-strip">
+        <div className="telemetry-metric">
+          <span className="telemetry-label">New</span>
+          <span className="telemetry-value">{statusCounts.new}</span>
+        </div>
+        <div className="telemetry-metric">
+          <span className="telemetry-label">Accepted</span>
+          <span className="telemetry-value">{statusCounts.accepted}</span>
+        </div>
+        <div className="telemetry-metric">
+          <span className="telemetry-label">Implemented</span>
+          <span className="telemetry-value" style={{ color: 'var(--status-success-text)' }}>{statusCounts.implemented}</span>
+        </div>
+        <div className="telemetry-metric">
+          <span className="telemetry-label">Rejected</span>
+          <span className="telemetry-value">{statusCounts.rejected}</span>
+        </div>
+      </div>
+
       <div className="imp-shell">
         {/* Top Header */}
         <div className="imp-page-head">
@@ -630,15 +621,6 @@ export const ImprovementsView: React.FC<ImprovementsViewProps> = ({
 
                 <div className="imp-modal-footer">
                   <div className="imp-footer-primary">
-                    <button
-                      type="button"
-                      className="btn-secondary btn-sm imp-icon-action"
-                      disabled={testingEvalId === selected.id}
-                      onClick={() => void handleTestEvalGate(selected.id)}
-                    >
-                      <Zap size={14} strokeWidth={2} aria-hidden="true" />
-                      <span>{testingEvalId === selected.id ? 'Testing Eval...' : 'Test mod Eval Suite'}</span>
-                    </button>
                     {selected.status !== 'implemented' && (
                       <button
                         type="button"

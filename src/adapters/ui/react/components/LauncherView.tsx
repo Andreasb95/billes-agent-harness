@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { FileCode2, FileJson, FileSpreadsheet, FileText, LayoutGrid, Play, UploadCloud, X, Zap } from 'lucide-react';
-import { AttachedFileItem, FLOW_MODES, FlowMode, ProviderModelOption, SddRole, SfOrgInfo } from '../types';
+import { AttachedFileItem, FLOW_MODES, FlowMode, HarnessConfig, ProviderModelOption, SddRole, SfOrgInfo } from '../types';
 import { Select } from './Select';
 
 interface LauncherViewProps {
@@ -11,6 +11,9 @@ interface LauncherViewProps {
   availableModels: ProviderModelOption[];
   modelOverride?: string;
   activeProvider: string;
+  sandboxMode?: 'copilot' | 'docker' | 'none';
+  qualityConfig?: HarnessConfig;
+  isSalesforceProject?: boolean;
   isRunning: boolean;
   onSelectFlowMode: (mode: FlowMode) => void;
   onStart: (params: {
@@ -42,6 +45,9 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
   availableModels,
   modelOverride,
   activeProvider,
+  sandboxMode = 'none',
+  qualityConfig,
+  isSalesforceProject = true,
   isRunning,
   onSelectFlowMode,
   onStart,
@@ -140,86 +146,82 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
     return <FileText size={15} strokeWidth={1.9} aria-hidden="true" />;
   };
 
+  const sandboxLabel = sandboxMode === 'docker' ? 'Docker' : sandboxMode === 'copilot' ? 'Copilot' : 'Host';
+  const configuredTools = (qualityConfig?.reviewer?.qualityTools || [])
+    .filter((t) => t.enabled !== false)
+    .map((t) => t.name || t.id);
+  const pipelineSteps =
+    selectedFlowMode === 'sdd'
+      ? [
+          { name: '1. Business Developer', tag: 'Spec & AC' },
+          { name: '2. Solution Architect', tag: 'Plan & Gate' },
+          { name: '3. Developer Swarm', tag: 'Apex & LWC' },
+          { name: '4. Tester Swarm', tag: skipTests ? 'Skipped' : '>=85% Cov' },
+          { name: '5. Critical Reviewer', tag: 'Quality & Diff' },
+          { name: '6. Deploy Manager', tag: 'Sandbox Gate' },
+        ]
+      : selectedFlowMode === 'system-design'
+        ? [
+            { name: '1. Solution Architect', tag: 'Sparring Chat' },
+            { name: '2. Trade-off Analysis', tag: 'Mermaid & ADR' },
+            { name: '3. Design Sign-off', tag: 'No Code Edits' },
+          ]
+        : [
+            { name: '1. Rapid Prototype', tag: 'Interactive' },
+            { name: '2. Iterative Build', tag: 'Workspace' },
+            { name: '3. Quick Validate', tag: skipTests ? 'No Tests' : 'Apex / Jest' },
+          ];
+
   return (
     <section id="view-launcher" className="view-section active">
       <div className="launcher-header">
-        <h2>Start a New Flow</h2>
-        <p>Choose the workflow that best fits your task, configure options, and launch directly.</p>
+        <h2>Start Flow</h2>
+        <p>Select pipeline mode, target environment, and feature specification.</p>
       </div>
 
-      <div className="flow-cards-grid" id="flowCardsGrid">
-        <button
-          type="button"
-          className={`flow-mode-card${selectedFlowMode === 'sdd' ? ' active' : ''}`}
-          data-flow-mode="sdd"
-          onClick={() => onSelectFlowMode('sdd')}
-        >
-          <div className="flow-card-top">
-            <div className="flow-card-icon">
-              <FileText size={18} strokeWidth={1.9} aria-hidden="true" />
+      <div className="launcher-split-grid">
+        <div className="launcher-main">
+          <div className="card" id="startCard" style={{ marginBottom: 0 }}>
+            <div className="card-header-row">
+              <h2 id="startCardTitle">{cfg.cardTitle}</h2>
+              <span id="startCardModeTag" className="pill pill-open">{cfg.endpointTag}</span>
             </div>
-          </div>
-          <div>
-            <h3 className="flow-card-title">SDD Flow</h3>
-            <p className="flow-card-sub">Spec-Driven Development</p>
-          </div>
-          <ul className="flow-card-points">
-            <li>Structured spec, architecture plan &amp; branch</li>
-            <li>Parallel Developer &amp; Tester Swarm</li>
-            <li>Critical Review &amp; approved deploy</li>
-          </ul>
-        </button>
 
-        <button
-          type="button"
-          className={`flow-mode-card${selectedFlowMode === 'system-design' ? ' active' : ''}`}
-          data-flow-mode="system-design"
-          onClick={() => onSelectFlowMode('system-design')}
-        >
-          <div className="flow-card-top">
-            <div className="flow-card-icon">
-              <LayoutGrid size={18} strokeWidth={1.9} aria-hidden="true" />
+            <div className="flow-mode-tabs" id="flowCardsGrid" role="tablist" aria-label="Flow modes">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={selectedFlowMode === 'sdd'}
+                className={`flow-mode-tab flow-mode-card${selectedFlowMode === 'sdd' ? ' active' : ''}`}
+                data-flow-mode="sdd"
+                onClick={() => onSelectFlowMode('sdd')}
+              >
+                <FileText size={15} strokeWidth={1.9} aria-hidden="true" />
+                <span>SDD Flow</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={selectedFlowMode === 'system-design'}
+                className={`flow-mode-tab flow-mode-card${selectedFlowMode === 'system-design' ? ' active' : ''}`}
+                data-flow-mode="system-design"
+                onClick={() => onSelectFlowMode('system-design')}
+              >
+                <LayoutGrid size={15} strokeWidth={1.9} aria-hidden="true" />
+                <span>System Design</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={selectedFlowMode === 'build-on-the-go'}
+                className={`flow-mode-tab flow-mode-card${selectedFlowMode === 'build-on-the-go' ? ' active' : ''}`}
+                data-flow-mode="build-on-the-go"
+                onClick={() => onSelectFlowMode('build-on-the-go')}
+              >
+                <Zap size={15} strokeWidth={1.9} aria-hidden="true" />
+                <span>Build on the Go</span>
+              </button>
             </div>
-          </div>
-          <div>
-            <h3 className="flow-card-title">System Design</h3>
-            <p className="flow-card-sub">Architect Sparring</p>
-          </div>
-          <ul className="flow-card-points">
-            <li>Interactive architecture &amp; data model chat</li>
-            <li>Interface, Mermaid diagrams &amp; trade-offs</li>
-            <li>No code changes before design sign-off</li>
-          </ul>
-        </button>
-
-        <button
-          type="button"
-          className={`flow-mode-card${selectedFlowMode === 'build-on-the-go' ? ' active' : ''}`}
-          data-flow-mode="build-on-the-go"
-          onClick={() => onSelectFlowMode('build-on-the-go')}
-        >
-          <div className="flow-card-top">
-            <div className="flow-card-icon">
-              <Zap size={18} strokeWidth={1.9} aria-hidden="true" />
-            </div>
-          </div>
-          <div>
-            <h3 className="flow-card-title">Build on the Go</h3>
-            <p className="flow-card-sub">Prototyping</p>
-          </div>
-          <ul className="flow-card-points">
-            <li>Fast, interactive coding chat &amp; prototypes</li>
-            <li>Minimal upfront specification</li>
-            <li>Ideal for experiments &amp; PoCs</li>
-          </ul>
-        </button>
-      </div>
-
-      <div className="card" id="startCard">
-        <div className="card-header-row">
-          <h2 id="startCardTitle">{cfg.cardTitle}</h2>
-          <span id="startCardModeTag" className="pill pill-open">{cfg.endpointTag}</span>
-        </div>
 
         <label htmlFor="featureInput" id="featureInputLabel">{cfg.promptLabel}</label>
         <textarea
@@ -258,21 +260,7 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
               <div id="orgPills" className="org-pills">
                 {nonProdOrgs.slice(0, 6).map((o) => {
                   const key = o.alias || o.username;
-                  const getFileIcon = (name: string) => {
-    const ext = name.split('.').pop()?.toLowerCase();
-    if (ext === 'json') {
-      return <FileJson size={15} strokeWidth={1.9} aria-hidden="true" />;
-    }
-    if (ext === 'csv' || ext === 'tsv') {
-      return <FileSpreadsheet size={15} strokeWidth={1.9} aria-hidden="true" />;
-    }
-    if (ext === 'xml') {
-      return <FileCode2 size={15} strokeWidth={1.9} aria-hidden="true" />;
-    }
-    return <FileText size={15} strokeWidth={1.9} aria-hidden="true" />;
-  };
-
-  return (
+                  return (
                     <button
                       key={key}
                       type="button"
@@ -458,9 +446,80 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
             onClick={handleStart}
           >
             <Play size={14} strokeWidth={2.2} aria-hidden="true" />
-            <span>Start</span>
+            <span>{cfg.buttonLabel}</span>
           </button>
         </div>
+      </div>
+        </div>
+
+        <aside className="launcher-aside" aria-label="Preflight summary">
+          <div className="preflight-card">
+            <div className="preflight-head">
+              <h3>Org &amp; Sandbox Preflight</h3>
+              <span className={`pill ${isSalesforceProject ? 'pill-passed' : 'pill-warn'}`}>
+                {isSalesforceProject ? 'Ready' : 'Non-SFDX'}
+              </span>
+            </div>
+            <div className="preflight-rows">
+              <div className="preflight-row">
+                <span className="preflight-key">Target Org</span>
+                <span className={`preflight-val${selectedOrg ? ' ok' : ''}`}>
+                  {selectedOrg || (nonProdOrgs.length > 0 ? `${nonProdOrgs.length} sandbox(es) available` : 'Offline / Ask')}
+                </span>
+              </div>
+              <div className="preflight-row">
+                <span className="preflight-key">Base Branch</span>
+                <span className="preflight-val">{selectedBranch || currentBranch || 'Auto / Ask'}</span>
+              </div>
+              <div className="preflight-row">
+                <span className="preflight-key">Provider</span>
+                <span className="preflight-val">{PROVIDER_DISPLAY[activeProvider] || activeProvider}</span>
+              </div>
+              <div className="preflight-row">
+                <span className="preflight-key">Sandbox Mode</span>
+                <span className="preflight-val">{sandboxLabel}</span>
+              </div>
+            </div>
+          </div>
+
+          <div className="preflight-card">
+            <div className="preflight-head">
+              <h3>{selectedFlowMode === 'sdd' ? '6-Agent Pipeline' : cfg.name}</h3>
+              <span className="pipeline-step-tag">{cfg.endpointTag}</span>
+            </div>
+            <ol className="pipeline-list">
+              {pipelineSteps.map((step) => (
+                <li key={step.name} className="pipeline-step-row">
+                  <span className="pipeline-step-name">{step.name}</span>
+                  <span className="pipeline-step-tag">{step.tag}</span>
+                </li>
+              ))}
+            </ol>
+          </div>
+
+          <div className="preflight-card">
+            <div className="preflight-head">
+              <h3>Quality Gates Enabled</h3>
+            </div>
+            <div className="gate-pill-list">
+              {configuredTools.length > 0 ? (
+                configuredTools.map((toolName) => (
+                  <span key={toolName} className="gate-pill">{toolName}</span>
+                ))
+              ) : (
+                <>
+                  <span className="gate-pill">Local XML Preflight</span>
+                  <span className="gate-pill">Critical Review</span>
+                </>
+              )}
+              {cfg.showSkipTests && (
+                <span className="gate-pill">
+                  {skipTests ? 'Apex Tests: Skipped' : 'Apex Tests >= 85%'}
+                </span>
+              )}
+            </div>
+          </div>
+        </aside>
       </div>
     </section>
   );

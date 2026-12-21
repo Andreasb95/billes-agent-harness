@@ -7,6 +7,7 @@ import {
   HarnessConfig,
   ProviderModelOption,
   SettingsTabKey,
+  SpecSession,
 } from '../types';
 import { MarkdownView } from './MarkdownView';
 import { Select } from './Select';
@@ -14,12 +15,13 @@ import { ToggleSwitch } from './ToggleSwitch';
 
 interface GateModalProps {
   gate: GateRequestEvent | null;
+  activeSpec?: SpecSession | null;
   minimized: boolean;
   onMinimize: () => void;
   onResolve: (gateId: string, value: unknown) => void;
 }
 
-export const GateModal: React.FC<GateModalProps> = ({ gate, minimized, onMinimize, onResolve }) => {
+export const GateModal: React.FC<GateModalProps> = ({ gate, activeSpec, minimized, onMinimize, onResolve }) => {
   const [feedback, setFeedback] = useState('');
   const [customInput, setCustomInput] = useState('');
   const [selectedChoice, setSelectedChoice] = useState('');
@@ -54,7 +56,13 @@ export const GateModal: React.FC<GateModalProps> = ({ gate, minimized, onMinimiz
           aria-describedby={undefined}
         >
           <div className="app-modal-header">
-            <Dialog.Title id="gateTitle" className="app-modal-title">{gate.title}</Dialog.Title>
+            <div>
+              <span className="gate-kicker">
+                Human-in-the-Loop Gate &middot;{' '}
+                {gate.kind === 'review' ? 'Review' : gate.kind === 'input' ? 'Input' : 'Approval'}
+              </span>
+              <Dialog.Title id="gateTitle" className="app-modal-title">{gate.title}</Dialog.Title>
+            </div>
             <button id="minimizeGateBtn" className="btn-secondary btn-sm btn-with-icon" type="button" onClick={onMinimize}>
               <Minimize2 size={14} strokeWidth={2} aria-hidden="true" />
               <span>Minimize to Inspect</span>
@@ -62,6 +70,104 @@ export const GateModal: React.FC<GateModalProps> = ({ gate, minimized, onMinimiz
           </div>
           <div className="app-modal-body">
             <MarkdownView content={gate.description || ''} className="gate-description" />
+
+            {activeSpec && (() => {
+              const titleLower = (gate.title || '').toLowerCase();
+              const showBrief = Boolean(activeSpec.brief && (titleLower.includes('business') || titleLower.includes('spec') || !activeSpec.briefApproved));
+              const showPlan = Boolean(activeSpec.plan && !showBrief && (titleLower.includes('plan') || titleLower.includes('swarm') || titleLower.includes('architect') || !activeSpec.planApproved));
+              const showReview = Boolean(activeSpec.reviewVerdict && !showBrief && !showPlan);
+
+              if (showBrief && activeSpec.brief) {
+                const b = activeSpec.brief;
+                return (
+                  <div className="gate-artifact-preview">
+                    <div className="gate-artifact-head">
+                      <strong>{b.featureTitle}</strong>
+                      <div className="gate-domain-pills">
+                        {b.affectedDomains.map((d) => (
+                          <span key={d} className="pill pill-open">{d}</span>
+                        ))}
+                      </div>
+                    </div>
+                    <p className="gate-artifact-text">{b.businessSummary}</p>
+                    {b.userStory && (
+                      <div className="gate-artifact-section">
+                        <span className="gate-artifact-label">User Story</span>
+                        <p className="gate-artifact-text">{b.userStory}</p>
+                      </div>
+                    )}
+                    {b.acceptanceCriteria.length > 0 && (
+                      <div className="gate-artifact-section">
+                        <span className="gate-artifact-label">Acceptance Criteria ({b.acceptanceCriteria.length})</span>
+                        <ul className="gate-artifact-list">
+                          {b.acceptanceCriteria.map((ac, i) => <li key={i}>{ac}</li>)}
+                        </ul>
+                      </div>
+                    )}
+                    {b.functionalRequirements.length > 0 && (
+                      <div className="gate-artifact-section">
+                        <span className="gate-artifact-label">Functional Requirements ({b.functionalRequirements.length})</span>
+                        <ul className="gate-artifact-list">
+                          {b.functionalRequirements.map((fr, i) => <li key={i}>{fr}</li>)}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                );
+              }
+
+              if (showPlan && activeSpec.plan) {
+                const p = activeSpec.plan;
+                return (
+                  <div className="gate-artifact-preview">
+                    <div className="gate-artifact-head">
+                      <strong>Swarm Architecture Plan</strong>
+                      <span className="pill pill-open">
+                        {p.developerPackages.length} Dev &middot; {p.testPackages.length} Test
+                      </span>
+                    </div>
+                    <div className="gate-artifact-section">
+                      <span className="gate-artifact-label">Developer WorkPackages</span>
+                      <ul className="gate-artifact-list">
+                        {p.developerPackages.map((wp) => (
+                          <li key={wp.id}>
+                            <code>{wp.id}</code> ({wp.specialty}) &mdash; {wp.title}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                    {p.testPackages.length > 0 && (
+                      <div className="gate-artifact-section">
+                        <span className="gate-artifact-label">Test Packages</span>
+                        <ul className="gate-artifact-list">
+                          {p.testPackages.map((tp) => (
+                            <li key={tp.id}>
+                              <code>{tp.id}</code> &mdash; {tp.title}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                );
+              }
+
+              if (showReview && activeSpec.reviewVerdict) {
+                const rv = activeSpec.reviewVerdict;
+                return (
+                  <div className="gate-artifact-preview">
+                    <div className="gate-artifact-head">
+                      <strong>Critical Review Verdict</strong>
+                      <span className={`pill ${rv.approved ? 'pill-completed' : 'pill-failed'}`}>
+                        {rv.approved ? 'APPROVED' : 'CHANGES REQUESTED'}
+                      </span>
+                    </div>
+                    <p className="gate-artifact-text">{rv.summary}</p>
+                  </div>
+                );
+              }
+              return null;
+            })()}
 
             {gate.kind === 'review' && (
               <div id="gateFeedbackWrap">
@@ -319,7 +425,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           }}
         >
           <div className="app-modal-header">
-            <Dialog.Title className="app-modal-title">Harness Settings</Dialog.Title>
+            <div>
+              <span className="gate-kicker">Harness Configuration</span>
+              <Dialog.Title className="app-modal-title">Harness Settings</Dialog.Title>
+            </div>
             <Dialog.Close asChild>
               <button id="closeSettingsBtn" className="icon-btn" type="button" disabled={saving} aria-label="Close">
                 <X size={16} strokeWidth={2} aria-hidden="true" />

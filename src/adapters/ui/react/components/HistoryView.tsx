@@ -71,9 +71,30 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
   });
 
   const specToDelete = confirmDeleteId ? specs.find((s) => s.id === confirmDeleteId) || null : null;
+  const completedCount = scopedSpecs.filter((s) => s.status === 'completed').length;
+  const openCount = scopedSpecs.filter((s) => s.status === 'open').length;
+  const attentionCount = scopedSpecs.filter((s) => s.status === 'failed' || s.status === 'aborted').length;
 
   return (
     <section id="view-history" className="view-section active">
+      <div className="run-telemetry-strip" style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' }}>
+        <div className="telemetry-metric">
+          <span className="telemetry-label">Total Sessions</span>
+          <span className="telemetry-value">{scopedSpecs.length}</span>
+        </div>
+        <div className="telemetry-metric">
+          <span className="telemetry-label">Completed</span>
+          <span className="telemetry-value" style={{ color: 'var(--status-success-text)' }}>{completedCount}</span>
+        </div>
+        <div className="telemetry-metric">
+          <span className="telemetry-label">Open / Attention</span>
+          <span className="telemetry-value">
+            {openCount}
+            {attentionCount > 0 ? ` (${attentionCount} failed)` : ''}
+          </span>
+        </div>
+      </div>
+
       <div className="card" id="historyCard">
         <div className="card-header-row">
           <h2>{meta.title}</h2>

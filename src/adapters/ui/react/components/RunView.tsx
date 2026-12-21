@@ -34,6 +34,7 @@ import {
   WorkflowUsageSummary,
 } from '../types';
 import { MarkdownView } from './MarkdownView';
+import { SwarmDagView } from './SwarmDagView';
 
 interface RunViewProps {
   activeRunTab: RunTabKey;
@@ -363,19 +364,48 @@ export const RunView: React.FC<RunViewProps> = ({
           </div>
         </div>
 
-        {usageSummary && usageSummary.totalCalls > 0 && (
-          <div id="usageBar" className="usage-bar">
-            <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-              <span>
-                <strong>Usage:</strong> {usageSummary.totalInputTokens.toLocaleString()} in &middot;{' '}
-                {usageSummary.totalCacheReadTokens.toLocaleString()} cached &middot;{' '}
-                {usageSummary.totalOutputTokens.toLocaleString()} out &middot;{' '}
-                <strong>{usageSummary.totalAiCredits.toFixed(4)} credits</strong>
-                {usageSummary.maxCreditsPerRun !== undefined ? ` / ${usageSummary.maxCreditsPerRun}` : ''}
-              </span>
+        {(usageSummary && usageSummary.totalCalls > 0) || contextWindows.length > 0 ? (() => {
+          const latestCtx = contextWindows.length > 0 ? contextWindows[contextWindows.length - 1] : undefined;
+          const ctxPct = latestCtx && latestCtx.maxPromptTokens
+            ? Math.min(100, Math.round((latestCtx.totalTokens / latestCtx.maxPromptTokens) * 100))
+            : 0;
+          return (
+            <div id="usageBar" className="run-telemetry-strip">
+              <div className="telemetry-metric">
+                <span className="telemetry-label">AI Credits</span>
+                <span className="telemetry-value">
+                  {usageSummary ? usageSummary.totalAiCredits.toFixed(4) : '0.0000'}
+                  {usageSummary?.maxCreditsPerRun !== undefined ? ` / ${usageSummary.maxCreditsPerRun}` : ''}
+                </span>
+              </div>
+              <div className="telemetry-metric">
+                <span className="telemetry-label">Tokens (In / Out)</span>
+                <span className="telemetry-value">
+                  {usageSummary
+                    ? `${usageSummary.totalInputTokens.toLocaleString()} / ${usageSummary.totalOutputTokens.toLocaleString()}`
+                    : '0 / 0'}
+                </span>
+              </div>
+              <div className="telemetry-metric">
+                <span className="telemetry-label">Tool Calls</span>
+                <span className="telemetry-value">{toolActivities.length}</span>
+              </div>
+              <div className="telemetry-metric">
+                <span className="telemetry-label">Context Window</span>
+                <span className="telemetry-value">
+                  {latestCtx
+                    ? `${latestCtx.totalTokens.toLocaleString()}${latestCtx.maxPromptTokens ? ` / ${Math.round(latestCtx.maxPromptTokens / 1000)}k (${ctxPct}%)` : ''}`
+                    : '—'}
+                </span>
+                {latestCtx?.maxPromptTokens ? (
+                  <div className="context-progress-track">
+                    <div className="context-progress-fill" style={{ width: `${ctxPct}%` }} />
+                  </div>
+                ) : null}
+              </div>
             </div>
-          </div>
-        )}
+          );
+        })() : null}
 
         <div className="tabs-bar">
           <button type="button" className={`tab-btn${activeRunTab === 'feed' ? ' active' : ''}`} data-tab="feed" onClick={() => onSelectTab('feed')}>
@@ -926,55 +956,13 @@ export const RunView: React.FC<RunViewProps> = ({
               {!plan ? (
                 <span className="empty-feed">Waiting for Solution Architect to decompose the SwarmPlan DAG...</span>
               ) : (
-                <>
-                  <div className="dag-grid">
-                    {plan.developerPackages.map((pkg) => {
-                      const st = packageStatuses.find((p) => p.packageId === pkg.id);
-                      const isSel = selectedDagPkgId === pkg.id;
-                      return (
-                        <button
-                          key={pkg.id}
-                          type="button"
-                          className={`pkg-node${isSel ? ' selected' : ''}`}
-                          onClick={() => setSelectedDagPkgId(isSel ? null : pkg.id)}
-                        >
-                          <div className="pkg-head">
-                            <strong>{pkg.title}</strong>
-                            <span className={`pill pill-${st?.status || 'pending'}`}>{st?.status || 'pending'}</span>
-                          </div>
-                          <div className="pkg-files">
-                            {pkg.allowedFiles.map((f) => <span key={f} className="file-tag">{f}</span>)}
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                  {selectedDagPkgId && (() => {
-                    const pkg = plan.developerPackages.find((p) => p.id === selectedDagPkgId);
-                    if (!pkg) {
-                      return null;
-                    }
-                    const st = packageStatuses.find((p) => p.packageId === pkg.id);
-                    return (
-                      <div className="subcard dag-detail-panel">
-                        <div className="dag-detail-head">
-                          <h4 style={{ margin: 0 }}>{pkg.title} (<code>{pkg.id}</code>)</h4>
-                          <span className={`pill pill-${st?.status || 'pending'}`}>{st?.status || 'pending'}</span>
-                        </div>
-                        <p className="dag-detail-meta">
-                          <strong>Specialty:</strong> {pkg.specialty}
-                          {pkg.dependsOn && pkg.dependsOn.length > 0 ? ` · Depends on: ${pkg.dependsOn.join(', ')}` : ''}
-                        </p>
-                        {pkg.instructions && <p className="dag-detail-desc">{pkg.instructions}</p>}
-                        {st?.errorSummary && (
-                          <p className="dag-detail-meta" style={{ color: 'var(--status-danger-text)' }}>
-                            <strong>Error:</strong> {st.errorSummary}
-                          </p>
-                        )}
-                      </div>
-                    );
-                  })()}
-                </>
+                <SwarmDagView
+                  plan={plan}
+                  packageStatuses={packageStatuses}
+                  toolActivities={toolActivities}
+                  selectedId={selectedDagPkgId}
+                  onSelectId={setSelectedDagPkgId}
+                />
               )}
             </div>
           </div>

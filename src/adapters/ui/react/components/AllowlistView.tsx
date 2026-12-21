@@ -58,6 +58,21 @@ export const AllowlistView: React.FC<AllowlistViewProps> = ({ qualityConfig, onS
 
   return (
     <section id="view-allowlist" className="view-section active">
+      <div className="run-telemetry-strip" style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' }}>
+        <div className="telemetry-metric">
+          <span className="telemetry-label">Allowed Hosts</span>
+          <span className="telemetry-value">{allowedHosts.length}</span>
+        </div>
+        <div className="telemetry-metric">
+          <span className="telemetry-label">Sandbox Mode</span>
+          <span className="telemetry-value">{sb?.mode === 'docker' ? 'Docker' : sb?.mode === 'copilot' ? 'Copilot' : 'Host'}</span>
+        </div>
+        <div className="telemetry-metric">
+          <span className="telemetry-label">Policy Config</span>
+          <span className="telemetry-value mono" style={{ fontSize: '0.86rem' }}>.harness/allowed-hosts.json</span>
+        </div>
+      </div>
+
       <div className="card">
         <div className="card-header-row" style={{ marginBottom: 6 }}>
           <div className="launcher-header" style={{ marginBottom: 0 }}>

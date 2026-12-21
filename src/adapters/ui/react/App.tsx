@@ -451,6 +451,15 @@ export const App: React.FC = () => {
     return subscribeHostEvents(handleHostEvent);
   }, [handleHostEvent]);
 
+  const applyTheme = useCallback((next: 'light' | 'dark' | 'cyberpunk') => {
+    document.documentElement.setAttribute('data-theme', next);
+    try {
+      localStorage.setItem('billes-harness-theme', next);
+    } catch {}
+    void sendToHost('theme', { theme: next }).catch(() => {});
+    setState((prev) => ({ ...prev, theme: next }));
+  }, []);
+
   const toggleTheme = useCallback(() => {
     setState((prev) => {
       const next: 'light' | 'dark' | 'cyberpunk' =
@@ -671,6 +680,10 @@ export const App: React.FC = () => {
           onNewFlow={handleNewFlow}
           onToggleCollapse={toggleSidebarCollapse}
           onToggleTheme={toggleTheme}
+          onSetTheme={applyTheme}
+          workspaceRoot={state.workspaceRoot}
+          currentBranch={state.currentBranch}
+          orgsCount={state.orgs.length}
           onOpenSettings={handleOpenSettings}
           updateAvailableVersion={updateAvailableVersion}
           isUpdating={isUpdating}
@@ -816,6 +829,9 @@ export const App: React.FC = () => {
                 availableModels={state.availableModels}
                 modelOverride={state.modelOverride}
                 activeProvider={state.qualityConfig?.provider || 'copilot'}
+                sandboxMode={state.qualityConfig?.sandbox?.mode || 'none'}
+                qualityConfig={state.qualityConfig}
+                isSalesforceProject={state.isSalesforceProject}
                 isRunning={state.isRunning}
                 onSelectFlowMode={(mode) => setState((p) => ({ ...p, selectedFlowMode: mode }))}
                 onStart={(params) => runActionSafe('start', params as unknown as Record<string, unknown>)}
@@ -991,6 +1007,7 @@ export const App: React.FC = () => {
 
       <GateModal
         gate={state.activeGate}
+        activeSpec={state.activeSpec}
         minimized={state.gateMinimized}
         onMinimize={() => setState((p) => ({ ...p, gateMinimized: true }))}
         onResolve={(gateId, value) => void sendToHost('gate', { gateId, value })}

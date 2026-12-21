@@ -126,8 +126,37 @@ export const SandboxView: React.FC<SandboxViewProps> = ({
     filter: 'grayscale(0.6)',
   };
 
+  const activeSandboxLabel = mode === 'docker' ? 'Docker Container' : mode === 'copilot' ? 'Copilot OS Sandbox' : 'Host Execution';
+  const hostsCount = (sb?.allowedHosts || []).length;
+  const pathsCount = (sb?.readwritePaths || []).length;
+
   return (
     <section id="view-sandbox" className="view-section active">
+      <div className="run-telemetry-strip" style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' }}>
+        <div className="telemetry-metric">
+          <span className="telemetry-label">Execution Mode</span>
+          <span className="telemetry-value">{activeSandboxLabel}</span>
+        </div>
+        <button
+          type="button"
+          className="telemetry-metric"
+          style={{ textAlign: 'left', cursor: 'pointer' }}
+          onClick={onOpenAllowlist}
+        >
+          <span className="telemetry-label">Allowed Hosts</span>
+          <span className="telemetry-value">{hostsCount}</span>
+        </button>
+        <button
+          type="button"
+          className="telemetry-metric"
+          style={{ textAlign: 'left', cursor: 'pointer' }}
+          onClick={onOpenWritePaths}
+        >
+          <span className="telemetry-label">Allowed Paths</span>
+          <span className="telemetry-value">{pathsCount}</span>
+        </button>
+      </div>
+
       <div className="card">
         <div className="launcher-header">
           <h2>Agent Sandbox Settings</h2>
