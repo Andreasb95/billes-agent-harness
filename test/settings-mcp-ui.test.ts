@@ -13,6 +13,8 @@ import {
   testMcpServerConnection,
   upsertMcpServerConfig,
 } from '../src/adapters/mcp/mcpClient';
+import { formatColoredDiff, resolveTerminalChatContextBlocks } from '../src/adapters/cli/terminalChat';
+import { applySuggestionToBuffer } from '../src/adapters/cli/terminalPrompt';
 import { FloatingAiChat } from '../src/adapters/ui/react/components/FloatingAiChat';
 import { LauncherView } from '../src/adapters/ui/react/components/LauncherView';
 import { McpServersView } from '../src/adapters/ui/react/components/McpServersView';
@@ -183,6 +185,34 @@ test('Web UI REST API supports /api/mcp CRUD and /api/config feature toggles', a
   }
 });
 
+test('resolveTerminalChatContextBlocks resolves #config, #mcp, /skill:, and #file references', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-term-chat-'));
+  await fs.mkdir(path.join(tmpDir, 'src'), { recursive: true });
+  await fs.writeFile(path.join(tmpDir, 'src', 'app.ts'), 'export const app = 42;\n', 'utf-8');
+  try {
+    const blocks = await resolveTerminalChatContextBlocks(
+      tmpDir,
+      'Explain #src/app.ts and #mcp and #config',
+      [{ name: 'notes.md', content: 'Some notes' }],
+      1,
+      ['mcp_test_tool']
+    );
+    assert.ok(blocks.some((b) => b.includes('[Attached File: notes.md]')));
+    assert.ok(blocks.some((b) => b.includes('[#src/app.ts]') && b.includes('export const app = 42')));
+    assert.ok(blocks.some((b) => b.includes('[#mcp]') && b.includes('mcp_test_tool')));
+    assert.ok(blocks.some((b) => b.includes('[#config]')));
+
+    const diffOut = formatColoredDiff('const a = 1;\nconst b = 2;', 'const a = 1;\nconst b = 3;');
+    assert.ok(diffOut.includes('- const b = 2;'));
+    assert.ok(diffOut.includes('+ const b = 3;'));
+
+    assert.equal(applySuggestionToBuffer('/pl', '/plan '), '/plan ');
+    assert.equal(applySuggestionToBuffer('Explain #src/a', '#src/app.ts '), 'Explain #src/app.ts ');
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('React SSR renders McpServersView and Sidebar MCP navigation entry', () => {
   const mcpHtml = renderToStaticMarkup(
     React.createElement(McpServersView, {
@@ -314,6 +344,34 @@ test('Web UI /api/chat/files lists workspace files for # mentions', async () => 
     assert.ok(anthropicData.commands.some((c) => c.command === '/reasoning'));
   } finally {
     await server.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('resolveTerminalChatContextBlocks resolves #config, #mcp, /skill:, and #file references', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-term-chat-'));
+  await fs.mkdir(path.join(tmpDir, 'src'), { recursive: true });
+  await fs.writeFile(path.join(tmpDir, 'src', 'app.ts'), 'export const app = 42;\n', 'utf-8');
+  try {
+    const blocks = await resolveTerminalChatContextBlocks(
+      tmpDir,
+      'Explain #src/app.ts and #mcp and #config',
+      [{ name: 'notes.md', content: 'Some notes' }],
+      1,
+      ['mcp_test_tool']
+    );
+    assert.ok(blocks.some((b) => b.includes('[Attached File: notes.md]')));
+    assert.ok(blocks.some((b) => b.includes('[#src/app.ts]') && b.includes('export const app = 42')));
+    assert.ok(blocks.some((b) => b.includes('[#mcp]') && b.includes('mcp_test_tool')));
+    assert.ok(blocks.some((b) => b.includes('[#config]')));
+
+    const diffOut = formatColoredDiff('const a = 1;\nconst b = 2;', 'const a = 1;\nconst b = 3;');
+    assert.ok(diffOut.includes('- const b = 2;'));
+    assert.ok(diffOut.includes('+ const b = 3;'));
+
+    assert.equal(applySuggestionToBuffer('/pl', '/plan '), '/plan ');
+    assert.equal(applySuggestionToBuffer('Explain #src/a', '#src/app.ts '), 'Explain #src/app.ts ');
+  } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

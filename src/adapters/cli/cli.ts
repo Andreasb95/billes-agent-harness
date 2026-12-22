@@ -1,6 +1,7 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { loadHarnessConfig } from '../../config/schemas/qualityConfig';
+import { loadHarnessConfig, saveHarnessConfig } from '../../config/schemas/qualityConfig';
+import { normalizeAgentRole } from '../../core/specStore';
 import { analyzeFeatureBlastRadius, formatBlastRadiusForPrompt } from '../../core/dependencyGraph';
 import { executeRollbackSnapshot, listRollbackSnapshots } from '../../core/rollbackSnapshot';
 import { createRunRecorder } from '../../core/runRecorder';
@@ -12,11 +13,17 @@ import { formatEvalScorecardMarkdown, runEvalSuite, runWhatIfEvalReplay } from '
 import { createUnifiedLlmProvider, resolveProviderName } from '../../providers/providerFactory';
 import { loadLastWorkspaceRoot, saveLastWorkspaceRoot } from '../../core/uiStateStore';
 import { startWebUiServer } from '../ui/webUiServer';
-import { McpClientManager } from '../mcp/mcpClient';
+import {
+  McpClientManager,
+  deleteMcpServerConfig,
+  loadAllMcpServerConfigs,
+  testMcpServerConnection,
+} from '../mcp/mcpClient';
 import { startMcpHttpServer, startMcpServer } from '../mcp/mcpServer';
 import { applyGitHubReleaseUpdate, checkForGitHubReleaseUpdate } from '../../core/selfUpdater';
 import { setGlobalOtelExporter } from '../../core/telemetry';
 import { CliHostAdapter } from './cliHostAdapter';
+import { runTerminalChat } from './terminalChat';
 
 function getFlagValue(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
@@ -42,6 +49,8 @@ async function main() {
         '  --dev-org, --org <alias>  Shared development sandbox org alias or username',
         '  --base-branch <branch>    Base Git branch to create the feature branch from',
         '  --worktree                Run pipeline inside an isolated Git worktree (.harness/worktrees/<specId>/)' ,
+        '  --no-salesforce           Disable Salesforce skills, org prompts, and Deploy Manager for this run',
+        '  --no-agentforce           Disable Agentforce DX skills and run_agent_tests for this run',
         '  --provider <name>         LLM provider: copilot (default), anthropic, openai, or gemini',
         '  --model <id>              Override model ID for all agent tiers',
         '  --skip-tests              Skip Tester swarm and Apex test execution',
@@ -50,8 +59,10 @@ async function main() {
         '  --help, -h                Show this help message',
         '',
         'Commands:',
+        '  billes-harness chat [prompt]      Start interactive terminal AI chat (/ commands, # mentions, MCP tools)',
         '  billes-harness ui                 Open the visual browser UI widget',
-        '  billes-harness mcp [--http]       Start MCP 2025-06-18 server (stdio default, or Streamable HTTP with --http --port <port>)',
+        '  billes-harness config [get|set]   View or update .harness/harness.config.json (e.g. set features.salesforce false)',
+        '  billes-harness mcp [list|test]    List/test outbound MCP servers, or start inbound MCP 2025-06-18 server (--http)',
         '  billes-harness specs              List open and completed specs in this project',
         '  billes-harness rollback [runId]   Reverse-deploy a pre-deploy snapshot (supports --dry-run, --org)',
         '  billes-harness blast-radius <q>   Analyze local + Tooling API metadata dependency blast radius',
@@ -92,6 +103,46 @@ async function main() {
   if (args[0] === 'mcp') {
     const targetDir = getFlagValue(args, '--project') ?? getFlagValue(args, '--cwd');
     const workspaceRoot = targetDir ? path.resolve(process.cwd(), targetDir) : process.cwd();
+    const sub = args[1];
+
+    if (sub === 'list') {
+      const servers = await loadAllMcpServerConfigs(workspaceRoot, { interpolate: false });
+      if (servers.length === 0) {
+        console.log('No MCP servers configured in .mcp.json or .vscode/mcp.json.');
+        return;
+      }
+      for (const s of servers) {
+        const target = s.transport === 'http' ? s.url : `${s.command} ${(s.args || []).join(' ')}`.trim();
+        console.log(`${s.disabled ? '[paused]' : '[active]'} ${s.name} (${s.transport}) -> ${target}`);
+      }
+      return;
+    }
+
+    if (sub === 'test') {
+      const name = args[2] && !args[2].startsWith('-') ? args[2] : undefined;
+      const cfg = await loadHarnessConfig(workspaceRoot).catch(() => undefined);
+      const servers = name ? [{ name }] : await loadAllMcpServerConfigs(workspaceRoot, { interpolate: true });
+      if (servers.length === 0) {
+        console.log('No MCP servers configured to test.');
+        return;
+      }
+      for (const s of servers) {
+        const res = await testMcpServerConnection(workspaceRoot, s.name, { sandbox: cfg?.sandbox });
+        console.log(
+          res.ok
+            ? `✔ ${s.name}: connected (${res.toolCount} tool(s): ${res.tools.join(', ')})`
+            : `✖ ${s.name}: ${res.error || 'failed'}`
+        );
+      }
+      return;
+    }
+
+    if (sub === 'remove' && args[2]) {
+      const res = await deleteMcpServerConfig(workspaceRoot, args[2]);
+      console.log(res.deleted ? `Removed "${args[2]}" from .mcp.json.` : `MCP server "${args[2]}" not found in .mcp.json.`);
+      return;
+    }
+
     if (args.includes('--http')) {
       const port = Number(getFlagValue(args, '--port') || '3333') || 3333;
       const host = getFlagValue(args, '--host') ?? '127.0.0.1';
@@ -222,6 +273,72 @@ async function main() {
     return;
   }
 
+  if (args[0] === 'config') {
+    const targetDir = getFlagValue(args, '--project') ?? getFlagValue(args, '--cwd');
+    const workspaceRoot = targetDir ? path.resolve(process.cwd(), targetDir) : process.cwd();
+    const cfg = await loadHarnessConfig(workspaceRoot);
+    if (args[1] === 'set' && args[2] && args[3] !== undefined) {
+      const key = args[2];
+      const rawVal = args[3];
+      const parsedVal = rawVal === 'true' ? true : rawVal === 'false' ? false : rawVal;
+      const next = structuredClone(cfg) as Record<string, unknown>;
+      const parts = key.split('.');
+      let cur: Record<string, unknown> = next;
+      for (let i = 0; i < parts.length - 1; i++) {
+        if (!cur[parts[i]] || typeof cur[parts[i]] !== 'object') cur[parts[i]] = {};
+        cur = cur[parts[i]] as Record<string, unknown>;
+      }
+      cur[parts[parts.length - 1]] = parsedVal;
+      const saved = await saveHarnessConfig(workspaceRoot, next);
+      console.log(`Saved ${key} = ${JSON.stringify(parsedVal)}`);
+      console.log(JSON.stringify({ features: saved.features, provider: saved.provider }, null, 2));
+      return;
+    }
+    console.log(JSON.stringify(cfg, null, 2));
+    return;
+  }
+
+  if (args[0] === 'chat') {
+    const targetDir = getFlagValue(args, '--project') ?? getFlagValue(args, '--cwd');
+    const workspaceRoot = targetDir ? path.resolve(process.cwd(), targetDir) : process.cwd();
+    const providerFlag = getFlagValue(args, '--provider');
+    const modelOverride = getFlagValue(args, '--model');
+    const agentArg = getFlagValue(args, '--agent');
+    const initialMode = args.includes('--ask') ? 'ask' : 'agent';
+    const continueLast = args.includes('--continue') || args.includes('-c');
+    const autoApprove = args.includes('--yes') || args.includes('-y');
+    const initialFiles: Array<{ name: string; content: string }> = [];
+    const consumed = new Set<number>([0]);
+    for (let i = 1; i < args.length; i++) {
+      if (['--project', '--cwd', '--provider', '--model', '--agent'].includes(args[i])) {
+        consumed.add(i);
+        if (i + 1 < args.length) consumed.add(i + 1);
+      } else if (args[i] === '--file' && i + 1 < args.length) {
+        consumed.add(i);
+        consumed.add(i + 1);
+        const content = await fs.readFile(path.resolve(workspaceRoot, args[i + 1]), 'utf-8');
+        initialFiles.push({ name: path.basename(args[i + 1]), content });
+      }
+    }
+    const oneShotPrompt = args
+      .filter((a, idx) => !a.startsWith('-') && !consumed.has(idx))
+      .join(' ')
+      .trim() || undefined;
+
+    await runTerminalChat({
+      workspaceRoot,
+      providerFlag,
+      modelOverride,
+      initialMode,
+      initialAgent: normalizeAgentRole(agentArg),
+      initialFiles,
+      oneShotPrompt,
+      continueLast,
+      autoApprove,
+    });
+    return;
+  }
+
   const providerFlag = getFlagValue(args, '--provider');
   const modelOverride = getFlagValue(args, '--model');
   const projectDir = getFlagValue(args, '--project') ?? getFlagValue(args, '--cwd');
@@ -303,6 +420,14 @@ async function main() {
     .trim();
 
   const harnessConfig = await loadHarnessConfig(workspaceRoot).catch(() => undefined);
+  if (harnessConfig) {
+    if (args.includes('--no-salesforce')) {
+      harnessConfig.features = { ...harnessConfig.features, salesforce: false };
+    }
+    if (args.includes('--no-agentforce')) {
+      harnessConfig.features = { ...harnessConfig.features, agentforce: false };
+    }
+  }
   const usageTracker = new UsageTracker({
     maxCreditsPerRun: harnessConfig?.budgets?.maxCreditsPerRun,
     maxTokensPerRun: harnessConfig?.budgets?.maxTokensPerRun,
