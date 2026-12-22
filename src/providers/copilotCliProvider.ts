@@ -281,6 +281,21 @@ function createSettledPromise(): {
   return { promise, resolve: resolveFn, reject: rejectFn };
 }
 
+const NANO_AIU_PER_AIU = 1e9;
+
+/**
+ * Resolves AI credits from `assistant.usage` event data.
+ * Prefers `copilotUsage.totalNanoAiu` (1 AI credit = 1e9 nano-AIU) over `cost`,
+ * which represents the model's billing multiplier rather than token-based credits.
+ */
+function resolveAiCredits(d: Extract<SessionEvent, { type: 'assistant.usage' }>['data']): number {
+  const totalNanoAiu = d.copilotUsage?.totalNanoAiu;
+  if (typeof totalNanoAiu === 'number' && Number.isFinite(totalNanoAiu)) {
+    return totalNanoAiu / NANO_AIU_PER_AIU;
+  }
+  return d.cost ?? 0;
+}
+
 function reportUsageAndContext(params: {
   event: Extract<SessionEvent, { type: 'assistant.usage' }>;
   modelId?: string;
@@ -304,7 +319,7 @@ function reportUsageAndContext(params: {
     cacheReadTokens: d.cacheReadTokens ?? 0,
     cacheWriteTokens: d.cacheWriteTokens ?? 0,
     outputTokens: d.outputTokens ?? 0,
-    aiCredits: d.cost ?? 0,
+    aiCredits: resolveAiCredits(d),
     maxPromptTokens: d.maxPromptTokens,
   });
 

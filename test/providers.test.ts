@@ -661,3 +661,70 @@ test('copilotCliProvider follows Copilot SDK best practices (defineTool + Zod, a
     await provider.dispose();
   }
 });
+
+test('createCopilotCliProvider prefers copilotUsage.totalNanoAiu over model multiplier cost for aiCredits', async () => {
+  const { createCopilotCliProvider } = await import('../src/providers/copilotCliProvider.ts');
+  let callIndex = 0;
+
+  const mockClient = {
+    async start() {},
+    async stop() {},
+    async listModels() {
+      return [];
+    },
+    async createSession() {
+      return {
+        on(handler: (event: unknown) => void) {
+          setImmediate(() => {
+            callIndex += 1;
+            if (callIndex === 1) {
+              handler({
+                type: 'assistant.usage',
+                data: {
+                  model: 'fusion',
+                  inputTokens: 17900,
+                  cacheReadTokens: 5600,
+                  outputTokens: 26,
+                  cost: 1,
+                  copilotUsage: { totalNanoAiu: 130_000_000 },
+                },
+              });
+            } else {
+              handler({
+                type: 'assistant.usage',
+                data: {
+                  model: 'fusion',
+                  inputTokens: 1000,
+                  outputTokens: 10,
+                  cost: 1,
+                },
+              });
+            }
+            handler({ type: 'assistant.message', data: { content: 'Hej!' } });
+            handler({ type: 'session.idle', data: {} });
+          });
+          return () => {};
+        },
+        async send() {},
+        async disconnect() {},
+      };
+    },
+  };
+
+  const usages: Array<{ aiCredits: number }> = [];
+  const provider = createCopilotCliProvider({
+    modelOverride: 'fusion',
+    onUsage: (u) => usages.push({ aiCredits: u.aiCredits }),
+    clientFactory: () => mockClient as never,
+  });
+
+  try {
+    await provider([{ role: 'user', content: 'hej' }], [], 'standard');
+    await provider([{ role: 'user', content: 'hej igen' }], [], 'standard');
+    assert.equal(usages.length, 2);
+    assert.ok(Math.abs(usages[0].aiCredits - 0.13) < 1e-9);
+    assert.equal(usages[1].aiCredits, 1);
+  } finally {
+    await provider.dispose();
+  }
+});
