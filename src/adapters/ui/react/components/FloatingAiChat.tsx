@@ -10,7 +10,12 @@ import {
   X,
 } from 'lucide-react';
 import { AttachedFileItem, ProviderModelOption } from '../types';
-import { evaluateChatContextHygiene } from '../chatHygiene';
+import {
+  accumulateSessionChatUsage,
+  EMPTY_SESSION_CHAT_USAGE,
+  evaluateChatContextHygiene,
+  SessionChatUsage,
+} from '../chatHygiene';
 import { MarkdownView } from './MarkdownView';
 import {
   DEFAULT_SLASH_COMMANDS,
@@ -50,6 +55,7 @@ export const FloatingAiChat: React.FC<FloatingAiChatProps> = ({
   const [messages, setMessages] = useState<ChatMessageItem[]>([]);
   const [sending, setSending] = useState(false);
   const [hygieneBannerDismissed, setHygieneBannerDismissed] = useState(false);
+  const [sessionUsage, setSessionUsage] = useState<SessionChatUsage>(EMPTY_SESSION_CHAT_USAGE);
   const [slashCommands, setSlashCommands] = useState<SlashCommandOption[]>(DEFAULT_SLASH_COMMANDS);
 
   const hygiene = useMemo(() => evaluateChatContextHygiene(messages), [messages]);
@@ -86,6 +92,7 @@ export const FloatingAiChat: React.FC<FloatingAiChatProps> = ({
     if (command === '/clear') {
       setMessages([]);
       setHygieneBannerDismissed(false);
+      setSessionUsage(EMPTY_SESSION_CHAT_USAGE);
       return;
     }
     if (command === '/compact') {
@@ -170,10 +177,14 @@ export const FloatingAiChat: React.FC<FloatingAiChatProps> = ({
         reply?: string;
         model?: string;
         toolsUsed?: Array<{ name: string; ok: boolean }>;
+        usage?: Partial<Omit<SessionChatUsage, 'turns'>>;
         error?: string;
       };
       if (!res.ok) {
         throw new Error(data.error || 'Chat request failed');
+      }
+      if (data.usage) {
+        setSessionUsage((prev) => accumulateSessionChatUsage(prev, data.usage));
       }
       setMessages((prev) => [
         ...prev,
@@ -254,6 +265,7 @@ export const FloatingAiChat: React.FC<FloatingAiChatProps> = ({
             onClick={() => {
               setMessages([]);
               setHygieneBannerDismissed(false);
+              setSessionUsage(EMPTY_SESSION_CHAT_USAGE);
             }}
           >
             <Trash2 size={14} strokeWidth={1.9} aria-hidden="true" />
@@ -411,6 +423,7 @@ export const FloatingAiChat: React.FC<FloatingAiChatProps> = ({
         selectedAgent={selectedAgent}
         onSelectAgent={setSelectedAgent}
         slashCommands={slashCommands}
+        sessionUsage={sessionUsage}
         onSlashSpecial={handleSlashSpecial}
         onNotify={onNotify}
         onSubmit={(p) => void handleSend(p)}

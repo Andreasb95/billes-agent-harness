@@ -12,8 +12,10 @@ import {
   Settings,
   Slash,
   X,
+  Zap,
 } from 'lucide-react';
 import { AttachedFileItem, ProviderModelOption } from '../types';
+import { formatTokenCount, SessionChatUsage } from '../chatHygiene';
 
 export interface SlashCommandOption {
   command: string;
@@ -63,6 +65,7 @@ export interface UnifiedChatComposerProps {
   showAgentSelector?: boolean;
   showModelSelector?: boolean;
   slashCommands?: SlashCommandOption[];
+  sessionUsage?: SessionChatUsage;
   onSlashSpecial?: (command: '/clear' | '/help' | '/compact') => void;
   onNotify: (msg: string, variant?: 'info' | 'success' | 'error') => void;
   onSubmit: (payload: {
@@ -88,6 +91,7 @@ export const UnifiedChatComposer: React.FC<UnifiedChatComposerProps> = ({
   showAgentSelector = true,
   showModelSelector = true,
   slashCommands,
+  sessionUsage,
   onSlashSpecial,
   onNotify,
   onSubmit,
@@ -524,9 +528,41 @@ export const UnifiedChatComposer: React.FC<UnifiedChatComposerProps> = ({
             </select>
           )}
         </div>
-        <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
-          Enter · Shift+Enter
-        </span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          {sessionUsage && (
+            <div className="floating-usage-wrap">
+              <button
+                type="button"
+                className="floating-agent-icon-btn"
+                aria-label={`Session usage: ${formatTokenCount(sessionUsage.inputTokens + sessionUsage.outputTokens)} tokens, ${sessionUsage.aiCredits.toFixed(4)} AI credits`}
+              >
+                <Zap size={13} strokeWidth={2} aria-hidden="true" />
+              </button>
+              <div className="floating-usage-popover" role="tooltip">
+                <div className="floating-usage-title">Session Usage ({sessionUsage.turns} {sessionUsage.turns === 1 ? 'turn' : 'turns'})</div>
+                <div className="floating-usage-row">
+                  <span>Total tokens</span>
+                  <strong>{formatTokenCount(sessionUsage.inputTokens + sessionUsage.outputTokens)}</strong>
+                </div>
+                <div className="floating-usage-row">
+                  <span>Input / Cached</span>
+                  <span>{formatTokenCount(sessionUsage.inputTokens)} / {formatTokenCount(sessionUsage.cacheReadTokens)}</span>
+                </div>
+                <div className="floating-usage-row">
+                  <span>Output</span>
+                  <span>{formatTokenCount(sessionUsage.outputTokens)}</span>
+                </div>
+                <div className="floating-usage-row">
+                  <span>AI Credits</span>
+                  <strong>{sessionUsage.aiCredits.toFixed(4)}</strong>
+                </div>
+              </div>
+            </div>
+          )}
+          <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
+            Enter · Shift+Enter
+          </span>
+        </div>
       </div>
     </div>
   );

@@ -1015,6 +1015,13 @@ export async function startWebUiServer(
         ];
 
         let selectedModel = reqModel || resolvedProvider;
+        const turnUsage = {
+          inputTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          outputTokens: 0,
+          aiCredits: 0,
+        };
         const provider = createUnifiedLlmProvider({
           provider: resolvedProvider,
           modelOverride: reqModel,
@@ -1024,6 +1031,13 @@ export async function startWebUiServer(
           workingDirectory: currentWorkspaceRoot,
           onModelSelected: (info) => {
             selectedModel = info.model;
+          },
+          onUsage: (event) => {
+            turnUsage.inputTokens += event.inputTokens ?? 0;
+            turnUsage.cacheReadTokens += event.cacheReadTokens ?? 0;
+            turnUsage.cacheWriteTokens += event.cacheWriteTokens ?? 0;
+            turnUsage.outputTokens += event.outputTokens ?? 0;
+            turnUsage.aiCredits += event.aiCredits ?? 0;
           },
         });
 
@@ -1038,6 +1052,7 @@ export async function startWebUiServer(
             model: selectedModel,
             provider: resolvedProvider,
             toolsUsed,
+            usage: turnUsage,
           });
         } catch (err: unknown) {
           return sendJson(res, 500, {

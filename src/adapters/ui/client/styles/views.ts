@@ -5248,6 +5248,46 @@ export function getViewStyles(): string {
     gap: 4px;
     flex-shrink: 0;
   }
+  .floating-usage-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+  }
+  .floating-usage-popover {
+    display: none;
+    position: absolute;
+    right: 0;
+    bottom: calc(100% + 6px);
+    min-width: 195px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-lg);
+    font-size: 0.72rem;
+    color: var(--text-primary);
+    z-index: 30;
+    flex-direction: column;
+    gap: 4px;
+    pointer-events: none;
+  }
+  .floating-usage-wrap:hover .floating-usage-popover,
+  .floating-usage-wrap:focus-within .floating-usage-popover {
+    display: flex;
+  }
+  .floating-usage-title {
+    font-weight: 600;
+    color: var(--text-primary);
+    padding-bottom: 3px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .floating-usage-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    color: var(--text-secondary);
+  }
   .floating-chat-model-select {
     font-size: 0.72rem;
     padding: 2px 6px;
