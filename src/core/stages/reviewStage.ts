@@ -6,6 +6,7 @@ import { ReviewVerdict, ReviewVerdictSchema } from '../../config/schemas/reviewV
 import { SwarmPlan, TestPackage, WorkPackage } from '../../config/schemas/swarmPlan';
 import { wrapToolsWithBudget } from '../../providers/llmDecorators';
 import { createGitDiffTool } from '../../tools/gitTools';
+import { createLwcBrowserVerifyTool } from '../../tools/lwcBrowserVerifyTool';
 import { createQualityToolsTool, runConfiguredQualityTool } from '../../tools/qualityTools';
 import { createScopedTools } from '../../tools/scopedFileTools';
 import { toCompactPromptSchemaJson } from '../../utils/processRunner';
@@ -162,6 +163,10 @@ export async function runReviewerRoundLoop(
       [
         ...createScopedTools(adapter.workspaceRoot, []),
         createGitDiffTool(adapter.workspaceRoot, branchInfo.baseBranch),
+        createLwcBrowserVerifyTool(adapter.workspaceRoot, {
+          targetOrg: branchInfo.devOrg,
+          sandbox: ctx.harnessConfig.sandbox,
+        }),
         ...(enabledQualityTools.length > 0
           ? [
               createQualityToolsTool(adapter.workspaceRoot, enabledQualityTools, {
@@ -236,7 +241,16 @@ export async function runReviewerRoundLoop(
       resolveEffectiveTier('reviewer', { complexity: plan.complexity, cycle: reviewCycle }),
       `Critical Code Reviewer auditing implementation & tests (round ${reviewCycle}/${retryLimits.reviewRounds})`,
       retryLimits.jsonSchemaAttempts,
-      { role: 'reviewer' }
+      {
+        role: 'reviewer',
+        attemptNumber: reviewCycle,
+        complexity: plan.complexity,
+        fileCount: allModifiedFiles.length,
+        flowMode: 'sdd',
+        ...(reviewCycle > 1
+          ? { escalationReason: 'review_round_retry', previousAttemptFailed: true }
+          : {}),
+      }
     );
 
     session.reviewVerdict = verdict;

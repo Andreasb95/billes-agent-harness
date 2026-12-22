@@ -3,7 +3,8 @@ import * as path from 'node:path';
 import { z } from 'zod';
 import { ToolDefinition } from '../core/hostAdapter';
 import { loadSkillContent } from '../core/skillLoader';
-import { toSchemaJson } from '../utils/processRunner';
+import { analyzeApexAst } from '../utils/apexAst';
+import { execLocalCommand, toSchemaJson } from '../utils/processRunner';
 
 export interface SharedSandboxWriteGuard {
   requireRetrieveBeforeModify: boolean;
@@ -28,6 +29,143 @@ export interface ScopedFileToolOptions {
   forbidTestClasses?: boolean;
   forbidDeprecatedTestPatterns?: boolean;
   writePrerequisites?: WritePrerequisites;
+  /** Optional override for ripgrep availability in deterministic unit tests. */
+  useRipgrep?: boolean;
+}
+
+const fileWriteLockQueues = new Map<string, Promise<void>>();
+
+function normalizeLockKey(fullPath: string): string {
+  const resolved = path.resolve(fullPath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+/**
+ * Lightweight per-file async write mutex.
+ * Allows concurrent reads/searches and concurrent writes to *different* files in parallel,
+ * while strictly serializing concurrent writes/edits targeting the *same* file in FIFO order.
+ */
+export async function withFileWriteLock<T>(fullPath: string, fn: () => Promise<T>): Promise<T> {
+  const key = normalizeLockKey(fullPath);
+  const previous = fileWriteLockQueues.get(key) ?? Promise.resolve();
+  let releaseCurrent!: () => void;
+  const currentGate = new Promise<void>((resolve) => {
+    releaseCurrent = resolve;
+  });
+  const chained = previous.then(() => currentGate);
+  fileWriteLockQueues.set(key, chained);
+
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    releaseCurrent();
+    if (fileWriteLockQueues.get(key) === chained) {
+      fileWriteLockQueues.delete(key);
+    }
+  }
+}
+
+let cachedRipgrepAvailable: boolean | undefined;
+
+export async function isRipgrepAvailable(): Promise<boolean> {
+  if (cachedRipgrepAvailable !== undefined) {
+    return cachedRipgrepAvailable;
+  }
+  try {
+    const res = await execLocalCommand('rg', ['--version'], process.cwd(), 5_000);
+    cachedRipgrepAvailable = res.exitCode === 0 && /ripgrep/i.test(res.stdout);
+  } catch {
+    cachedRipgrepAvailable = false;
+  }
+  return cachedRipgrepAvailable;
+}
+
+async function searchWithRipgrep(params: {
+  workspaceRoot: string;
+  searchPath: string;
+  query: string;
+  filePattern?: string;
+  isRegex: boolean;
+  caseSensitive: boolean;
+  maxMatches: number;
+}): Promise<{ matches: Array<{ filePath: string; line: number; preview: string }>; truncated: boolean } | undefined> {
+  const args: string[] = [
+    '--json',
+    '--max-filesize',
+    '1500K',
+    '-g',
+    '!.git',
+    '-g',
+    '!node_modules',
+    '-g',
+    '!dist',
+    '-g',
+    '!.harness',
+    '-g',
+    '!.sfdx',
+    '-g',
+    '!coverage',
+  ];
+  if (!params.isRegex) {
+    args.push('-F');
+  }
+  if (!params.caseSensitive) {
+    args.push('-i');
+  }
+  args.push('--', params.query, params.searchPath);
+
+  const res = await execLocalCommand('rg', args, params.workspaceRoot, 20_000);
+  // ripgrep exit codes: 0 = matches found, 1 = no matches found, 2+ = error
+  if (res.exitCode !== 0 && res.exitCode !== 1) {
+    return undefined;
+  }
+
+  const resolvedRoot = path.resolve(params.workspaceRoot);
+  const patternLower = params.filePattern?.trim().toLowerCase();
+  const matches: Array<{ filePath: string; line: number; preview: string }> = [];
+  let truncated = false;
+
+  if (!res.stdout.trim()) {
+    return { matches, truncated: false };
+  }
+
+  for (const rawLine of res.stdout.split(/\r?\n/)) {
+    if (!rawLine.trim()) continue;
+    let parsed: {
+      type?: string;
+      data?: {
+        path?: { text?: string };
+        line_number?: number;
+        lines?: { text?: string };
+      };
+    };
+    try {
+      parsed = JSON.parse(rawLine);
+    } catch {
+      continue;
+    }
+    if (parsed.type !== 'match' || !parsed.data?.path?.text) continue;
+
+    const absOrRel = parsed.data.path.text;
+    const abs = path.isAbsolute(absOrRel) ? absOrRel : path.resolve(params.workspaceRoot, absOrRel);
+    const relFile = path.relative(resolvedRoot, abs).replace(/\\/g, '/');
+    if (relFile.startsWith('..')) continue;
+    if (patternLower && !relFile.toLowerCase().includes(patternLower)) continue;
+
+    if (matches.length >= params.maxMatches) {
+      truncated = true;
+      break;
+    }
+
+    matches.push({
+      filePath: relFile,
+      line: parsed.data.line_number ?? 1,
+      preview: (parsed.data.lines?.text ?? '').trim().slice(0, 220),
+    });
+  }
+
+  return { matches, truncated };
 }
 
 const LoadSkillSchema = z.object({
@@ -76,7 +214,7 @@ const EditInputSchema = z.object({
 });
 
 const MAX_FULL_READ_LINES = 300;
-const MAX_FULL_READ_CHARS = 12_000;
+const MAX_FULL_READ_CHARS = 8_000;
 const MAX_SEARCH_FILE_BYTES = 1_500_000;
 const IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', '.harness', '.sfdx', 'coverage']);
 
@@ -152,19 +290,22 @@ export function createScopedTools(
   const writePrerequisites = options?.writePrerequisites;
 
   function validateContentGuards(cleanRel: string, content: string): void {
-    if (forbidTestClasses && (/@isTest\b/i.test(content) || /\btestMethod\b/i.test(content))) {
+    const isApex = /\.(cls|trigger)$/i.test(cleanRel);
+    const ast = isApex || forbidTestClasses ? analyzeApexAst(content) : undefined;
+
+    if (forbidTestClasses && ast?.isTestClass) {
       throw new Error(
         `TEST OWNERSHIP GUARD: Developer agents must not write @IsTest classes ("${cleanRel}"). Apex test classes are owned exclusively by Tester.`
       );
     }
 
-    if (forbidDeprecatedTestPatterns && /\.(cls|trigger)$/i.test(cleanRel)) {
-      if (/@isTest\s*\([^)]*\bSeeAllData\s*=\s*true\b/i.test(content)) {
+    if (forbidDeprecatedTestPatterns && isApex && ast) {
+      if (ast.hasSeeAllDataTrue) {
         throw new Error(
           `SEEALLDATA GUARD: Never use @IsTest(SeeAllData=true) in "${cleanRel}". Use isolated test data or the codebase mocking pattern.`
         );
       }
-      if (/\bSystem\s*\.\s*assert(?:Equals|NotEquals)?\s*\(/.test(content)) {
+      if (ast.hasDeprecatedSystemAssert) {
         throw new Error(
           `MODERN ASSERT GUARD: Deprecated System.assert / System.assertEquals / System.assertNotEquals is forbidden in "${cleanRel}". Use the modern Assert class (Assert.areEqual, Assert.areNotEqual, Assert.isTrue, Assert.isFalse, Assert.isNull, Assert.isNotNull, Assert.fail).`
         );
@@ -266,6 +407,29 @@ export function createScopedTools(
         );
         const { fullPath } = resolveSafeWorkspacePath(workspaceRoot, directory);
         const resolvedRoot = path.resolve(workspaceRoot);
+
+        const rgAllowed = options?.useRipgrep ?? (await isRipgrepAvailable());
+        if (rgAllowed) {
+          const rgRes = await searchWithRipgrep({
+            workspaceRoot: resolvedRoot,
+            searchPath: fullPath,
+            query,
+            filePattern,
+            isRegex,
+            caseSensitive,
+            maxMatches,
+          }).catch(() => undefined);
+          if (rgRes) {
+            return {
+              query,
+              engine: 'ripgrep',
+              matchCount: rgRes.matches.length,
+              ...(rgRes.truncated ? { truncated: true } : {}),
+              matches: rgRes.matches,
+            };
+          }
+        }
+
         const candidateFiles: string[] = [];
         await collectFilesRecursively(fullPath, resolvedRoot, candidateFiles, 2500);
 
@@ -322,6 +486,7 @@ export function createScopedTools(
 
         return {
           query,
+          engine: 'node-scanner',
           matchCount: matches.length,
           ...(truncated ? { truncated: true } : {}),
           matches,
@@ -331,7 +496,7 @@ export function createScopedTools(
     {
       name: 'read_project_file',
       description:
-        'Read an existing file inside the Salesforce project workspace. Optionally pass startLine/endLine (1-based) to read a slice and save context tokens.',
+        'Read an existing file inside the Salesforce project workspace (including offloaded .harness/scratch/<session>/<callId>.txt outputs). Optionally pass startLine/endLine (1-based) to read a slice and save context tokens.',
       inputSchema: toSchemaJson(ReadInputSchema),
       execute: async (rawArgs) => {
         const { filePath, startLine, endLine } = ReadInputSchema.parse(rawArgs);
@@ -376,45 +541,47 @@ export function createScopedTools(
           throw new Error('edit_project_file requires either { target, replacement } or non-empty { edits }.');
         }
 
-        let existingContent: string;
-        try {
-          existingContent = await fs.readFile(fullPath, 'utf-8');
-        } catch {
-          throw new Error(
-            `Cannot edit "${cleanRel}" because it does not exist on disk yet. Use write_project_file to create new files.`
-          );
-        }
-
-        validateWritePermissions(cleanRel, true);
-
-        let updated = existingContent;
-        const normalizedLf = existingContent.includes('\r\n');
-        for (const hunk of hunks) {
-          let effectiveTarget = hunk.target;
-          if (!updated.includes(effectiveTarget) && normalizedLf) {
-            const crlfTarget = hunk.target.replace(/\r?\n/g, '\r\n');
-            if (updated.includes(crlfTarget)) {
-              effectiveTarget = crlfTarget;
-            }
-          }
-          if (!updated.includes(effectiveTarget)) {
+        return withFileWriteLock(fullPath, async () => {
+          let existingContent: string;
+          try {
+            existingContent = await fs.readFile(fullPath, 'utf-8');
+          } catch {
             throw new Error(
-              `EDIT TARGET NOT FOUND in "${cleanRel}": Could not locate exact target snippet (${hunk.target.slice(0, 80).replace(/\r?\n/g, '\\n')}). Read the target section with read_project_file first.`
+              `Cannot edit "${cleanRel}" because it does not exist on disk yet. Use write_project_file to create new files.`
             );
           }
-          const replacementText = normalizedLf
-            ? hunk.replacement.replace(/\r?\n/g, '\r\n')
-            : hunk.replacement;
-          updated = updated.replace(effectiveTarget, () => replacementText);
-        }
 
-        validateContentGuards(cleanRel, updated);
+          validateWritePermissions(cleanRel, true);
 
-        await fs.writeFile(fullPath, updated, 'utf-8');
-        writtenFiles?.add(cleanRel);
-        sharedSandboxGuard?.retrievedFiles.add(cleanRel);
+          let updated = existingContent;
+          const normalizedLf = existingContent.includes('\r\n');
+          for (const hunk of hunks) {
+            let effectiveTarget = hunk.target;
+            if (!updated.includes(effectiveTarget) && normalizedLf) {
+              const crlfTarget = hunk.target.replace(/\r?\n/g, '\r\n');
+              if (updated.includes(crlfTarget)) {
+                effectiveTarget = crlfTarget;
+              }
+            }
+            if (!updated.includes(effectiveTarget)) {
+              throw new Error(
+                `EDIT TARGET NOT FOUND in "${cleanRel}": Could not locate exact target snippet (${hunk.target.slice(0, 80).replace(/\r?\n/g, '\\n')}). Read the target section with read_project_file first.`
+              );
+            }
+            const replacementText = normalizedLf
+              ? hunk.replacement.replace(/\r?\n/g, '\r\n')
+              : hunk.replacement;
+            updated = updated.replace(effectiveTarget, () => replacementText);
+          }
 
-        return { status: 'edited', filePath: cleanRel, editsApplied: hunks.length };
+          validateContentGuards(cleanRel, updated);
+
+          await fs.writeFile(fullPath, updated, 'utf-8');
+          writtenFiles?.add(cleanRel);
+          sharedSandboxGuard?.retrievedFiles.add(cleanRel);
+
+          return { status: 'edited', filePath: cleanRel, editsApplied: hunks.length };
+        });
       },
     },
     {
@@ -428,38 +595,40 @@ export function createScopedTools(
         const { filePath, content, allowShrink } = WriteInputSchema.parse(rawArgs);
         const { cleanRel, fullPath } = resolveSafeWorkspacePath(workspaceRoot, filePath);
 
-        let existingContent: string | undefined;
-        try {
-          existingContent = await fs.readFile(fullPath, 'utf-8');
-        } catch {
-          existingContent = undefined;
-        }
-        const fileExists = existingContent !== undefined;
-
-        validateWritePermissions(cleanRel, fileExists);
-
-        if (fileExists && existingContent && !allowShrink) {
-          const oldLines = existingContent.split(/\r?\n/).length;
-          const newLines = content.split(/\r?\n/).length;
-          if (oldLines >= 30 && newLines < Math.floor(oldLines * 0.65)) {
-            throw new Error(
-              `LINE SHRINKAGE GUARD: Overwriting "${cleanRel}" would shrink it from ${oldLines} to ${newLines} lines (>35% reduction), risking accidental loss of existing code/metadata. Use edit_project_file for targeted changes, or pass allowShrink=true if intentionally deleting large sections.`
-            );
+        return withFileWriteLock(fullPath, async () => {
+          let existingContent: string | undefined;
+          try {
+            existingContent = await fs.readFile(fullPath, 'utf-8');
+          } catch {
+            existingContent = undefined;
           }
-        }
+          const fileExists = existingContent !== undefined;
 
-        validateContentGuards(cleanRel, content);
+          validateWritePermissions(cleanRel, fileExists);
 
-        await fs.mkdir(path.dirname(fullPath), { recursive: true });
-        await fs.writeFile(fullPath, content, 'utf-8');
-        if (!fileExists) {
-          createdFiles.add(cleanRel);
-        }
-        writtenFiles?.add(cleanRel);
-        // Record newly created/written file so iterative edits in the same session do not self-block
-        sharedSandboxGuard?.retrievedFiles.add(cleanRel);
+          if (fileExists && existingContent && !allowShrink) {
+            const oldLines = existingContent.split(/\r?\n/).length;
+            const newLines = content.split(/\r?\n/).length;
+            if (oldLines >= 30 && newLines < Math.floor(oldLines * 0.65)) {
+              throw new Error(
+                `LINE SHRINKAGE GUARD: Overwriting "${cleanRel}" would shrink it from ${oldLines} to ${newLines} lines (>35% reduction), risking accidental loss of existing code/metadata. Use edit_project_file for targeted changes, or pass allowShrink=true if intentionally deleting large sections.`
+              );
+            }
+          }
 
-        return { status: fileExists ? 'written' : 'created', filePath: cleanRel };
+          validateContentGuards(cleanRel, content);
+
+          await fs.mkdir(path.dirname(fullPath), { recursive: true });
+          await fs.writeFile(fullPath, content, 'utf-8');
+          if (!fileExists) {
+            createdFiles.add(cleanRel);
+          }
+          writtenFiles?.add(cleanRel);
+          // Record newly created/written file so iterative edits in the same session do not self-block
+          sharedSandboxGuard?.retrievedFiles.add(cleanRel);
+
+          return { status: fileExists ? 'written' : 'created', filePath: cleanRel };
+        });
       },
     },
   ];

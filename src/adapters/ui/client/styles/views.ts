@@ -4233,5 +4233,340 @@ export function getViewStyles(): string {
     padding: 6px 10px;
     font-size: 0.8rem;
   }
+
+  /* =========================================================
+     MODEL ROUTING SETTINGS
+     ========================================================= */
+  .routing-toolbar {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 16px;
+    margin-bottom: 16px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
+  }
+  .routing-toolbar-left,
+  .routing-toolbar-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .routing-profile-picker {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .routing-toolbar-label {
+    font-size: 0.8rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+  .routing-profile-select {
+    min-width: 160px;
+  }
+  .routing-dirty-badge {
+    background: var(--status-warn-bg, rgba(245, 158, 11, 0.14));
+    color: var(--status-warn-text, #f59e0b);
+    border-color: var(--status-warn-border, rgba(245, 158, 11, 0.35));
+  }
+  .routing-confirm-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 14px;
+    margin-bottom: 14px;
+    border-radius: 8px;
+    background: var(--status-warn-bg, rgba(245, 158, 11, 0.12));
+    border: 1px solid var(--status-warn-border, rgba(245, 158, 11, 0.35));
+    color: var(--text-primary);
+    font-size: 0.84rem;
+  }
+  .routing-confirm-actions {
+    display: flex;
+    gap: 8px;
+  }
+  .routing-error-banner {
+    padding: 10px 14px;
+    margin-bottom: 14px;
+    border-radius: 8px;
+    background: var(--status-danger-bg, rgba(239, 68, 68, 0.12));
+    border: 1px solid var(--status-danger-border, rgba(239, 68, 68, 0.35));
+    color: var(--status-danger-text, #ef4444);
+    font-size: 0.82rem;
+  }
+  .routing-error-banner ul {
+    margin: 6px 0 0 18px;
+    padding: 0;
+  }
+  .routing-layout-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 320px;
+    gap: 16px;
+    align-items: start;
+  }
+  @media (max-width: 1100px) {
+    .routing-layout-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+  .routing-main-col {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    min-width: 0;
+  }
+  .routing-section-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 12px;
+  }
+  .routing-section-head h3 {
+    margin: 0 0 4px 0;
+    font-size: 0.96rem;
+  }
+  .routing-table-wrap {
+    overflow-x: auto;
+  }
+  .routing-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.82rem;
+  }
+  .routing-table th {
+    text-align: left;
+    font-weight: 600;
+    color: var(--text-muted);
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border-subtle);
+    white-space: nowrap;
+  }
+  .routing-table td {
+    padding: 10px;
+    border-bottom: 1px solid var(--border-subtle);
+    vertical-align: top;
+  }
+  .routing-role-info {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 160px;
+  }
+  .routing-role-desc {
+    font-size: 0.75rem;
+    color: var(--text-muted);
+    line-height: 1.35;
+  }
+  .routing-model-cell {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 185px;
+  }
+  .routing-cap-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .routing-tier-badge,
+  .routing-ctx-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 0.68rem;
+    font-weight: 600;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface-2);
+    color: var(--text-secondary);
+  }
+  .routing-tier-badge.tier-fast {
+    color: var(--status-success-text);
+    border-color: var(--status-success-border);
+  }
+  .routing-tier-badge.tier-reasoning {
+    color: var(--accent);
+    border-color: var(--accent);
+  }
+  .routing-path-indicator {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    font-size: 0.74rem;
+  }
+  .routing-path-node {
+    padding: 2px 6px;
+    border-radius: 6px;
+    background: var(--bg-surface-2);
+    border: 1px solid var(--border-subtle);
+    font-family: var(--font-mono, monospace);
+    font-size: 0.72rem;
+  }
+  .routing-path-node.muted {
+    color: var(--text-muted);
+  }
+  .routing-advanced-anchor {
+    position: relative;
+  }
+  .routing-advanced-popover {
+    position: absolute;
+    right: 0;
+    top: calc(100% + 6px);
+    z-index: 30;
+    width: 310px;
+    padding: 12px;
+    border-radius: 10px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.28);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .routing-advanced-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 0.82rem;
+  }
+  .routing-advanced-section {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .routing-field-label {
+    font-size: 0.74rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+  .routing-chip-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .routing-chip {
+    padding: 3px 8px;
+    font-size: 0.72rem;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface-2);
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+  .routing-chip.active {
+    background: var(--accent);
+    color: #fff;
+    border-color: var(--accent);
+  }
+  .routing-advanced-inline {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+  .routing-accordion-trigger {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    background: transparent;
+    border: none;
+    padding: 0;
+    color: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  .routing-accordion-trigger h3 {
+    margin: 0 0 3px 0;
+    font-size: 0.94rem;
+  }
+  .routing-accordion-body {
+    margin-top: 14px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border-subtle);
+  }
+  .routing-rules-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 12px;
+  }
+  .routing-simulator-form {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .routing-sim-status {
+    margin-bottom: 10px;
+  }
+  .routing-sim-status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 0.74rem;
+    font-weight: 500;
+    background: var(--bg-surface-2);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
+  }
+  .routing-sim-status-pill.running {
+    color: var(--status-info-text, var(--accent));
+    border-color: var(--accent);
+  }
+  .routing-sim-status-pill.done {
+    color: var(--status-success-text);
+    border-color: var(--status-success-border);
+  }
+  .routing-decision-output {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: var(--bg-surface-2);
+    border: 1px solid var(--border-subtle);
+    font-size: 0.8rem;
+  }
+  .routing-decision-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .routing-decision-key {
+    color: var(--text-muted);
+  }
+  .routing-json-modal {
+    max-width: 720px;
+    width: 92vw;
+  }
+  .routing-json-modal-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .routing-json-pre {
+    margin: 0;
+    padding: 12px;
+    border-radius: 8px;
+    background: var(--bg-surface-2);
+    border: 1px solid var(--border-subtle);
+    font-size: 0.76rem;
+    max-height: 60vh;
+    overflow: auto;
+  }
 `;
 }

@@ -1,6 +1,9 @@
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
 import { z } from 'zod';
 import { ToolDefinition } from '../core/hostAdapter';
 import { execGh, execGit, toSchemaJson } from '../utils/processRunner';
+import { wrapUntrustedExternalContent } from '../utils/untrustedContent';
 
 const BRANCH_NAME_REGEX = /^[a-zA-Z0-9._/-]+$/;
 
@@ -21,9 +24,18 @@ export interface PullRequestResult {
 export interface PullRequestComment {
   author: string;
   body: string;
+  rawBody?: string;
+  suspicious?: boolean;
   path?: string;
   line?: number;
   createdAt?: string;
+}
+
+export interface GitWorktreeInfo {
+  path: string;
+  head?: string;
+  branch?: string;
+  bare?: boolean;
 }
 
 export async function isGitRepo(workspaceRoot: string): Promise<boolean> {
@@ -121,6 +133,115 @@ export async function createFeatureBranch(
   if (createRes.exitCode !== 0) {
     throw new Error(`Failed to create feature branch "${newBranch}": ${createRes.stderr || createRes.stdout}`);
   }
+}
+
+export async function listGitWorktrees(workspaceRoot: string): Promise<GitWorktreeInfo[]> {
+  const res = await execGit(['worktree', 'list', '--porcelain'], workspaceRoot);
+  if (res.exitCode !== 0 || !res.stdout.trim()) {
+    return [];
+  }
+  const worktrees: GitWorktreeInfo[] = [];
+  let current: GitWorktreeInfo | undefined;
+  for (const rawLine of res.stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) {
+      if (current) {
+        worktrees.push(current);
+        current = undefined;
+      }
+      continue;
+    }
+    if (line.startsWith('worktree ')) {
+      if (current) worktrees.push(current);
+      current = { path: line.slice('worktree '.length).trim() };
+    } else if (current && line.startsWith('HEAD ')) {
+      current.head = line.slice('HEAD '.length).trim();
+    } else if (current && line.startsWith('branch ')) {
+      current.branch = line.slice('branch '.length).trim().replace(/^refs\/heads\//, '');
+    } else if (current && line === 'bare') {
+      current.bare = true;
+    }
+  }
+  if (current) {
+    worktrees.push(current);
+  }
+  return worktrees;
+}
+
+export async function removeGitWorktree(workspaceRoot: string, worktreePath: string): Promise<void> {
+  const absTarget = path.isAbsolute(worktreePath) ? worktreePath : path.resolve(workspaceRoot, worktreePath);
+  await execGit(['worktree', 'remove', '--force', absTarget], workspaceRoot).catch(() => {});
+  await fs.rm(absTarget, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => {});
+  await execGit(['worktree', 'prune'], workspaceRoot).catch(() => {});
+}
+
+export async function createGitWorktree(
+  workspaceRoot: string,
+  options: {
+    worktreePath: string;
+    baseBranch: string;
+    featureBranch?: string;
+    detach?: boolean;
+  }
+): Promise<{ worktreePath: string; branch?: string }> {
+  const { baseBranch, featureBranch, detach } = options;
+  if (!BRANCH_NAME_REGEX.test(baseBranch) || baseBranch.includes('..')) {
+    throw new Error(`Invalid base branch name: "${baseBranch}".`);
+  }
+  if (featureBranch && (!BRANCH_NAME_REGEX.test(featureBranch) || featureBranch.includes('..'))) {
+    throw new Error(`Invalid feature branch name: "${featureBranch}".`);
+  }
+
+  const absWorktree = path.isAbsolute(options.worktreePath)
+    ? options.worktreePath
+    : path.resolve(workspaceRoot, options.worktreePath);
+
+  await removeGitWorktree(workspaceRoot, absWorktree);
+  await fs.mkdir(path.dirname(absWorktree), { recursive: true });
+
+  let baseRef = baseBranch;
+  const localBase = await execGit(['rev-parse', '--verify', `refs/heads/${baseBranch}`], workspaceRoot);
+  if (localBase.exitCode !== 0) {
+    const remoteBase = await execGit(['rev-parse', '--verify', `refs/remotes/origin/${baseBranch}`], workspaceRoot);
+    if (remoteBase.exitCode === 0) {
+      baseRef = `origin/${baseBranch}`;
+    } else {
+      const headVerify = await execGit(['rev-parse', '--verify', 'HEAD'], workspaceRoot);
+      if (headVerify.exitCode === 0) {
+        baseRef = 'HEAD';
+      } else {
+        throw new Error(`Cannot create git worktree: repository at "${workspaceRoot}" has no commits on "${baseBranch}".`);
+      }
+    }
+  }
+
+  if (detach || !featureBranch) {
+    const res = await execGit(['worktree', 'add', '--detach', absWorktree, baseRef], workspaceRoot);
+    if (res.exitCode !== 0) {
+      throw new Error(`Failed to create detached git worktree at "${absWorktree}": ${res.stderr || res.stdout}`);
+    }
+    return { worktreePath: absWorktree };
+  }
+
+  const existingFeature = await execGit(['rev-parse', '--verify', `refs/heads/${featureBranch}`], workspaceRoot);
+  if (existingFeature.exitCode === 0) {
+    const addExisting = await execGit(['worktree', 'add', absWorktree, featureBranch], workspaceRoot);
+    if (addExisting.exitCode === 0) {
+      return { worktreePath: absWorktree, branch: featureBranch };
+    }
+    // If featureBranch is already checked out in the primary workspace, fall back to detached HEAD at featureBranch
+    const addDetached = await execGit(['worktree', 'add', '--detach', absWorktree, featureBranch], workspaceRoot);
+    if (addDetached.exitCode !== 0) {
+      throw new Error(`Failed to create git worktree for "${featureBranch}": ${addDetached.stderr || addDetached.stdout}`);
+    }
+    return { worktreePath: absWorktree, branch: featureBranch };
+  }
+
+  const createRes = await execGit(['worktree', 'add', '-b', featureBranch, absWorktree, baseRef], workspaceRoot);
+  if (createRes.exitCode !== 0) {
+    throw new Error(`Failed to create git worktree "${featureBranch}" at "${absWorktree}": ${createRes.stderr || createRes.stdout}`);
+  }
+  return { worktreePath: absWorktree, branch: featureBranch };
 }
 
 export async function getGitDiff(
@@ -368,21 +489,36 @@ export async function fetchPullRequestFeedback(
     prNumber = typeof parsed.number === 'number' ? parsed.number : undefined;
 
     for (const c of parsed.comments ?? []) {
-      const body = (c.body ?? '').trim();
-      if (!body) continue;
+      const rawBody = (c.body ?? '').trim();
+      if (!rawBody) continue;
+      const author = c.author?.login ?? 'reviewer';
+      const guarded = wrapUntrustedExternalContent(rawBody, {
+        source: 'github_pr_comment',
+        label: `@${author}`,
+      });
       comments.push({
-        author: c.author?.login ?? 'reviewer',
-        body,
+        author,
+        body: guarded.wrapped,
+        rawBody,
+        suspicious: guarded.suspicious,
         createdAt: c.createdAt,
       });
     }
 
     for (const r of parsed.reviews ?? []) {
-      const body = (r.body ?? '').trim();
-      if (!body) continue;
+      const rawText = (r.body ?? '').trim();
+      if (!rawText) continue;
+      const rawBody = r.state ? `[${r.state}] ${rawText}` : rawText;
+      const author = r.author?.login ?? 'reviewer';
+      const guarded = wrapUntrustedExternalContent(rawBody, {
+        source: 'github_pr_review',
+        label: `@${author}`,
+      });
       comments.push({
-        author: r.author?.login ?? 'reviewer',
-        body: r.state ? `[${r.state}] ${body}` : body,
+        author,
+        body: guarded.wrapped,
+        rawBody,
+        suspicious: guarded.suspicious,
         createdAt: r.submittedAt,
       });
     }
@@ -406,11 +542,18 @@ export async function fetchPullRequestFeedback(
           created_at?: string;
         }>;
         for (const item of inlineItems) {
-          const body = (item.body ?? '').trim();
-          if (!body) continue;
+          const rawBody = (item.body ?? '').trim();
+          if (!rawBody) continue;
+          const author = item.user?.login ?? 'reviewer';
+          const guarded = wrapUntrustedExternalContent(rawBody, {
+            source: 'github_pr_inline_comment',
+            label: `@${author}`,
+          });
           comments.push({
-            author: item.user?.login ?? 'reviewer',
-            body,
+            author,
+            body: guarded.wrapped,
+            rawBody,
+            suspicious: guarded.suspicious,
             path: item.path,
             line: item.line ?? item.original_line,
             createdAt: item.created_at,

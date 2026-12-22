@@ -2,7 +2,13 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { SwarmPlan } from '../../config/schemas/swarmPlan';
-import { createFeatureBranch, getCurrentBranch, isGitRepo, listGitBranches } from '../../tools/gitTools';
+import {
+  createFeatureBranch,
+  createGitWorktree,
+  getCurrentBranch,
+  isGitRepo,
+  listGitBranches,
+} from '../../tools/gitTools';
 import {
   createEphemeralScratchOrg,
   isProductionOrg,
@@ -18,6 +24,7 @@ export interface BranchAndSyncResult {
   inGitRepo: boolean;
   baseBranch?: string;
   featureBranch?: string;
+  worktreePath?: string;
   devOrg?: string;
   retrievedFiles: Set<string>;
   allPlannedFiles: string[];
@@ -74,11 +81,44 @@ export async function runBranchAndSandboxSyncStage(
       }
     );
 
-    adapter.reportProgress(`Creating branch "${featureBranch}" from "${baseBranch}"...`);
-    await createFeatureBranch(adapter.workspaceRoot, baseBranch, featureBranch);
-    session.baseBranch = baseBranch;
-    session.featureBranch = featureBranch;
-    adapter.streamText(`\nCreated and checked out branch \`${featureBranch}\` from \`${baseBranch}\`.\n`);
+    const useWorktrees = Boolean(adapter.useWorktrees || ctx.harnessConfig.git?.useWorktrees);
+    if (useWorktrees) {
+      const worktreesBaseDir = ctx.harnessConfig.git?.worktreesDir ?? '.harness/worktrees';
+      const targetWtRel = path.join(worktreesBaseDir, session.id);
+      adapter.reportProgress(
+        `Creating isolated Git worktree "${targetWtRel}" on branch "${featureBranch}" from "${baseBranch}"...`
+      );
+      const wt = await createGitWorktree(adapter.workspaceRoot, {
+        worktreePath: targetWtRel,
+        baseBranch,
+        featureBranch,
+      });
+      // Ensure untracked .agent/ skills or sfdx-project.json are mirrored into the worktree if needed
+      for (const untrackedItem of ['sfdx-project.json', '.agent']) {
+        const srcPath = path.join(adapter.workspaceRoot, untrackedItem);
+        const dstPath = path.join(wt.worktreePath, untrackedItem);
+        const dstExists = await fs
+          .access(dstPath)
+          .then(() => true)
+          .catch(() => false);
+        if (!dstExists) {
+          await fs.cp(srcPath, dstPath, { recursive: true }).catch(() => {});
+        }
+      }
+      session.worktreePath = wt.worktreePath;
+      session.baseBranch = baseBranch;
+      session.featureBranch = featureBranch;
+      adapter.workspaceRoot = wt.worktreePath;
+      adapter.streamText(
+        `\nCreated isolated Git worktree \`${wt.worktreePath}\` on branch \`${featureBranch}\` (primary workspace branch untouched).\n`
+      );
+    } else {
+      adapter.reportProgress(`Creating branch "${featureBranch}" from "${baseBranch}"...`);
+      await createFeatureBranch(adapter.workspaceRoot, baseBranch, featureBranch);
+      session.baseBranch = baseBranch;
+      session.featureBranch = featureBranch;
+      adapter.streamText(`\nCreated and checked out branch \`${featureBranch}\` from \`${baseBranch}\`.\n`);
+    }
   } else {
     adapter.streamText('\nWorkspace is not a Git repository — skipping branch creation.\n');
   }
@@ -200,6 +240,7 @@ export async function runBranchAndSandboxSyncStage(
     inGitRepo,
     baseBranch,
     featureBranch,
+    ...(session.worktreePath ? { worktreePath: session.worktreePath } : {}),
     devOrg,
     retrievedFiles,
     allPlannedFiles,

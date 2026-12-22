@@ -472,12 +472,12 @@ test('startWebUiServer exposes evalScenarios in /api/context and serves /api/eva
     const ctxRes = await fetch(`${server.url}/api/context`);
     assert.equal(ctxRes.status, 200);
     const ctxJson = (await ctxRes.json()) as { evalScenarios: Array<{ id: string }> };
-    assert.equal(ctxJson.evalScenarios.length, 6);
+    assert.equal(ctxJson.evalScenarios.length, 7);
 
     const evalsRes = await fetch(`${server.url}/api/evals`);
     assert.equal(evalsRes.status, 200);
     const evalsJson = (await evalsRes.json()) as { scenarios: Array<{ id: string }> };
-    assert.equal(evalsJson.scenarios.length, 6);
+    assert.equal(evalsJson.scenarios.length, 7);
   } finally {
     server.close();
     await fs.rm(tmpDir, { recursive: true, force: true });

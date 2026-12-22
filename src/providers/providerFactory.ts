@@ -13,8 +13,208 @@ export interface ProviderModelOption {
   tierHint?: 'fast' | 'standard' | 'reasoning';
 }
 
+export interface AvailableModelMetadata {
+  id: string;
+  label: string;
+  provider: LlmProviderName;
+  tier: 'fast' | 'balanced' | 'reasoning';
+  contextWindow: number;
+}
+
+const CONTEXT_WINDOWS_BY_MODEL: Record<string, number> = {
+  'fusion': 200_000,
+  'claude-sonnet-4.5': 200_000,
+  'claude-haiku-4.5': 200_000,
+  'claude-opus-4.5': 200_000,
+  'claude-sonnet-4-5': 200_000,
+  'claude-haiku-4-5': 200_000,
+  'claude-opus-4-5': 200_000,
+  'gpt-4.1': 1_000_000,
+  'gpt-4.1-mini': 1_000_000,
+  'gpt-4o': 128_000,
+  'gpt-4o-mini': 128_000,
+  'o4-mini': 200_000,
+  o3: 200_000,
+  'gemini-2.5-pro': 1_000_000,
+  'gemini-2.5-flash': 1_000_000,
+  'gemini-2.5-flash-lite': 1_000_000,
+};
+
+const DEFAULT_CONTEXT_WINDOW_TOKENS = 128_000;
+
+/**
+ * Returns the known context window size (in tokens) for a model ID,
+ * falling back to 128k tokens for unrecognized models.
+ */
+export function getModelContextWindow(modelId?: string): number {
+  if (!modelId) return DEFAULT_CONTEXT_WINDOW_TOKENS;
+  return CONTEXT_WINDOWS_BY_MODEL[modelId] ?? DEFAULT_CONTEXT_WINDOW_TOKENS;
+}
+
+function inferTierFromModelId(id: string, hint?: 'fast' | 'standard' | 'reasoning'): 'fast' | 'balanced' | 'reasoning' {
+  if (hint === 'fast') return 'fast';
+  if (hint === 'reasoning') return 'reasoning';
+  if (hint === 'standard') return 'balanced';
+  const lower = id.toLowerCase();
+  if (/(haiku|mini|flash|lite|nano|fast)/.test(lower)) return 'fast';
+  if (/(opus|o3|o4|reason|thinking)/.test(lower)) return 'reasoning';
+  return 'balanced';
+}
+
+/**
+ * Dynamically fetches available models with metadata across configured providers,
+ * querying live Copilot SDK models when Copilot is configured (with curated fallback).
+ */
+export async function fetchAllAvailableModelsWithMetadata(
+  config?: {
+    provider?: LlmProviderName;
+    models?: TierModelsConfig;
+    onePassword?: { enabled?: boolean; secrets?: { envVar: string }[] };
+  },
+  options?: { queryLiveCopilot?: boolean }
+): Promise<AvailableModelMetadata[]> {
+  const configuredProviders = listConfiguredProviders(config).map((p) => p.id);
+  const seen = new Set<string>();
+  const result: AvailableModelMetadata[] = [];
+
+  for (const provider of configuredProviders) {
+    if (provider === 'copilot' && options?.queryLiveCopilot !== false) {
+      let livePulled = false;
+      const client = new CopilotClient();
+      try {
+        const live = await Promise.race([
+          (async () => {
+            await client.start();
+            return client.listModels();
+          })(),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), 3000)),
+        ]);
+        const enabled = live.filter((m) => m.policy?.state !== 'disabled');
+        const pool = enabled.length > 0 ? enabled : live;
+        if (pool.length > 0) {
+          livePulled = true;
+          if (!process.env.BILLES_DISABLE_FUSION && !pool.some((m) => m.id === 'fusion')) {
+            seen.add('fusion');
+            result.push({
+              id: 'fusion',
+              label: 'Copilot Fusion (Auto / Standard)',
+              provider: 'copilot',
+              tier: 'balanced',
+              contextWindow: CONTEXT_WINDOWS_BY_MODEL['fusion'] ?? 200_000,
+            });
+          }
+          for (const m of pool) {
+            if (seen.has(m.id)) continue;
+            seen.add(m.id);
+            const rawCtx = (m as { capabilities?: { limits?: { max_context_window_tokens?: number } } })
+              ?.capabilities?.limits?.max_context_window_tokens;
+            result.push({
+              id: m.id,
+              label: m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id,
+              provider: 'copilot',
+              tier: inferTierFromModelId(m.id),
+              contextWindow:
+                typeof rawCtx === 'number' && rawCtx > 0
+                  ? rawCtx
+                  : CONTEXT_WINDOWS_BY_MODEL[m.id] ?? 128_000,
+            });
+          }
+        }
+      } catch {
+        // Fall back to curated defaults if Copilot CLI is unavailable or slow
+      } finally {
+        await client.stop().catch(() => {});
+      }
+      if (livePulled) {
+        continue;
+      }
+    }
+
+    for (const opt of STATIC_MODELS_BY_PROVIDER[provider]) {
+      if (seen.has(opt.id)) continue;
+      seen.add(opt.id);
+      result.push({
+        id: opt.id,
+        label: opt.label,
+        provider,
+        tier: inferTierFromModelId(opt.id, opt.tierHint),
+        contextWindow: CONTEXT_WINDOWS_BY_MODEL[opt.id] ?? 128_000,
+      });
+    }
+  }
+
+  const tierModels = config?.models;
+  if (tierModels) {
+    for (const [tierKey, id] of Object.entries(tierModels)) {
+      if (typeof id === 'string' && id && !seen.has(id)) {
+        seen.add(id);
+        result.push({
+          id,
+          label: `${id} (Custom)`,
+          provider: config?.provider ?? 'copilot',
+          tier: inferTierFromModelId(
+            id,
+            tierKey === 'fast' || tierKey === 'reasoning' || tierKey === 'standard' ? tierKey : undefined
+          ),
+          contextWindow: CONTEXT_WINDOWS_BY_MODEL[id] ?? 128_000,
+        });
+      }
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Returns rich metadata for all known models across providers (plus any custom `tierModels`),
+ * used by the Model Routing UI to render capability badges and context window info.
+ */
+export function listAllAvailableModelsWithMetadata(
+  tierModels?: TierModelsConfig
+): AvailableModelMetadata[] {
+  const seen = new Set<string>();
+  const result: AvailableModelMetadata[] = [];
+  const providers: LlmProviderName[] = ['copilot', 'anthropic', 'openai', 'gemini'];
+
+  for (const provider of providers) {
+    for (const opt of STATIC_MODELS_BY_PROVIDER[provider]) {
+      if (seen.has(opt.id)) continue;
+      seen.add(opt.id);
+      const tier: AvailableModelMetadata['tier'] =
+        opt.tierHint === 'fast' ? 'fast' : opt.tierHint === 'reasoning' ? 'reasoning' : 'balanced';
+      result.push({
+        id: opt.id,
+        label: opt.label,
+        provider,
+        tier,
+        contextWindow: CONTEXT_WINDOWS_BY_MODEL[opt.id] ?? 128_000,
+      });
+    }
+  }
+
+  if (tierModels) {
+    for (const [tierKey, id] of Object.entries(tierModels)) {
+      if (typeof id === 'string' && id && !seen.has(id)) {
+        seen.add(id);
+        const tier: AvailableModelMetadata['tier'] =
+          tierKey === 'fast' ? 'fast' : tierKey === 'reasoning' ? 'reasoning' : 'balanced';
+        result.push({
+          id,
+          label: `${id} (Custom)`,
+          provider: 'copilot',
+          tier,
+          contextWindow: CONTEXT_WINDOWS_BY_MODEL[id] ?? 128_000,
+        });
+      }
+    }
+  }
+
+  return result;
+}
+
 const STATIC_MODELS_BY_PROVIDER: Record<LlmProviderName, ProviderModelOption[]> = {
   copilot: [
+    { id: 'fusion', label: 'Copilot Fusion (Auto / Standard)', tierHint: 'standard' },
     { id: 'claude-sonnet-4.5', label: 'Claude Sonnet 4.5 (Standard)', tierHint: 'standard' },
     { id: 'claude-haiku-4.5', label: 'Claude Haiku 4.5 (Fast)', tierHint: 'fast' },
     { id: 'claude-opus-4.5', label: 'Claude Opus 4.5 (Reasoning)', tierHint: 'reasoning' },
@@ -187,6 +387,7 @@ export function createUnifiedLlmProvider(options?: UnifiedProviderOptions): Copi
     maxHttpRetries: options?.maxHttpRetries,
     retryBaseDelayMs: options?.retryBaseDelayMs,
     enablePromptCaching: options?.enablePromptCaching,
+    workingDirectory: options?.workingDirectory,
     signal: options?.signal,
     fetchImpl: options?.fetchImpl,
     onModelSelected: options?.onModelSelected,

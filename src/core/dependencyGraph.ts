@@ -1,5 +1,6 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { analyzeApexAst } from '../utils/apexAst';
 import { execSf } from '../utils/processRunner';
 import { loadSfdxProjectInfo } from '../utils/sfdxProject';
 
@@ -10,6 +11,10 @@ export type MetadataNodeKind =
   | 'ValidationRule'
   | 'PermissionSet'
   | 'LightningComponentBundle'
+  | 'GenAiPlanner'
+  | 'GenAiPlugin'
+  | 'GenAiFunction'
+  | 'GenAiPromptTemplate'
   | 'SObject';
 
 export interface DependencyEdge {
@@ -115,9 +120,127 @@ function extractSObjectMentions(content: string): string[] {
   return Array.from(matches);
 }
 
+export interface AtlasIntelligenceIndex {
+  symbols?: Array<{
+    name?: string;
+    kind?: string;
+    filePath?: string;
+    sobject?: string;
+    isTest?: boolean;
+    references?: string[];
+  }>;
+  classes?: Record<string, { filePath?: string; isTest?: boolean; references?: string[]; sobjects?: string[] }>;
+  dependencies?: Array<{ from?: string; to?: string; kind?: DependencyEdge['kind'] }>;
+}
+
+/**
+ * Loads `.vscode/sf-intelligence-index.json` when available and merges its indexed
+ * symbols and dependency edges into the metadata dependency graph.
+ */
+export async function mergeAtlasIntelligenceIndex(
+  workspaceRoot: string,
+  graph: MetadataDependencyGraph
+): Promise<number> {
+  const indexPath = path.join(workspaceRoot, '.vscode', 'sf-intelligence-index.json');
+  let raw: string;
+  try {
+    raw = await fs.readFile(indexPath, 'utf-8');
+  } catch {
+    return 0;
+  }
+
+  let parsed: AtlasIntelligenceIndex;
+  try {
+    parsed = JSON.parse(raw) as AtlasIntelligenceIndex;
+  } catch {
+    return 0;
+  }
+
+  let mergedCount = 0;
+
+  if (Array.isArray(parsed.symbols)) {
+    for (const sym of parsed.symbols) {
+      if (!sym?.name) continue;
+      const kind = (sym.kind as MetadataNodeKind) || 'ApexClass';
+      const nodeId = sym.name.includes(':') ? sym.name : `${kind}:${sym.name}`;
+      const shortName = sym.name.includes(':') ? sym.name.split(':')[1] : sym.name;
+      addNode(graph, {
+        id: nodeId,
+        name: shortName,
+        kind,
+        ...(sym.filePath ? { filePath: sym.filePath.replace(/\\/g, '/') } : {}),
+        ...(sym.isTest !== undefined ? { isTestClass: sym.isTest } : {}),
+        ...(sym.sobject ? { sobject: sym.sobject } : {}),
+      });
+      mergedCount++;
+
+      if (sym.sobject) {
+        addNode(graph, { id: `SObject:${sym.sobject}`, name: sym.sobject, kind: 'SObject' });
+        addEdge(graph, {
+          from: nodeId,
+          to: `SObject:${sym.sobject}`,
+          kind: kind === 'ApexTrigger' ? 'triggers-on' : 'references-object',
+        });
+      }
+
+      for (const ref of sym.references ?? []) {
+        const refId = ref.includes(':') ? ref : `ApexClass:${ref}`;
+        const [refKind, refName] = refId.split(':') as [MetadataNodeKind, string];
+        addNode(graph, { id: refId, name: refName, kind: refKind });
+        addEdge(graph, {
+          from: nodeId,
+          to: refId,
+          kind: sym.isTest ? 'tests' : 'calls',
+        });
+      }
+    }
+  }
+
+  if (parsed.classes && typeof parsed.classes === 'object') {
+    for (const [clsName, info] of Object.entries(parsed.classes)) {
+      if (!clsName || !info) continue;
+      const fromId = `ApexClass:${clsName}`;
+      addNode(graph, {
+        id: fromId,
+        name: clsName,
+        kind: 'ApexClass',
+        ...(info.filePath ? { filePath: info.filePath.replace(/\\/g, '/') } : {}),
+        ...(info.isTest !== undefined ? { isTestClass: info.isTest } : {}),
+      });
+      mergedCount++;
+      for (const target of info.references ?? []) {
+        const toId = target.includes(':') ? target : `ApexClass:${target}`;
+        const [tKind, tName] = toId.split(':') as [MetadataNodeKind, string];
+        addNode(graph, { id: toId, name: tName, kind: tKind });
+        addEdge(graph, { from: fromId, to: toId, kind: info.isTest ? 'tests' : 'calls' });
+      }
+      for (const sobj of info.sobjects ?? []) {
+        addNode(graph, { id: `SObject:${sobj}`, name: sobj, kind: 'SObject' });
+        addEdge(graph, { from: fromId, to: `SObject:${sobj}`, kind: 'references-object' });
+      }
+    }
+  }
+
+  if (Array.isArray(parsed.dependencies)) {
+    for (const dep of parsed.dependencies) {
+      if (!dep?.from || !dep?.to) continue;
+      const fromId = dep.from.includes(':') ? dep.from : `ApexClass:${dep.from}`;
+      const toId = dep.to.includes(':') ? dep.to : `ApexClass:${dep.to}`;
+      const [fKind, fName] = fromId.split(':') as [MetadataNodeKind, string];
+      const [tKind, tName] = toId.split(':') as [MetadataNodeKind, string];
+      addNode(graph, { id: fromId, name: fName, kind: fKind });
+      addNode(graph, { id: toId, name: tName, kind: tKind });
+      addEdge(graph, { from: fromId, to: toId, kind: dep.kind ?? 'calls' });
+      mergedCount++;
+    }
+  }
+
+  return mergedCount;
+}
 /**
  * Builds a fast local metadata dependency graph across Apex classes/triggers, Flows,
- * Validation Rules, Permission Sets, and Lightning Web Components.
+ * Validation Rules, Permission Sets, Agentforce GenAi metadata, and Lightning Web Components,
+ * using Apex AST comment/string-stripping and `.vscode/sf-intelligence-index.json` when available.
  */
 export async function buildLocalDependencyGraph(workspaceRoot: string): Promise<MetadataDependencyGraph> {
   const graph: MetadataDependencyGraph = { nodes: new Map(), edges: [] };
@@ -131,15 +254,16 @@ export async function buildLocalDependencyGraph(workspaceRoot: string): Promise<
   }
 
   const apexClassNames = new Set<string>();
-  const apexFiles: Array<{ rel: string; name: string; content: string; isTest: boolean }> = [];
+  const apexFiles: Array<{ rel: string; name: string; strippedContent: string; isTest: boolean }> = [];
 
   for (const rel of allFiles) {
     if (rel.endsWith('.cls')) {
       const name = path.basename(rel, '.cls');
-      const content = await fs.readFile(path.join(workspaceRoot, rel), 'utf-8').catch(() => '');
-      const isTest = /@isTest\b/i.test(content) || /Test$/i.test(name);
+      const rawContent = await fs.readFile(path.join(workspaceRoot, rel), 'utf-8').catch(() => '');
+      const ast = analyzeApexAst(rawContent);
+      const isTest = ast.isTestClass || /Test$/i.test(name);
       apexClassNames.add(name);
-      apexFiles.push({ rel, name, content, isTest });
+      apexFiles.push({ rel, name, strippedContent: ast.strippedSource, isTest });
       addNode(graph, {
         id: `ApexClass:${name}`,
         name,
@@ -149,8 +273,9 @@ export async function buildLocalDependencyGraph(workspaceRoot: string): Promise<
       });
     } else if (rel.endsWith('.trigger')) {
       const name = path.basename(rel, '.trigger');
-      const content = await fs.readFile(path.join(workspaceRoot, rel), 'utf-8').catch(() => '');
-      const onMatch = content.match(/\btrigger\s+[A-Za-z0-9_]+\s+on\s+([A-Za-z0-9_]+)/i);
+      const rawContent = await fs.readFile(path.join(workspaceRoot, rel), 'utf-8').catch(() => '');
+      const ast = analyzeApexAst(rawContent);
+      const onMatch = ast.strippedSource.match(/\btrigger\s+[A-Za-z0-9_]+\s+on\s+([A-Za-z0-9_]+)/i);
       const sobject = onMatch?.[1];
       addNode(graph, {
         id: `ApexTrigger:${name}`,
@@ -163,7 +288,24 @@ export async function buildLocalDependencyGraph(workspaceRoot: string): Promise<
         addNode(graph, { id: `SObject:${sobject}`, name: sobject, kind: 'SObject' });
         addEdge(graph, { from: `ApexTrigger:${name}`, to: `SObject:${sobject}`, kind: 'triggers-on' });
       }
-      apexFiles.push({ rel, name: `TRIGGER:${name}`, content, isTest: false });
+      apexFiles.push({ rel, name: `TRIGGER:${name}`, strippedContent: ast.strippedSource, isTest: false });
+    } else if (rel.endsWith('.genAiFunction-meta.xml')) {
+      const name = path.basename(rel, '.genAiFunction-meta.xml');
+      const content = await fs.readFile(path.join(workspaceRoot, rel), 'utf-8').catch(() => '');
+      addNode(graph, { id: `GenAiFunction:${name}`, name, kind: 'GenAiFunction', filePath: rel });
+      const targetMatch = content.match(/<invocationTarget>\s*([^<]+?)\s*<\/invocationTarget>/);
+      const typeMatch = content.match(/<invocationTargetType>\s*([^<]+?)\s*<\/invocationTargetType>/);
+      if (targetMatch) {
+        const target = targetMatch[1].trim();
+        const targetType = (typeMatch?.[1] ?? 'apex').toLowerCase();
+        if (targetType === 'flow') {
+          addNode(graph, { id: `Flow:${target}`, name: target, kind: 'Flow' });
+          addEdge(graph, { from: `GenAiFunction:${name}`, to: `Flow:${target}`, kind: 'calls' });
+        } else {
+          addNode(graph, { id: `ApexClass:${target}`, name: target, kind: 'ApexClass' });
+          addEdge(graph, { from: `GenAiFunction:${name}`, to: `ApexClass:${target}`, kind: 'invokes-apex' });
+        }
+      }
     } else if (rel.endsWith('.flow-meta.xml')) {
       const name = path.basename(rel, '.flow-meta.xml');
       const content = await fs.readFile(path.join(workspaceRoot, rel), 'utf-8').catch(() => '');
@@ -244,7 +386,7 @@ export async function buildLocalDependencyGraph(workspaceRoot: string): Promise<
 
     for (const targetClass of apexClassNames) {
       if (targetClass === item.name) continue;
-      if (new RegExp(`\\b${targetClass}\\b`).test(item.content)) {
+      if (new RegExp(`\\b${targetClass}\\b`).test(item.strippedContent)) {
         addEdge(graph, {
           from: fromId,
           to: `ApexClass:${targetClass}`,
@@ -253,11 +395,13 @@ export async function buildLocalDependencyGraph(workspaceRoot: string): Promise<
       }
     }
 
-    for (const sobj of extractSObjectMentions(item.content)) {
+    for (const sobj of extractSObjectMentions(item.strippedContent)) {
       addNode(graph, { id: `SObject:${sobj}`, name: sobj, kind: 'SObject' });
       addEdge(graph, { from: fromId, to: `SObject:${sobj}`, kind: 'references-object' });
     }
   }
+
+  await mergeAtlasIntelligenceIndex(workspaceRoot, graph);
 
   return graph;
 }

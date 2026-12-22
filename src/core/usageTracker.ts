@@ -1,3 +1,5 @@
+import { OtelGenAiExporter } from './telemetry';
+
 export class BudgetExceededError extends Error {
   constructor(
     message: string,
@@ -12,11 +14,13 @@ export interface UsageEventInput {
   role: string;
   packageId?: string;
   model?: string;
+  provider?: string;
   inputTokens?: number;
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
   outputTokens?: number;
   aiCredits?: number;
+  durationMs?: number;
 }
 
 export interface AgentUsageRecord {
@@ -49,19 +53,42 @@ export interface WorkflowUsageSummary {
 export interface UsageTrackerOptions {
   maxCreditsPerRun?: number;
   maxTokensPerRun?: number;
+  otlpEndpoint?: string;
+  otlpHeaders?: Record<string, string>;
+  serviceName?: string;
+  otelExporter?: OtelGenAiExporter;
+  fetchImpl?: typeof fetch;
 }
 
 /**
- * Tracks per-agent and per-run token consumption, cache hits, tool calls, and AI credits.
+ * Tracks per-agent and per-run token consumption, cache hits, tool calls, and AI credits,
+ * and exports OpenTelemetry GenAI OTLP/HTTP JSON spans when configured.
  */
 export class UsageTracker {
   private readonly agents = new Map<string, AgentUsageRecord>();
   private readonly maxCreditsPerRun?: number;
   private readonly maxTokensPerRun?: number;
+  private readonly otelExporter: OtelGenAiExporter;
 
   constructor(options?: UsageTrackerOptions) {
     this.maxCreditsPerRun = options?.maxCreditsPerRun;
     this.maxTokensPerRun = options?.maxTokensPerRun;
+    this.otelExporter =
+      options?.otelExporter ??
+      new OtelGenAiExporter({
+        otlpEndpoint: options?.otlpEndpoint,
+        otlpHeaders: options?.otlpHeaders,
+        serviceName: options?.serviceName,
+        fetchImpl: options?.fetchImpl,
+      });
+  }
+
+  getOtelExporter(): OtelGenAiExporter {
+    return this.otelExporter;
+  }
+
+  async flushTelemetry(): Promise<void> {
+    await this.otelExporter.flush();
   }
 
   private getOrCreate(role: string, packageId?: string): AgentUsageRecord {
@@ -94,6 +121,20 @@ export class UsageTracker {
     rec.outputTokens += input.outputTokens ?? 0;
     rec.aiCredits += input.aiCredits ?? 0;
     rec.calls += 1;
+
+    if (this.otelExporter.isEnabled()) {
+      this.otelExporter.recordCompletionSpan({
+        system: input.provider,
+        model: input.model,
+        role: input.role,
+        packageId: input.packageId,
+        inputTokens: input.inputTokens,
+        outputTokens: input.outputTokens,
+        cacheReadTokens: input.cacheReadTokens,
+        cacheWriteTokens: input.cacheWriteTokens,
+        durationMs: input.durationMs,
+      });
+    }
 
     const summary = this.getSummary();
     this.checkBudget(summary);

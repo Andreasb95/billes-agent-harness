@@ -284,7 +284,7 @@ test('createDirectApiProvider executes tool loops and reports cached tokens for 
 });
 
 test('runEvalSuite scores 100/100 on trigger-handler-one-per-object and writes Markdown + JSON scorecards', async () => {
-  assert.equal(EVAL_SCENARIOS.length, 6);
+  assert.equal(EVAL_SCENARIOS.length, 7);
   const tmpOut = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-eval-out-'));
 
   try {
@@ -425,15 +425,20 @@ test('runEvalSuite scores 100/100 on trigger-handler-one-per-object and writes M
   }
 });
 
-test('HarnessConfigSchema defaults sandbox to none and buildCopilotSdkSandboxConfig maps policies', () => {
+test('HarnessConfigSchema defaults sandbox to auto-enabled Copilot sandbox when supported and buildCopilotSdkSandboxConfig maps policies', () => {
   const defaultCfg = HarnessConfigSchema.parse({});
-  assert.equal(defaultCfg.sandbox.mode, 'none');
-  assert.equal(defaultCfg.sandbox.enabled, false);
+  assert.equal(defaultCfg.sandbox.mode, 'auto');
+  assert.equal(defaultCfg.sandbox.enabled, true);
   assert.equal(defaultCfg.sandbox.sandboxMcpServers, true);
   assert.equal(defaultCfg.sandbox.allowBypass, false);
 
-  const sdkDefault = buildCopilotSdkSandboxConfig(defaultCfg.sandbox);
-  assert.deepEqual(sdkDefault, { enabled: false });
+  const sdkDefault = buildCopilotSdkSandboxConfig(defaultCfg.sandbox, { sandboxSupported: true });
+  assert.equal(sdkDefault.enabled, true);
+  assert.deepEqual(buildCopilotSdkSandboxConfig(defaultCfg.sandbox, { sandboxSupported: false }), { enabled: false });
+  assert.deepEqual(
+    buildCopilotSdkSandboxConfig(HarnessConfigSchema.parse({ sandbox: { mode: 'none', enabled: false } }).sandbox),
+    { enabled: false }
+  );
 
   const copilotOnCfg = HarnessConfigSchema.parse({
     sandbox: { mode: 'copilot', enabled: true },

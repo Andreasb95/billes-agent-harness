@@ -1,6 +1,7 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { ChatMessage, CompletionMeta, IdeHostAdapter, ToolDefinition } from './hostAdapter';
+import type { RoutingDecision } from './modelRouter';
 
 export interface RecordedFileWrite {
   filePath: string;
@@ -20,6 +21,7 @@ export interface RecordedCompletion {
   packageId?: string;
   tier: 'fast' | 'standard' | 'reasoning';
   response: string;
+  routingDecision?: RoutingDecision;
   writes: RecordedFileWrite[];
   edits?: RecordedFileEdit[];
 }
@@ -90,6 +92,7 @@ export function createRunRecorder(
         ...(meta?.packageId ? { packageId: meta.packageId } : {}),
         tier,
         response,
+        ...(meta?.routingDecision ? { routingDecision: meta.routingDecision } : {}),
         writes,
         ...(edits.length > 0 ? { edits } : {}),
       });

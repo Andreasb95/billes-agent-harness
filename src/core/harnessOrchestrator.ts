@@ -1,10 +1,12 @@
 import { SddRole } from '../config/agentPolicies';
 import { loadHarnessConfig } from '../config/schemas/qualityConfig';
+import { removeGitWorktree } from '../tools/gitTools';
 import { deleteEphemeralScratchOrg } from '../tools/sfCliTool';
 import { saveStepCheckpoint } from './checkpointStore';
 import { runBuildOnTheGoFlow, runCompletedSpecContinuationChat } from './flows/buildOnTheGoFlow';
 import { runSystemDesignFlow } from './flows/systemDesignFlow';
 import { IdeHostAdapter } from './hostAdapter';
+import type { ModelRouter } from './modelRouter';
 import {
   AttachedContextFile,
   FlowMode,
@@ -28,6 +30,9 @@ export interface RunPipelineOptions {
   resumeFrom?: string;
   flowMode?: FlowMode;
   agentRole?: SddRole;
+  modelRouter?: ModelRouter;
+  routingProfile?: string;
+  useWorktrees?: boolean;
 }
 
 /**
@@ -62,6 +67,10 @@ export async function runHarnessPipeline(
   adapter: IdeHostAdapter,
   options?: RunPipelineOptions
 ): Promise<void> {
+  const primaryWorkspaceRoot = adapter.workspaceRoot;
+  if (options?.useWorktrees) {
+    adapter.useWorktrees = true;
+  }
   const { ctx, effectiveRequest, resumePackageId } = await initPipelineContext(userFeatureRequest, adapter, {
     flowMode: 'sdd',
     initialStage: 'business-developer',
@@ -69,8 +78,19 @@ export async function runHarnessPipeline(
     attachedFiles: options?.attachedFiles,
     resumeSpecId: options?.resumeSpecId,
     resumeFrom: options?.resumeFrom,
+    modelRouter: options?.modelRouter,
+    routingProfile: options?.routingProfile,
   });
   const { session, harnessConfig } = ctx;
+  const persistPrimarySession = async () => {
+    const prevRoot = adapter.workspaceRoot;
+    adapter.workspaceRoot = primaryWorkspaceRoot;
+    try {
+      await persistSession(adapter, session);
+    } finally {
+      adapter.workspaceRoot = prevRoot;
+    }
+  };
 
   if (options?.resumeSpecId && !options?.resumeFrom && session.currentStage === 'completed') {
     await runCompletedSpecContinuationChat(ctx, effectiveRequest);
@@ -90,7 +110,7 @@ export async function runHarnessPipeline(
     }).catch(() => {});
 
     // Stage 2: Solution Architect -> SwarmPlan
-    const plan = await runArchitectStage(ctx, brief);
+    let plan = await runArchitectStage(ctx, brief);
     if (!plan) {
       return;
     }
@@ -100,9 +120,13 @@ export async function runHarnessPipeline(
       label: 'Solution Architect plan approved',
     }).catch(() => {});
 
-    // Stage 3: Feature Branch & Shared Sandbox Retrieve
+    // Stage 3: Feature Branch (or isolated Git Worktree) & Shared Sandbox Retrieve
     const branchInfo = await runBranchAndSandboxSyncStage(ctx, plan);
-    await saveStepCheckpoint(adapter.workspaceRoot, session, {
+    if (session.worktreePath) {
+      ctx.adapter.workspaceRoot = session.worktreePath;
+      await persistPrimarySession();
+    }
+    await saveStepCheckpoint(primaryWorkspaceRoot, session, {
       stage: 'branch-and-sync',
       label: 'Branch & Sandbox sync completed',
     }).catch(() => {});
@@ -127,9 +151,13 @@ export async function runHarnessPipeline(
     }
     if (STAGE_ORDER[session.currentStage] < STAGE_ORDER['review']) {
       await runDevTestValidationCycle(ctx, brief, plan, devTestState, harnessConfig.retries.devTestCycles);
+      // Sync dynamically re-planned SwarmPlan if blocker resolution updated session.plan
+      if (session.plan) {
+        plan = session.plan;
+      }
       session.currentStage = 'review';
-      await persistSession(adapter, session);
-      await saveStepCheckpoint(adapter.workspaceRoot, session, {
+      await persistPrimarySession();
+      await saveStepCheckpoint(primaryWorkspaceRoot, session, {
         stage: 'development-and-test',
         role: 'tester',
         label: 'Development & Testing completed',
@@ -140,17 +168,27 @@ export async function runHarnessPipeline(
 
     // Stage 6 & 7: Critical Code Review, PR Handover, and Scoped Deploy Manager
     await runReviewAndDeployStages(ctx, brief, plan, devTestState, branchInfo);
+    if (session.worktreePath) {
+      await persistPrimarySession();
+    }
   } catch (err: unknown) {
     const isAborted = adapter.signal?.aborted || err instanceof PipelineAbortedError;
     session.status = isAborted ? 'aborted' : 'failed';
     session.lastError = err instanceof Error ? err.message : String(err);
-    await persistSession(adapter, session);
+    await persistPrimarySession();
     throw err;
   } finally {
+    if (session.worktreePath && harnessConfig.git?.cleanupWorktreeOnComplete !== false) {
+      if (session.status === 'completed' || session.status === 'aborted') {
+        await removeGitWorktree(primaryWorkspaceRoot, session.worktreePath).catch(() => {});
+      }
+    }
+    adapter.workspaceRoot = primaryWorkspaceRoot;
+    ctx.adapter.workspaceRoot = primaryWorkspaceRoot;
     if (session.ephemeralScratchOrg) {
-      const cfg = await loadHarnessConfig(adapter.workspaceRoot).catch(() => undefined);
+      const cfg = await loadHarnessConfig(primaryWorkspaceRoot).catch(() => undefined);
       if (cfg?.scratchOrg?.deleteOnComplete) {
-        await deleteEphemeralScratchOrg(adapter.workspaceRoot, session.ephemeralScratchOrg);
+        await deleteEphemeralScratchOrg(primaryWorkspaceRoot, session.ephemeralScratchOrg);
       }
     }
   }

@@ -45,6 +45,26 @@ export function inferMetadataComponentSpec(relFile: string): string | undefined 
   if (lwc) {
     return `LightningComponentBundle:${lwc[1]}`;
   }
+  const plannerBundle = norm.match(/\/genAiPlannerBundles\/([A-Za-z0-9_]+)\//);
+  if (plannerBundle) {
+    return `GenAiPlannerBundle:${plannerBundle[1]}`;
+  }
+  const planner = norm.match(/\/genAiPlanners\/([A-Za-z0-9_]+)\.genAiPlanner-meta\.xml$/);
+  if (planner) {
+    return `GenAiPlanner:${planner[1]}`;
+  }
+  const plugin = norm.match(/\/genAiPlugins\/([A-Za-z0-9_]+)\.genAiPlugin-meta\.xml$/);
+  if (plugin) {
+    return `GenAiPlugin:${plugin[1]}`;
+  }
+  const fn = norm.match(/\/genAiFunctions\/([A-Za-z0-9_]+)\//);
+  if (fn) {
+    return `GenAiFunction:${fn[1]}`;
+  }
+  const promptTpl = norm.match(/\/genAiPromptTemplates\/([A-Za-z0-9_]+)\.genAiPromptTemplate-meta\.xml$/);
+  if (promptTpl) {
+    return `GenAiPromptTemplate:${promptTpl[1]}`;
+  }
   return undefined;
 }
 

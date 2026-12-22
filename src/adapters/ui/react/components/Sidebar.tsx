@@ -14,6 +14,7 @@ import {
   Moon,
   PanelLeft,
   Plus,
+  Route,
   Settings,
   Sun,
   Terminal,
@@ -25,7 +26,7 @@ interface SidebarProps {
   activeNav: NavKey;
   theme: 'light' | 'dark' | 'cyberpunk';
   sidebarCollapsed: boolean;
-  sandboxMode: 'copilot' | 'docker' | 'none';
+  sandboxMode: 'auto' | 'copilot' | 'docker' | 'none';
   allowedHostsCount: number;
   writePathsCount: number;
   activeProvider: string;
@@ -172,6 +173,16 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
 
         <div className="nav-group">
           <div className="nav-group-label">Configuration</div>
+          <button
+            type="button"
+            className={`nav-item${activeNav === 'routing' ? ' active' : ''}`}
+            data-nav="routing"
+            title="Model Routing"
+            onClick={() => onNavigate('routing')}
+          >
+            <Route size={16} strokeWidth={1.8} aria-hidden="true" />
+            <span className="nav-label">Model Routing</span>
+          </button>
           {typeof window !== 'undefined' &&
             new URLSearchParams(window.location.search).get('experimental') === '1' && (
               <button

@@ -12,8 +12,10 @@ import { formatEvalScorecardMarkdown, runEvalSuite, runWhatIfEvalReplay } from '
 import { createUnifiedLlmProvider, resolveProviderName } from '../../providers/providerFactory';
 import { loadLastWorkspaceRoot, saveLastWorkspaceRoot } from '../../core/uiStateStore';
 import { startWebUiServer } from '../ui/webUiServer';
-import { startMcpServer } from '../mcp/mcpServer';
+import { McpClientManager } from '../mcp/mcpClient';
+import { startMcpHttpServer, startMcpServer } from '../mcp/mcpServer';
 import { applyGitHubReleaseUpdate, checkForGitHubReleaseUpdate } from '../../core/selfUpdater';
+import { setGlobalOtelExporter } from '../../core/telemetry';
 import { CliHostAdapter } from './cliHostAdapter';
 
 function getFlagValue(args: string[], flag: string): string | undefined {
@@ -39,6 +41,7 @@ async function main() {
         '  --resume-from <target>    Time-travel resume from a specific stage, role, or WorkPackage ID (e.g. dev-1, tester)',
         '  --dev-org, --org <alias>  Shared development sandbox org alias or username',
         '  --base-branch <branch>    Base Git branch to create the feature branch from',
+        '  --worktree                Run pipeline inside an isolated Git worktree (.harness/worktrees/<specId>/)' ,
         '  --provider <name>         LLM provider: copilot (default), anthropic, openai, or gemini',
         '  --model <id>              Override model ID for all agent tiers',
         '  --skip-tests              Skip Tester swarm and Apex test execution',
@@ -48,11 +51,11 @@ async function main() {
         '',
         'Commands:',
         '  billes-harness ui                 Open the visual browser UI widget',
-        '  billes-harness mcp                Start stdio MCP server for Antigravity / external AI hosts',
+        '  billes-harness mcp [--http]       Start MCP 2025-06-18 server (stdio default, or Streamable HTTP with --http --port <port>)',
         '  billes-harness specs              List open and completed specs in this project',
         '  billes-harness rollback [runId]   Reverse-deploy a pre-deploy snapshot (supports --dry-run, --org)',
         '  billes-harness blast-radius <q>   Analyze local + Tooling API metadata dependency blast radius',
-        '  billes-harness eval               Run the 6-scenario Billes Agent Harness benchmark evaluation suite',
+        '  billes-harness eval [--trials k]  Run the Billes Agent Harness benchmark evaluation suite (pass@k & pass^k)',
         '  billes-harness eval --replay <p>  Re-run a recorded run against evals with current model/skills',
         '  billes-harness eval --list        List all available Salesforce benchmark scenarios',
         '  billes-harness update [--check]   Check for and install the latest GitHub Release',
@@ -89,6 +92,20 @@ async function main() {
   if (args[0] === 'mcp') {
     const targetDir = getFlagValue(args, '--project') ?? getFlagValue(args, '--cwd');
     const workspaceRoot = targetDir ? path.resolve(process.cwd(), targetDir) : process.cwd();
+    if (args.includes('--http')) {
+      const port = Number(getFlagValue(args, '--port') || '3333') || 3333;
+      const host = getFlagValue(args, '--host') ?? '127.0.0.1';
+      const handle = await startMcpHttpServer(workspaceRoot, { port, host });
+      console.log(`Billes Agent Harness MCP 2025-06-18 Streamable HTTP server listening at ${handle.url}`);
+      await new Promise<void>((resolve) => {
+        const shutdown = () => {
+          void handle.close().then(resolve);
+        };
+        process.once('SIGINT', shutdown);
+        process.once('SIGTERM', shutdown);
+      });
+      return;
+    }
     await startMcpServer(workspaceRoot);
     return;
   }
@@ -172,6 +189,8 @@ async function main() {
     const evalOrg = getFlagValue(args, '--dev-org') ?? getFlagValue(args, '--org');
     const scenarioArg = getFlagValue(args, '--scenario');
     const outArg = getFlagValue(args, '--out');
+    const trialsArg = Number(getFlagValue(args, '--trials') || '1');
+    const trials = Number.isFinite(trialsArg) && trialsArg >= 1 ? Math.floor(trialsArg) : 1;
     const strict = args.includes('--strict');
     const cfg = await loadHarnessConfig(process.cwd()).catch(() => undefined);
     const provider = resolveProviderName(providerFlag, cfg?.provider);
@@ -189,6 +208,7 @@ async function main() {
       modelOverride: evalModel,
       devOrg: evalOrg,
       outputDir,
+      trials,
       onProgress: (msg) => console.log(`\x1b[36m${msg}\x1b[0m`),
     });
 
@@ -250,6 +270,7 @@ async function main() {
   const autoApprove = args.includes('--yes') || args.includes('-y');
   const skipTests = args.includes('--skip-tests');
   const recordRun = args.includes('--record');
+  const useWorktrees = args.includes('--worktree');
   const devOrg = getFlagValue(args, '--dev-org') ?? getFlagValue(args, '--org');
   const baseBranch = getFlagValue(args, '--base-branch');
   const resumeSpecId = getFlagValue(args, '--resume');
@@ -285,7 +306,16 @@ async function main() {
   const usageTracker = new UsageTracker({
     maxCreditsPerRun: harnessConfig?.budgets?.maxCreditsPerRun,
     maxTokensPerRun: harnessConfig?.budgets?.maxTokensPerRun,
+    otlpEndpoint: harnessConfig?.telemetry?.otlpEndpoint,
+    otlpHeaders: harnessConfig?.telemetry?.otlpHeaders,
+    serviceName: harnessConfig?.telemetry?.serviceName,
   });
+  setGlobalOtelExporter(usageTracker.getOtelExporter());
+
+  const mcpManager = new McpClientManager(workspaceRoot, {
+    sandbox: harnessConfig?.sandbox,
+  });
+  await mcpManager.start().catch(() => {});
 
   const activeProviderName = resolveProviderName(providerFlag, harnessConfig?.provider);
   let adapter: CliHostAdapter;
@@ -306,7 +336,7 @@ async function main() {
       });
     },
     onUsage: (u) => {
-      usageTracker.recordUsage(u);
+      usageTracker.recordUsage({ ...u, provider: activeProviderName });
     },
   });
   adapter = new CliHostAdapter(
@@ -320,8 +350,10 @@ async function main() {
       if (ev.status === 'running') {
         usageTracker.recordToolCall(ev.role, ev.packageId);
       }
-    }
+    },
+    (role) => mcpManager.getTools(role)
   );
+  adapter.useWorktrees = useWorktrees;
 
   if (!featureRequest && !resumeSpecId) {
     featureRequest = await adapter.promptInput(
@@ -339,8 +371,12 @@ async function main() {
       attachedFiles: attachedFiles.length > 0 ? attachedFiles : undefined,
       resumeSpecId,
       resumeFrom,
+      useWorktrees,
     });
   } finally {
+    await usageTracker.flushTelemetry().catch(() => {});
+    setGlobalOtelExporter(undefined);
+    await mcpManager.close().catch(() => {});
     if (recorder) {
       const savedPath = await recorder.save().catch(() => undefined);
       if (savedPath) {

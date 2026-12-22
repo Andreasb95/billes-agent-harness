@@ -6,6 +6,7 @@ import { DeveloperHandover } from '../../config/schemas/developerHandover';
 import { SwarmPlan, TestPackage, WorkPackage } from '../../config/schemas/swarmPlan';
 import { TesterDefect, TesterReport } from '../../config/schemas/testerReport';
 import { commitBranchChanges } from '../../tools/gitTools';
+import { runLwcBrowserQaGate } from '../../tools/lwcBrowserVerifyTool';
 import { createLwcJestTool } from '../../tools/lwcJestTool';
 import { loadSfdxProjectInfo } from '../../utils/sfdxProject';
 import { saveStepCheckpoint } from '../checkpointStore';
@@ -163,10 +164,11 @@ async function filterExistingSourcePaths(workspaceRoot: string, paths: Iterable<
 export async function runDevTestValidationCycle(
   ctx: PipelineContext,
   brief: ArchitectBrief,
-  plan: SwarmPlan,
+  initialPlan: SwarmPlan,
   state: DevTestCycleState,
   maxCycles: number
 ): Promise<void> {
+  let plan = initialPlan;
   const { adapter, session, rolePrompts, harnessConfig } = ctx;
   const sfdxInfo = await loadSfdxProjectInfo(adapter.workspaceRoot);
   const requireCompanionMeta = Boolean(state.devOrg || sfdxInfo.hasSfdxProjectJson);
@@ -198,6 +200,7 @@ export async function runDevTestValidationCycle(
           maxJsonAttempts: harnessConfig.retries.jsonSchemaAttempts,
           projectFingerprint: ctx.projectFingerprint,
           orgStrategy: harnessConfig.orgStrategy,
+          bestOfN: harnessConfig.swarm?.bestOfN,
           cycle,
         }
       );
@@ -230,10 +233,19 @@ export async function runDevTestValidationCycle(
         if (blockerOutcome.action === 'stop') {
           throw new Error('Pipeline stopped at Developer blocker resolution gate.');
         }
+        if (blockerOutcome.updatedPlan) {
+          plan = blockerOutcome.updatedPlan;
+          session.plan = plan;
+          state.activeTestPackages = plan.testPackages;
+          await persistSession(adapter, session);
+        }
         if (blockerOutcome.guidanceByPackage.size > 0 && cycle < maxCycles) {
           state.activeDevPackages = plan.developerPackages.filter((p) =>
             blockerOutcome.guidanceByPackage.has(p.id)
           );
+          if (state.activeDevPackages.length === 0) {
+            state.activeDevPackages = plan.developerPackages;
+          }
           state.devFeedbackByPackage = blockerOutcome.guidanceByPackage;
           continue;
         }
@@ -427,6 +439,34 @@ export async function runDevTestValidationCycle(
         });
       } else {
         adapter.streamText('Deterministic LWC Jest gate passed.\n');
+      }
+    }
+
+    // Optional Visual & Functional LWC Browser-QA Gate (DOM runtime, SLDS, ARIA, LWS)
+    if (harnessConfig.validation.enforceLwcBrowserQa && touchedLwcFiles.length > 0) {
+      const lwcNames = Array.from(
+        new Set(
+          touchedLwcFiles
+            .map((f) => f.match(/\/lwc\/([A-Za-z0-9_]+)\//)?.[1])
+            .filter((n): n is string => Boolean(n))
+        )
+      );
+      if (lwcNames.length > 0) {
+        adapter.reportProgress(`Running LWC Browser-QA gate (${lwcNames.join(', ')})...`);
+        const browserQa = await runLwcBrowserQaGate(adapter.workspaceRoot, lwcNames, {
+          targetOrg: state.devOrg,
+          sandbox: harnessConfig.sandbox,
+        });
+        if (!browserQa.passed) {
+          const firstError = browserQa.issues.find((i) => i.severity === 'error');
+          testerDefects.push({
+            filePath: firstError?.filePath ?? touchedLwcFiles[0],
+            testName: 'lwc-browser-qa',
+            reason: browserQa.summary,
+          });
+        } else {
+          adapter.streamText(`LWC Browser-QA gate passed (${browserQa.mode}).\n`);
+        }
       }
     }
 

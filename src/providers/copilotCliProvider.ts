@@ -54,13 +54,30 @@ export interface CopilotCliProviderOptions {
 }
 
 /**
+ * Returns true if the current platform supports the GitHub Copilot SDK OS-level sandbox.
+ */
+export function isCopilotSandboxSupported(platform: NodeJS.Platform = process.platform): boolean {
+  return platform === 'darwin' || platform === 'linux' || platform === 'win32';
+}
+
+/**
  * Converts harness sandbox settings (plus optional `BILLES_SANDBOX` env override)
  * into `@github/copilot-sdk`'s `SandboxConfig`.
+ * When `mode` is `'auto'` (the default), auto-enables Copilot sandbox when supported on the host OS.
  */
-export function buildCopilotSdkSandboxConfig(cfg?: CopilotSandboxConfig): SandboxConfig {
+export function buildCopilotSdkSandboxConfig(
+  cfg?: CopilotSandboxConfig,
+  opts?: { platform?: NodeJS.Platform; sandboxSupported?: boolean }
+): SandboxConfig {
   const envFlag = process.env.BILLES_SANDBOX?.trim().toLowerCase();
   const resolved = cfg ?? DEFAULT_COPILOT_SANDBOX_CONFIG;
-  const modeEnabled = resolved.mode ? resolved.mode === 'copilot' && resolved.enabled : resolved.enabled;
+  const supported = opts?.sandboxSupported ?? isCopilotSandboxSupported(opts?.platform);
+  const modeEnabled =
+    resolved.mode === 'auto'
+      ? resolved.enabled !== false && supported
+      : resolved.mode
+        ? resolved.mode === 'copilot' && resolved.enabled
+        : resolved.enabled;
   const enabled =
     envFlag === '0' || envFlag === 'false'
       ? false
@@ -369,6 +386,7 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
     sessionKey?: string;
     modelId?: string;
     tier: 'fast' | 'standard' | 'reasoning';
+    reasoningEffort?: 'low' | 'medium' | 'high';
     systemContent: string;
     tools: ToolDefinition[];
     onToolTokens: (tokens: number) => void;
@@ -386,6 +404,7 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
       const session = await client.createSession({
         ...(params.modelId ? { model: params.modelId } : {}),
         ...(fusionTier ? { fusionTier } : {}),
+        ...(params.reasoningEffort ? { reasoningEffort: params.reasoningEffort } : {}),
         ...(options?.workingDirectory ? { workingDirectory: options.workingDirectory } : {}),
         ...(params.systemContent ? { systemMessage: { mode: 'append', content: params.systemContent } } : {}),
         streaming: true,
@@ -546,7 +565,10 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
       throw new PipelineAbortedError('Workflow aborted by user.');
     }
 
-    const chosenModel = await resolveModel(tier, meta?.role);
+    const chosenModel =
+      meta?.routingDecision?.selectedModel ??
+      meta?.modelOverride?.trim() ??
+      (await resolveModel(tier, meta?.role));
     if (effectiveSignal?.aborted) {
       throw new PipelineAbortedError('Workflow aborted by user.');
     }
@@ -564,6 +586,7 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
         sessionKey: meta?.sessionKey,
         modelId,
         tier,
+        reasoningEffort: meta?.reasoningEffort ?? meta?.routingDecision?.reasoningEffort,
         systemContent,
         tools,
         onToolTokens: (tokens) => {

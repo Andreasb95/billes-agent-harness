@@ -9,6 +9,7 @@ export const SalesforceDomainSchema = z.enum([
   'permissions',
   'data-model',
   'integration',
+  'agentforce',
 ]);
 
 export const ArchitectBriefSchema = z.object({

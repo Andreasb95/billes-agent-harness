@@ -7,9 +7,16 @@ import { EVAL_SCENARIOS } from '../evals/scenarios';
 import type { ImprovementProposal } from './improvementStore';
 import { applyImprovementProposal } from './skillApplier';
 
+export const RECOMMENDED_SKILL_EVAL_TRIALS = 3;
+
 export interface EvalGateMetricsSnapshot {
   passed: boolean;
+  trials: number;
+  passAtK: boolean;
+  passHatK: boolean;
+  passHatKRate: number;
   score: number;
+  scoreStdDev: number;
   durationMs: number;
   llmCalls: number;
   toolCalls: number;
@@ -19,11 +26,13 @@ export interface EvalGateMetricsSnapshot {
 export interface SkillEvalGateDiff {
   proposalId: string;
   scenarioId: string;
+  trials: number;
   testedAt: string;
   baseline: EvalGateMetricsSnapshot;
   candidate: EvalGateMetricsSnapshot;
   delta: {
     scoreDelta: number;
+    passHatKRateDelta: number;
     durationMsDelta: number;
     llmCallsDelta: number;
     tokensDelta: number;
@@ -33,15 +42,25 @@ export interface SkillEvalGateDiff {
 
 function toMetricsSnapshot(report: EvalSuiteReport): EvalGateMetricsSnapshot {
   const s: EvalScenarioReport | undefined = report.scenarios[0];
+  const trials = s?.trials ?? report.trials ?? 1;
   return {
     passed: Boolean(s?.passed),
+    trials,
+    passAtK: Boolean(s?.passAtK ?? s?.passed),
+    passHatK: Boolean(s?.passHatK ?? s?.passed),
+    passHatKRate: s?.passHatKRate ?? (s?.passed ? 1 : 0),
     score: s?.score ?? 0,
-    durationMs: s?.durationMs ?? report.totalDurationMs,
-    llmCalls: s?.usage.totalCalls ?? 0,
-    toolCalls: s?.usage.totalToolCalls ?? 0,
+    scoreStdDev: s?.scoreStdDev ?? 0,
+    durationMs: s?.durationStatsMs?.mean ?? s?.durationMs ?? report.totalDurationMs,
+    llmCalls: Math.round((s?.usage.totalCalls ?? 0) / trials),
+    toolCalls: Math.round((s?.usage.totalToolCalls ?? 0) / trials),
     totalTokens:
-      (s?.usage.totalInputTokens ?? report.totalInputTokens) +
-      (s?.usage.totalOutputTokens ?? report.totalOutputTokens),
+      s?.tokenStats?.mean ??
+      Math.round(
+        ((s?.usage.totalInputTokens ?? report.totalInputTokens) +
+          (s?.usage.totalOutputTokens ?? report.totalOutputTokens)) /
+          trials
+      ),
   };
 }
 
@@ -62,13 +81,14 @@ export function inferEvalScenarioForProposal(proposal: ImprovementProposal): str
 /**
  * Runs a before/after benchmark comparison on a pending `ImprovementProposal`
  * by staging the proposed skill in a temporary directory and running `runEvalSuite`
- * with and without the candidate skill overlay.
+ * across `k` trials (default 3 for `pass^k` statistical consistency) with and without the candidate overlay.
  */
 export async function runSkillEvalGate(
-  workspaceRoot: string,
+  _workspaceRoot: string,
   proposal: ImprovementProposal,
   options?: {
     scenarioId?: string;
+    trials?: number;
     provider?: LlmProviderName;
     modelOverride?: string;
     completionDriverFactory?: RunEvalSuiteOptions['completionDriverFactory'];
@@ -76,6 +96,7 @@ export async function runSkillEvalGate(
   }
 ): Promise<SkillEvalGateDiff> {
   const scenarioId = options?.scenarioId ?? inferEvalScenarioForProposal(proposal);
+  const trials = Math.max(1, Math.floor(options?.trials ?? RECOMMENDED_SKILL_EVAL_TRIALS));
   const tmpOverlayRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-skill-gate-'));
 
   try {
@@ -85,18 +106,24 @@ export async function runSkillEvalGate(
     const overlayRolesDir =
       proposal.targetType === 'agent-prompt' ? path.join(tmpOverlayRoot, '.agent', 'roles') : undefined;
 
-    options?.onProgress?.(`Running baseline eval [${scenarioId}] before ${proposal.targetType} change...`);
+    options?.onProgress?.(
+      `Running baseline eval [${scenarioId}] (${trials} trial(s)) before ${proposal.targetType} change...`
+    );
     const baselineRes = await runEvalSuite({
       scenarioIds: [scenarioId],
+      trials,
       provider: options?.provider,
       modelOverride: options?.modelOverride,
       completionDriverFactory: options?.completionDriverFactory,
       onProgress: options?.onProgress,
     });
 
-    options?.onProgress?.(`Running candidate eval [${scenarioId}] with proposed ${proposal.targetType}...`);
+    options?.onProgress?.(
+      `Running candidate eval [${scenarioId}] (${trials} trial(s)) with proposed ${proposal.targetType}...`
+    );
     const candidateRes = await runEvalSuite({
       scenarioIds: [scenarioId],
+      trials,
       provider: options?.provider,
       modelOverride: options?.modelOverride,
       overlaySkillsDir,
@@ -108,6 +135,7 @@ export async function runSkillEvalGate(
     const baseline = toMetricsSnapshot(baselineRes.report);
     const candidate = toMetricsSnapshot(candidateRes.report);
     const scoreDelta = candidate.score - baseline.score;
+    const passHatKRateDelta = Math.round((candidate.passHatKRate - baseline.passHatKRate) * 10_000) / 10_000;
     const durationMsDelta = candidate.durationMs - baseline.durationMs;
     const llmCallsDelta = candidate.llmCalls - baseline.llmCalls;
     const tokensDelta = candidate.totalTokens - baseline.totalTokens;
@@ -115,17 +143,21 @@ export async function runSkillEvalGate(
     return {
       proposalId: proposal.id,
       scenarioId,
+      trials,
       testedAt: new Date().toISOString(),
       baseline,
       candidate,
       delta: {
         scoreDelta,
+        passHatKRateDelta,
         durationMsDelta,
         llmCallsDelta,
         tokensDelta,
         improved:
-          candidate.passed &&
-          (scoreDelta > 0 || (scoreDelta === 0 && (!baseline.passed || tokensDelta <= 0))),
+          candidate.passHatK &&
+          (passHatKRateDelta > 0 ||
+            scoreDelta > 0 ||
+            (scoreDelta === 0 && (!baseline.passHatK || tokensDelta <= 0))),
       },
     };
   } finally {

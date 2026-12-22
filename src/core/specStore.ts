@@ -11,6 +11,7 @@ import { SwarmPlan } from '../config/schemas/swarmPlan';
 import { SystemDesignProposal } from '../config/schemas/systemDesignProposal';
 import { TesterReport } from '../config/schemas/testerReport';
 import type { FlowType } from './improvementStore';
+import type { RoutingDecision } from './modelRouter';
 import { WorkflowUsageSummary } from './usageTracker';
 
 export interface ReviewOverrideRecord {
@@ -104,6 +105,7 @@ export interface SpecSession {
   ephemeralScratchOrg?: string;
   baseBranch?: string;
   featureBranch?: string;
+  worktreePath?: string;
   brief?: ArchitectBrief;
   briefApproved?: boolean;
   plan?: SwarmPlan;
@@ -125,6 +127,8 @@ export interface SpecSession {
   reviewVerdict?: ReviewVerdict;
   reviewOverride?: ReviewOverrideRecord;
   usageSummary?: WorkflowUsageSummary;
+  routingProfile?: string;
+  routingDecisions?: RoutingDecision[];
   lastPrFeedbackAt?: string;
   chatMessages?: PersistedChatMessage[];
   transcript: string;

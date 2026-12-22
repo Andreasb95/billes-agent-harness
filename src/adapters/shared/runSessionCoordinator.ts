@@ -9,6 +9,7 @@ import { AttachedContextFile, FlowMode, listSpecSessions } from '../../core/spec
 import { PipelineAbortedError } from '../../core/telemetry';
 import { UsageEventInput, UsageTracker } from '../../core/usageTracker';
 import { createUnifiedLlmProvider } from '../../providers/providerFactory';
+import { McpClientManager } from '../mcp/mcpClient';
 import { UiEvent } from '../ui/uiEvents';
 import { WebUiHostAdapter } from '../ui/webUiHostAdapter';
 
@@ -66,6 +67,9 @@ export function createRunTelemetryWiring(
   const usageTracker = new UsageTracker({
     maxCreditsPerRun: harnessConfig?.budgets?.maxCreditsPerRun,
     maxTokensPerRun: harnessConfig?.budgets?.maxTokensPerRun,
+    otlpEndpoint: harnessConfig?.telemetry?.otlpEndpoint,
+    otlpHeaders: harnessConfig?.telemetry?.otlpHeaders,
+    serviceName: harnessConfig?.telemetry?.serviceName,
   });
 
   return {
@@ -79,6 +83,7 @@ export function createRunTelemetryWiring(
           tier,
           model,
           timestamp: new Date().toISOString(),
+          ...(meta?.routingDecision ? { routingDecision: meta.routingDecision } : {}),
         });
       },
       onUsage: (u) => {
@@ -102,6 +107,18 @@ export function launchCoordinatedRun(
 ): { adapter: WebUiHostAdapter; done: Promise<void> } {
   const liveFriction = createLiveFrictionTracker();
   let activeRunSpecId: string | undefined = opts.resumeSpecId;
+  const mcpManager = new McpClientManager(opts.workspaceRoot, {
+    sandbox: opts.harnessConfig?.sandbox,
+  });
+  const mcpStartPromise = mcpManager.start().catch(() => [] as ToolDefinition[]);
+
+  const combinedExternalToolsProvider = (role?: SddRole): ToolDefinition[] => {
+    const hostTools = opts.externalToolsProvider ? opts.externalToolsProvider() : [];
+    const mcpTools = mcpManager.getTools(role);
+    if (mcpTools.length === 0) return hostTools;
+    const seen = new Set(hostTools.map((t) => t.name));
+    return [...hostTools, ...mcpTools.filter((t) => !seen.has(t.name))];
+  };
 
   const adapter = new WebUiHostAdapter(
     opts.workspaceRoot,
@@ -122,7 +139,7 @@ export function launchCoordinatedRun(
       opts.emitEvent(ev);
     },
     opts.completionDriver,
-    opts.externalToolsProvider,
+    combinedExternalToolsProvider,
     opts.abortSignal,
     opts.skipTests
   );
@@ -138,13 +155,16 @@ export function launchCoordinatedRun(
     skipTests: opts.skipTests,
   });
 
-  const done = runFlowPipeline(opts.featureRequest, wrappedAdapter, {
-    attachedFiles: opts.attachedFiles.length > 0 ? opts.attachedFiles : undefined,
-    resumeSpecId: opts.resumeSpecId,
-    resumeFrom: opts.resumeFrom,
-    flowMode: opts.flowMode,
-    agentRole: opts.agentRole,
-  })
+  const done = mcpStartPromise
+    .then(() =>
+      runFlowPipeline(opts.featureRequest, wrappedAdapter, {
+        attachedFiles: opts.attachedFiles.length > 0 ? opts.attachedFiles : undefined,
+        resumeSpecId: opts.resumeSpecId,
+        resumeFrom: opts.resumeFrom,
+        flowMode: opts.flowMode,
+        agentRole: opts.agentRole,
+      })
+    )
     .then(() => opts.emitEvent({ type: 'run_finished', success: true }))
     .catch((err: unknown) => {
       const aborted = opts.abortSignal.aborted || err instanceof PipelineAbortedError;
@@ -156,6 +176,7 @@ export function launchCoordinatedRun(
       });
     })
     .finally(async () => {
+      await mcpManager.close().catch(() => {});
       const specs = await listSpecSessions(opts.workspaceRoot).catch(() => []);
       opts.emitEvent({ type: 'specs_updated', specs });
       await opts.onFinished?.({

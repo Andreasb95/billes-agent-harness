@@ -11,7 +11,7 @@ interface LauncherViewProps {
   availableModels: ProviderModelOption[];
   modelOverride?: string;
   activeProvider: string;
-  sandboxMode?: 'copilot' | 'docker' | 'none';
+  sandboxMode?: 'auto' | 'copilot' | 'docker' | 'none';
   qualityConfig?: HarnessConfig;
   isSalesforceProject?: boolean;
   isRunning: boolean;

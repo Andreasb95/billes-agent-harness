@@ -12,7 +12,8 @@ export type SfCliOperation =
   | 'describe_sobject'
   | 'validate'
   | 'validate_with_tests'
-  | 'run_apex_tests';
+  | 'run_apex_tests'
+  | 'run_agent_tests';
 
 export type ModelTier = 'fast' | 'standard' | 'reasoning';
 
@@ -50,6 +51,7 @@ export const ROLE_POLICIES: Record<SddRole, RolePolicy> = {
       'platform-validation-rule-generate',
       'platform-soql-query',
       'platform-apex-test-generate',
+      'agentforce-dx',
     ],
     references: ['shared-sandbox'],
     inlineReferences: ['shared-sandbox'],
@@ -83,6 +85,7 @@ export const ROLE_POLICIES: Record<SddRole, RolePolicy> = {
       'platform-validation-rule-generate',
       'platform-soql-query',
       'platform-metadata-retrieve',
+      'agentforce-dx',
     ],
     references: ['shared-sandbox'],
     inlineReferences: ['shared-sandbox'],
@@ -102,7 +105,12 @@ export const ROLE_POLICIES: Record<SddRole, RolePolicy> = {
   },
   tester: {
     requiredSkills: ['platform-apex-test-generate', 'platform-apex-test-run'],
-    allowedOptionalSkills: ['platform-apex-generate', 'platform-soql-query', 'platform-metadata-retrieve'],
+    allowedOptionalSkills: [
+      'platform-apex-generate',
+      'platform-soql-query',
+      'platform-metadata-retrieve',
+      'agentforce-dx',
+    ],
     references: ['shared-sandbox'],
     inlineReferences: ['shared-sandbox'],
     allowedTools: [
@@ -115,9 +123,17 @@ export const ROLE_POLICIES: Record<SddRole, RolePolicy> = {
       'edit_project_file',
       'sf_cli',
       'run_lwc_jest',
+      'verify_lwc_browser',
       'mcp_salesforce-ai-atlas_*',
     ],
-    allowedSfOperations: ['retrieve', 'soql_query', 'describe_sobject', 'validate_with_tests', 'run_apex_tests'],
+    allowedSfOperations: [
+      'retrieve',
+      'soql_query',
+      'describe_sobject',
+      'validate_with_tests',
+      'run_apex_tests',
+      'run_agent_tests',
+    ],
     tier: 'standard',
   },
   reviewer: {
@@ -132,6 +148,7 @@ export const ROLE_POLICIES: Record<SddRole, RolePolicy> = {
       'dx-code-analyzer-run',
       'platform-permission-set-generate',
       'platform-validation-rule-generate',
+      'agentforce-dx',
     ],
     references: [],
     allowedTools: [
@@ -141,6 +158,7 @@ export const ROLE_POLICIES: Record<SddRole, RolePolicy> = {
       'read_project_file',
       'git_diff',
       'run_quality_tool',
+      'verify_lwc_browser',
       'mcp_salesforce-ai-atlas_*',
     ],
     allowedSfOperations: [],
@@ -162,7 +180,13 @@ export function isToolAllowed(toolName: string, patterns: string[]): boolean {
 
 export interface TierResolutionOptions {
   complexity?: 'low' | 'medium' | 'high';
-  specialty?: 'apex-backend' | 'apex-trigger' | 'salesforce-flow' | 'lwc-frontend' | 'metadata-config';
+  specialty?:
+    | 'apex-backend'
+    | 'apex-trigger'
+    | 'salesforce-flow'
+    | 'lwc-frontend'
+    | 'metadata-config'
+    | 'agentforce-ai';
   hasRetryFeedback?: boolean;
   cycle?: number;
 }
@@ -195,7 +219,7 @@ export function resolveEffectiveTier(role: SddRole, options?: TierResolutionOpti
       return complexity === 'low' ? 'standard' : 'reasoning';
     }
     if (complexity === 'low') {
-      return 'fast';
+      return options?.specialty === 'agentforce-ai' ? 'standard' : 'fast';
     }
     if (complexity === 'medium') {
       return options?.specialty === 'metadata-config' ? 'fast' : 'standard';

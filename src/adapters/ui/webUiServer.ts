@@ -3,11 +3,18 @@ import * as http from 'node:http';
 import * as path from 'node:path';
 import { ROLE_POLICIES } from '../../config/agentPolicies';
 import {
+  loadModelRoutingConfig,
+  parseModelRoutingConfig,
+  saveModelRoutingConfig,
+  validateModelRoutingConfigWithIssues,
+} from '../../config/schemas/modelRoutingConfig';
+import {
   loadHarnessConfig,
   saveAllowedHostsConfig,
   saveHarnessConfig,
   saveWritePathsConfig,
 } from '../../config/schemas/qualityConfig';
+import { ModelRouter } from '../../core/modelRouter';
 import { checkDockerAvailability } from '../../core/dockerSandbox';
 import { listStepCheckpoints } from '../../core/checkpointStore';
 import { applyGitHubReleaseUpdate, checkForGitHubReleaseUpdate } from '../../core/selfUpdater';
@@ -54,6 +61,7 @@ import { EVAL_SCENARIOS } from '../../evals/scenarios';
 import {
   ConfiguredProviderOption,
   createUnifiedLlmProvider,
+  fetchAllAvailableModelsWithMetadata,
   listAvailableModelsForProvider,
   listConfiguredProviders,
   resolveProviderName,
@@ -596,6 +604,74 @@ export async function startWebUiServer(
             ? body.modelOverride.trim()
             : undefined;
         return sendJson(res, 200, { config: saved, modelOverride: activeModelOverride });
+      }
+
+      if (method === 'GET' && urlPath === '/api/routing/config') {
+        const harnessCfg = await loadHarnessConfig(currentWorkspaceRoot).catch(() => undefined);
+        const config = await loadModelRoutingConfig(currentWorkspaceRoot, harnessCfg?.modelRoutingConfigPath);
+        const live = parsedUrl.searchParams.get('live') !== 'false';
+        const availableModels = await fetchAllAvailableModelsWithMetadata(harnessCfg, {
+          queryLiveCopilot: live,
+        });
+        return sendJson(res, 200, { config, availableModels });
+      }
+
+      if (method === 'PUT' && urlPath === '/api/routing/config') {
+        const body = await readJsonBody(req);
+        const payload = body && typeof body === 'object' && 'config' in body ? body.config : body;
+        const validation = validateModelRoutingConfigWithIssues(payload);
+        if (!validation.success) {
+          return sendJson(res, 400, {
+            error: 'Invalid model routing configuration.',
+            issues: validation.issues,
+          });
+        }
+        const harnessCfg = await loadHarnessConfig(currentWorkspaceRoot).catch(() => undefined);
+        const saved = await saveModelRoutingConfig(
+          currentWorkspaceRoot,
+          validation.data,
+          harnessCfg?.modelRoutingConfigPath
+        );
+        return sendJson(res, 200, { config: saved });
+      }
+
+      if (method === 'POST' && urlPath === '/api/routing/simulate') {
+        const body = await readJsonBody(req);
+        try {
+          const harnessCfg = await loadHarnessConfig(currentWorkspaceRoot).catch(() => undefined);
+          const routingCfg =
+            body.config !== undefined
+              ? parseModelRoutingConfig(body.config, 'draftConfig')
+              : await loadModelRoutingConfig(currentWorkspaceRoot, harnessCfg?.modelRoutingConfigPath);
+          const profile = typeof body.profile === 'string' && body.profile.trim() ? body.profile.trim() : undefined;
+          const router = new ModelRouter(routingCfg, { profile });
+          const decision = router.resolve({
+            role: typeof body.role === 'string' && body.role.trim() ? body.role.trim() : undefined,
+            attemptNumber:
+              typeof body.attemptNumber === 'number' && Number.isFinite(body.attemptNumber)
+                ? body.attemptNumber
+                : undefined,
+            estimatedInputTokens:
+              typeof body.estimatedTokens === 'number' && Number.isFinite(body.estimatedTokens)
+                ? body.estimatedTokens
+                : undefined,
+            flowMode:
+              body.flowMode === 'sdd' || body.flowMode === 'system-design' || body.flowMode === 'build-on-the-go'
+                ? body.flowMode
+                : undefined,
+            complexity:
+              body.complexity === 'low' || body.complexity === 'medium' || body.complexity === 'high'
+                ? body.complexity
+                : undefined,
+            fileCount:
+              typeof body.fileCount === 'number' && Number.isFinite(body.fileCount) ? body.fileCount : undefined,
+          });
+          return sendJson(res, 200, { decision });
+        } catch (err: unknown) {
+          return sendJson(res, 400, {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
       }
 
       if (method === 'POST' && urlPath === '/api/sandbox/allowed-hosts') {

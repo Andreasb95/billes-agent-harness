@@ -1,5 +1,6 @@
 import type { z } from 'zod';
 import type { ContextWindowBreakdown } from './contextWindow';
+import type { RoutingDecision } from './modelRouter';
 import type { WorkflowUsageSummary } from './usageTracker';
 
 export interface ChatMessage {
@@ -64,12 +65,32 @@ export interface ToolActivityUpdate {
   timestamp: string;
 }
 
+export interface StructuredOutputSchemaSpec {
+  name: string;
+  schema: Record<string, unknown>;
+  zodSchema?: z.ZodType<unknown>;
+}
+
 export interface CompletionMeta {
   role?: string;
   packageId?: string;
   sessionKey?: string;
   signal?: AbortSignal;
   onTextDelta?: (delta: string) => void;
+  attemptNumber?: number;
+  escalationReason?: string;
+  previousAttemptFailed?: boolean;
+  complexity?: 'low' | 'medium' | 'high';
+  flowMode?: 'sdd' | 'system-design' | 'build-on-the-go';
+  fileCount?: number;
+  specialty?: string;
+  modelOverride?: string;
+  routingDecision?: RoutingDecision;
+  reasoningEffort?: 'low' | 'medium' | 'high';
+  thinkingBudgetTokens?: number;
+  responseSchema?: StructuredOutputSchemaSpec;
+  workspaceRoot?: string;
+  promptCacheKey?: string;
 }
 
 export interface ModelUsageUpdate {
@@ -78,6 +99,7 @@ export interface ModelUsageUpdate {
   tier: 'fast' | 'standard' | 'reasoning';
   model: string;
   timestamp: string;
+  routingDecision?: RoutingDecision;
 }
 
 export interface IdeHostAdapter {
@@ -85,6 +107,7 @@ export interface IdeHostAdapter {
   devOrg?: string;
   baseBranch?: string;
   skipTests?: boolean;
+  useWorktrees?: boolean;
   signal?: AbortSignal;
   streamText(markdown: string): void;
   reportProgress(status: string): void;

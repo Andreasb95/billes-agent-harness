@@ -1,5 +1,6 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { analyzeApexAst } from '../../utils/apexAst';
 import { ComponentFailure } from './salesforceValidationGate';
 
 export interface LocalPreflightOptions {
@@ -102,6 +103,122 @@ export function validateSalesforceXmlContent(xml: string): { lineNumber?: number
   return undefined;
 }
 
+function extractXmlTagText(xml: string, tagName: string): string | undefined {
+  const m = xml.match(new RegExp(`<${tagName}>([\\s\\S]*?)<\\/${tagName}>`));
+  return m ? m[1].trim() : undefined;
+}
+
+/**
+ * Semantic Agentforce DX XML validator for `genAiPlanners`, `genAiPlugins`,
+ * `genAiFunctions`, and `genAiPromptTemplates`.
+ */
+export function validateAgentforceXmlSemantics(
+  relFile: string,
+  xml: string
+): { componentType: string; problem: string } | undefined {
+  const norm = relFile.replace(/\\/g, '/');
+
+  if (
+    norm.includes('/genAiPlanners/') ||
+    norm.includes('/genAiPlannerBundles/') ||
+    norm.endsWith('.genAiPlanner-meta.xml') ||
+    norm.endsWith('.genAiPlannerBundle')
+  ) {
+    const compType = norm.endsWith('.genAiPlannerBundle') ? 'GenAiPlannerBundle' : 'GenAiPlanner';
+    if (!/<GenAiPlanner(?:Bundle)?[\s>]/i.test(xml)) {
+      return { componentType: compType, problem: `Root <${compType}> tag is missing in "${relFile}".` };
+    }
+    const label = extractXmlTagText(xml, 'masterLabel');
+    const desc = extractXmlTagText(xml, 'description');
+    if (!label) {
+      return { componentType: compType, problem: `${compType} "${relFile}" is missing a non-empty <masterLabel>.` };
+    }
+    if (!desc || desc.length < 10) {
+      return {
+        componentType: compType,
+        problem: `${compType} "${relFile}" requires a rich <description> (>= 10 chars) for Agentforce planner grounding.`,
+      };
+    }
+    return undefined;
+  }
+
+  if (norm.includes('/genAiPlugins/') || norm.endsWith('.genAiPlugin-meta.xml')) {
+    if (!/<GenAiPlugin[\s>]/i.test(xml)) {
+      return { componentType: 'GenAiPlugin', problem: `Root <GenAiPlugin> tag is missing in "${relFile}".` };
+    }
+    const label = extractXmlTagText(xml, 'masterLabel');
+    const desc = extractXmlTagText(xml, 'description');
+    if (!label) {
+      return { componentType: 'GenAiPlugin', problem: `GenAiPlugin "${relFile}" is missing <masterLabel>.` };
+    }
+    if (!desc || desc.length < 10) {
+      return {
+        componentType: 'GenAiPlugin',
+        problem: `GenAiPlugin "${relFile}" requires a descriptive <description> (>= 10 chars) for Agentforce topic classification.`,
+      };
+    }
+    return undefined;
+  }
+
+  if (norm.includes('/genAiFunctions/') || norm.endsWith('.genAiFunction-meta.xml')) {
+    if (!/<GenAiFunction[\s>]/i.test(xml)) {
+      return { componentType: 'GenAiFunction', problem: `Root <GenAiFunction> tag is missing in "${relFile}".` };
+    }
+    const label = extractXmlTagText(xml, 'masterLabel');
+    const desc = extractXmlTagText(xml, 'description');
+    const target = extractXmlTagText(xml, 'invocationTarget');
+    const targetType = extractXmlTagText(xml, 'invocationTargetType');
+    if (!label) {
+      return { componentType: 'GenAiFunction', problem: `GenAiFunction "${relFile}" is missing <masterLabel>.` };
+    }
+    if (!desc || desc.length < 10) {
+      return {
+        componentType: 'GenAiFunction',
+        problem: `GenAiFunction "${relFile}" requires a rich <description> (>= 10 chars) so the Agentforce LLM planner can route to this action.`,
+      };
+    }
+    if (!target || !targetType) {
+      return {
+        componentType: 'GenAiFunction',
+        problem: `GenAiFunction "${relFile}" must specify both <invocationTarget> and <invocationTargetType> (e.g. apex, flow, generatePromptResponse).`,
+      };
+    }
+    return undefined;
+  }
+
+  if (norm.includes('/genAiPromptTemplates/') || norm.endsWith('.genAiPromptTemplate-meta.xml')) {
+    if (!/<GenAiPromptTemplate[\s>]/i.test(xml)) {
+      return {
+        componentType: 'GenAiPromptTemplate',
+        problem: `Root <GenAiPromptTemplate> tag is missing in "${relFile}".`,
+      };
+    }
+    const label = extractXmlTagText(xml, 'masterLabel');
+    const tplType = extractXmlTagText(xml, 'type');
+    if (!label) {
+      return {
+        componentType: 'GenAiPromptTemplate',
+        problem: `GenAiPromptTemplate "${relFile}" is missing <masterLabel>.`,
+      };
+    }
+    if (!tplType) {
+      return {
+        componentType: 'GenAiPromptTemplate',
+        problem: `GenAiPromptTemplate "${relFile}" is missing <type> (e.g. einstein_gpt__flex, einstein_gpt__fieldCompletion, einstein_gpt__salesEmail).`,
+      };
+    }
+    if (!/<templateVersions[\s>]/i.test(xml)) {
+      return {
+        componentType: 'GenAiPromptTemplate',
+        problem: `GenAiPromptTemplate "${relFile}" must define at least one <templateVersions> block.`,
+      };
+    }
+    return undefined;
+  }
+
+  return undefined;
+}
+
 async function fileExistsOnDisk(fullPath: string): Promise<boolean> {
   try {
     const st = await fs.stat(fullPath);
@@ -113,7 +230,8 @@ async function fileExistsOnDisk(fullPath: string): Promise<boolean> {
 
 /**
  * Fast local pre-flight check on worked-on Salesforce source & metadata files.
- * Catches missing `-meta.xml` companions and malformed XML in milliseconds before spawning `sf project deploy validate`.
+ * Catches missing `-meta.xml` companions, malformed XML, invalid Agentforce GenAi* metadata,
+ * and incomplete `@InvocableMethod(label=... description=...)` annotations in milliseconds.
  */
 export async function runLocalMetadataPreflightGate(
   workspaceRoot: string,
@@ -132,7 +250,7 @@ export async function runLocalMetadataPreflightGate(
       continue;
     }
 
-    if (relFile.endsWith('.xml')) {
+    if (relFile.endsWith('.xml') || relFile.endsWith('.genAiPlannerBundle')) {
       const xml = await fs.readFile(fullPath, 'utf-8');
       const issue = validateSalesforceXmlContent(xml);
       if (issue) {
@@ -143,8 +261,36 @@ export async function runLocalMetadataPreflightGate(
           lineNumber: issue.lineNumber,
           problem: issue.problem,
         });
+        continue;
+      }
+
+      const agentforceIssue = validateAgentforceXmlSemantics(relFile, xml);
+      if (agentforceIssue) {
+        failures.push({
+          filePath: relFile,
+          componentType: agentforceIssue.componentType,
+          fullName: path.basename(relFile),
+          problem: agentforceIssue.problem,
+        });
       }
       continue;
+    }
+
+    // Validate @InvocableMethod(label='...' description='...') in Apex classes for Agentforce routing quality
+    if (relFile.endsWith('.cls')) {
+      const apexSource = await fs.readFile(fullPath, 'utf-8');
+      const ast = analyzeApexAst(apexSource);
+      for (const inv of ast.invocableMethods) {
+        if (!inv.label || !inv.description || inv.description.length < 10) {
+          failures.push({
+            filePath: relFile,
+            componentType: 'ApexClass',
+            fullName: path.basename(relFile, '.cls'),
+            lineNumber: inv.line,
+            problem: `@InvocableMethod on line ${inv.line} must include both non-empty label='...' and rich description='...' (>= 10 chars) for deterministic Agentforce / Flow LLM action routing.`,
+          });
+        }
+      }
     }
 
     if (!requireCompanionMeta) continue;

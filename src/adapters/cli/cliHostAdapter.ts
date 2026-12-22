@@ -1,5 +1,6 @@
 import { stdin as input, stdout as output } from 'node:process';
 import * as readline from 'node:readline/promises';
+import { ROLE_POLICIES, SddRole, isToolAllowed } from '../../config/agentPolicies';
 import {
   ApprovalOptions,
   ChatMessage,
@@ -13,8 +14,10 @@ import {
 } from '../../core/hostAdapter';
 
 export class CliHostAdapter implements IdeHostAdapter {
+  public useWorktrees?: boolean;
+
   constructor(
-    public readonly workspaceRoot: string,
+    public workspaceRoot: string,
     public readonly devOrg: string | undefined,
     public readonly baseBranch: string | undefined,
     private readonly autoApprove: boolean,
@@ -25,7 +28,8 @@ export class CliHostAdapter implements IdeHostAdapter {
       meta?: CompletionMeta
     ) => Promise<string>,
     public readonly skipTests?: boolean,
-    private readonly toolActivityListener?: (activity: ToolActivityUpdate) => void
+    private readonly toolActivityListener?: (activity: ToolActivityUpdate) => void,
+    private readonly externalToolsProvider?: (role?: SddRole) => ToolDefinition[]
   ) {}
 
   onToolActivity(activity: ToolActivityUpdate): void {
@@ -144,5 +148,14 @@ export class CliHostAdapter implements IdeHostAdapter {
     meta?: CompletionMeta
   ): Promise<string> {
     return this.llmClient(messages, tools, tier, meta);
+  }
+
+  getExternalTools(role?: SddRole): ToolDefinition[] {
+    const raw = this.externalToolsProvider ? this.externalToolsProvider(role) : [];
+    if (!role) {
+      return raw;
+    }
+    const allowedPatterns = ROLE_POLICIES[role]?.allowedTools ?? [];
+    return raw.filter((t) => isToolAllowed(t.name, allowedPatterns));
   }
 }

@@ -22,8 +22,8 @@ export const SandboxView: React.FC<SandboxViewProps> = ({
   onOpenWritePaths,
 }) => {
   const sb = qualityConfig?.sandbox;
-  const [mode, setMode] = useState<'copilot' | 'docker' | 'none'>(sb?.mode || 'none');
-  const [copilotEnabled, setCopilotEnabled] = useState<boolean>(sb?.enabled ?? false);
+  const [mode, setMode] = useState<'auto' | 'copilot' | 'docker' | 'none'>(sb?.mode || 'auto');
+  const [copilotEnabled, setCopilotEnabled] = useState<boolean>(sb?.enabled ?? true);
   const [dockerImage, setDockerImage] = useState(sb?.docker?.image || 'node:20-bookworm-slim');
   const [dockerNetwork, setDockerNetwork] = useState<'none' | 'bridge' | 'host'>(sb?.docker?.networkMode || 'none');
   const [dockerMemory, setDockerMemory] = useState(sb?.docker?.memoryLimit || '2g');
@@ -71,8 +71,8 @@ export const SandboxView: React.FC<SandboxViewProps> = ({
     if (!sb) {
       return;
     }
-    setMode(sb.mode || 'none');
-    setCopilotEnabled(sb.enabled ?? false);
+    setMode(sb.mode || 'auto');
+    setCopilotEnabled(sb.enabled ?? true);
     if (sb.docker) {
       setDockerImage(sb.docker.image || 'node:20-bookworm-slim');
       setDockerNetwork(sb.docker.networkMode || 'none');
@@ -87,7 +87,7 @@ export const SandboxView: React.FC<SandboxViewProps> = ({
     try {
       await onSaveSandbox({
         mode,
-        enabled: mode === 'copilot' ? copilotEnabled : false,
+        enabled: mode === 'copilot' || mode === 'auto' ? copilotEnabled : false,
         addCurrentWorkingDirectory: sb?.addCurrentWorkingDirectory ?? true,
         sandboxMcpServers: sb?.sandboxMcpServers ?? true,
         sandboxLspServers: sb?.sandboxLspServers ?? true,

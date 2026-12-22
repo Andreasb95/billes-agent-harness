@@ -7,6 +7,7 @@ export const DeveloperSpecialtySchema = z.enum([
   'salesforce-flow',
   'lwc-frontend',
   'metadata-config',
+  'agentforce-ai',
 ]);
 
 export const ComplexityLevelSchema = z.enum(['low', 'medium', 'high']);

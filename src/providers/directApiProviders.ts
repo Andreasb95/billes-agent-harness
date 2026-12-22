@@ -92,7 +92,10 @@ export function createDirectApiProvider(options: DirectApiProviderOptions): Copi
     meta?: CompletionMeta
   ): Promise<string> {
     const apiKey = resolveApiKey(options.provider, options.apiKey);
-    const model = resolveDirectModel(options.provider, tier, options, meta?.role);
+    const model =
+      meta?.routingDecision?.selectedModel ??
+      meta?.modelOverride?.trim() ??
+      resolveDirectModel(options.provider, tier, options, meta?.role);
     const role = meta?.role ?? 'unknown';
 
     options.onModelSelected?.({ tier, model, meta });
@@ -123,6 +126,7 @@ export function createDirectApiProvider(options: DirectApiProviderOptions): Copi
         meta,
         messages,
         tools,
+        enableCaching,
         maxTurns,
         timeoutMs,
         fetchFn,
@@ -142,6 +146,7 @@ export function createDirectApiProvider(options: DirectApiProviderOptions): Copi
       meta,
       messages,
       tools,
+      enableCaching,
       maxTurns,
       timeoutMs,
       fetchFn,

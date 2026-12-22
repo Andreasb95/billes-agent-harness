@@ -1,20 +1,52 @@
 import { estimateTokens } from '../core/contextWindow';
-import { LoopParams, executeAgentTool, fetchJsonWithRetry, reportTurnTelemetry } from './httpRetry';
+import {
+  DEFAULT_HISTORY_COMPACTION_RATIO,
+  LoopParams,
+  executeAndPrepareToolResult,
+  fetchJsonWithRetry,
+  reportTurnTelemetry,
+  resolveDiscreteCompactionThreshold,
+} from './httpRetry';
 
-function stripUnsupportedGeminiSchemaKeys(schema: unknown): unknown {
+export function stripUnsupportedGeminiSchemaKeys(schema: unknown): unknown {
   if (Array.isArray(schema)) {
     return schema.map(stripUnsupportedGeminiSchemaKeys);
   }
   if (!schema || typeof schema !== 'object') {
     return schema;
   }
-  const unsupported = new Set(['$schema', 'additionalProperties', 'default', 'exclusiveMinimum', 'exclusiveMaximum']);
+  const unsupported = new Set([
+    '$schema',
+    'additionalProperties',
+    'default',
+    'exclusiveMinimum',
+    'exclusiveMaximum',
+  ]);
   const cleaned: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(schema as Record<string, unknown>)) {
     if (unsupported.has(k)) continue;
     cleaned[k] = stripUnsupportedGeminiSchemaKeys(v);
   }
   return cleaned;
+}
+
+function resolveGeminiThinkingBudget(p: LoopParams): number | undefined {
+  if (typeof p.meta?.thinkingBudgetTokens === 'number' && p.meta.thinkingBudgetTokens >= 0) {
+    return p.meta.thinkingBudgetTokens;
+  }
+  const routedBudget = p.meta?.routingDecision?.thinkingBudgetTokens;
+  if (typeof routedBudget === 'number' && routedBudget >= 0 && /gemini-(2\.5|3)/i.test(p.model)) {
+    return routedBudget;
+  }
+  if (p.meta?.reasoningEffort) {
+    const map: Record<'low' | 'medium' | 'high', number> = {
+      low: 2048,
+      medium: 8192,
+      high: 16384,
+    };
+    return map[p.meta.reasoningEffort];
+  }
+  return undefined;
 }
 
 export async function runGeminiLoop(p: LoopParams): Promise<string> {
@@ -44,6 +76,23 @@ export async function runGeminiLoop(p: LoopParams): Promise<string> {
         ]
       : undefined;
 
+  const thinkingBudget = resolveGeminiThinkingBudget(p);
+  const generationConfig: Record<string, unknown> = {};
+  if (thinkingBudget !== undefined) {
+    generationConfig.thinkingConfig = { thinkingBudget };
+  }
+  if (p.meta?.responseSchema && !geminiTools) {
+    generationConfig.responseMimeType = 'application/json';
+    generationConfig.responseSchema = stripUnsupportedGeminiSchemaKeys(p.meta.responseSchema.schema);
+  }
+  const hasGenerationConfig = Object.keys(generationConfig).length > 0;
+
+  const compactionThreshold = resolveDiscreteCompactionThreshold(
+    'gemini',
+    p.model,
+    p.options.compactionThresholdRatio ?? DEFAULT_HISTORY_COMPACTION_RATIO
+  );
+  const toolsJsonLen = geminiTools ? JSON.stringify(geminiTools).length : 0;
   let toolResultsTokens = 0;
 
   for (let turn = 1; turn <= p.maxTurns; turn++) {
@@ -56,6 +105,7 @@ export async function runGeminiLoop(p: LoopParams): Promise<string> {
             thought?: boolean;
             thoughtSignature?: string;
             functionCall?: { name: string; args?: Record<string, unknown> };
+            [key: string]: unknown;
           }>;
         };
       }>;
@@ -73,6 +123,7 @@ export async function runGeminiLoop(p: LoopParams): Promise<string> {
         body: JSON.stringify({
           ...(systemText ? { systemInstruction: { parts: [{ text: systemText }] } } : {}),
           ...(geminiTools ? { tools: geminiTools } : {}),
+          ...(hasGenerationConfig ? { generationConfig } : {}),
           contents,
         }),
       },
@@ -111,27 +162,61 @@ export async function runGeminiLoop(p: LoopParams): Promise<string> {
         .join('');
     }
 
-    contents.push({ role: 'model', parts: parts as Array<Record<string, unknown>> });
-    const responseParts: Array<Record<string, unknown>> = [];
-    for (const callPart of fnCalls) {
-      const fc = callPart.functionCall!;
-      const executed = await executeAgentTool(p.tools, fc.name, fc.args ?? {});
-      toolResultsTokens += estimateTokens(executed.text);
-      let responseObj: Record<string, unknown>;
-      try {
-        const parsed = JSON.parse(executed.text);
-        responseObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : { result: parsed };
-      } catch {
-        responseObj = executed.isError ? { error: executed.text } : { output: executed.text };
-      }
-      responseParts.push({
-        functionResponse: {
-          name: fc.name,
-          response: responseObj,
-        },
-      });
-    }
+    // Preserve all model parts verbatim (including `thought` and `thoughtSignature`) across tool turns
+    contents.push({ role: 'model', parts: parts.map((part) => ({ ...part })) });
+
+    const responseParts = await Promise.all(
+      fnCalls.map(async (callPart, idx) => {
+        const fc = callPart.functionCall!;
+        const callId = `gem-t${turn}-${idx}-${fc.name}`;
+        const executed = await executeAndPrepareToolResult(p, callId, fc.name, fc.args ?? {});
+        toolResultsTokens += executed.tokens;
+        let responseObj: Record<string, unknown>;
+        try {
+          const parsed = JSON.parse(executed.text);
+          responseObj =
+            parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : { result: parsed };
+        } catch {
+          responseObj = executed.isError ? { error: executed.text } : { output: executed.text };
+        }
+        return {
+          functionResponse: {
+            name: fc.name,
+            response: responseObj,
+          },
+        };
+      })
+    );
+
+    // Append-only between turns; ONLY reset once if estimated tokens exceed 65% of maxPromptTokens
     contents.push({ role: 'user', parts: responseParts });
+
+    const estimatedTokens = Math.ceil(
+      (systemText.length + JSON.stringify(contents).length + toolsJsonLen) / 4
+    );
+    if (estimatedTokens > compactionThreshold && contents.length > 5) {
+      const headUser = contents[0];
+      const tailTurns = contents.slice(-2);
+      const removedCount = contents.length - 3;
+      contents.length = 0;
+      contents.push(
+        headUser,
+        {
+          role: 'model',
+          parts: [
+            {
+              text: `[Discrete 65% context checkpoint reset: compacted ${removedCount} intermediate turn(s).]`,
+            },
+          ],
+        },
+        {
+          role: 'user',
+          parts: [{ text: '[Checkpoint acknowledged. Continue from the latest state below.]' }],
+        },
+        ...tailTurns
+      );
+      toolResultsTokens = estimateTokens(JSON.stringify(tailTurns));
+    }
   }
 
   throw new Error(`Agent turn budget exceeded (${p.maxTurns} turns) on Gemini provider.`);

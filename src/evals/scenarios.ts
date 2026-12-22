@@ -245,4 +245,42 @@ export const EVAL_SCENARIOS: EvalScenario[] = [
       ];
     },
   },
+  {
+    id: 'agentforce-case-triage-action',
+    title: 'Agentforce Case Triage Topic, Action & Bulkified Invocable Apex',
+    domain: 'agentforce',
+    featureRequest:
+      'Build an Agentforce Case Triage topic (GenAiPlugin) and action (GenAiFunction) backed by a bulkified with-sharing @InvocableMethod Apex class CaseTriageAgentAction (with rich label and description attributes for LLM routing and WITH USER_MODE security) plus full unit tests.',
+    seedFiles: {
+      'sfdx-project.json': BASE_SFDX_PROJECT_JSON,
+    },
+    verifyWorkspace: async (root) => {
+      const files = await listAllFiles(path.join(root, 'force-app'));
+      const pluginFiles = files.filter((f) => f.endsWith('.genAiPlugin-meta.xml'));
+      const fnFiles = files.filter((f) => f.endsWith('.genAiFunction-meta.xml'));
+      const clsFiles = files.filter((f) => f.endsWith('.cls') && !/Test\.cls$/i.test(f));
+      const testFiles = files.filter((f) => /Test\.cls$/i.test(f));
+
+      let hasRichInvocable = false;
+      for (const cf of clsFiles) {
+        const src = await fs.readFile(path.join(root, cf), 'utf-8').catch(() => '');
+        if (/@InvocableMethod\s*\([\s\S]*?\blabel\s*=[\s\S]*?\bdescription\s*=/i.test(src)) {
+          hasRichInvocable = true;
+        }
+      }
+
+      return [
+        {
+          name: 'Created GenAiPlugin and GenAiFunction Agentforce metadata XML files',
+          passed: pluginFiles.length >= 1 && fnFiles.length >= 1,
+          details: `plugins=${pluginFiles.length}, functions=${fnFiles.length}`,
+        },
+        {
+          name: 'Created @InvocableMethod Agent Action class with rich label & description and companion unit test',
+          passed: hasRichInvocable && testFiles.length >= 1,
+          details: `hasRichInvocable=${hasRichInvocable}, tests=${testFiles.join(', ')}`,
+        },
+      ];
+    },
+  },
 ];

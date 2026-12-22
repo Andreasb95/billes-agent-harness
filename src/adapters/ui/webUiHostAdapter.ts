@@ -1,3 +1,4 @@
+import { ROLE_POLICIES, SddRole, isToolAllowed } from '../../config/agentPolicies';
 import {
   ApprovalOptions,
   ChatMessage,
@@ -44,11 +45,12 @@ function inferStageIndex(status: string): number {
 }
 
 export class WebUiHostAdapter implements IdeHostAdapter {
+  public useWorktrees?: boolean;
   private pendingGates = new Map<string, (value: unknown) => void>();
   private gateCounter = 0;
 
   constructor(
-    public readonly workspaceRoot: string,
+    public workspaceRoot: string,
     public readonly devOrg: string | undefined,
     public readonly baseBranch: string | undefined,
     private readonly emitEvent: (event: UiEvent) => void,
@@ -58,7 +60,7 @@ export class WebUiHostAdapter implements IdeHostAdapter {
       tier: 'fast' | 'standard' | 'reasoning',
       meta?: CompletionMeta
     ) => Promise<string>,
-    private readonly externalToolsProvider?: () => ToolDefinition[],
+    private readonly externalToolsProvider?: (role?: SddRole) => ToolDefinition[],
     public readonly signal?: AbortSignal,
     public readonly skipTests?: boolean
   ) {}
@@ -207,7 +209,12 @@ export class WebUiHostAdapter implements IdeHostAdapter {
     return this.llmClient(messages, tools, tier, effectiveMeta);
   }
 
-  getExternalTools(): ToolDefinition[] {
-    return this.externalToolsProvider ? this.externalToolsProvider() : [];
+  getExternalTools(role?: SddRole): ToolDefinition[] {
+    const raw = this.externalToolsProvider ? this.externalToolsProvider(role) : [];
+    if (!role) {
+      return raw;
+    }
+    const allowedPatterns = ROLE_POLICIES[role]?.allowedTools ?? [];
+    return raw.filter((t) => isToolAllowed(t.name, allowedPatterns));
   }
 }

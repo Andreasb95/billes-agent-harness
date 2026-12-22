@@ -54,6 +54,13 @@ When a shared development sandbox is active:
 - **Dynamic Blast Radius & Dependency Graph (`billes-harness blast-radius <query>`)**: Scans local Apex classes/triggers, Flows, Validation Rules, Permission Sets, and LWC (plus optional Tooling API `MetadataComponentDependency` against `--dev-org`) to feed exact callers, triggers, flows, and impacted `*Test` classes to the Solution Architect and target `RunSpecifiedTests` in Deploy Manager.
 - **Deterministic Time-Travel & Replay (`--resume-from <target>`)**: Saves workspace file snapshots, handover JSON, and token usage after each stage and WorkPackage under `.harness/checkpoints/<specId>/`. Resume directly from any stage, role (`tester`, `reviewer`), or WorkPackage ID (`dev-1`, `test-1`), or replay recorded runs against the eval suite with `billes-harness eval --replay <recording.json> [--offline]`.
 - **Automated PR / Copado-Ready Handoff & Review Pack**: Generates `.harness/handoffs/<specId>.md` and populates the GitHub/GitLab PR body with checked Acceptance Criteria from `TesterReport`, `0Af` Validation ID, Org Drift SHA-256 report, Quality Tool Scorecard, and auto-detected Pre-/Post-Deploy & Destructive flags (Permission Sets, Custom Metadata, Flows, Triggers/Validation Rules, deleted components).
+- **Append-Only KV-Cache & Off-Context Scratchpad (`.harness/scratch/`)**: Preserves prefix KV-caches 100% intact across turns (rolling Anthropic `cache_control` breakpoints & OpenAI `prompt_cache_key`), deterministically offloading oversized tool outputs (>12,000 chars) to `.harness/scratch/<session>/<toolCallId>.txt` with head/tail excerpts and triggering discrete history resets only at 65% of `maxPromptTokens`.
+- **Parallel `Promise.all` Tooling, Reasoning Budgets & Native Structured Outputs**: Executes independent tool calls concurrently while serializing writes to identical files via a per-file async write mutex. Supports configurable `reasoningEffort` / `thinkingBudgetTokens` across Anthropic Extended Thinking, OpenAI `/v1/responses` (with automatic `/chat/completions` fallback), and Gemini `thinkingConfig` (`thoughtSignature` preserved), plus grammar-constrained JSON Schema Structured Outputs.
+- **Git Worktree Isolation (`--worktree`), Speculative Best-of-N (`swarm.bestOfN`) & Dynamic Re-Planning**: Runs concurrent feature pipelines inside `.harness/worktrees/<specId>/` without switching branches in your primary workspace, evaluates `N` speculative candidates in isolated worktrees for `high`-complexity packages against pre-flight & compile gates, and dynamically triggers Solution Architect `SwarmPlan` re-planning on structural blockers.
+- **MCP 2.0 Outbound Client (`.mcp.json`) & `2025-06-18` Inbound Server**: Dependency-free `stdio` + Streamable HTTP outbound client loading `.mcp.json` / `.vscode/mcp.json` (including `salesforce-ai-atlas`) with role/sandbox policy filtering, plus an inbound `2025-06-18` MCP server (`billes-harness mcp [--http --port 3333]`) exposing Tool Annotations, `resources/*` (`SpecSession`s, `ArchitectBrief`s, handoffs, eval scorecards), and `prompts/*` for all 6 SDD roles.
+- **Fast `ripgrep` Search, Structural Apex AST Lexer & LWC Browser-QA Gate**: Accelerates `search_project_files` with `rg --json` (falling back to Node.js), eliminates comment/string false positives via `apexAst.ts` + `.vscode/sf-intelligence-index.json`, and optionally runs visual/functional LWC Browser-QA (`validation.enforceLwcBrowserQa` / `verify_lwc_browser`) for DOM runtime, SLDS, LWS, and ARIA checks.
+- **Statistical `pass^k` Evals, OpenTelemetry GenAI & Prompt-Injection Security**: Supports `--trials <k>` reporting both `pass@k` and `pass^k` consistency, exports dependency-free OTLP/HTTP JSON `gen_ai.*` spans (`OTEL_EXPORTER_OTLP_ENDPOINT` / `telemetry.otlpEndpoint`), wraps untrusted PR comments, SOQL records, and attached files in `<untrusted_external_data>` boundaries, and auto-enables the Copilot OS sandbox when supported.
+- **Native Salesforce Agentforce DX (`agentforce-ai`)**: First-class `agentforce-ai` developer specialty, bundled `agentforce-dx` skill, millisecond pre-flight XML validation for `GenAiPlanner*`, `GenAiPlugin`, `GenAiFunction`, `GenAiPromptTemplate`, and `@InvocableMethod(label=... description=...)`, plus `sf agent test run --result-format json` (`run_agent_tests`) and a dedicated Agentforce SDD benchmark scenario.
 
 ## Included Salesforce Skills (`.agent/skills/`)
 
@@ -77,6 +84,7 @@ Synced via `npm run sync:skills` ([scripts/sync-sf-skills.mjs](scripts/sync-sf-s
 ### Harness-Specific Complementary Skills
 - `triggers`: Logic-less triggers, handler delegation, recursion guards, `.trigger-meta.xml`.
 - `flows`: Direct `.flow-meta.xml` authoring for Record-Triggered, Autolaunched, and Screen Flows without external MCP dependencies.
+- `agentforce-dx`: Metadata conventions and templates for `GenAiPlannerBundle`, `GenAiPlanner`, `GenAiPlugin`, `GenAiFunction`, `GenAiPromptTemplate`, and bulkified `with sharing` `@InvocableMethod` Agent Actions.
 
 ## Agent References (`.agent/references/`)
 
@@ -86,7 +94,7 @@ Synced via `npm run sync:skills` ([scripts/sync-sf-skills.mjs](scripts/sync-sf-s
 
 Project-scoped configuration files live in `.harness/` in your Salesforce project root (safe to commit to Git; runtime state in `.harness/specs/`, `.harness/evals/`, and `.harness/improvements/` is gitignored):
 
-- **`.harness/harness.config.json`** (copy from [harness.config.example.json](harness.config.example.json)): Main harness settings — LLM provider, **Tier & Per-Agent Model Routing** (`fast`, `standard`, `reasoning`, or per-role overrides; defaults to Copilot Fusion), budgets, sandbox mode (`none` by default, `copilot`, or `docker`), quality tools, and 1Password CLI (`account`, `vault`, and `secrets` supporting `Item/field` shorthand when `vault` is set).
+- **`.harness/harness.config.json`** (copy from [harness.config.example.json](harness.config.example.json)): Main harness settings — LLM provider, **Tier & Per-Agent Model Routing** (`fast`, `standard`, `reasoning`, `reasoningEffort`, and `thinkingBudgetTokens`; defaults to Copilot Fusion), budgets, KV-cache scratchpad (`context`), Git worktrees (`git.useWorktrees`), Best-of-N swarm (`swarm.bestOfN`), OpenTelemetry OTLP export (`telemetry.otlpEndpoint`), sandbox mode (`auto` by default, `copilot`, `docker`, or `none`), quality tools, and 1Password CLI (`account`, `vault`, and `secrets` supporting `Item/field` shorthand when `vault` is set).
 - **`.harness/allowed-hosts.json`**: Outbound network domain allowlist for the Copilot OS Sandbox.
 - **`.harness/allowed-paths.json`**: Extra read/write filesystem paths for Copilot OS Sandbox and extra `:rw` mounts in Docker Container mode.
 
@@ -136,19 +144,21 @@ Optional flags & commands:
 - `--provider <copilot|anthropic|openai|gemini>`: Select LLM backend (defaults to `copilot`; direct providers use `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY` with prompt caching).
 - `--dev-org <alias>` (or `--org <alias>`): Shared development sandbox alias/username.
 - `--base-branch <branch>`: Base Git branch to create the new feature branch from (if omitted, the CLI prompts the human).
+- `--worktree`: Execute the pipeline inside an isolated `.harness/worktrees/<specId>/` Git worktree without switching branches in your primary workspace.
 - `--resume <specId>` & `--resume-from <stage|role|wp-id>`: Time-travel resume from a saved checkpoint.
 - `--yes` / `-y`: Auto-approve intermediate specification/plan gates (never bypasses human branch choice when unset, human deployment confirmation, or target deployment org selection).
+- `billes-harness mcp [--http --port 3333]`: Start the MCP `2025-06-18` server over stdio or Streamable HTTP.
 - `billes-harness blast-radius <query> [--dev-org <alias>]`: Inspect local + Tooling API metadata blast radius.
 - `billes-harness rollback [<run-id>] [--dry-run] [--org <alias>]`: List or reverse-deploy pre-deploy rollback snapshots.
 
 ### Benchmark Evaluation Suite (`billes-harness eval`)
 
 ```bash
-# List the 6 built-in Salesforce SDD benchmark scenarios
+# List the 7 built-in Salesforce SDD benchmark scenarios (including Agentforce)
 billes-harness eval --list
 
-# Run full evaluation suite or a specific scenario (writes Markdown + JSON scorecards to .harness/evals/)
-billes-harness eval --scenario trigger-handler-one-per-object --provider anthropic
+# Run evaluation suite with statistical consistency trials (computes pass@k and pass^k)
+billes-harness eval --scenario trigger-handler-one-per-object --trials 3 --provider anthropic
 
 # What-if replay of a recorded run against evals
 billes-harness eval --replay .harness/recordings/run-....json --offline

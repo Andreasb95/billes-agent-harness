@@ -2,6 +2,7 @@ import type { SddRole } from '../../config/agentPolicies';
 import { HarnessConfig } from '../../config/schemas/qualityConfig';
 import { ContextWindowBreakdown } from '../../core/contextWindow';
 import { ImprovementProposal } from '../../core/improvementStore';
+import type { RoutingDecision } from '../../core/modelRouter';
 import { FlowMode, SpecSession, SpecSummary } from '../../core/specStore';
 import { WorkflowUsageSummary } from '../../core/usageTracker';
 import { EvalSuiteReport } from '../../evals/evalRunner';
@@ -42,6 +43,7 @@ export interface ModelUsageInfo {
   tier: 'fast' | 'standard' | 'reasoning';
   model: string;
   timestamp: string;
+  routingDecision?: RoutingDecision;
 }
 
 export interface AgentActivityItem {

@@ -24,6 +24,7 @@ export type NavKey =
   | 'history-prototype'
   | 'run'
   | 'sandbox'
+  | 'routing'
   | 'agents'
   | 'allowlist'
   | 'writepaths'

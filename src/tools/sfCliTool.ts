@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { SfCliOperation } from '../config/agentPolicies';
 import { ToolDefinition } from '../core/hostAdapter';
 import { execSf, execSfDeploy, toSchemaJson } from '../utils/processRunner';
+import { wrapUntrustedExternalContent } from '../utils/untrustedContent';
 import {
   ORG_ALIAS_REGEX,
   assertNotProductionOrg,
@@ -55,6 +56,7 @@ const SfCliInputSchema = z.object({
     'validate',
     'validate_with_tests',
     'run_apex_tests',
+    'run_agent_tests',
   ]),
   targetOrg: z.string().regex(ORG_ALIAS_REGEX).optional(),
   sourceDir: z.string().optional(),
@@ -63,6 +65,7 @@ const SfCliInputSchema = z.object({
   sobject: z.string().optional(),
   fieldFilter: z.string().optional(),
   testClasses: z.array(z.string().regex(TEST_NAME_REGEX)).optional(),
+  agentTestApiName: z.string().regex(/^[A-Za-z][A-Za-z0-9_]*$/).optional(),
 });
 
 const SfDeployInputSchema = z.object({
@@ -279,7 +282,7 @@ export function createSfCliTool(
             result?: { files?: Array<{ fullName?: string; type?: string; filePath?: string; state?: string }> };
           };
           if (parsed && typeof parsed === 'object' && parsed.result?.files) {
-            const MAX_RETRIEVE_FILES = 100;
+            const MAX_RETRIEVE_FILES = 60;
             const allFiles = parsed.result.files;
             const truncated = allFiles.length > MAX_RETRIEVE_FILES;
             return {
@@ -307,7 +310,13 @@ export function createSfCliTool(
             workspaceRoot,
             90_000
           );
-          return compressSoqlResult(parseJsonOrText(res.stdout, res.stderr, res.exitCode));
+          const compressed = compressSoqlResult(parseJsonOrText(res.stdout, res.stderr, res.exitCode));
+          const serialized = typeof compressed === 'string' ? compressed : JSON.stringify(compressed);
+          const guarded = wrapUntrustedExternalContent(serialized, {
+            source: 'salesforce_soql_query',
+            label: targetOrg,
+          });
+          return guarded.wrapped;
         }
 
         case 'describe_sobject': {
@@ -340,7 +349,7 @@ export function createSfCliTool(
             };
           };
           if (parsed?.result?.fields) {
-            const MAX_DESCRIBE_FIELDS = 80;
+            const MAX_DESCRIBE_FIELDS = 50;
             const filterLower = args.fieldFilter?.trim().toLowerCase();
             const filteredFields = filterLower
               ? parsed.result.fields.filter(
@@ -444,6 +453,23 @@ export function createSfCliTool(
             240_000
           );
           return compressApexTestResult(parseJsonOrText(res.stdout, res.stderr, res.exitCode));
+        }
+
+        case 'run_agent_tests': {
+          const cliArgs = [
+            'agent',
+            'test',
+            'run',
+            ...(args.agentTestApiName ? ['--api-name', args.agentTestApiName] : []),
+            '--target-org',
+            targetOrg,
+            '--result-format',
+            'json',
+            '--wait',
+            '10',
+          ];
+          const res = await execSf(cliArgs, workspaceRoot, 240_000);
+          return parseJsonOrText(res.stdout, res.stderr, res.exitCode);
         }
       }
     },

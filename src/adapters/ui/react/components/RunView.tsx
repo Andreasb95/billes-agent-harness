@@ -1035,6 +1035,76 @@ export const RunView: React.FC<RunViewProps> = ({
         {activeRunTab === 'context' && (
           <div id="tab-context" className="tab-panel active">
             <div id="contextPanel">
+              {(modelUsages.length > 0 || (usageSummary && usageSummary.totalCalls > 0)) && (
+                <div className="subcard" style={{ marginBottom: 12 }} data-testid="routing-efficiency-panel">
+                  <div className="context-card-head" style={{ marginBottom: 8 }}>
+                    <h4 style={{ margin: 0 }}>Model Routing &amp; Token Efficiency</h4>
+                    {usageSummary && (
+                      <span className="context-pct-label">
+                        {usageSummary.totalCacheReadTokens.toLocaleString()} cached tokens
+                      </span>
+                    )}
+                  </div>
+                  <div className="routing-table-wrap">
+                    <table className="routing-table">
+                      <thead>
+                        <tr>
+                          <th>Role</th>
+                          <th>Model</th>
+                          <th>Matched Rule</th>
+                          <th>Input / Output</th>
+                          <th>Cached</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(modelUsages.length > 0
+                          ? modelUsages
+                          : Object.values(usageSummary?.byAgent ?? {}).map((a): ModelUsageInfo => ({
+                              role: a.role,
+                              packageId: a.packageId,
+                              tier: 'standard',
+                              model: a.model ?? 'unknown',
+                              timestamp: '',
+                            }))
+                        ).map((mu, idx) => {
+                          const agentKey = mu.packageId ? `${mu.role}:${mu.packageId}` : mu.role;
+                          const agentUsage = usageSummary?.byAgent?.[agentKey];
+                          const dec = mu.routingDecision;
+                          return (
+                            <tr key={`${agentKey}-${idx}`}>
+                              <td>
+                                <strong>{mu.role}</strong>
+                                {mu.packageId ? ` (${mu.packageId})` : ''}
+                              </td>
+                              <td>
+                                <code>{dec?.selectedModel ?? mu.model}</code>
+                                {dec?.fallbackUsed && (
+                                  <span className="routing-ctx-badge" style={{ marginLeft: 4 }}>
+                                    fallback
+                                  </span>
+                                )}
+                              </td>
+                              <td>
+                                <code>{dec?.matchedRule ?? mu.tier}</code>
+                                {dec && dec.attemptNumber > 1 ? ` (attempt ${dec.attemptNumber})` : ''}
+                              </td>
+                              <td>
+                                {agentUsage
+                                  ? `${agentUsage.inputTokens.toLocaleString()} / ${agentUsage.outputTokens.toLocaleString()}`
+                                  : '—'}
+                              </td>
+                              <td>
+                                {agentUsage ? agentUsage.cacheReadTokens.toLocaleString() : '—'}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
               {contextWindows.length === 0 ? (
                 <span className="empty-feed">Context window telemetry will appear here once agents run.</span>
               ) : (

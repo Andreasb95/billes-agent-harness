@@ -133,6 +133,7 @@ export const OnePasswordConfigSchema = z.object({
 export const ValidationConfigSchema = z.object({
   minApexCoveragePct: z.number().int().min(0).max(100).default(75),
   enforceLwcJest: z.boolean().default(true),
+  enforceLwcBrowserQa: z.boolean().default(false),
   enforceLocalMetadataPreflight: z.boolean().default(true),
   requireTriggerCoverage: z.boolean().default(true),
   runLocalTestsOnMetadataChanges: z.boolean().default(false),
@@ -141,10 +142,53 @@ export const ValidationConfigSchema = z.object({
 export const DEFAULT_VALIDATION_CONFIG = {
   minApexCoveragePct: 75,
   enforceLwcJest: true,
+  enforceLwcBrowserQa: false,
   enforceLocalMetadataPreflight: true,
   requireTriggerCoverage: true,
   runLocalTestsOnMetadataChanges: false,
 } as const;
+
+export const ContextEngineeringConfigSchema = z.object({
+  maxInlineToolResultChars: z.number().int().min(1000).max(200_000).default(12_000),
+  compactionThresholdRatio: z.number().min(0.3).max(0.95).default(0.65),
+});
+
+export const DEFAULT_CONTEXT_ENGINEERING_CONFIG = {
+  maxInlineToolResultChars: 12_000,
+  compactionThresholdRatio: 0.65,
+} as const;
+
+export const GitWorktreeConfigSchema = z.object({
+  useWorktrees: z.boolean().default(false),
+  worktreesDir: z.string().min(1).default('.harness/worktrees'),
+  cleanupWorktreeOnComplete: z.boolean().default(true),
+});
+
+export const DEFAULT_GIT_WORKTREE_CONFIG = {
+  useWorktrees: false,
+  worktreesDir: '.harness/worktrees',
+  cleanupWorktreeOnComplete: true,
+} as const;
+
+export const SwarmExecutionConfigSchema = z.object({
+  bestOfN: z.number().int().min(1).max(5).default(1),
+});
+
+export const DEFAULT_SWARM_EXECUTION_CONFIG = {
+  bestOfN: 1,
+} as const;
+
+export const TelemetryExportConfigSchema = z.object({
+  otlpEndpoint: z.string().url().optional(),
+  otlpHeaders: z.record(z.string(), z.string()).default({}),
+  serviceName: z.string().min(1).default('billes-agent-harness'),
+  captureContent: z.boolean().default(false),
+});
+
+export type ContextEngineeringConfig = z.infer<typeof ContextEngineeringConfigSchema>;
+export type GitWorktreeConfig = z.infer<typeof GitWorktreeConfigSchema>;
+export type SwarmExecutionConfig = z.infer<typeof SwarmExecutionConfigSchema>;
+export type TelemetryExportConfig = z.infer<typeof TelemetryExportConfigSchema>;
 
 export const OrgEnvironmentModeSchema = z.enum(['shared-sandbox', 'scratch-org', 'individual-sandbox']);
 
@@ -160,7 +204,7 @@ export const DEFAULT_SCRATCH_ORG_CONFIG = {
   deleteOnComplete: false,
 } as const;
 
-export const SandboxModeSchema = z.enum(['copilot', 'docker', 'none']);
+export const SandboxModeSchema = z.enum(['auto', 'copilot', 'docker', 'none']);
 
 export const DockerSandboxConfigSchema = z.object({
   image: z.string().min(1).default('node:20-bookworm-slim'),
@@ -185,8 +229,8 @@ export const DEFAULT_DOCKER_SANDBOX_CONFIG = {
 };
 
 export const CopilotSandboxConfigSchema = z.object({
-  mode: SandboxModeSchema.default('none'),
-  enabled: z.boolean().default(false),
+  mode: SandboxModeSchema.default('auto'),
+  enabled: z.boolean().default(true),
   addCurrentWorkingDirectory: z.boolean().default(true),
   sandboxMcpServers: z.boolean().default(true),
   sandboxLspServers: z.boolean().default(true),
@@ -200,8 +244,8 @@ export const CopilotSandboxConfigSchema = z.object({
 });
 
 export const DEFAULT_COPILOT_SANDBOX_CONFIG = {
-  mode: 'none' as const,
-  enabled: false,
+  mode: 'auto' as const,
+  enabled: true,
   addCurrentWorkingDirectory: true,
   sandboxMcpServers: true,
   sandboxLspServers: true,
@@ -231,7 +275,13 @@ export const HarnessConfigSchema = z
     retries: RetryLimitsSchema.default({ ...DEFAULT_RETRY_LIMITS }),
     budgets: BudgetsConfigSchema.default({ ...DEFAULT_BUDGETS }),
     models: TierModelsConfigSchema.optional(),
+    routingProfile: z.string().min(1).optional(),
+    modelRoutingConfigPath: z.string().min(1).optional(),
     onePassword: OnePasswordConfigSchema.optional(),
+    context: ContextEngineeringConfigSchema.default({ ...DEFAULT_CONTEXT_ENGINEERING_CONFIG }),
+    git: GitWorktreeConfigSchema.default({ ...DEFAULT_GIT_WORKTREE_CONFIG }),
+    swarm: SwarmExecutionConfigSchema.default({ ...DEFAULT_SWARM_EXECUTION_CONFIG }),
+    telemetry: TelemetryExportConfigSchema.optional(),
     validation: ValidationConfigSchema.default({ ...DEFAULT_VALIDATION_CONFIG }),
     sandbox: CopilotSandboxConfigSchema.default({ ...DEFAULT_COPILOT_SANDBOX_CONFIG }),
     agents: AgentsConfigSchema.optional(),
@@ -348,6 +398,9 @@ export async function loadHarnessConfig(workspaceRoot: string): Promise<HarnessC
       scratchOrg: { ...DEFAULT_SCRATCH_ORG_CONFIG },
       retries: { ...DEFAULT_RETRY_LIMITS },
       budgets: { ...DEFAULT_BUDGETS },
+      context: { ...DEFAULT_CONTEXT_ENGINEERING_CONFIG },
+      git: { ...DEFAULT_GIT_WORKTREE_CONFIG },
+      swarm: { ...DEFAULT_SWARM_EXECUTION_CONFIG },
       validation: { ...DEFAULT_VALIDATION_CONFIG },
       sandbox: { ...DEFAULT_COPILOT_SANDBOX_CONFIG },
       reviewer: { qualityTools: [] },
@@ -413,6 +466,9 @@ export function getDefaultHarnessConfig(): HarnessConfig {
     scratchOrg: { ...DEFAULT_SCRATCH_ORG_CONFIG },
     retries: { ...DEFAULT_RETRY_LIMITS },
     budgets: { ...DEFAULT_BUDGETS },
+    context: { ...DEFAULT_CONTEXT_ENGINEERING_CONFIG },
+    git: { ...DEFAULT_GIT_WORKTREE_CONFIG },
+    swarm: { ...DEFAULT_SWARM_EXECUTION_CONFIG },
     validation: { ...DEFAULT_VALIDATION_CONFIG },
     sandbox: { ...DEFAULT_COPILOT_SANDBOX_CONFIG },
     reviewer: {

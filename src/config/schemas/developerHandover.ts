@@ -3,7 +3,9 @@ import { z } from 'zod';
 export const DeveloperBlockerSchema = z.object({
   id: z.string().min(1),
   question: z.string().min(5),
-  category: z.enum(['technical', 'file-scope', 'business-rule', 'dependency']).default('technical'),
+  category: z
+    .enum(['technical', 'file-scope', 'business-rule', 'dependency', 'architecture'])
+    .default('technical'),
   blockingFiles: z.array(z.string()).default([]),
   suggestedResolution: z.string().optional(),
 });

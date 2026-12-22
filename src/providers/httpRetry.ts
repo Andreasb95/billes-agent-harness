@@ -1,5 +1,7 @@
-import { ContextWindowBreakdown, computeContextWindowBreakdown } from '../core/contextWindow';
+import { ContextWindowBreakdown, computeContextWindowBreakdown, estimateTokens } from '../core/contextWindow';
 import { ChatMessage, CompletionMeta, ToolDefinition } from '../core/hostAdapter';
+import { DEFAULT_MAX_INLINE_TOOL_RESULT_CHARS, maybeOffloadToolResult } from '../core/scratchpad';
+import { getModelContextWindow } from './providerFactory';
 import { ModelSelectionEvent, UsageReportedEvent } from './copilotCliProvider';
 
 export type DirectApiProviderKind = 'anthropic' | 'openai' | 'gemini';
@@ -20,6 +22,11 @@ export interface DirectApiProviderOptions {
   maxHttpRetries?: number;
   retryBaseDelayMs?: number;
   enablePromptCaching?: boolean;
+  promptCacheKey?: string;
+  useResponsesApi?: boolean;
+  workingDirectory?: string;
+  maxInlineToolResultChars?: number;
+  compactionThresholdRatio?: number;
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
   onModelSelected?: (event: ModelSelectionEvent) => void;
@@ -42,13 +49,109 @@ export interface LoopParams {
   options: DirectApiProviderOptions;
 }
 
-const MAX_PROMPT_TOKENS_BY_PROVIDER: Record<DirectApiProviderKind, number> = {
+export const MAX_PROMPT_TOKENS_BY_PROVIDER: Record<DirectApiProviderKind, number> = {
   anthropic: 200_000,
   openai: 128_000,
   gemini: 1_000_000,
 };
 
+export const DEFAULT_HISTORY_COMPACTION_RATIO = 0.65;
+
 const RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 504, 529]);
+
+/**
+ * Legacy helper preserved for backward compatibility.
+ * Note: Provider turn loops no longer mutate prior turns in-place to preserve KV-cache prefixes.
+ */
+export function compactToolResultText(text: string, maxChars = 600): string {
+  if (text.length <= maxChars || text.includes('older tool output compacted')) {
+    return text;
+  }
+  return `${text.slice(0, maxChars)}\n... [older tool output compacted: ${text.length} chars total]`;
+}
+
+/**
+ * Computes the discrete token threshold (default 65% of maxPromptTokens) above which
+ * a single checkpoint-reset compaction is triggered instead of per-turn history mutation.
+ */
+export function resolveDiscreteCompactionThreshold(
+  provider: DirectApiProviderKind,
+  model: string,
+  ratio = DEFAULT_HISTORY_COMPACTION_RATIO
+): number {
+  const modelWindow = getModelContextWindow(model);
+  const providerCap = MAX_PROMPT_TOKENS_BY_PROVIDER[provider];
+  const effectiveMax = Math.max(16_000, Math.min(modelWindow || providerCap, providerCap));
+  const clampedRatio = Math.min(0.95, Math.max(0.3, ratio));
+  return Math.floor(effectiveMax * clampedRatio);
+}
+
+/**
+ * Converts a JSON Schema into an OpenAI-strict-compatible JSON Schema
+ * (`additionalProperties: false` and all object properties listed in `required`,
+ * marking originally optional properties as nullable).
+ */
+export function toStrictOpenAiJsonSchema(rawSchema: Record<string, unknown>): Record<string, unknown> {
+  function transform(node: unknown): unknown {
+    if (Array.isArray(node)) {
+      return node.map(transform);
+    }
+    if (!node || typeof node !== 'object') {
+      return node;
+    }
+    const obj = node as Record<string, unknown>;
+    const cleaned: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (k === '$schema' || k === 'default' || k === 'exclusiveMinimum' || k === 'exclusiveMaximum') {
+        continue;
+      }
+      cleaned[k] = transform(v);
+    }
+
+    if (cleaned.type === 'object' && cleaned.properties && typeof cleaned.properties === 'object') {
+      const props = cleaned.properties as Record<string, Record<string, unknown>>;
+      const existingReq = new Set<string>(
+        Array.isArray(cleaned.required) ? (cleaned.required as string[]) : []
+      );
+      const allKeys = Object.keys(props);
+      const updatedProps: Record<string, unknown> = {};
+
+      for (const key of allKeys) {
+        const propSchema = props[key];
+        if (existingReq.has(key)) {
+          updatedProps[key] = propSchema;
+        } else if (propSchema && typeof propSchema === 'object') {
+          if (typeof propSchema.type === 'string' && propSchema.type !== 'null') {
+            updatedProps[key] = { ...propSchema, type: [propSchema.type, 'null'] };
+          } else if (Array.isArray(propSchema.anyOf)) {
+            const hasNull = propSchema.anyOf.some(
+              (entry) => entry && typeof entry === 'object' && (entry as { type?: string }).type === 'null'
+            );
+            updatedProps[key] = hasNull
+              ? propSchema
+              : { ...propSchema, anyOf: [...propSchema.anyOf, { type: 'null' }] };
+          } else {
+            updatedProps[key] = { anyOf: [propSchema, { type: 'null' }] };
+          }
+        } else {
+          updatedProps[key] = propSchema;
+        }
+      }
+
+      cleaned.properties = updatedProps;
+      cleaned.required = allKeys;
+      cleaned.additionalProperties = false;
+    } else if (cleaned.type === 'object' && !cleaned.properties) {
+      cleaned.properties = {};
+      cleaned.required = [];
+      cleaned.additionalProperties = false;
+    }
+
+    return cleaned;
+  }
+
+  return transform(rawSchema) as Record<string, unknown>;
+}
 
 export async function executeAgentTool(
   tools: ToolDefinition[],
@@ -62,12 +165,39 @@ export async function executeAgentTool(
   try {
     const out = await tool.execute(args ?? {});
     const text = typeof out === 'string' ? out : JSON.stringify(out);
-    const hasErrField = Boolean(out && typeof out === 'object' && 'error' in out && (out as { error?: unknown }).error);
+    const hasErrField = Boolean(
+      out && typeof out === 'object' && 'error' in out && (out as { error?: unknown }).error
+    );
     return { text, isError: hasErrField };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     return { text: msg, isError: true };
   }
+}
+
+/**
+ * Executes a tool and deterministically offloads outputs larger than `maxInlineToolResultChars`
+ * (default 12,000 chars) to `.harness/scratch/<sessionOrPackageId>/<toolCallId>.txt`.
+ */
+export async function executeAndPrepareToolResult(
+  p: LoopParams,
+  toolCallId: string,
+  toolName: string,
+  args: unknown
+): Promise<{ text: string; isError: boolean; tokens: number }> {
+  const executed = await executeAgentTool(p.tools, toolName, args);
+  const offloaded = await maybeOffloadToolResult(executed.text, {
+    workspaceRoot: p.meta?.workspaceRoot ?? p.options.workingDirectory,
+    sessionOrPackageId: p.meta?.sessionKey ?? p.meta?.packageId ?? p.role,
+    toolCallId,
+    toolName,
+    maxInlineChars: p.options.maxInlineToolResultChars ?? DEFAULT_MAX_INLINE_TOOL_RESULT_CHARS,
+  });
+  return {
+    text: offloaded.text,
+    isError: executed.isError,
+    tokens: estimateTokens(offloaded.text),
+  };
 }
 
 function parseRetryAfterMs(headerVal: string | null): number | undefined {
@@ -145,7 +275,11 @@ export async function fetchJsonWithRetry<T>(params: {
         continue;
       }
 
-      throw new Error(`${params.providerLabel} API HTTP ${res.status}: ${errBody.slice(0, 800)}`);
+      const httpErr = new Error(`${params.providerLabel} API HTTP ${res.status}: ${errBody.slice(0, 800)}`) as Error & {
+        status?: number;
+      };
+      httpErr.status = res.status;
+      throw httpErr;
     } catch (err: unknown) {
       if (params.externalSignal?.aborted) {
         throw err;

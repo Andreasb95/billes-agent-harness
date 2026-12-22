@@ -1,5 +1,6 @@
 {
   "provider": "copilot",
+  "orgStrategy": "shared-sandbox",
   "retries": {
     "jsonSchemaAttempts": 3,
     "devTestCycles": 3,
@@ -10,10 +11,35 @@
     "maxToolCallsPerAgent": 40,
     "maxAgentTurns": 25
   },
+  "context": {
+    "maxInlineToolResultChars": 12000,
+    "compactionThresholdRatio": 0.65
+  },
+  "git": {
+    "useWorktrees": false,
+    "worktreesDir": ".harness/worktrees",
+    "cleanupWorktreeOnComplete": true
+  },
+  "swarm": {
+    "bestOfN": 1
+  },
+  "sandbox": {
+    "mode": "auto",
+    "enabled": true,
+    "sandboxMcpServers": true,
+    "allowBypass": false
+  },
+  "telemetry": {
+    "serviceName": "billes-agent-harness",
+    "captureContent": false
+  },
   "validation": {
     "minApexCoveragePct": 75,
     "enforceLwcJest": true,
-    "enforceLocalMetadataPreflight": true
+    "enforceLwcBrowserQa": false,
+    "enforceLocalMetadataPreflight": true,
+    "requireTriggerCoverage": true,
+    "runLocalTestsOnMetadataChanges": false
   },
   "reviewer": {
     "qualityTools": [

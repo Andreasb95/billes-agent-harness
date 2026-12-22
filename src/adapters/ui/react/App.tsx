@@ -18,6 +18,7 @@ import { WritePathsView } from './components/WritePathsView';
 import { HistoryView } from './components/HistoryView';
 import { ImprovementsView } from './components/ImprovementsView';
 import { LauncherView } from './components/LauncherView';
+import { ModelRoutingSettingsPage } from './components/routing/ModelRoutingSettingsPage';
 import { RunView } from './components/RunView';
 import { SandboxView } from './components/SandboxView';
 import { Sidebar } from './components/Sidebar';
@@ -634,6 +635,8 @@ export const App: React.FC = () => {
             ? 'Prototype History'
         : state.activeNav === 'sandbox'
           ? 'Agent Sandbox'
+        : state.activeNav === 'routing'
+          ? 'Model Routing'
         : state.activeNav === 'allowlist'
           ? 'Allowed Hosts'
         : state.activeNav === 'writepaths'
@@ -999,6 +1002,12 @@ export const App: React.FC = () => {
                 onUpdateStatus={handleUpdateImprovement}
                 onViewSpec={(id) => void handleViewSpec(id)}
                 onToast={showToast}
+              />
+            )}
+
+            {state.activeNav === 'routing' && (
+              <ModelRoutingSettingsPage
+                onNotify={(msg, variant) => showToast(msg, variant)}
               />
             )}
           </main>

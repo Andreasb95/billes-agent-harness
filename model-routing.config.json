@@ -1,0 +1,292 @@
+{
+  "version": 1,
+  "defaultProfile": "fusion-efficient",
+  "circuitBreaker": {
+    "enabled": true,
+    "failureThreshold": 3,
+    "cooldownMs": 60000
+  },
+  "profiles": {
+    "fusion-efficient": {
+      "description": "Maximizes effectiveness per token: uses Copilot Fusion for core reasoning/coding and fast models for trivial boilerplate & deploy.",
+      "globalDefault": "fusion",
+      "tierModels": {
+        "fast": "claude-haiku-4.5",
+        "standard": "fusion",
+        "reasoning": "fusion"
+      },
+      "tierReasoning": {
+        "fast": { "reasoningEffort": "low" },
+        "standard": { "reasoningEffort": "medium" },
+        "reasoning": { "reasoningEffort": "high", "thinkingBudgetTokens": 8192 }
+      },
+      "roleDefaults": {
+        "planner": "fusion",
+        "business-developer": "fusion",
+        "architect": "fusion",
+        "developer": "fusion",
+        "tester": "fusion",
+        "reviewer": "fusion",
+        "deploy-manager": "claude-haiku-4.5"
+      },
+      "roleReasoning": {
+        "architect": { "reasoningEffort": "high", "thinkingBudgetTokens": 8192 },
+        "reviewer": { "reasoningEffort": "high", "thinkingBudgetTokens": 8192 },
+        "deploy-manager": { "reasoningEffort": "low" }
+      },
+      "escalationChain": [
+        "fusion"
+      ],
+      "escalationReasoning": {
+        "reasoningEffort": "high",
+        "thinkingBudgetTokens": 16384
+      },
+      "maxRetriesBeforeEscalation": 1,
+      "roleEscalationChains": {},
+      "contextRules": [
+        {
+          "id": "low-complexity-boilerplate",
+          "description": "Use fast, low-token model for low-complexity tasks touching <= 2 files",
+          "when": {
+            "complexity": "low",
+            "maxFileCount": 2
+          },
+          "targetTier": "fast"
+        }
+      ],
+      "fallbackChains": {
+        "fusion": [
+          "claude-sonnet-4.5",
+          "gpt-4.1"
+        ],
+        "claude-haiku-4.5": [
+          "gpt-4.1-mini",
+          "gpt-4o-mini"
+        ]
+      }
+    },
+    "fusion": {
+      "description": "Uses Copilot Fusion across all agent roles and steps by default.",
+      "globalDefault": "fusion",
+      "tierModels": {
+        "fast": "fusion",
+        "standard": "fusion",
+        "reasoning": "fusion"
+      },
+      "roleDefaults": {
+        "planner": "fusion",
+        "business-developer": "fusion",
+        "architect": "fusion",
+        "developer": "fusion",
+        "tester": "fusion",
+        "reviewer": "fusion",
+        "deploy-manager": "fusion"
+      },
+      "escalationChain": [
+        "fusion"
+      ],
+      "maxRetriesBeforeEscalation": 1,
+      "roleEscalationChains": {},
+      "contextRules": [],
+      "fallbackChains": {
+        "fusion": [
+          "claude-sonnet-4.5",
+          "gpt-4.1"
+        ]
+      }
+    },
+    "balanced": {
+      "description": "Balances speed, cost, and reasoning quality across SDD roles.",
+      "globalDefault": "claude-sonnet-4.5",
+      "tierModels": {
+        "fast": "claude-haiku-4.5",
+        "standard": "claude-sonnet-4.5",
+        "reasoning": "claude-opus-4.5"
+      },
+      "tierReasoning": {
+        "fast": { "reasoningEffort": "low" },
+        "standard": { "reasoningEffort": "medium", "thinkingBudgetTokens": 4096 },
+        "reasoning": { "reasoningEffort": "high", "thinkingBudgetTokens": 12288 }
+      },
+      "roleDefaults": {
+        "planner": "claude-sonnet-4.5",
+        "business-developer": "claude-sonnet-4.5",
+        "architect": "claude-opus-4.5",
+        "developer": "claude-sonnet-4.5",
+        "tester": "claude-sonnet-4.5",
+        "reviewer": "claude-opus-4.5",
+        "deploy-manager": "claude-haiku-4.5"
+      },
+      "roleReasoning": {
+        "architect": { "reasoningEffort": "high", "thinkingBudgetTokens": 12288 },
+        "developer": { "reasoningEffort": "medium" },
+        "tester": { "reasoningEffort": "medium" },
+        "reviewer": { "reasoningEffort": "high", "thinkingBudgetTokens": 10240 },
+        "deploy-manager": { "reasoningEffort": "low" }
+      },
+      "escalationChain": [
+        "claude-haiku-4.5",
+        "claude-sonnet-4.5",
+        "claude-opus-4.5"
+      ],
+      "escalationReasoning": {
+        "reasoningEffort": "high",
+        "thinkingBudgetTokens": 16384
+      },
+      "roleEscalationChains": {
+        "developer": [
+          "claude-sonnet-4.5",
+          "claude-opus-4.5"
+        ],
+        "tester": [
+          "claude-sonnet-4.5",
+          "claude-opus-4.5"
+        ],
+        "reviewer": [
+          "claude-opus-4.5"
+        ]
+      },
+      "contextRules": [
+        {
+          "id": "large-context-window",
+          "description": "Escalate to high-capacity reasoning model when input exceeds 60k tokens",
+          "when": {
+            "minInputTokens": 60000
+          },
+          "targetTier": "reasoning"
+        },
+        {
+          "id": "system-design-architecture",
+          "description": "Use reasoning model for system design sparring",
+          "when": {
+            "flowMode": "system-design"
+          },
+          "targetTier": "reasoning"
+        },
+        {
+          "id": "high-complexity-multi-file",
+          "description": "Use reasoning model for high-complexity or broad multi-file changes",
+          "when": {
+            "complexity": "high",
+            "minFileCount": 5
+          },
+          "targetTier": "reasoning"
+        },
+        {
+          "id": "low-complexity-boilerplate",
+          "description": "Use fast model for low-complexity or small metadata tasks",
+          "when": {
+            "complexity": "low",
+            "maxFileCount": 2
+          },
+          "targetTier": "fast"
+        }
+      ],
+      "fallbackChains": {
+        "claude-opus-4.5": [
+          "claude-sonnet-4.5",
+          "gpt-4.1"
+        ],
+        "claude-sonnet-4.5": [
+          "gpt-4.1",
+          "claude-haiku-4.5"
+        ],
+        "claude-haiku-4.5": [
+          "gpt-4.1-mini",
+          "gpt-4o-mini"
+        ],
+        "reasoning": [
+          "claude-sonnet-4.5",
+          "gpt-4.1"
+        ],
+        "standard": [
+          "gpt-4.1",
+          "claude-haiku-4.5"
+        ],
+        "fast": [
+          "gpt-4.1-mini"
+        ]
+      }
+    },
+    "max-quality": {
+      "description": "Maximizes reasoning depth and code quality regardless of cost.",
+      "globalDefault": "claude-opus-4.5",
+      "tierModels": {
+        "fast": "claude-sonnet-4.5",
+        "standard": "claude-opus-4.5",
+        "reasoning": "claude-opus-4.5"
+      },
+      "roleDefaults": {
+        "planner": "claude-opus-4.5",
+        "business-developer": "claude-opus-4.5",
+        "architect": "claude-opus-4.5",
+        "developer": "claude-opus-4.5",
+        "tester": "claude-opus-4.5",
+        "reviewer": "claude-opus-4.5",
+        "deploy-manager": "claude-sonnet-4.5"
+      },
+      "escalationChain": [
+        "claude-sonnet-4.5",
+        "claude-opus-4.5"
+      ],
+      "roleEscalationChains": {},
+      "contextRules": [],
+      "fallbackChains": {
+        "claude-opus-4.5": [
+          "o3",
+          "claude-sonnet-4.5"
+        ],
+        "claude-sonnet-4.5": [
+          "gpt-4.1"
+        ]
+      }
+    },
+    "fast-cheap": {
+      "description": "Optimizes for lowest latency and token cost, escalating only on failure.",
+      "globalDefault": "claude-haiku-4.5",
+      "tierModels": {
+        "fast": "claude-haiku-4.5",
+        "standard": "claude-haiku-4.5",
+        "reasoning": "claude-sonnet-4.5"
+      },
+      "roleDefaults": {
+        "planner": "claude-haiku-4.5",
+        "business-developer": "claude-haiku-4.5",
+        "architect": "claude-sonnet-4.5",
+        "developer": "claude-haiku-4.5",
+        "tester": "claude-haiku-4.5",
+        "reviewer": "claude-sonnet-4.5",
+        "deploy-manager": "claude-haiku-4.5"
+      },
+      "escalationChain": [
+        "claude-haiku-4.5",
+        "claude-sonnet-4.5",
+        "claude-opus-4.5"
+      ],
+      "roleEscalationChains": {},
+      "contextRules": [
+        {
+          "id": "very-large-context",
+          "description": "Upgrade to standard model when context exceeds 80k tokens",
+          "when": {
+            "minInputTokens": 80000
+          },
+          "targetTier": "reasoning"
+        }
+      ],
+      "fallbackChains": {
+        "claude-haiku-4.5": [
+          "gpt-4.1-mini",
+          "gpt-4o-mini"
+        ],
+        "claude-sonnet-4.5": [
+          "gpt-4.1",
+          "claude-haiku-4.5"
+        ],
+        "claude-opus-4.5": [
+          "claude-sonnet-4.5"
+        ]
+      }
+    }
+  }
+}

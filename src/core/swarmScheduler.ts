@@ -1,3 +1,6 @@
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import { ROLE_POLICIES, isToolAllowed, resolveEffectiveTier } from '../config/agentPolicies';
 import { ArchitectBrief } from '../config/schemas/architectBrief';
 import { formatDesignDecisionsSection } from '../config/schemas/designDecisions';
@@ -10,11 +13,15 @@ import { CopilotSandboxConfig, OrgEnvironmentMode } from '../config/schemas/qual
 import { SwarmPlan, TestPackage, WorkPackage } from '../config/schemas/swarmPlan';
 import { TesterReport, TesterReportSchema } from '../config/schemas/testerReport';
 import { wrapToolsWithBudget } from '../providers/llmDecorators';
+import { createGitWorktree, isGitRepo, removeGitWorktree } from '../tools/gitTools';
+import { createLwcBrowserVerifyTool } from '../tools/lwcBrowserVerifyTool';
 import { createLwcJestTool } from '../tools/lwcJestTool';
 import { createScopedTools, SharedSandboxWriteGuard } from '../tools/scopedFileTools';
 import { createSfCliTool } from '../tools/sfCliTool';
 import { toCompactPromptSchemaJson } from '../utils/processRunner';
 import { loadSfdxProjectInfo } from '../utils/sfdxProject';
+import { runLocalMetadataPreflightGate } from './gates/localMetadataPreflightGate';
+import { runSalesforceValidationGate } from './gates/salesforceValidationGate';
 import { IdeHostAdapter, ToolDefinition } from './hostAdapter';
 import { createLoadReferenceTool, loadRoleReferences } from './referenceLoader';
 import { discoverSkills, indexRoleSkills } from './skillLoader';
@@ -37,6 +44,16 @@ export interface DeveloperSwarmOptions {
   projectFingerprint?: string;
   sandbox?: CopilotSandboxConfig;
   orgStrategy?: OrgEnvironmentMode;
+  /** Optional Best-of-N candidate count (for complexity === 'high' WorkPackages). */
+  bestOfN?: number;
+  /** Optional deterministic candidate scorer hook used in Best-of-N selection / tests. */
+  candidateEvaluator?: (params: {
+    candidateIndex: number;
+    candidateWorkspace: string;
+    pkg: WorkPackage;
+    filesWritten: string[];
+    handover: DeveloperHandover;
+  }) => Promise<number>;
 }
 
 export interface TesterSwarmOptions {
@@ -53,6 +70,16 @@ export interface TesterSwarmOptions {
   projectFingerprint?: string;
   sandbox?: CopilotSandboxConfig;
   orgStrategy?: OrgEnvironmentMode;
+  /** Optional Best-of-N candidate count (for complexity === 'high' WorkPackages). */
+  bestOfN?: number;
+  /** Optional deterministic candidate scorer hook used in Best-of-N selection / tests. */
+  candidateEvaluator?: (params: {
+    candidateIndex: number;
+    candidateWorkspace: string;
+    pkg: WorkPackage;
+    filesWritten: string[];
+    handover: DeveloperHandover;
+  }) => Promise<number>;
 }
 
 const SPECIALTY_DEFAULT_SKILLS: Record<WorkPackage['specialty'], string[]> = {
@@ -65,6 +92,7 @@ const SPECIALTY_DEFAULT_SKILLS: Record<WorkPackage['specialty'], string[]> = {
     'platform-custom-field-generate',
     'platform-validation-rule-generate',
   ],
+  'agentforce-ai': ['agentforce-dx', 'platform-apex-generate'],
 };
 
 function emitInitialPackageStatuses(
@@ -160,6 +188,7 @@ async function buildPackageTools(params: {
 
   if (role === 'tester') {
     tools.push(createLwcJestTool(adapter.workspaceRoot, params.sandbox));
+    tools.push(createLwcBrowserVerifyTool(adapter.workspaceRoot, { targetOrg: devOrg, sandbox: params.sandbox }));
   }
 
   if (devOrg) {
@@ -180,7 +209,66 @@ async function buildPackageTools(params: {
   return wrapToolsWithTelemetry(adapter, role, budgeted, packageId);
 }
 
-async function runSingleDeveloperPackage(params: {
+async function prepareIsolatedCandidateWorkspace(
+  primaryRoot: string,
+  pkg: WorkPackage,
+  candidateIdx: number
+): Promise<{ workspaceRoot: string; isGitWorktree: boolean; cleanup: () => Promise<void> }> {
+  const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const wtRel = path.join('.harness', 'worktrees', `bestof-${pkg.id}-c${candidateIdx}-${stamp}`);
+
+  if (await isGitRepo(primaryRoot)) {
+    try {
+      const wt = await createGitWorktree(primaryRoot, {
+        worktreePath: wtRel,
+        baseBranch: 'HEAD',
+        detach: true,
+      });
+      // Mirror any uncommitted local changes on allowedFiles, sfdx-project.json, and .agent/ into the candidate worktree
+      for (const item of ['sfdx-project.json', '.agent', ...pkg.allowedFiles]) {
+        const src = path.resolve(primaryRoot, item);
+        const dst = path.resolve(wt.worktreePath, item);
+        const exists = await fs
+          .access(src)
+          .then(() => true)
+          .catch(() => false);
+        if (exists) {
+          await fs.mkdir(path.dirname(dst), { recursive: true });
+          await fs.cp(src, dst, { recursive: true, force: true }).catch(() => {});
+        }
+      }
+      return {
+        workspaceRoot: wt.worktreePath,
+        isGitWorktree: true,
+        cleanup: () => removeGitWorktree(primaryRoot, wt.worktreePath),
+      };
+    } catch {
+      // Fall back to isolated temp directory overlay if git repo has no commits yet
+    }
+  }
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), `billes-bestof-${pkg.id}-c${candidateIdx}-`));
+  for (const item of ['sfdx-project.json', '.agent', 'force-app']) {
+    const src = path.resolve(primaryRoot, item);
+    const dst = path.resolve(tmpDir, item);
+    const exists = await fs
+      .access(src)
+      .then(() => true)
+      .catch(() => false);
+    if (exists) {
+      await fs.mkdir(path.dirname(dst), { recursive: true });
+      await fs.cp(src, dst, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+  return {
+    workspaceRoot: tmpDir,
+    isGitWorktree: false,
+    cleanup: () => fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 3 }).catch(() => {}),
+  };
+}
+
+async function runSpeculativeBestOfNDeveloperPackage(params: {
+  n: number;
   pkg: WorkPackage;
   brief: ArchitectBrief;
   plan: SwarmPlan;
@@ -191,11 +279,10 @@ async function runSingleDeveloperPackage(params: {
   packagePrefixes: string[];
   cycle: number;
 }): Promise<void> {
-  const { pkg, plan, systemPrompt, adapter, options, completedSummaries, packagePrefixes, cycle } = params;
-  const policy = ROLE_POLICIES.developer;
-
-  assertNotAborted(adapter);
-  adapter.reportProgress(`[${pkg.specialty}] Developer starting: ${pkg.title} (${pkg.id})...`);
+  const { n, pkg, brief, plan, systemPrompt, adapter, options, completedSummaries, packagePrefixes, cycle } = params;
+  adapter.reportProgress(
+    `[${pkg.specialty}] Running Best-of-${n} speculative candidates in isolated worktrees for high-complexity package ${pkg.id}...`
+  );
   adapter.onPackageStatus?.({
     packageId: pkg.id,
     kind: 'developer',
@@ -204,6 +291,238 @@ async function runSingleDeveloperPackage(params: {
     status: 'running',
     cycle,
   });
+
+  const candidateHandles = await Promise.all(
+    Array.from({ length: n }, (_, idx) => prepareIsolatedCandidateWorkspace(adapter.workspaceRoot, pkg, idx + 1))
+  );
+
+  interface ScoredCandidate {
+    index: number;
+    workspaceRoot: string;
+    score: number;
+    handover?: DeveloperHandover;
+    warnings: string[];
+    summary?: string;
+    createdFiles: Set<string>;
+    writtenFiles: Set<string>;
+    error?: string;
+  }
+
+  try {
+    const results: ScoredCandidate[] = await Promise.all(
+      candidateHandles.map(async (handle, idx): Promise<ScoredCandidate> => {
+        const candidateIdx = idx + 1;
+        const candidateCreated = new Set<string>(options.createdFiles ?? []);
+        const candidateWorkedMap = new Map<string, Set<string>>();
+        const candidateHandovers: DeveloperHandover[] = [];
+        const candidateWarnings: string[] = [];
+        const candidateSummaries = new Map<string, string>(completedSummaries);
+
+        const candidateAdapter: IdeHostAdapter = Object.assign(
+          Object.create(Object.getPrototypeOf(adapter)),
+          adapter,
+          {
+            workspaceRoot: handle.workspaceRoot,
+            streamText: () => {},
+            reportProgress: () => {},
+            onPackageStatus: undefined,
+            generateCompletion: (
+              messages: Parameters<IdeHostAdapter['generateCompletion']>[0],
+              tools: Parameters<IdeHostAdapter['generateCompletion']>[1],
+              tier: Parameters<IdeHostAdapter['generateCompletion']>[2],
+              meta?: Parameters<IdeHostAdapter['generateCompletion']>[3]
+            ) =>
+              adapter.generateCompletion(messages, tools, tier, {
+                ...meta,
+                packageId: `${pkg.id}#candidate-${candidateIdx}`,
+                sessionKey: `${pkg.id}-c${candidateIdx}-${Date.now()}`,
+                workspaceRoot: handle.workspaceRoot,
+              }),
+          }
+        );
+
+        try {
+          await runSingleDeveloperPackage({
+            pkg,
+            brief,
+            plan,
+            systemPrompt,
+            adapter: candidateAdapter,
+            options: {
+              ...options,
+              bestOfN: 1,
+              createdFiles: candidateCreated,
+              workedFilesByPackage: candidateWorkedMap,
+              handovers: candidateHandovers,
+              handoverWarnings: candidateWarnings,
+            },
+            completedSummaries: candidateSummaries,
+            packagePrefixes,
+            cycle,
+            suppressStatusEmit: true,
+          });
+
+          const handover = candidateHandovers[0];
+          const workedSet = candidateWorkedMap.get(pkg.id) ?? new Set<string>(pkg.allowedFiles);
+          const candidateFiles = Array.from(new Set([...workedSet, ...candidateCreated]));
+
+          // Deterministic gate 1: Local Metadata & XML / Agentforce Pre-Flight Gate
+          const preflight = await runLocalMetadataPreflightGate(handle.workspaceRoot, candidateFiles, {
+            requireCompanionMeta: true,
+          });
+          let score = handover?.status === 'completed' ? 40 : 10;
+          score += Math.max(0, 35 - preflight.failures.length * 15);
+          score -= Math.min(10, candidateWarnings.length * 5);
+
+          // Deterministic gate 2: Salesforce Validation Gate (when devOrg is connected)
+          if (options.devOrg && preflight.failures.length === 0) {
+            const existingDirs: string[] = [];
+            for (const rel of candidateFiles) {
+              const ok = await fs
+                .stat(path.resolve(handle.workspaceRoot, rel))
+                .then(() => true)
+                .catch(() => false);
+              if (ok) existingDirs.push(rel);
+            }
+            if (existingDirs.length > 0) {
+              const valRes = await runSalesforceValidationGate(handle.workspaceRoot, options.devOrg, {
+                sourceDirs: existingDirs,
+              });
+              score += valRes.success ? 25 : Math.max(0, 20 - valRes.componentFailures.length * 10);
+            }
+          } else if (!options.devOrg && preflight.failures.length === 0) {
+            score += 25;
+          }
+
+          if (options.candidateEvaluator && handover) {
+            score += await options.candidateEvaluator({
+              candidateIndex: candidateIdx,
+              candidateWorkspace: handle.workspaceRoot,
+              pkg,
+              filesWritten: candidateFiles,
+              handover,
+            });
+          }
+
+          return {
+            index: candidateIdx,
+            workspaceRoot: handle.workspaceRoot,
+            score,
+            handover,
+            warnings: candidateWarnings,
+            summary: candidateSummaries.get(pkg.id),
+            createdFiles: candidateCreated,
+            writtenFiles: workedSet,
+          };
+        } catch (err: unknown) {
+          return {
+            index: candidateIdx,
+            workspaceRoot: handle.workspaceRoot,
+            score: -100,
+            warnings: [],
+            createdFiles: candidateCreated,
+            writtenFiles: new Set(),
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      })
+    );
+
+    const validCandidates = results
+      .filter((r) => r.handover !== undefined)
+      .sort((a, b) => b.score - a.score || a.index - b.index);
+
+    if (validCandidates.length === 0) {
+      const errDetail = results.map((r) => `c${r.index}: ${r.error ?? 'failed'}`).join('; ');
+      adapter.onPackageStatus?.({
+        packageId: pkg.id,
+        kind: 'developer',
+        title: pkg.title,
+        specialty: pkg.specialty,
+        status: 'failed',
+        cycle,
+        errorSummary: errDetail,
+      });
+      throw new Error(`All Best-of-${n} candidates failed for ${pkg.id} (${errDetail}).`);
+    }
+
+    const winner = validCandidates[0];
+    const filesToSync = Array.from(new Set([...winner.writtenFiles, ...winner.createdFiles]));
+    for (const rel of filesToSync) {
+      const src = path.resolve(winner.workspaceRoot, rel);
+      const exists = await fs
+        .stat(src)
+        .then((s) => s.isFile())
+        .catch(() => false);
+      if (exists) {
+        const dst = path.resolve(adapter.workspaceRoot, rel);
+        await fs.mkdir(path.dirname(dst), { recursive: true });
+        await fs.copyFile(src, dst);
+      }
+    }
+
+    for (const cf of winner.createdFiles) {
+      options.createdFiles?.add(cf);
+    }
+    const mergedWorked = options.workedFilesByPackage?.get(pkg.id) ?? new Set<string>();
+    for (const wf of winner.writtenFiles) {
+      mergedWorked.add(wf);
+    }
+    options.workedFilesByPackage?.set(pkg.id, mergedWorked);
+    if (winner.handover) {
+      options.handovers?.push(winner.handover);
+    }
+    if (winner.warnings.length > 0) {
+      options.handoverWarnings?.push(...winner.warnings);
+    }
+    if (winner.summary) {
+      completedSummaries.set(pkg.id, winner.summary);
+    }
+
+    adapter.onPackageStatus?.({
+      packageId: pkg.id,
+      kind: 'developer',
+      title: pkg.title,
+      specialty: pkg.specialty,
+      status: 'passed',
+      cycle,
+    });
+    const scoreboard = results.map((r) => `c${r.index}=${r.score}`).join(', ');
+    adapter.streamText(
+      `- **Developer [Best-of-${n}]** selected candidate **#${winner.index}** (${scoreboard}) for **${pkg.title}** (\`${pkg.id}\`)\n`
+    );
+  } finally {
+    await Promise.all(candidateHandles.map((h) => h.cleanup().catch(() => {})));
+  }
+}
+
+async function runSingleDeveloperPackage(params: {
+  pkg: WorkPackage;
+  brief: ArchitectBrief;
+  plan: SwarmPlan;
+  systemPrompt: string;
+  adapter: IdeHostAdapter;
+  options: DeveloperSwarmOptions;
+  completedSummaries: Map<string, string>;
+  packagePrefixes: string[];
+  cycle: number;
+  suppressStatusEmit?: boolean;
+}): Promise<void> {
+  const { pkg, plan, systemPrompt, adapter, options, completedSummaries, packagePrefixes, cycle, suppressStatusEmit } = params;
+  const policy = ROLE_POLICIES.developer;
+
+  assertNotAborted(adapter);
+  if (!suppressStatusEmit) {
+    adapter.reportProgress(`[${pkg.specialty}] Developer starting: ${pkg.title} (${pkg.id})...`);
+    adapter.onPackageStatus?.({
+      packageId: pkg.id,
+      kind: 'developer',
+      title: pkg.title,
+      specialty: pkg.specialty,
+      status: 'running',
+      cycle,
+    });
+  }
 
   const devWorkedFiles = options.workedFilesByPackage?.get(pkg.id) ?? new Set<string>();
   for (const file of pkg.allowedFiles) {
@@ -327,7 +646,18 @@ async function runSingleDeveloperPackage(params: {
       effectiveTier,
       `Developer implementing ${pkg.title} (${pkg.id})`,
       Math.max(1, options.maxJsonAttempts ?? 3),
-      { role: 'developer', packageId: pkg.id }
+      {
+        role: 'developer',
+        packageId: pkg.id,
+        attemptNumber: cycle,
+        complexity: plan.complexity,
+        fileCount: pkg.allowedFiles.length,
+        specialty: pkg.specialty,
+        flowMode: 'sdd',
+        ...(feedbackList.length > 0
+          ? { escalationReason: 'validation_or_test_failure', previousAttemptFailed: true }
+          : {}),
+      }
     );
 
     const verification = verifyDeveloperHandover(handover, actualWrittenInInvocation);
@@ -348,25 +678,29 @@ async function runSingleDeveloperPackage(params: {
       summaryLines.push(`Notes for Tester: ${verification.handover.notesForTester}`);
     }
     completedSummaries.set(pkg.id, summaryLines.join('\n'));
-    adapter.onPackageStatus?.({
-      packageId: pkg.id,
-      kind: 'developer',
-      title: pkg.title,
-      specialty: pkg.specialty,
-      status: 'passed',
-      cycle,
-    });
-    adapter.streamText(`- **Developer** finished **${pkg.title}** (\`${pkg.id}\`)\n`);
+    if (!suppressStatusEmit) {
+      adapter.onPackageStatus?.({
+        packageId: pkg.id,
+        kind: 'developer',
+        title: pkg.title,
+        specialty: pkg.specialty,
+        status: 'passed',
+        cycle,
+      });
+      adapter.streamText(`- **Developer** finished **${pkg.title}** (\`${pkg.id}\`)\n`);
+    }
   } catch (err: unknown) {
-    adapter.onPackageStatus?.({
-      packageId: pkg.id,
-      kind: 'developer',
-      title: pkg.title,
-      specialty: pkg.specialty,
-      status: 'failed',
-      cycle,
-      errorSummary: err instanceof Error ? err.message : String(err),
-    });
+    if (!suppressStatusEmit) {
+      adapter.onPackageStatus?.({
+        packageId: pkg.id,
+        kind: 'developer',
+        title: pkg.title,
+        specialty: pkg.specialty,
+        status: 'failed',
+        cycle,
+        errorSummary: err instanceof Error ? err.message : String(err),
+      });
+    }
     throw err;
   }
 }
@@ -427,17 +761,33 @@ export async function runDeveloperSwarm(
       const pkg = ready.shift()!;
       remaining.delete(pkg.id);
 
-      const task = runSingleDeveloperPackage({
-        pkg,
-        brief,
-        plan,
-        systemPrompt: sharedDeveloperSystemPrompt,
-        adapter,
-        options,
-        completedSummaries,
-        packagePrefixes: sfdxInfo.packagePrefixes,
-        cycle,
-      }).finally(() => running.delete(task));
+      const bestOfN = Math.max(1, options.bestOfN ?? 1);
+      const task = (
+        bestOfN > 1 && plan.complexity === 'high'
+          ? runSpeculativeBestOfNDeveloperPackage({
+              n: bestOfN,
+              pkg,
+              brief,
+              plan,
+              systemPrompt: sharedDeveloperSystemPrompt,
+              adapter,
+              options,
+              completedSummaries,
+              packagePrefixes: sfdxInfo.packagePrefixes,
+              cycle,
+            })
+          : runSingleDeveloperPackage({
+              pkg,
+              brief,
+              plan,
+              systemPrompt: sharedDeveloperSystemPrompt,
+              adapter,
+              options,
+              completedSummaries,
+              packagePrefixes: sfdxInfo.packagePrefixes,
+              cycle,
+            })
+      ).finally(() => running.delete(task));
 
       running.add(task);
     }
@@ -577,7 +927,18 @@ async function runSingleTesterPackage(params: {
       effectiveTier,
       `Tester verifying ${testPkg.title} (${testPkg.id})`,
       Math.max(1, options.maxJsonAttempts ?? 3),
-      { role: 'tester', packageId: testPkg.id }
+      {
+        role: 'tester',
+        packageId: testPkg.id,
+        attemptNumber: cycle,
+        complexity: plan.complexity,
+        fileCount: testPkg.allowedFiles.length,
+        specialty: 'apex-test',
+        flowMode: 'sdd',
+        ...(feedbackList.length > 0
+          ? { escalationReason: 'test_or_validation_failure', previousAttemptFailed: true }
+          : {}),
+      }
     );
   } catch {
     adapter.onPackageStatus?.({
