@@ -35,10 +35,12 @@ import {
 } from '../types';
 import { MarkdownView } from './MarkdownView';
 import { SwarmDagView } from './SwarmDagView';
+import { UnifiedChatComposer } from './UnifiedChatComposer';
 
 interface RunViewProps {
   activeRunTab: RunTabKey;
   activeRunFlowMode: FlowMode;
+  salesforceEnabled?: boolean;
   isRunning: boolean;
   liveStatus: string;
   stageIndex: number;
@@ -62,14 +64,14 @@ interface RunViewProps {
   onToast: (msg: string, variant?: 'info' | 'success' | 'error') => void;
 }
 
-const STEPS: { label: string; tab: RunTabKey }[] = [
-  { label: 'Business Dev', tab: 'overview' },
-  { label: 'Architect', tab: 'overview' },
-  { label: 'Sandbox Sync', tab: 'tools' },
-  { label: 'Developer', tab: 'dag' },
-  { label: 'Tester', tab: 'tests' },
-  { label: 'Reviewer', tab: 'review' },
-  { label: 'Deploy', tab: 'feed' },
+const STEPS: { label: string; tab: RunTabKey; stageIdx: number; sfOnly?: boolean }[] = [
+  { label: 'Business Dev', tab: 'overview', stageIdx: 0 },
+  { label: 'Architect', tab: 'overview', stageIdx: 1 },
+  { label: 'Sandbox Sync', tab: 'tools', stageIdx: 2, sfOnly: true },
+  { label: 'Developer', tab: 'dag', stageIdx: 3 },
+  { label: 'Tester', tab: 'tests', stageIdx: 4 },
+  { label: 'Reviewer', tab: 'review', stageIdx: 5 },
+  { label: 'Deploy', tab: 'feed', stageIdx: 6, sfOnly: true },
 ];
 
 const ROLE_META = [
@@ -113,6 +115,7 @@ function parseChatTurns(md: string): ChatTurn[] {
 export const RunView: React.FC<RunViewProps> = ({
   activeRunTab,
   activeRunFlowMode,
+  salesforceEnabled = true,
   isRunning,
   liveStatus,
   stageIndex,
@@ -316,9 +319,9 @@ export const RunView: React.FC<RunViewProps> = ({
     <section id="view-run" className="view-section active">
       {!isChatMode && (
         <div className="stepper" id="stepper">
-          {STEPS.map((step, idx) => {
+          {STEPS.filter((s) => salesforceEnabled || !s.sfOnly).map((step, idx) => {
             const cls =
-              idx < stageIndex ? 'step done' : idx === stageIndex ? 'step active' : 'step';
+              step.stageIdx < stageIndex ? 'step done' : step.stageIdx === stageIndex ? 'step active' : 'step';
             return (
               <button
                 key={step.label}
@@ -473,7 +476,7 @@ export const RunView: React.FC<RunViewProps> = ({
                         <option value="developer">Developer</option>
                         <option value="tester">Tester</option>
                         <option value="reviewer">Reviewer</option>
-                        <option value="deploy-manager">Deploy Manager</option>
+                        {salesforceEnabled && <option value="deploy-manager">Deploy Manager</option>}
                       </select>
                       <button
                         id="toggleExpandToolsBtn"
@@ -710,103 +713,35 @@ export const RunView: React.FC<RunViewProps> = ({
                       </div>
                     </div>
 
-                    <div
-                      className={`chat-composer-box${chatDragOver ? ' drag-over' : ''}`}
-                      onDragOver={(e) => {
-                        if (!isWaitingChat) {
-                          return;
-                        }
-                        e.preventDefault();
-                        setChatDragOver(true);
+                    <UnifiedChatComposer
+                      inputId="chatInput"
+                      sendBtnId="chatSendBtn"
+                      disabled={!isWaitingChat}
+                      placeholder={
+                        isWaitingChat
+                          ? 'Ask a follow-up, / for commands, # for files, or drop files...'
+                          : 'Waiting for agent response...'
+                      }
+                      showAgentSelector={false}
+                      showModelSelector={false}
+                      onNotify={onToast}
+                      onSubmit={({ text, attachedFiles, contextTags }) => {
+                        if (!isWaitingChat || !activeGate) return;
+                        const filesSection =
+                          attachedFiles.length > 0
+                            ? [
+                                '[Attached Reference Files]',
+                                ...attachedFiles.map((f) => `--- ${f.name} ---\n${f.content}`),
+                              ].join('\n\n')
+                            : '';
+                        const tagsNote =
+                          contextTags.length > 0
+                            ? `[Referenced Context: ${contextTags.map((t) => `#${t}`).join(', ')}]`
+                            : '';
+                        const composed = [text, tagsNote, filesSection].filter(Boolean).join('\n\n');
+                        onChatReply(activeGate.gateId, composed);
                       }}
-                      onDragLeave={() => setChatDragOver(false)}
-                      onDrop={(e) => {
-                        if (!isWaitingChat) {
-                          return;
-                        }
-                        e.preventDefault();
-                        setChatDragOver(false);
-                        void handleAddChatFiles(e.dataTransfer?.files ?? null);
-                      }}
-                    >
-                      <input
-                        ref={chatFileInputRef}
-                        type="file"
-                        multiple
-                        accept=".csv,.json,.txt,.md,.xml,.tsv"
-                        className="sr-only"
-                        onChange={(e) => {
-                          void handleAddChatFiles(e.target.files);
-                          e.target.value = '';
-                        }}
-                      />
-                      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 }}>
-                        {chatFiles.length > 0 && (
-                          <div className="chat-files-bar">
-                            {chatFiles.map((f) => (
-                              <span key={f.name} className="attached-file-pill">
-                                <span className="attached-file-icon">{getChatFileIcon(f.name)}</span>
-                                <span className="attached-file-name">{f.name}</span>
-                                <span className="attached-file-size">{Math.max(1, Math.round(f.content.length / 1024))} KB</span>
-                                <button
-                                  type="button"
-                                  className="sandbox-chip-remove"
-                                  aria-label={`Remove ${f.name}`}
-                                  onClick={() => setChatFiles((prev) => prev.filter((x) => x.name !== f.name))}
-                                >
-                                  <X size={11} strokeWidth={2.2} aria-hidden="true" />
-                                </button>
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                        <textarea
-                          ref={chatInputRef}
-                          id="chatInput"
-                          rows={1}
-                          placeholder={isWaitingChat ? 'Ask a follow-up, drop files, or give feedback...' : 'Waiting for agent response...'}
-                          disabled={!isWaitingChat}
-                          value={chatText}
-                          onChange={(e) => {
-                            setChatText(e.target.value);
-                            e.target.style.height = 'auto';
-                            e.target.style.height = `${Math.min(e.target.scrollHeight, 160)}px`;
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' && !e.shiftKey) {
-                              e.preventDefault();
-                              submitChat();
-                              if (chatInputRef.current) chatInputRef.current.style.height = 'auto';
-                            }
-                          }}
-                        />
-                      </div>
-                      <button
-                        id="chatAttachBtn"
-                        className="icon-btn chat-attach-btn"
-                        type="button"
-                        disabled={!isWaitingChat}
-                        title="Attach reference files"
-                        aria-label="Attach reference files"
-                        onClick={() => chatFileInputRef.current?.click()}
-                      >
-                        <Paperclip size={16} strokeWidth={2} aria-hidden="true" />
-                      </button>
-                      <button
-                        id="chatSendBtn"
-                        className="chat-send-circle"
-                        type="button"
-                        disabled={!isWaitingChat || (!chatText.trim() && chatFiles.length === 0)}
-                        title="Send message (Enter)"
-                        aria-label="Send message"
-                        onClick={() => {
-                          submitChat();
-                          if (chatInputRef.current) chatInputRef.current.style.height = 'auto';
-                        }}
-                      >
-                        <ArrowUp size={16} strokeWidth={2.4} aria-hidden="true" />
-                      </button>
-                    </div>
+                    />
                   </div>
                 )}
               </div>

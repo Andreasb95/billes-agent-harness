@@ -11,6 +11,7 @@ import {
   Square,
 } from 'lucide-react';
 import { CommandPalette } from './components/CommandPalette';
+import { FloatingAiChat } from './components/FloatingAiChat';
 import { GateModal, SettingsModal } from './components/Modals';
 import { AgentsSkillsView } from './components/AgentsSkillsView';
 import { AllowlistView } from './components/AllowlistView';
@@ -18,6 +19,7 @@ import { WritePathsView } from './components/WritePathsView';
 import { HistoryView } from './components/HistoryView';
 import { ImprovementsView } from './components/ImprovementsView';
 import { LauncherView } from './components/LauncherView';
+import { McpServersView } from './components/McpServersView';
 import { ModelRoutingSettingsPage } from './components/routing/ModelRoutingSettingsPage';
 import { RunView } from './components/RunView';
 import { SandboxView } from './components/SandboxView';
@@ -635,6 +637,8 @@ export const App: React.FC = () => {
             ? 'Prototype History'
         : state.activeNav === 'sandbox'
           ? 'Agent Sandbox'
+        : state.activeNav === 'mcp'
+          ? 'MCP Servers'
         : state.activeNav === 'routing'
           ? 'Model Routing'
         : state.activeNav === 'allowlist'
@@ -877,6 +881,7 @@ export const App: React.FC = () => {
               <RunView
                 activeRunTab={state.activeRunTab}
                 activeRunFlowMode={state.activeRunFlowMode}
+                salesforceEnabled={state.qualityConfig?.features?.salesforce ?? true}
                 isRunning={state.isRunning}
                 liveStatus={state.liveStatus}
                 stageIndex={state.stageIndex}
@@ -1010,6 +1015,12 @@ export const App: React.FC = () => {
                 onNotify={(msg, variant) => showToast(msg, variant)}
               />
             )}
+
+            {state.activeNav === 'mcp' && (
+              <McpServersView
+                onNotify={(msg, variant) => showToast(msg, variant)}
+              />
+            )}
           </main>
         </div>
       </div>
@@ -1032,6 +1043,14 @@ export const App: React.FC = () => {
         onClose={() => setState((p) => ({ ...p, settingsOpen: false }))}
         onSaveConfig={handleSaveConfig}
         onRefreshModels={refreshLiveModels}
+      />
+
+      <FloatingAiChat
+        activeProvider={state.qualityConfig?.provider || 'copilot'}
+        salesforceEnabled={state.qualityConfig?.features?.salesforce ?? true}
+        modelOverride={state.modelOverride}
+        availableModels={state.availableModels}
+        onNotify={showToast}
       />
 
       <CommandPalette

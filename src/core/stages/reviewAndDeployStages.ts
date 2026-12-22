@@ -75,5 +75,13 @@ export async function runReviewAndDeployStages(
     allModifiedFiles = collectWorkedOnFiles(plan, state.createdFiles);
   }
 
+  if (ctx.harnessConfig.features?.salesforce === false) {
+    session.status = 'completed';
+    session.currentStage = 'completed';
+    await persistSession(adapter, session);
+    emitText('\nSalesforce features are disabled in settings — skipping Salesforce Deploy Manager stage.\n');
+    return;
+  }
+
   await executeDeployManagerStage(ctx, brief, plan, branchInfo.devOrg, allModifiedFiles);
 }

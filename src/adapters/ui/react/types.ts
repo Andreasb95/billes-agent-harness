@@ -24,13 +24,29 @@ export type NavKey =
   | 'history-prototype'
   | 'run'
   | 'sandbox'
+  | 'mcp'
   | 'routing'
   | 'agents'
   | 'allowlist'
   | 'writepaths'
   | 'improvements';
 export type RunTabKey = 'feed' | 'tools' | 'overview' | 'dag' | 'tests' | 'review' | 'context';
-export type SettingsTabKey = 'provider' | 'budgets' | 'quality' | 'onepassword';
+export type SettingsTabKey = 'capabilities' | 'provider' | 'budgets' | 'quality' | 'onepassword';
+
+export interface McpServerConfigItem {
+  name: string;
+  transport: 'stdio' | 'http';
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  cwd?: string;
+  url?: string;
+  headers?: Record<string, string>;
+  disabled?: boolean;
+  toolPermissions?: 'auto-allow' | 'require-approval';
+  agentScope?: SddRole[];
+  sourceFile?: '.mcp.json' | '.vscode/mcp.json';
+}
 
 export interface SkillMetaItem {
   name: string;

@@ -158,6 +158,22 @@ export async function runArchitectStage(
     )
   );
 
+  const sfEnabled = harnessConfig.features?.salesforce ?? true;
+  const agentforceEnabled = sfEnabled && (harnessConfig.features?.agentforce ?? true);
+  const SALESFORCE_ONLY_SKILLS = new Set([
+    'agentforce-dx',
+    'automation-flow-generate',
+    'dx-code-analyzer-run',
+    'experience-lwc-generate',
+    'flows',
+    'triggers',
+  ]);
+  const isSkillEnabled = (s: string): boolean => {
+    if (!sfEnabled && (SALESFORCE_ONLY_SKILLS.has(s) || s.startsWith('platform-'))) return false;
+    if (!agentforceEnabled && s === 'agentforce-dx') return false;
+    return true;
+  };
+
   const defaultArchSkills = [...archPolicy.requiredSkills, ...archPolicy.allowedOptionalSkills];
   const configuredArchSkills = harnessConfig.agents?.roleSkills?.architect;
   const disabledSet = new Set(harnessConfig.agents?.disabledSkills ?? []);
@@ -165,7 +181,7 @@ export async function runArchitectStage(
     (configuredArchSkills !== undefined
       ? [...archPolicy.requiredSkills, ...configuredArchSkills]
       : defaultArchSkills
-    ).filter((s) => archPolicy.requiredSkills.includes(s) || !disabledSet.has(s))
+    ).filter((s) => isSkillEnabled(s) && (archPolicy.requiredSkills.includes(s) || !disabledSet.has(s)))
   );
   const filteredSkillIndex = skillIndex
     .split('\n')
@@ -192,11 +208,23 @@ export async function runArchitectStage(
     adapter.devOrg
   ).catch(() => undefined);
   const blastRadiusSection = blastRadius ? formatBlastRadiusForPrompt(blastRadius) : '';
-  const sfdxDirsLine = `SFDX Package Directories: ${sfdxInfo.packagePrefixes.join(', ')} (sourceApiVersion: ${sfdxInfo.sourceApiVersion})`;
+  const sfdxDirsLine = sfEnabled
+    ? `SFDX Package Directories: ${sfdxInfo.packagePrefixes.join(', ')} (sourceApiVersion: ${sfdxInfo.sourceApiVersion})`
+    : 'Repository Mode: General Git repository (Salesforce features disabled in settings).';
+  const featureConstraints = [
+    !sfEnabled
+      ? 'FEATURE CONSTRAINT: Salesforce development features are DISABLED in settings. Treat this as a general software/Git repository; do NOT require SFDX metadata, Salesforce orgs, Apex, LWC, Flows, or Agentforce.'
+      : !agentforceEnabled
+        ? 'FEATURE CONSTRAINT: Agentforce AI is DISABLED in settings. Do NOT create `agentforce-ai` developerPackages or GenAiPlanner/GenAiPlugin/GenAiFunction/GenAiPromptTemplate metadata.'
+        : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
   const archSystemPrompt = [
     rolePrompts.architect,
     archReferences,
     projectFingerprint ?? sfdxDirsLine,
+    featureConstraints,
     `Available skills:\n${filteredSkillIndex}`,
   ]
     .filter(Boolean)

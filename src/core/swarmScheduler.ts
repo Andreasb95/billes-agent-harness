@@ -44,6 +44,7 @@ export interface DeveloperSwarmOptions {
   projectFingerprint?: string;
   sandbox?: CopilotSandboxConfig;
   orgStrategy?: OrgEnvironmentMode;
+  features?: { salesforce?: boolean; agentforce?: boolean };
   /** Optional Best-of-N candidate count (for complexity === 'high' WorkPackages). */
   bestOfN?: number;
   /** Optional deterministic candidate scorer hook used in Best-of-N selection / tests. */
@@ -70,6 +71,7 @@ export interface TesterSwarmOptions {
   projectFingerprint?: string;
   sandbox?: CopilotSandboxConfig;
   orgStrategy?: OrgEnvironmentMode;
+  features?: { salesforce?: boolean; agentforce?: boolean };
   /** Optional Best-of-N candidate count (for complexity === 'high' WorkPackages). */
   bestOfN?: number;
   /** Optional deterministic candidate scorer hook used in Best-of-N selection / tests. */
@@ -129,6 +131,7 @@ async function buildPackageTools(params: {
   maxToolCallsPerAgent?: number;
   sandbox?: CopilotSandboxConfig;
   orgStrategy?: OrgEnvironmentMode;
+  features?: { salesforce?: boolean; agentforce?: boolean };
 }): Promise<ToolDefinition[]> {
   const {
     adapter,
@@ -186,14 +189,20 @@ async function buildPackageTools(params: {
     createLoadReferenceTool(adapter.workspaceRoot, policy.references, (refName) => loadedReferences.add(refName)),
   ];
 
-  if (role === 'tester') {
+  const sfEnabled = params.features?.salesforce ?? true;
+  const agentforceEnabled = sfEnabled && (params.features?.agentforce ?? true);
+
+  if (role === 'tester' && sfEnabled) {
     tools.push(createLwcJestTool(adapter.workspaceRoot, params.sandbox));
     tools.push(createLwcBrowserVerifyTool(adapter.workspaceRoot, { targetOrg: devOrg, sandbox: params.sandbox }));
   }
 
-  if (devOrg) {
+  if (devOrg && sfEnabled) {
+    const allowedSfOps = agentforceEnabled
+      ? policy.allowedSfOperations
+      : policy.allowedSfOperations.filter((op) => op !== 'run_agent_tests');
     tools.push(
-      createSfCliTool(adapter.workspaceRoot, policy.allowedSfOperations, {
+      createSfCliTool(adapter.workspaceRoot, allowedSfOps, {
         defaultOrg: devOrg,
         retrievedFiles,
         allowedValidateFiles: validateFiles,
@@ -553,6 +562,7 @@ async function runSingleDeveloperPackage(params: {
     maxToolCallsPerAgent: options.maxToolCallsPerAgent,
     sandbox: options.sandbox,
     orgStrategy: options.orgStrategy,
+    features: options.features,
   });
   const trackedTools = rawTools.map((t) =>
     t.name === 'write_project_file' || t.name === 'edit_project_file'
@@ -569,9 +579,23 @@ async function runSingleDeveloperPackage(params: {
       : t
   );
 
+  const sfEnabled = options.features?.salesforce ?? true;
+  const agentforceEnabled = sfEnabled && (options.features?.agentforce ?? true);
+  const SF_SKILLS = new Set([
+    'agentforce-dx',
+    'automation-flow-generate',
+    'dx-code-analyzer-run',
+    'experience-lwc-generate',
+    'flows',
+    'triggers',
+  ]);
   const suggestedSkills = Array.from(
     new Set([...policy.requiredSkills, ...SPECIALTY_DEFAULT_SKILLS[pkg.specialty], ...pkg.requiredSkills])
-  );
+  ).filter((s) => {
+    if (!sfEnabled && (SF_SKILLS.has(s) || s.startsWith('platform-'))) return false;
+    if (!agentforceEnabled && s === 'agentforce-dx') return false;
+    return true;
+  });
   const feedbackList = options.feedbackByPackage?.get(pkg.id) ?? [];
 
   const upstreamSection =
@@ -853,6 +877,7 @@ async function runSingleTesterPackage(params: {
     maxToolCallsPerAgent: options.maxToolCallsPerAgent,
     sandbox: options.sandbox,
     orgStrategy: options.orgStrategy,
+    features: options.features,
   });
 
   const handoverSections = testPkg.targetDeveloperPackages.map((devId) => {

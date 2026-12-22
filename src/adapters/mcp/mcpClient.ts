@@ -6,6 +6,8 @@ import { ROLE_POLICIES, SddRole, isToolAllowed } from '../../config/agentPolicie
 import { CopilotSandboxConfig } from '../../config/schemas/qualityConfig';
 import { ToolDefinition } from '../../core/hostAdapter';
 
+export type McpToolPermissionMode = 'auto-allow' | 'require-approval';
+
 export interface McpServerConfigEntry {
   name: string;
   transport: 'stdio' | 'http';
@@ -16,6 +18,9 @@ export interface McpServerConfigEntry {
   url?: string;
   headers?: Record<string, string>;
   disabled?: boolean;
+  toolPermissions?: McpToolPermissionMode;
+  agentScope?: SddRole[];
+  sourceFile?: '.mcp.json' | '.vscode/mcp.json';
 }
 
 interface RawMcpConfigEntry {
@@ -29,6 +34,8 @@ interface RawMcpConfigEntry {
   serverUrl?: string;
   headers?: Record<string, unknown>;
   disabled?: boolean;
+  toolPermissions?: string;
+  agentScope?: unknown[];
 }
 
 function interpolateConfigString(raw: string, workspaceRoot: string): string {
@@ -43,18 +50,24 @@ function sanitizeMcpNameSegment(name: string): string {
 }
 
 /**
- * Loads outbound MCP server configurations from `<workspaceRoot>/.mcp.json`
- * and `<workspaceRoot>/.vscode/mcp.json` (supporting both `mcpServers` and `servers` keys).
+ * Loads all outbound MCP server configurations (including disabled entries)
+ * from `<workspaceRoot>/.mcp.json` and `<workspaceRoot>/.vscode/mcp.json`.
  */
-export async function loadMcpServerConfigs(workspaceRoot: string): Promise<McpServerConfigEntry[]> {
-  const candidateFiles = [
-    path.join(workspaceRoot, '.mcp.json'),
-    path.join(workspaceRoot, '.vscode', 'mcp.json'),
+export async function loadAllMcpServerConfigs(
+  workspaceRoot: string,
+  options?: { interpolate?: boolean }
+): Promise<McpServerConfigEntry[]> {
+  const shouldInterpolate = options?.interpolate ?? true;
+  const maybeInterp = (val: string) =>
+    shouldInterpolate ? interpolateConfigString(val, workspaceRoot) : val;
+  const candidateFiles: Array<{ filePath: string; sourceFile: '.mcp.json' | '.vscode/mcp.json' }> = [
+    { filePath: path.join(workspaceRoot, '.mcp.json'), sourceFile: '.mcp.json' },
+    { filePath: path.join(workspaceRoot, '.vscode', 'mcp.json'), sourceFile: '.vscode/mcp.json' },
   ];
 
   const byName = new Map<string, McpServerConfigEntry>();
 
-  for (const filePath of candidateFiles) {
+  for (const { filePath, sourceFile } of candidateFiles) {
     let rawText: string;
     try {
       rawText = await fs.readFile(filePath, 'utf-8');
@@ -80,8 +93,15 @@ export async function loadMcpServerConfigs(workspaceRoot: string): Promise<McpSe
     if (!serversObj) continue;
 
     for (const [serverName, raw] of Object.entries(serversObj)) {
-      if (!raw || typeof raw !== 'object' || raw.disabled === true) continue;
+      if (!raw || typeof raw !== 'object') continue;
       if (serverName === 'billes-agent-harness') continue; // avoid self-loop
+
+      const toolPermissions: McpToolPermissionMode =
+        raw.toolPermissions === 'require-approval' ? 'require-approval' : 'auto-allow';
+      const agentScope = Array.isArray(raw.agentScope)
+        ? raw.agentScope.filter((r): r is SddRole => typeof r === 'string' && r in ROLE_POLICIES)
+        : undefined;
+      const disabled = raw.disabled === true;
 
       const rawUrl = typeof raw.url === 'string' ? raw.url : typeof raw.serverUrl === 'string' ? raw.serverUrl : undefined;
       const isHttp =
@@ -96,40 +116,235 @@ export async function loadMcpServerConfigs(workspaceRoot: string): Promise<McpSe
         if (raw.headers && typeof raw.headers === 'object') {
           for (const [hk, hv] of Object.entries(raw.headers)) {
             if (typeof hv === 'string') {
-              headers[hk] = interpolateConfigString(hv, workspaceRoot);
+              headers[hk] = maybeInterp(hv);
             }
           }
         }
         byName.set(serverName, {
           name: serverName,
           transport: 'http',
-          url: interpolateConfigString(rawUrl, workspaceRoot),
+          url: maybeInterp(rawUrl),
           headers,
+          disabled,
+          toolPermissions,
+          agentScope,
+          sourceFile,
         });
       } else if (typeof raw.command === 'string' && raw.command.trim()) {
         const env: Record<string, string> = {};
         if (raw.env && typeof raw.env === 'object') {
           for (const [ek, ev] of Object.entries(raw.env)) {
             if (ev !== undefined && ev !== null) {
-              env[ek] = interpolateConfigString(String(ev), workspaceRoot);
+              env[ek] = maybeInterp(String(ev));
             }
           }
         }
         byName.set(serverName, {
           name: serverName,
           transport: 'stdio',
-          command: interpolateConfigString(raw.command.trim(), workspaceRoot),
+          command: maybeInterp(raw.command.trim()),
           args: Array.isArray(raw.args)
-            ? raw.args.map((a) => interpolateConfigString(String(a), workspaceRoot))
+            ? raw.args.map((a) => maybeInterp(String(a)))
             : [],
           env,
-          cwd: typeof raw.cwd === 'string' ? interpolateConfigString(raw.cwd, workspaceRoot) : workspaceRoot,
+          cwd: typeof raw.cwd === 'string' ? maybeInterp(raw.cwd) : workspaceRoot,
+          disabled,
+          toolPermissions,
+          agentScope,
+          sourceFile,
         });
       }
     }
   }
 
   return Array.from(byName.values());
+}
+
+/**
+ * Loads enabled outbound MCP server configurations from `<workspaceRoot>/.mcp.json`
+ * and `<workspaceRoot>/.vscode/mcp.json` (supporting both `mcpServers` and `servers` keys).
+ */
+export async function loadMcpServerConfigs(workspaceRoot: string): Promise<McpServerConfigEntry[]> {
+  const all = await loadAllMcpServerConfigs(workspaceRoot);
+  return all.filter((entry) => entry.disabled !== true);
+}
+
+export async function upsertMcpServerConfig(
+  workspaceRoot: string,
+  entry: Omit<McpServerConfigEntry, 'sourceFile'>
+): Promise<McpServerConfigEntry[]> {
+  const name = entry.name.trim();
+  if (!name) {
+    throw new Error('MCP server name is required.');
+  }
+  const mcpJsonPath = path.join(workspaceRoot, '.mcp.json');
+  let doc: Record<string, unknown> = {};
+  try {
+    const raw = await fs.readFile(mcpJsonPath, 'utf-8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      doc = parsed as Record<string, unknown>;
+    }
+  } catch {
+    doc = {};
+  }
+
+  const servers =
+    doc.mcpServers && typeof doc.mcpServers === 'object' && !Array.isArray(doc.mcpServers)
+      ? ({ ...(doc.mcpServers as Record<string, unknown>) })
+      : {};
+
+  const serialized: Record<string, unknown> =
+    entry.transport === 'http'
+      ? {
+          type: 'http',
+          url: (entry.url ?? '').trim(),
+          ...(entry.headers && Object.keys(entry.headers).length > 0 ? { headers: entry.headers } : {}),
+        }
+      : {
+          type: 'stdio',
+          command: (entry.command ?? '').trim(),
+          args: Array.isArray(entry.args) ? entry.args : [],
+          ...(entry.env && Object.keys(entry.env).length > 0 ? { env: entry.env } : {}),
+          ...(entry.cwd && entry.cwd !== workspaceRoot ? { cwd: entry.cwd } : {}),
+        };
+
+  if (entry.disabled) {
+    serialized.disabled = true;
+  }
+  if (entry.toolPermissions && entry.toolPermissions !== 'auto-allow') {
+    serialized.toolPermissions = entry.toolPermissions;
+  }
+  if (entry.agentScope && entry.agentScope.length > 0) {
+    serialized.agentScope = entry.agentScope;
+  }
+
+  servers[name] = serialized;
+  doc.mcpServers = servers;
+
+  await fs.writeFile(mcpJsonPath, JSON.stringify(doc, null, 2) + '\n', 'utf-8');
+  return loadAllMcpServerConfigs(workspaceRoot, { interpolate: false });
+}
+
+export async function deleteMcpServerConfig(
+  workspaceRoot: string,
+  serverName: string
+): Promise<{ deleted: boolean; servers: McpServerConfigEntry[] }> {
+  const name = serverName.trim();
+  const mcpJsonPath = path.join(workspaceRoot, '.mcp.json');
+  let deleted = false;
+  try {
+    const raw = await fs.readFile(mcpJsonPath, 'utf-8');
+    const doc = JSON.parse(raw) as Record<string, unknown>;
+    if (doc.mcpServers && typeof doc.mcpServers === 'object' && !Array.isArray(doc.mcpServers)) {
+      const servers = doc.mcpServers as Record<string, unknown>;
+      if (name in servers) {
+        delete servers[name];
+        deleted = true;
+        await fs.writeFile(mcpJsonPath, JSON.stringify(doc, null, 2) + '\n', 'utf-8');
+      }
+    }
+  } catch {
+    // ignore if .mcp.json does not exist
+  }
+  const servers = await loadAllMcpServerConfigs(workspaceRoot, { interpolate: false });
+  return { deleted, servers };
+}
+
+export async function testMcpServerConnection(
+  workspaceRoot: string,
+  target: string | McpServerConfigEntry,
+  options?: { sandbox?: CopilotSandboxConfig; fetchImpl?: typeof fetch; timeoutMs?: number }
+): Promise<{ ok: boolean; toolCount: number; tools: string[]; error?: string }> {
+  let entry: McpServerConfigEntry | undefined;
+  if (typeof target === 'string') {
+    const all = await loadAllMcpServerConfigs(workspaceRoot, { interpolate: true });
+    entry = all.find((s) => s.name === target);
+    if (!entry) {
+      return { ok: false, toolCount: 0, tools: [], error: `MCP server "${target}" not found.` };
+    }
+  } else {
+    const interpRecord = (rec?: Record<string, string>) => {
+      if (!rec) return undefined;
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(rec)) {
+        out[k] = interpolateConfigString(v, workspaceRoot);
+      }
+      return out;
+    };
+    entry = {
+      ...target,
+      url: target.url ? interpolateConfigString(target.url, workspaceRoot) : undefined,
+      headers: interpRecord(target.headers),
+      command: target.command ? interpolateConfigString(target.command, workspaceRoot) : undefined,
+      args: target.args?.map((a) => interpolateConfigString(a, workspaceRoot)),
+      env: interpRecord(target.env),
+      cwd: target.cwd ? interpolateConfigString(target.cwd, workspaceRoot) : undefined,
+    };
+  }
+
+  const timeoutMs = options?.timeoutMs ?? 8000;
+  const fetchFn = options?.fetchImpl ?? fetch;
+
+  if (entry.transport === 'http') {
+    if (!entry.url) {
+      return { ok: false, toolCount: 0, tools: [], error: 'Missing HTTP URL.' };
+    }
+    if (!isHttpHostPermittedBySandbox(entry.url, options?.sandbox)) {
+      return {
+        ok: false,
+        toolCount: 0,
+        tools: [],
+        error: `Host blocked by sandbox allowedHosts policy: ${entry.url}`,
+      };
+    }
+    const conn = new StreamableHttpMcpConnection(
+      entry.name,
+      entry.url,
+      entry.headers ?? {},
+      fetchFn,
+      timeoutMs
+    );
+    try {
+      const remoteTools = await conn.listTools();
+      return {
+        ok: true,
+        toolCount: remoteTools.length,
+        tools: remoteTools.map((t) => t.name),
+      };
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        toolCount: 0,
+        tools: [],
+        error: err instanceof Error ? err.message : String(err),
+      };
+    } finally {
+      await conn.close().catch(() => {});
+    }
+  }
+
+  if (!entry.command) {
+    return { ok: false, toolCount: 0, tools: [], error: 'Missing stdio command.' };
+  }
+  const conn = new StdioMcpConnection(entry.name, entry, timeoutMs);
+  try {
+    const remoteTools = await conn.listTools();
+    return {
+      ok: true,
+      toolCount: remoteTools.length,
+      tools: remoteTools.map((t) => t.name),
+    };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      toolCount: 0,
+      tools: [],
+      error: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    await conn.close().catch(() => {});
+  }
 }
 
 interface McpRemoteToolSchema {

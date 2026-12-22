@@ -200,6 +200,7 @@ export async function runDevTestValidationCycle(
           maxJsonAttempts: harnessConfig.retries.jsonSchemaAttempts,
           projectFingerprint: ctx.projectFingerprint,
           orgStrategy: harnessConfig.orgStrategy,
+          features: harnessConfig.features,
           bestOfN: harnessConfig.swarm?.bestOfN,
           cycle,
         }
@@ -264,7 +265,7 @@ export async function runDevTestValidationCycle(
       }
 
       // Fast local millisecond pre-flight check on developer XML & companion -meta.xml files before CLI compile
-      if (harnessConfig.validation.enforceLocalMetadataPreflight) {
+      if ((harnessConfig.features?.salesforce ?? true) && harnessConfig.validation.enforceLocalMetadataPreflight) {
         const preflight = await runLocalMetadataPreflightGate(adapter.workspaceRoot, devFiles, {
           requireCompanionMeta,
         });
@@ -294,7 +295,7 @@ export async function runDevTestValidationCycle(
     }
 
     // Quick compile gate for developer files before Tester handover
-    if (state.devOrg && state.activeDevPackages.length > 0) {
+    if ((harnessConfig.features?.salesforce ?? true) && state.devOrg && state.activeDevPackages.length > 0) {
       const candidateDevDirs = Array.from(
         new Set([...plan.developerPackages.flatMap((p) => p.allowedFiles), ...state.createdFiles])
       );
@@ -374,6 +375,7 @@ export async function runDevTestValidationCycle(
           projectFingerprint: ctx.projectFingerprint,
           sandbox: harnessConfig.sandbox,
           orgStrategy: harnessConfig.orgStrategy,
+          features: harnessConfig.features,
         }
       );
       session.testerReports = state.latestTesterReports;
@@ -400,9 +402,11 @@ export async function runDevTestValidationCycle(
 
     const allWorkedFiles = collectWorkedOnFiles(plan, state.createdFiles);
 
+    const sfEnabled = harnessConfig.features?.salesforce ?? true;
+
     // Local pre-flight gate on all Developer + Tester worked files
     let preflightFailures: ValidationGateResult['componentFailures'] = [];
-    if (harnessConfig.validation.enforceLocalMetadataPreflight) {
+    if (sfEnabled && harnessConfig.validation.enforceLocalMetadataPreflight) {
       const preflight = await runLocalMetadataPreflightGate(adapter.workspaceRoot, allWorkedFiles, {
         requireCompanionMeta,
       });
@@ -412,6 +416,7 @@ export async function runDevTestValidationCycle(
     // Deterministic LWC Jest Gate when LWC bundles and sfdx-lwc-jest are present
     const touchedLwcFiles = allWorkedFiles.filter((f) => /\/lwc\/[A-Za-z0-9_]+\//.test(f));
     if (
+      sfEnabled &&
       harnessConfig.validation.enforceLwcJest &&
       touchedLwcFiles.length > 0 &&
       (await hasLwcJestConfigured(adapter.workspaceRoot))
@@ -443,7 +448,7 @@ export async function runDevTestValidationCycle(
     }
 
     // Optional Visual & Functional LWC Browser-QA Gate (DOM runtime, SLDS, ARIA, LWS)
-    if (harnessConfig.validation.enforceLwcBrowserQa && touchedLwcFiles.length > 0) {
+    if (sfEnabled && harnessConfig.validation.enforceLwcBrowserQa && touchedLwcFiles.length > 0) {
       const lwcNames = Array.from(
         new Set(
           touchedLwcFiles
@@ -471,7 +476,7 @@ export async function runDevTestValidationCycle(
     }
 
     // Deterministic Salesforce Validation Gate with Apex Tests & Coverage (scoped strictly to worked-on files)
-    if (state.devOrg && preflightFailures.length === 0) {
+    if (sfEnabled && state.devOrg && preflightFailures.length === 0) {
       const allTestClasses = Array.from(new Set(plan.testPackages.flatMap((tp) => tp.testClassNames)));
       const devOnlyFiles = Array.from(
         new Set([...plan.developerPackages.flatMap((p) => p.allowedFiles), ...state.createdFiles])

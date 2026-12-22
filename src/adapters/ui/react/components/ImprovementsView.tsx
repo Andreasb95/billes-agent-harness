@@ -109,7 +109,11 @@ export const ImprovementsView: React.FC<ImprovementsViewProps> = ({
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     const list = proposals.filter((p) => {
-      if (statusFilter !== 'all' && p.status !== statusFilter) return false;
+      if (statusFilter === 'implemented') {
+        if (p.status !== 'implemented' && p.status !== 'accepted') return false;
+      } else if (statusFilter !== 'all' && p.status !== statusFilter) {
+        return false;
+      }
       if (typeFilter !== 'all' && p.targetType !== typeFilter) return false;
       if (flowFilter !== 'all' && p.source.flowType !== flowFilter) return false;
       if (q) {
@@ -173,8 +177,7 @@ export const ImprovementsView: React.FC<ImprovementsViewProps> = ({
             <div className="imp-min-tabs" role="tablist" aria-label="Improvement queues">
               {([
                 { id: 'new', label: 'Pending', count: statusCounts.new },
-                { id: 'implemented', label: 'Applied', count: statusCounts.implemented },
-                { id: 'accepted', label: 'Accepted', count: statusCounts.accepted },
+                { id: 'implemented', label: 'Applied', count: implementedTotal },
                 { id: 'rejected', label: 'Dismissed', count: statusCounts.rejected },
                 { id: 'all', label: 'All', count: statusCounts.all },
               ] as const).map((tab) => (
@@ -229,9 +232,11 @@ export const ImprovementsView: React.FC<ImprovementsViewProps> = ({
             </div>
           </div>
 
-          <p className="imp-min-quiet-line mono">
-            {statusCounts.new} pending &middot; {implementedTotal} applied &middot; {statusCounts.rejected} dismissed &middot; showing {filtered.length} {filtered.length === 1 ? 'item' : 'items'}
-          </p>
+          {statusFilter === 'all' && (
+            <p className="imp-min-quiet-line mono">
+              {statusCounts.new} pending &middot; {implementedTotal} applied &middot; {statusCounts.rejected} dismissed &middot; showing {filtered.length} {filtered.length === 1 ? 'item' : 'items'}
+            </p>
+          )}
         </div>
 
         {/* Collapsible Extra Filters */}

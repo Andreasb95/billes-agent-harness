@@ -12,4 +12,6 @@ bootstrap.mjs.txt
 .harness/specs/
 .harness/evals/
 .harness/improvements/
+.harness/scratch/
+.harness/worktrees/
 specs/

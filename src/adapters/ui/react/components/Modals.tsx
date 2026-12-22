@@ -297,7 +297,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onRefreshModels,
 }) => {
   const [refreshingModels, setRefreshingModels] = useState(false);
-  const [tab, setTab] = useState<SettingsTabKey>('provider');
+  const [tab, setTab] = useState<SettingsTabKey>('capabilities');
+  const [salesforceEnabled, setSalesforceEnabled] = useState<boolean>(
+    qualityConfig?.features?.salesforce ?? true
+  );
+  const [agentforceEnabled, setAgentforceEnabled] = useState<boolean>(
+    qualityConfig?.features?.agentforce ?? true
+  );
+  const [enforceLocalPreflight, setEnforceLocalPreflight] = useState<boolean>(
+    qualityConfig?.validation?.enforceLocalMetadataPreflight ?? true
+  );
+  const [enforceLwcBrowserQa, setEnforceLwcBrowserQa] = useState<boolean>(
+    qualityConfig?.validation?.enforceLwcBrowserQa ?? false
+  );
+  const [useWorktrees, setUseWorktrees] = useState<boolean>(
+    qualityConfig?.git?.useWorktrees ?? false
+  );
   const [provider, setProvider] = useState<string>(qualityConfig?.provider || 'copilot');
   const [model, setModel] = useState<string>(modelOverride || '');
   const [tierFast, setTierFast] = useState<string>(qualityConfig?.models?.fast || '');
@@ -318,7 +333,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const isDirty = Boolean(
     qualityConfig &&
-      (provider !== (qualityConfig.provider || 'copilot') ||
+      (salesforceEnabled !== (qualityConfig.features?.salesforce ?? true) ||
+        agentforceEnabled !== (qualityConfig.features?.agentforce ?? true) ||
+        enforceLocalPreflight !== (qualityConfig.validation?.enforceLocalMetadataPreflight ?? true) ||
+        enforceLwcBrowserQa !== (qualityConfig.validation?.enforceLwcBrowserQa ?? false) ||
+        useWorktrees !== (qualityConfig.git?.useWorktrees ?? false) ||
+        provider !== (qualityConfig.provider || 'copilot') ||
         model !== (modelOverride || '') ||
         tierFast !== (qualityConfig.models?.fast || '') ||
         tierStandard !== (qualityConfig.models?.standard || '') ||
@@ -338,6 +358,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     if (!qualityConfig) {
       return;
     }
+    setSalesforceEnabled(qualityConfig.features?.salesforce ?? true);
+    setAgentforceEnabled(qualityConfig.features?.agentforce ?? true);
+    setEnforceLocalPreflight(qualityConfig.validation?.enforceLocalMetadataPreflight ?? true);
+    setEnforceLwcBrowserQa(qualityConfig.validation?.enforceLwcBrowserQa ?? false);
+    setUseWorktrees(qualityConfig.git?.useWorktrees ?? false);
     setProvider(qualityConfig.provider || 'copilot');
     setModel(modelOverride || '');
     setTierFast(qualityConfig.models?.fast || '');
@@ -373,6 +398,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
       const nextConfig: HarnessConfig = {
         ...(qualityConfig || ({} as HarnessConfig)),
+        features: {
+          salesforce: salesforceEnabled,
+          agentforce: agentforceEnabled,
+        },
+        git: {
+          ...(qualityConfig?.git || { worktreesDir: '.harness/worktrees', cleanupWorktreeOnComplete: true }),
+          useWorktrees,
+        },
+        validation: {
+          ...(qualityConfig?.validation || {
+            minApexCoveragePct: 75,
+            enforceLwcJest: true,
+            enforceLwcBrowserQa: false,
+            enforceLocalMetadataPreflight: true,
+            requireTriggerCoverage: true,
+            runLocalTestsOnMetadataChanges: false,
+          }),
+          enforceLocalMetadataPreflight: enforceLocalPreflight,
+          enforceLwcBrowserQa,
+        },
         provider: provider as HarnessConfig['provider'],
         models: nextModels,
         budgets: {
@@ -438,7 +483,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
           <div className="app-modal-tabs">
             <div className="settings-tabs-bar" role="tablist" aria-label="Settings sections">
-              {(['provider', 'budgets', 'quality', 'onepassword'] as const).map((t) => (
+              {(['capabilities', 'provider', 'budgets', 'quality', 'onepassword'] as const).map((t) => (
                 <button
                   key={t}
                   type="button"
@@ -447,19 +492,144 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   className={`settings-tab-btn${tab === t ? ' active' : ''}`}
                   onClick={() => setTab(t)}
                 >
-                  {t === 'provider'
-                    ? 'Provider & Models'
-                    : t === 'budgets'
-                      ? 'Budgets'
-                      : t === 'quality'
-                        ? 'Quality Tools'
-                        : '1Password'}
+                  {t === 'capabilities'
+                    ? 'Capabilities'
+                    : t === 'provider'
+                      ? 'Provider & Models'
+                      : t === 'budgets'
+                        ? 'Budgets'
+                        : t === 'quality'
+                          ? 'Quality Tools'
+                          : '1Password'}
                 </button>
               ))}
             </div>
           </div>
 
           <div className="app-modal-body">
+          {tab === 'capabilities' && (
+            <div className="settings-tab-panel active" role="tabpanel">
+              <div className="cap-section-label">Capabilities &amp; Integrations</div>
+
+              <div className="subcard" style={{ marginBottom: 12 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}>
+                  <div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <strong>Salesforce Development</strong>
+                      <span className={`pill ${salesforceEnabled ? 'pill-done' : 'pill-open'}`} style={{ fontSize: '0.7rem' }}>
+                        {salesforceEnabled ? 'Active' : 'Disabled'}
+                      </span>
+                    </div>
+                    <p style={{ margin: '4px 0 0', fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                      Enable SFDX metadata gates, org connections, Apex/LWC/Flow skills, and Deploy Manager.
+                    </p>
+                  </div>
+                  <ToggleSwitch
+                    id="sfFeatureToggle"
+                    checked={salesforceEnabled}
+                    onCheckedChange={setSalesforceEnabled}
+                    label=""
+                  />
+                </div>
+
+                {salesforceEnabled ? (
+                  <div className="cap-details-grid">
+                    <div className="cap-detail-item">
+                      <span className="cap-detail-label">Org Strategy</span>
+                      <code>{qualityConfig?.orgStrategy || 'shared-sandbox'}</code>
+                    </div>
+                    <div className="cap-detail-item">
+                      <span className="cap-detail-label">Loaded Domain Skills</span>
+                      <code>apex, lwc, flows, triggers</code>
+                    </div>
+                    <div className="cap-detail-item">
+                      <span className="cap-detail-label">Deploy Manager</span>
+                      <span>Non-prod Sandbox / Scratch Org</span>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="cap-disabled-note">
+                    Salesforce skills, org connection, and Deploy Manager gates are paused. Start Flow runs as a general Git repository harness.
+                  </div>
+                )}
+              </div>
+
+              <div className="subcard" style={{ marginBottom: 16, opacity: salesforceEnabled ? 1 : 0.65 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}>
+                  <div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <strong>Agentforce AI</strong>
+                      <span
+                        className={`pill ${salesforceEnabled && agentforceEnabled ? 'pill-done' : 'pill-open'}`}
+                        style={{ fontSize: '0.7rem' }}
+                      >
+                        {!salesforceEnabled ? 'Paused (SF off)' : agentforceEnabled ? 'Active' : 'Disabled'}
+                      </span>
+                    </div>
+                    <p style={{ margin: '4px 0 0', fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                      GenAiPlannerBundle, GenAiPlugin, GenAiFunction, GenAiPromptTemplate, @InvocableMethod actions, and <code>run_agent_tests</code>.
+                    </p>
+                  </div>
+                  <ToggleSwitch
+                    id="agentforceFeatureToggle"
+                    checked={agentforceEnabled}
+                    disabled={!salesforceEnabled}
+                    onCheckedChange={setAgentforceEnabled}
+                    label=""
+                  />
+                </div>
+              </div>
+
+              <div className="cap-section-label">Harness &amp; Safety</div>
+              <div className="subcard">
+                <div className="cap-toggle-row">
+                  <div>
+                    <strong>Local Metadata Pre-flight Gate</strong>
+                    <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                      Fast local XML, companion -meta.xml, and Agentforce annotation validation before org compile.
+                    </div>
+                  </div>
+                  <ToggleSwitch
+                    id="preflightFeatureToggle"
+                    checked={enforceLocalPreflight}
+                    disabled={!salesforceEnabled}
+                    onCheckedChange={setEnforceLocalPreflight}
+                    label=""
+                  />
+                </div>
+                <div className="cap-toggle-row">
+                  <div>
+                    <strong>LWC Browser QA Gate</strong>
+                    <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                      Verify LWC DOM rendering, SLDS classes, and ARIA checks after Jest tests.
+                    </div>
+                  </div>
+                  <ToggleSwitch
+                    id="lwcBrowserQaToggle"
+                    checked={enforceLwcBrowserQa}
+                    disabled={!salesforceEnabled}
+                    onCheckedChange={setEnforceLwcBrowserQa}
+                    label=""
+                  />
+                </div>
+                <div className="cap-toggle-row" style={{ borderBottom: 'none', paddingBottom: 0 }}>
+                  <div>
+                    <strong>Git Worktree Isolation</strong>
+                    <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                      Run pipeline branches in isolated <code>.harness/worktrees/</code> without switching your workspace branch.
+                    </div>
+                  </div>
+                  <ToggleSwitch
+                    id="gitWorktreesToggle"
+                    checked={useWorktrees}
+                    onCheckedChange={setUseWorktrees}
+                    label=""
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+
           {tab === 'provider' && (
             <div className="settings-tab-panel active" role="tabpanel">
             <div className="row">

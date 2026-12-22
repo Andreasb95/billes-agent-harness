@@ -123,10 +123,16 @@ export async function runBranchAndSandboxSyncStage(
     adapter.streamText('\nWorkspace is not a Git repository — skipping branch creation.\n');
   }
 
+  const sfEnabled = ctx.harnessConfig.features?.salesforce ?? true;
   const orgStrategy = ctx.harnessConfig.orgStrategy ?? 'shared-sandbox';
-  let devOrg = session.devOrg ?? adapter.devOrg;
+  let devOrg = sfEnabled ? (session.devOrg ?? adapter.devOrg) : undefined;
   let createdFreshScratchOrg = false;
-  if (!resumedPastBranchSync && !devOrg) {
+  if (!sfEnabled && !resumedPastBranchSync) {
+    adapter.streamText(
+      '\nSalesforce features disabled in settings — running in local Git repository mode (skipping org selection and retrieve).\n'
+    );
+  }
+  if (sfEnabled && !resumedPastBranchSync && !devOrg) {
     const allOrgs = await listAuthenticatedOrgs(adapter.workspaceRoot);
     const nonProdOrgs = allOrgs.filter((o) => !isProductionOrg(o));
     const orgLabels = nonProdOrgs.map((o) => (o.alias ? `${o.alias} (${o.type}: ${o.username})` : o.username));
@@ -227,7 +233,7 @@ export async function runBranchAndSandboxSyncStage(
     if (retrieveRes.warnings.length > 0) {
       adapter.streamText(`- Warnings:\n${retrieveRes.warnings.map((w) => `  - ${w}`).join('\n')}\n`);
     }
-  } else {
+  } else if (sfEnabled) {
     adapter.streamText('\n### 3. Offline Mode\nNo Salesforce org selected; skipping shared sandbox retrieve and CLI validation.\n');
   }
 

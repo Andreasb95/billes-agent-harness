@@ -92,9 +92,9 @@ Synced via `npm run sync:skills` ([scripts/sync-sf-skills.mjs](scripts/sync-sf-s
 
 ## Project Configuration (`.harness/`)
 
-Project-scoped configuration files live in `.harness/` in your Salesforce project root (safe to commit to Git; runtime state in `.harness/specs/`, `.harness/evals/`, and `.harness/improvements/` is gitignored):
+Project-scoped configuration files live in `.harness/` in your project root (safe to commit to Git; runtime state in `.harness/specs/`, `.harness/evals/`, `.harness/improvements/`, `.harness/scratch/`, and `.harness/worktrees/` is gitignored):
 
-- **`.harness/harness.config.json`** (copy from [harness.config.example.json](harness.config.example.json)): Main harness settings — LLM provider, **Tier & Per-Agent Model Routing** (`fast`, `standard`, `reasoning`, `reasoningEffort`, and `thinkingBudgetTokens`; defaults to Copilot Fusion), budgets, KV-cache scratchpad (`context`), Git worktrees (`git.useWorktrees`), Best-of-N swarm (`swarm.bestOfN`), OpenTelemetry OTLP export (`telemetry.otlpEndpoint`), sandbox mode (`auto` by default, `copilot`, `docker`, or `none`), quality tools, and 1Password CLI (`account`, `vault`, and `secrets` supporting `Item/field` shorthand when `vault` is set).
+- **`.harness/harness.config.json`** (copy from [harness.config.example.json](harness.config.example.json)): Main harness settings — `features` (`salesforce` and `agentforce` toggles; disabling `salesforce` runs the harness in general local Git repository mode without Salesforce orgs, SFDX gates, or Deploy Manager), LLM provider, **Tier & Per-Agent Model Routing** (`fast`, `standard`, `reasoning`, `reasoningEffort`, and `thinkingBudgetTokens`; defaults to Copilot Fusion), budgets, KV-cache scratchpad (`context`), Git worktrees (`git.useWorktrees`), Best-of-N swarm (`swarm.bestOfN`), OpenTelemetry OTLP export (`telemetry.otlpEndpoint`), sandbox mode (`auto` by default, `copilot`, `docker`, or `none`), quality tools, and 1Password CLI (`account`, `vault`, and `secrets` supporting `Item/field` shorthand when `vault` is set).
 - **`.harness/allowed-hosts.json`**: Outbound network domain allowlist for the Copilot OS Sandbox.
 - **`.harness/allowed-paths.json`**: Extra read/write filesystem paths for Copilot OS Sandbox and extra `:rw` mounts in Docker Container mode.
 
@@ -172,7 +172,10 @@ Launch the React-based Visual UI (`billes-harness ui`) for a full interactive wo
 - **Per-Agent & Tier Model Routing**: Configure global override, tier routing, or per-role models in **Settings → Provider & Models** (only shows configured providers).
 - **Sandboxes, Allowed Hosts & Allowed Paths**: Dedicated management views with one-click presets saved directly to `.harness/`.
 - **1Password Default Vault**: Set a default vault in **Settings → 1Password** and add/remove secret mappings (`Item/field` or `op://Vault/Item/field`).
-- **Modern File Attachments**: Drag-and-drop or browse reference files in both **Start Flow** and the interactive **Chat** composer.
+- **Capabilities Toggles (`Settings → Capabilities`)**: Independently enable or disable **Salesforce Development** (switches **Start Flow**, **Active Run** stepper, and pipeline stages to general Git repository mode without org prompts, SFDX gates, or Deploy Manager), **Agentforce AI**, **Local Metadata Pre-flight**, **LWC Browser QA**, and **Git Worktree Isolation**.
+- **MCP Servers (`Governance → MCP Servers`)**: Register, enable/pause, edit, and test outbound `stdio` and Streamable `http` MCP servers in `.mcp.json` (gitignored), configure `env`/HTTP `headers` using **1Password**, `Env / .env` (`${env:VAR_NAME}`), or direct values, set **Tool Permissions** (`Auto-allow` / `Require approval`), and scope servers by SDD agent role.
+- **Floating General AI Chat (bottom-right)**: Unified chat drawer (sharing the same composer as **Active Run** chat) with `Agent` (read/write + MCP, default) and `Ask` (read-only + MCP) modes, optional **Bot-icon** agent role selector, model selector, drag-and-drop / paperclip file attachments, dynamic `/` slash commands (`/plan`, `/explain`, `/fix`, `/test`, `/review`, `/mcp`, `/compact`, `/skill:<name>`, and Copilot `.github/prompts/*.prompt.md`), and `#` context mentions (`#git-diff`, `#mcp`, `#config`, and live workspace files).
+- **Modern File Attachments**: Drag-and-drop or browse reference files in **Start Flow**, **Active Run** chat, and the floating **AI Chat**.
 - **Improvements Inbox & Eval-Gating**: Post-run evaluation agent distills friction and human review feedback into reusable **skill** (`.agent/skills/`) or **agent-role** (`.agent/roles/`) proposals, with one-click **"Test mod Eval Suite"** before/after scorecard diffs prior to acceptance.
 
 ### VS Code Copilot Chat & Command Palette

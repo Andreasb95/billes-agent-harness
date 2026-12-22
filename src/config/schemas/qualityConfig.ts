@@ -265,11 +265,23 @@ export const AgentsConfigSchema = z.object({
   roleInstructions: z.record(z.string(), z.string()).default({}),
 });
 
+export const FeaturesConfigSchema = z.object({
+  salesforce: z.boolean().default(true),
+  agentforce: z.boolean().default(true),
+});
+
+export const DEFAULT_FEATURES_CONFIG = {
+  salesforce: true,
+  agentforce: true,
+} as const;
+
+export type FeaturesConfig = z.infer<typeof FeaturesConfigSchema>;
 export type AgentsConfig = z.infer<typeof AgentsConfigSchema>;
 
 export const HarnessConfigSchema = z
   .object({
     provider: LlmProviderNameSchema.default('copilot'),
+    features: FeaturesConfigSchema.default({ ...DEFAULT_FEATURES_CONFIG }),
     orgStrategy: OrgEnvironmentModeSchema.default('shared-sandbox'),
     scratchOrg: ScratchOrgConfigSchema.default({ ...DEFAULT_SCRATCH_ORG_CONFIG }),
     retries: RetryLimitsSchema.default({ ...DEFAULT_RETRY_LIMITS }),
@@ -394,6 +406,7 @@ export async function loadHarnessConfig(workspaceRoot: string): Promise<HarnessC
   if (raw === undefined) {
     baseConfig = {
       provider: 'copilot',
+      features: { ...DEFAULT_FEATURES_CONFIG },
       orgStrategy: 'shared-sandbox',
       scratchOrg: { ...DEFAULT_SCRATCH_ORG_CONFIG },
       retries: { ...DEFAULT_RETRY_LIMITS },
@@ -462,6 +475,7 @@ export async function loadHarnessConfig(workspaceRoot: string): Promise<HarnessC
 export function getDefaultHarnessConfig(): HarnessConfig {
   return {
     provider: 'copilot',
+    features: { ...DEFAULT_FEATURES_CONFIG },
     orgStrategy: 'shared-sandbox',
     scratchOrg: { ...DEFAULT_SCRATCH_ORG_CONFIG },
     retries: { ...DEFAULT_RETRY_LIMITS },

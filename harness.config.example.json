@@ -1,5 +1,9 @@
 {
   "provider": "copilot",
+  "features": {
+    "salesforce": true,
+    "agentforce": true
+  },
   "orgStrategy": "shared-sandbox",
   "retries": {
     "jsonSchemaAttempts": 3,

@@ -1,0 +1,319 @@
+import assert from 'node:assert/strict';
+import * as fs from 'node:fs/promises';
+import * as http from 'node:http';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import test from 'node:test';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import {
+  deleteMcpServerConfig,
+  loadAllMcpServerConfigs,
+  loadMcpServerConfigs,
+  testMcpServerConnection,
+  upsertMcpServerConfig,
+} from '../src/adapters/mcp/mcpClient';
+import { FloatingAiChat } from '../src/adapters/ui/react/components/FloatingAiChat';
+import { LauncherView } from '../src/adapters/ui/react/components/LauncherView';
+import { McpServersView } from '../src/adapters/ui/react/components/McpServersView';
+import { RunView } from '../src/adapters/ui/react/components/RunView';
+import { Sidebar } from '../src/adapters/ui/react/components/Sidebar';
+import { startWebUiServer } from '../src/adapters/ui/webUiServer';
+import {
+  getDefaultHarnessConfig,
+  loadHarnessConfig,
+  saveHarnessConfig,
+} from '../src/config/schemas/qualityConfig';
+
+test('HarnessConfig features.salesforce and features.agentforce default true and persist when disabled', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-features-cfg-'));
+  try {
+    const defaults = getDefaultHarnessConfig();
+    assert.equal(defaults.features.salesforce, true);
+    assert.equal(defaults.features.agentforce, true);
+
+    const loadedDefault = await loadHarnessConfig(tmpDir);
+    assert.equal(loadedDefault.features.salesforce, true);
+    assert.equal(loadedDefault.features.agentforce, true);
+
+    await saveHarnessConfig(tmpDir, {
+      ...loadedDefault,
+      features: { salesforce: false, agentforce: false },
+    });
+
+    const reloaded = await loadHarnessConfig(tmpDir);
+    assert.equal(reloaded.features.salesforce, false);
+    assert.equal(reloaded.features.agentforce, false);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('MCP config CRUD and testMcpServerConnection work against .mcp.json and Streamable HTTP', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-mcp-crud-'));
+  const mockServer = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => {
+      body += chunk;
+    });
+    req.on('end', () => {
+      const rpc = JSON.parse(body || '{}') as { id?: number; method?: string };
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (rpc.method === 'initialize') {
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { protocolVersion: '2025-06-18' } }));
+        return;
+      }
+      if (rpc.method === 'tools/list') {
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: rpc.id,
+            result: {
+              tools: [
+                { name: 'atlas_search', description: 'Search SF docs' },
+                { name: 'atlas_describe', description: 'Describe metadata' },
+              ],
+            },
+          })
+        );
+        return;
+      }
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: {} }));
+    });
+  });
+
+  await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', () => resolve()));
+  const addr = mockServer.address() as { port: number };
+  const mcpUrl = `http://127.0.0.1:${addr.port}/mcp`;
+
+  try {
+    const afterAdd = await upsertMcpServerConfig(tmpDir, {
+      name: 'salesforce-ai-atlas',
+      transport: 'http',
+      url: mcpUrl,
+      toolPermissions: 'require-approval',
+      agentScope: ['architect', 'developer'],
+    });
+    assert.equal(afterAdd.length, 1);
+    assert.equal(afterAdd[0].name, 'salesforce-ai-atlas');
+    assert.equal(afterAdd[0].toolPermissions, 'require-approval');
+    assert.deepEqual(afterAdd[0].agentScope, ['architect', 'developer']);
+
+    const connTest = await testMcpServerConnection(tmpDir, 'salesforce-ai-atlas');
+    assert.equal(connTest.ok, true);
+    assert.equal(connTest.toolCount, 2);
+    assert.deepEqual(connTest.tools, ['atlas_search', 'atlas_describe']);
+
+    // Disable server: loadAll returns it, loadMcpServerConfigs filters it out
+    await upsertMcpServerConfig(tmpDir, {
+      name: 'salesforce-ai-atlas',
+      transport: 'http',
+      url: mcpUrl,
+      disabled: true,
+    });
+    const all = await loadAllMcpServerConfigs(tmpDir);
+    const enabledOnly = await loadMcpServerConfigs(tmpDir);
+    assert.equal(all.length, 1);
+    assert.equal(all[0].disabled, true);
+    assert.equal(enabledOnly.length, 0);
+
+    const delRes = await deleteMcpServerConfig(tmpDir, 'salesforce-ai-atlas');
+    assert.equal(delRes.deleted, true);
+    assert.equal(delRes.servers.length, 0);
+  } finally {
+    await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Web UI REST API supports /api/mcp CRUD and /api/config feature toggles', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-webui-mcp-'));
+  const server = await startWebUiServer(tmpDir, { port: 0, openBrowser: false, skipOrgLookup: true });
+
+  try {
+    const putMcp = await fetch(`${server.url}/api/mcp`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'local-tools',
+        transport: 'stdio',
+        command: 'node',
+        args: ['server.js'],
+        toolPermissions: 'auto-allow',
+        agentScope: ['developer'],
+      }),
+    });
+    assert.equal(putMcp.status, 200);
+    const putData = (await putMcp.json()) as { servers: Array<{ name: string }> };
+    assert.equal(putData.servers.length, 1);
+    assert.equal(putData.servers[0].name, 'local-tools');
+
+    const getMcp = await fetch(`${server.url}/api/mcp`);
+    assert.equal(getMcp.status, 200);
+    const getData = (await getMcp.json()) as { servers: Array<{ name: string }> };
+    assert.equal(getData.servers.length, 1);
+
+    const delMcp = await fetch(`${server.url}/api/mcp?name=local-tools`, { method: 'DELETE' });
+    assert.equal(delMcp.status, 200);
+    const delData = (await delMcp.json()) as { deleted: boolean; servers: unknown[] };
+    assert.equal(delData.deleted, true);
+    assert.equal(delData.servers.length, 0);
+
+    // Save features via POST /api/config
+    const cfg = await loadHarnessConfig(tmpDir);
+    const postCfg = await fetch(`${server.url}/api/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        config: {
+          ...cfg,
+          features: { salesforce: false, agentforce: false },
+        },
+      }),
+    });
+    assert.equal(postCfg.status, 200);
+    const postCfgData = (await postCfg.json()) as {
+      config: { features: { salesforce: boolean; agentforce: boolean } };
+    };
+    assert.equal(postCfgData.config.features.salesforce, false);
+    assert.equal(postCfgData.config.features.agentforce, false);
+  } finally {
+    await server.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('React SSR renders McpServersView and Sidebar MCP navigation entry', () => {
+  const mcpHtml = renderToStaticMarkup(
+    React.createElement(McpServersView, {
+      onNotify: () => {},
+    })
+  );
+  assert.ok(mcpHtml.includes('MCP Servers'));
+  assert.ok(mcpHtml.includes('Add Server'));
+
+  const sidebarHtml = renderToStaticMarkup(
+    React.createElement(Sidebar, {
+      activeNav: 'mcp',
+      theme: 'dark',
+      sidebarCollapsed: false,
+      sandboxMode: 'auto',
+      allowedHostsCount: 0,
+      writePathsCount: 0,
+      mcpCount: 2,
+      activeProvider: 'copilot',
+      historyCount: 0,
+      designHistoryCount: 0,
+      prototypeHistoryCount: 0,
+      newImprovementsCount: 0,
+      isRunning: false,
+      liveStatus: 'Idle',
+      onNavigate: () => {},
+      onNewFlow: () => {},
+      onToggleCollapse: () => {},
+      onToggleTheme: () => {},
+      onOpenSettings: () => {},
+    })
+  );
+  assert.ok(sidebarHtml.includes('MCP Servers'));
+  assert.ok(sidebarHtml.includes('navMcpBadge'));
+});
+
+test('React SSR hides Development Sandbox, Sandbox Sync, and Deploy Manager when salesforce is disabled', () => {
+  const cfg = getDefaultHarnessConfig();
+  cfg.features = { salesforce: false, agentforce: false };
+
+  const launcherHtml = renderToStaticMarkup(
+    React.createElement(LauncherView, {
+      selectedFlowMode: 'sdd',
+      isRunning: false,
+      orgs: [],
+      branches: ['main'],
+      currentBranch: 'main',
+      availableModels: [],
+      qualityConfig: cfg,
+      sandboxMode: 'auto',
+      onSelectFlowMode: () => {},
+      onStart: () => {},
+      onToast: () => {},
+      onOpenSettings: () => {},
+      onNavigate: () => {},
+    })
+  );
+  assert.equal(launcherHtml.includes('Development Sandbox (optional)'), false);
+  assert.equal(launcherHtml.includes('Deploy Manager'), false);
+  assert.ok(launcherHtml.includes('Base Git Branch (optional)'));
+
+  const runHtml = renderToStaticMarkup(
+    React.createElement(RunView, {
+      activeRunTab: 'overview',
+      activeRunFlowMode: 'sdd',
+      salesforceEnabled: false,
+      isRunning: false,
+      liveStatus: 'Idle',
+      stageIndex: 0,
+      cycle: null,
+      usageSummary: null,
+      rawFeed: '',
+      activeSpec: null,
+      packageStatuses: [],
+      toolActivities: [],
+      agentActivities: [],
+      modelUsages: [],
+      contextWindows: [],
+      activeGate: null,
+      onSelectTab: () => {},
+      onChatReply: () => {},
+      onChatApprove: () => {},
+      onChatCancel: () => {},
+      onStopRun: () => {},
+      onResumeSpec: () => {},
+      onNavigate: () => {},
+      onToast: () => {},
+    })
+  );
+  assert.equal(runHtml.includes('Sandbox Sync'), false);
+  assert.equal(runHtml.includes('Deploy Manager'), false);
+  assert.ok(runHtml.includes('Business Dev'));
+  assert.ok(runHtml.includes('Reviewer'));
+
+  const chatFabHtml = renderToStaticMarkup(
+    React.createElement(FloatingAiChat, {
+      activeProvider: 'copilot',
+      availableModels: [],
+      onNotify: () => {},
+    })
+  );
+  assert.ok(chatFabHtml.includes('floatingAiChatFab'));
+  assert.ok(chatFabHtml.includes('AI Chat'));
+});
+
+test('Web UI /api/chat/files lists workspace files for # mentions', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-chat-files-'));
+  await fs.mkdir(path.join(tmpDir, 'src'), { recursive: true });
+  await fs.writeFile(path.join(tmpDir, 'src', 'hello.ts'), 'export const x = 1;\n', 'utf-8');
+  const server = await startWebUiServer(tmpDir, { port: 0, openBrowser: false, skipOrgLookup: true });
+
+  try {
+    const res = await fetch(`${server.url}/api/chat/files?q=hello`);
+    assert.equal(res.status, 200);
+    const data = (await res.json()) as { files: string[] };
+    assert.ok(data.files.includes('src/hello.ts'));
+
+    const cmdCopilot = await fetch(`${server.url}/api/chat/commands?provider=copilot`);
+    assert.equal(cmdCopilot.status, 200);
+    const copilotData = (await cmdCopilot.json()) as { provider: string; commands: Array<{ command: string }> };
+    assert.equal(copilotData.provider, 'copilot');
+    assert.ok(copilotData.commands.some((c) => c.command === '/plan'));
+    assert.ok(copilotData.commands.some((c) => c.command === '/copilot-sandbox'));
+
+    const cmdAnthropic = await fetch(`${server.url}/api/chat/commands?provider=anthropic`);
+    assert.equal(cmdAnthropic.status, 200);
+    const anthropicData = (await cmdAnthropic.json()) as { provider: string; commands: Array<{ command: string }> };
+    assert.equal(anthropicData.provider, 'anthropic');
+    assert.ok(anthropicData.commands.some((c) => c.command === '/reasoning'));
+  } finally {
+    await server.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

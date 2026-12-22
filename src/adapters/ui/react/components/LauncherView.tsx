@@ -120,13 +120,14 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
       promptRef.current?.focus();
       return;
     }
+    const sfEnabled = qualityConfig?.features?.salesforce ?? true;
     onStart({
       featureRequest: trimmed,
       flowMode: cfg.id,
       agentRole: (agentRole || undefined) as SddRole | undefined,
       attachedFiles,
       modelOverride: selectedModel || undefined,
-      devOrg: selectedOrg || undefined,
+      devOrg: sfEnabled ? (selectedOrg || undefined) : undefined,
       baseBranch: selectedBranch || undefined,
       skipTests,
     });
@@ -146,6 +147,7 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
     return <FileText size={15} strokeWidth={1.9} aria-hidden="true" />;
   };
 
+  const sfEnabled = qualityConfig?.features?.salesforce ?? true;
   const sandboxLabel = sandboxMode === 'docker' ? 'Docker' : sandboxMode === 'copilot' ? 'Copilot' : 'Host';
   const configuredTools = (qualityConfig?.reviewer?.qualityTools || [])
     .filter((t) => t.enabled !== false)
@@ -155,10 +157,10 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
       ? [
           { name: '1. Business Developer', tag: 'Spec & AC' },
           { name: '2. Solution Architect', tag: 'Plan & Gate' },
-          { name: '3. Developer Swarm', tag: 'Apex & LWC' },
-          { name: '4. Tester Swarm', tag: skipTests ? 'Skipped' : '>=85% Cov' },
+          { name: '3. Developer Swarm', tag: sfEnabled ? 'Apex & LWC' : 'Code & Files' },
+          { name: '4. Tester Swarm', tag: skipTests ? 'Skipped' : sfEnabled ? '>=85% Cov' : 'Tests & QA' },
           { name: '5. Critical Reviewer', tag: 'Quality & Diff' },
-          { name: '6. Deploy Manager', tag: 'Sandbox Gate' },
+          ...(sfEnabled ? [{ name: '6. Deploy Manager', tag: 'Sandbox Gate' }] : []),
         ]
       : selectedFlowMode === 'system-design'
         ? [
@@ -169,7 +171,7 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
         : [
             { name: '1. Rapid Prototype', tag: 'Interactive' },
             { name: '2. Iterative Build', tag: 'Workspace' },
-            { name: '3. Quick Validate', tag: skipTests ? 'No Tests' : 'Apex / Jest' },
+            { name: '3. Quick Validate', tag: skipTests ? 'No Tests' : sfEnabled ? 'Apex / Jest' : 'Tests / Lint' },
           ];
 
   return (
@@ -223,11 +225,19 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
               </button>
             </div>
 
-        <label htmlFor="featureInput" id="featureInputLabel">{cfg.promptLabel}</label>
+        <label htmlFor="featureInput" id="featureInputLabel">
+          {!sfEnabled && cfg.id === 'sdd' ? 'What would you like to build or change?' : cfg.promptLabel}
+        </label>
         <textarea
           ref={promptRef}
           id="featureInput"
-          placeholder={cfg.promptPlaceholder}
+          placeholder={
+            !sfEnabled && cfg.id === 'sdd'
+              ? 'Example: Add a new API endpoint with input validation, error handling, and unit tests.'
+              : !sfEnabled && cfg.id === 'build-on-the-go'
+                ? 'Example: Prototype a CLI command or UI component with unit tests.'
+                : cfg.promptPlaceholder
+          }
           value={featureRequest}
           onChange={(e) => setFeatureRequest(e.target.value)}
           onKeyDown={(e) => {
@@ -240,39 +250,41 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
 
         {cfg.showOrgBranch && (
           <div className="row" id="flowOrgBranchRow">
-            <div>
-              <label htmlFor="orgSelect">Development Sandbox (optional)</label>
-              <Select
-                id="orgSelect"
-                value={selectedOrg}
-                onValueChange={setSelectedOrg}
-                options={[
-                  { value: '', label: 'Ask during workflow / Offline mode' },
-                  ...nonProdOrgs.map((o) => {
+            {sfEnabled && (
+              <div>
+                <label htmlFor="orgSelect">Development Sandbox (optional)</label>
+                <Select
+                  id="orgSelect"
+                  value={selectedOrg}
+                  onValueChange={setSelectedOrg}
+                  options={[
+                    { value: '', label: 'Ask during workflow / Offline mode' },
+                    ...nonProdOrgs.map((o) => {
+                      const key = o.alias || o.username;
+                      return {
+                        value: key,
+                        label: o.alias ? `${o.alias} (${o.type}: ${o.username})` : o.username,
+                      };
+                    }),
+                  ]}
+                />
+                <div id="orgPills" className="org-pills">
+                  {nonProdOrgs.slice(0, 6).map((o) => {
                     const key = o.alias || o.username;
-                    return {
-                      value: key,
-                      label: o.alias ? `${o.alias} (${o.type}: ${o.username})` : o.username,
-                    };
-                  }),
-                ]}
-              />
-              <div id="orgPills" className="org-pills">
-                {nonProdOrgs.slice(0, 6).map((o) => {
-                  const key = o.alias || o.username;
-                  return (
-                    <button
-                      key={key}
-                      type="button"
-                      className={`org-pill${selectedOrg === key ? ' active' : ''}`}
-                      onClick={() => setSelectedOrg(selectedOrg === key ? '' : key)}
-                    >
-                      {o.alias || o.username}
-                    </button>
-                  );
-                })}
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        className={`org-pill${selectedOrg === key ? ' active' : ''}`}
+                        onClick={() => setSelectedOrg(selectedOrg === key ? '' : key)}
+                      >
+                        {o.alias || o.username}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-            </div>
+            )}
             <div>
               <label htmlFor="branchSelect">Base Git Branch (optional)</label>
               <Select

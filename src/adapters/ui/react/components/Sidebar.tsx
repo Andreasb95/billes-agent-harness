@@ -13,6 +13,7 @@ import {
   Lightbulb,
   Moon,
   PanelLeft,
+  Plug,
   Plus,
   Route,
   Settings,
@@ -29,6 +30,7 @@ interface SidebarProps {
   sandboxMode: 'auto' | 'copilot' | 'docker' | 'none';
   allowedHostsCount: number;
   writePathsCount: number;
+  mcpCount?: number;
   activeProvider: string;
   historyCount: number;
   designHistoryCount: number;
@@ -57,6 +59,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   sandboxMode,
   allowedHostsCount,
   writePathsCount,
+  mcpCount = 0,
   historyCount,
   designHistoryCount,
   prototypeHistoryCount,
@@ -201,6 +204,19 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
                 </span>
               </button>
             )}
+          <button
+            type="button"
+            className={`nav-item${activeNav === 'mcp' ? ' active' : ''}`}
+            data-nav="mcp"
+            title="MCP Servers"
+            onClick={() => onNavigate('mcp')}
+          >
+            <Plug size={16} strokeWidth={1.8} aria-hidden="true" />
+            <span className="nav-label">MCP Servers</span>
+            <span id="navMcpBadge" className={`nav-badge${mcpCount === 0 ? ' hidden' : ''}`}>
+              {mcpCount}
+            </span>
+          </button>
           <button
             type="button"
             className={`nav-item${activeNav === 'sandbox' ? ' active' : ''}`}
