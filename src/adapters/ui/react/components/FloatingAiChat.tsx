@@ -1,5 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Maximize2,
   Minimize2,
   Paperclip,
@@ -9,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import { AttachedFileItem, ProviderModelOption } from '../types';
+import { evaluateChatContextHygiene } from '../chatHygiene';
 import { MarkdownView } from './MarkdownView';
 import {
   DEFAULT_SLASH_COMMANDS,
@@ -47,7 +49,10 @@ export const FloatingAiChat: React.FC<FloatingAiChatProps> = ({
   const [selectedModel, setSelectedModel] = useState(modelOverride || '');
   const [messages, setMessages] = useState<ChatMessageItem[]>([]);
   const [sending, setSending] = useState(false);
+  const [hygieneBannerDismissed, setHygieneBannerDismissed] = useState(false);
   const [slashCommands, setSlashCommands] = useState<SlashCommandOption[]>(DEFAULT_SLASH_COMMANDS);
+
+  const hygiene = useMemo(() => evaluateChatContextHygiene(messages), [messages]);
 
   const listEndRef = useRef<HTMLDivElement>(null);
 
@@ -80,6 +85,7 @@ export const FloatingAiChat: React.FC<FloatingAiChatProps> = ({
   const handleSlashSpecial = async (command: '/clear' | '/help' | '/compact') => {
     if (command === '/clear') {
       setMessages([]);
+      setHygieneBannerDismissed(false);
       return;
     }
     if (command === '/compact') {
@@ -108,6 +114,7 @@ export const FloatingAiChat: React.FC<FloatingAiChatProps> = ({
             content: `**Conversation Compacted (${messages.length} messages summarized):**\n\n${data.summary || ''}`,
           },
         ]);
+        setHygieneBannerDismissed(false);
         onNotify('Chat history compacted.', 'success');
       } catch (err: unknown) {
         onNotify(err instanceof Error ? err.message : 'Compact failed', 'error');
@@ -243,8 +250,11 @@ export const FloatingAiChat: React.FC<FloatingAiChatProps> = ({
           <button
             type="button"
             className="icon-btn"
-            title="Clear chat"
-            onClick={() => setMessages([])}
+            title="Clear chat (start a new conversation)"
+            onClick={() => {
+              setMessages([]);
+              setHygieneBannerDismissed(false);
+            }}
           >
             <Trash2 size={14} strokeWidth={1.9} aria-hidden="true" />
           </button>
@@ -275,6 +285,9 @@ export const FloatingAiChat: React.FC<FloatingAiChatProps> = ({
             </p>
             <p style={{ margin: '0 0 12px', fontSize: '0.78rem', color: 'var(--text-muted)' }}>
               Type <code>/</code> for commands, <code>#</code> for files &amp; context, or attach files via drag &amp; drop.
+            </p>
+            <p style={{ margin: '0 0 12px', fontSize: '0.74rem', color: 'var(--text-muted)' }}>
+              Continue this thread while iterating on the same task; use <code>/compact</code> or start a new chat (<code>/clear</code>) when switching tasks to reduce AI credit usage.
             </p>
             <div className="floating-chat-starters">
               <button
@@ -345,6 +358,46 @@ export const FloatingAiChat: React.FC<FloatingAiChatProps> = ({
         )}
         <div ref={listEndRef} />
       </div>
+
+      {hygiene.shouldSuggestReset && !hygieneBannerDismissed && (
+        <div className="floating-chat-hygiene-banner" role="status">
+          <div className="floating-chat-hygiene-text">
+            <AlertTriangle size={13} strokeWidth={2} aria-hidden="true" style={{ flexShrink: 0 }} />
+            <span>
+              Long thread ({hygiene.messageCount} msgs · ~{Math.max(1, Math.round(hygiene.estimatedChars / 1000))}k chars). Each prompt re-processes earlier context, increasing AI credit usage.
+            </span>
+          </div>
+          <div className="floating-chat-hygiene-actions">
+            <button
+              type="button"
+              className="mcp-seg-pill"
+              disabled={sending}
+              onClick={() => void handleSlashSpecial('/compact')}
+              title="Summarize history and continue this task"
+            >
+              Compact
+            </button>
+            <button
+              type="button"
+              className="mcp-seg-pill"
+              disabled={sending}
+              onClick={() => void handleSlashSpecial('/clear')}
+              title="Start a fresh conversation for a new task"
+            >
+              New chat
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => setHygieneBannerDismissed(true)}
+              aria-label="Dismiss context length tip"
+              title="Dismiss"
+            >
+              <X size={12} />
+            </button>
+          </div>
+        </div>
+      )}
 
       <UnifiedChatComposer
         inputId="floatingAiChatInput"
