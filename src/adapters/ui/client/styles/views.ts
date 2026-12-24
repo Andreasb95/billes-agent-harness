@@ -5224,30 +5224,6 @@ export function getViewStyles(): string {
     justify-content: space-between;
     gap: 8px;
   }
-  .floating-chat-hygiene-banner {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 6px 10px;
-    border-top: 1px solid var(--border-subtle);
-    background: var(--bg-surface-2);
-    font-size: 0.73rem;
-    color: var(--text-secondary);
-  }
-  .floating-chat-hygiene-text {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-    line-height: 1.3;
-  }
-  .floating-chat-hygiene-actions {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    flex-shrink: 0;
-  }
   .floating-usage-wrap {
     position: relative;
     display: inline-flex;

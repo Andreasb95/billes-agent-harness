@@ -1,6 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
-  AlertTriangle,
   Maximize2,
   Minimize2,
   Paperclip,
@@ -13,7 +12,6 @@ import { AttachedFileItem, ProviderModelOption } from '../types';
 import {
   accumulateSessionChatUsage,
   EMPTY_SESSION_CHAT_USAGE,
-  evaluateChatContextHygiene,
   SessionChatUsage,
 } from '../chatHygiene';
 import { MarkdownView } from './MarkdownView';
@@ -54,11 +52,8 @@ export const FloatingAiChat: React.FC<FloatingAiChatProps> = ({
   const [selectedModel, setSelectedModel] = useState(modelOverride || '');
   const [messages, setMessages] = useState<ChatMessageItem[]>([]);
   const [sending, setSending] = useState(false);
-  const [hygieneBannerDismissed, setHygieneBannerDismissed] = useState(false);
   const [sessionUsage, setSessionUsage] = useState<SessionChatUsage>(EMPTY_SESSION_CHAT_USAGE);
   const [slashCommands, setSlashCommands] = useState<SlashCommandOption[]>(DEFAULT_SLASH_COMMANDS);
-
-  const hygiene = useMemo(() => evaluateChatContextHygiene(messages), [messages]);
 
   const listEndRef = useRef<HTMLDivElement>(null);
 
@@ -91,7 +86,6 @@ export const FloatingAiChat: React.FC<FloatingAiChatProps> = ({
   const handleSlashSpecial = async (command: '/clear' | '/help' | '/compact') => {
     if (command === '/clear') {
       setMessages([]);
-      setHygieneBannerDismissed(false);
       setSessionUsage(EMPTY_SESSION_CHAT_USAGE);
       return;
     }
@@ -121,7 +115,6 @@ export const FloatingAiChat: React.FC<FloatingAiChatProps> = ({
             content: `**Conversation Compacted (${messages.length} messages summarized):**\n\n${data.summary || ''}`,
           },
         ]);
-        setHygieneBannerDismissed(false);
         onNotify('Chat history compacted.', 'success');
       } catch (err: unknown) {
         onNotify(err instanceof Error ? err.message : 'Compact failed', 'error');
@@ -264,7 +257,6 @@ export const FloatingAiChat: React.FC<FloatingAiChatProps> = ({
             title="Clear chat (start a new conversation)"
             onClick={() => {
               setMessages([]);
-              setHygieneBannerDismissed(false);
               setSessionUsage(EMPTY_SESSION_CHAT_USAGE);
             }}
           >
@@ -370,46 +362,6 @@ export const FloatingAiChat: React.FC<FloatingAiChatProps> = ({
         )}
         <div ref={listEndRef} />
       </div>
-
-      {hygiene.shouldSuggestReset && !hygieneBannerDismissed && (
-        <div className="floating-chat-hygiene-banner" role="status">
-          <div className="floating-chat-hygiene-text">
-            <AlertTriangle size={13} strokeWidth={2} aria-hidden="true" style={{ flexShrink: 0 }} />
-            <span>
-              Long thread ({hygiene.messageCount} msgs · ~{Math.max(1, Math.round(hygiene.estimatedChars / 1000))}k chars). Each prompt re-processes earlier context, increasing AI credit usage.
-            </span>
-          </div>
-          <div className="floating-chat-hygiene-actions">
-            <button
-              type="button"
-              className="mcp-seg-pill"
-              disabled={sending}
-              onClick={() => void handleSlashSpecial('/compact')}
-              title="Summarize history and continue this task"
-            >
-              Compact
-            </button>
-            <button
-              type="button"
-              className="mcp-seg-pill"
-              disabled={sending}
-              onClick={() => void handleSlashSpecial('/clear')}
-              title="Start a fresh conversation for a new task"
-            >
-              New chat
-            </button>
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={() => setHygieneBannerDismissed(true)}
-              aria-label="Dismiss context length tip"
-              title="Dismiss"
-            >
-              <X size={12} />
-            </button>
-          </div>
-        </div>
-      )}
 
       <UnifiedChatComposer
         inputId="floatingAiChatInput"

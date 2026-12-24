@@ -1,13 +1,3 @@
-export const CHAT_HYGIENE_MIN_MESSAGES = 24;
-export const CHAT_HYGIENE_MIN_MESSAGES_MIN_CHARS = 8_000;
-export const CHAT_HYGIENE_MIN_CHARS = 50_000;
-
-export interface ChatContextHygieneStatus {
-  messageCount: number;
-  estimatedChars: number;
-  shouldSuggestReset: boolean;
-}
-
 export interface SessionChatUsage {
   inputTokens: number;
   cacheReadTokens: number;
@@ -45,27 +35,4 @@ export function formatTokenCount(count: number): string {
   if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(2)}M`;
   if (count >= 1_000) return `${(count / 1_000).toFixed(1)}k`;
   return String(Math.round(count));
-}
-
-/**
- * Evaluates whether an active chat thread has grown long enough that
- * re-sending conversation history on every prompt may noticeably increase
- * token and AI credit usage.
- */
-export function evaluateChatContextHygiene(
-  messages: ReadonlyArray<{ content: string }>
-): ChatContextHygieneStatus {
-  const messageCount = messages.length;
-  let estimatedChars = 0;
-  for (const message of messages) {
-    estimatedChars += message.content.length;
-  }
-  return {
-    messageCount,
-    estimatedChars,
-    shouldSuggestReset:
-      estimatedChars >= CHAT_HYGIENE_MIN_CHARS ||
-      (messageCount >= CHAT_HYGIENE_MIN_MESSAGES &&
-        estimatedChars >= CHAT_HYGIENE_MIN_MESSAGES_MIN_CHARS),
-  };
 }
