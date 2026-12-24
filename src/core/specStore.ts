@@ -106,6 +106,7 @@ export interface SpecSession {
   baseBranch?: string;
   featureBranch?: string;
   worktreePath?: string;
+  prUrl?: string;
   brief?: ArchitectBrief;
   briefApproved?: boolean;
   plan?: SwarmPlan;

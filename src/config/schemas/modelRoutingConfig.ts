@@ -118,8 +118,6 @@ export const DEFAULT_MODEL_ROUTING_CONFIG: ModelRoutingConfig = {
       escalationReasoning: { reasoningEffort: 'high', thinkingBudgetTokens: 16384 },
       maxRetriesBeforeEscalation: 1,
       roleEscalationChains: {
-        developer: ['claude-sonnet-4.5', 'claude-opus-4.5'],
-        tester: ['claude-sonnet-4.5', 'claude-opus-4.5'],
         reviewer: ['claude-opus-4.5'],
       },
       contextRules: [

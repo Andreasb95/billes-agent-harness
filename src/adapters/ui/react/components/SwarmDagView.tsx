@@ -197,6 +197,19 @@ export const SwarmDagView: React.FC<SwarmDagViewProps> = ({
     const cRect = canvas.getBoundingClientRect();
     const nextEdges: EdgePath[] = [];
 
+    const nodeById = new Map(allNodes.map((n) => [n.id, n]));
+    const isReachableThrough = (targetDep: string, viaIds: string[], visited = new Set<string>()): boolean => {
+      for (const vid of viaIds) {
+        if (visited.has(vid)) continue;
+        visited.add(vid);
+        const vNode = nodeById.get(vid);
+        if (!vNode) continue;
+        if (vNode.deps.includes(targetDep)) return true;
+        if (isReachableThrough(targetDep, vNode.deps, visited)) return true;
+      }
+      return false;
+    };
+
     for (const node of allNodes) {
       const toEl = nodeRefs.current[node.id];
       if (!toEl) continue;
@@ -205,14 +218,25 @@ export const SwarmDagView: React.FC<SwarmDagViewProps> = ({
       const y2 = toRect.top - cRect.top + toRect.height / 2;
 
       for (const depId of node.deps) {
+        // Omit transitively implied edges (e.g. A -> C when A -> B -> C exists) so lines never overlap behind cards
+        const otherDeps = node.deps.filter((id) => id !== depId);
+        if (otherDeps.length > 0 && isReachableThrough(depId, otherDeps)) {
+          continue;
+        }
         const fromEl = nodeRefs.current[depId];
         if (!fromEl) continue;
         const fromRect = fromEl.getBoundingClientRect();
         const x1 = fromRect.right - cRect.left;
         const y1 = fromRect.top - cRect.top + fromRect.height / 2;
+        const fromNode = nodeById.get(depId);
+        const layerSpan = fromNode ? node.layer - fromNode.layer : 1;
         const dx = Math.max(32, Math.abs(x2 - x1) * 0.5);
-        const d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
-        const fromNode = allNodes.find((n) => n.id === depId);
+        // Curve genuine skip-layer edges cleanly below intermediate cards
+        const arcOffset = layerSpan > 1 ? Math.max(fromRect.height, toRect.height) * 0.65 + 24 : 0;
+        const d =
+          arcOffset > 0
+            ? `M ${x1} ${y1} C ${x1 + dx * 0.6} ${y1 + arcOffset}, ${x2 - dx * 0.6} ${y2 + arcOffset}, ${x2} ${y2}`
+            : `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
         const active =
           node.status === 'running' ||
           node.status === 'in-progress' ||

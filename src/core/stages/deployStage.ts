@@ -61,8 +61,12 @@ export async function pushAndOpenPullRequest(
   });
 
   if (prRes.url) {
+    ctx.session.prUrl = prRes.url;
+    await persistSession(adapter, ctx.session);
     emitText(`**Pull Request:** [${prRes.url}](${prRes.url})\n`);
   } else if (prRes.compareUrl) {
+    ctx.session.prUrl = prRes.compareUrl;
+    await persistSession(adapter, ctx.session);
     emitText(`${prRes.message}\n**Open PR:** [${prRes.compareUrl}](${prRes.compareUrl})\n`);
   } else {
     emitText(`${prRes.message}\n`);
@@ -134,11 +138,12 @@ export async function waitForDeployGateOrRevision(
   const prSummary = prUrl ? `\n\nPull Request: ${prUrl}` : prCompareUrl ? `\n\nCreate PR: ${prCompareUrl}` : '';
 
   while (true) {
+    const resolvedPrUrl = prUrl ?? prCompareUrl ?? session.prUrl;
     const decision = await askReviewGate(
       adapter,
       'Human Review & Deployment Authorization',
       `Reviewer approved the implementation${branchInfo.featureBranch ? ` on branch "${branchInfo.featureBranch}"` : ''}.${prSummary}\n\nReview the PR on GitHub, then **Approve** to deploy or **Request Changes** to pull your PR comments and revise the code.`,
-      { isDeployGate: true, prUrl }
+      { isDeployGate: true, prUrl: resolvedPrUrl }
     );
 
     if (decision.action === 'approve' || decision.action === 'cancel') {

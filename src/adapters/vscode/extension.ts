@@ -5,6 +5,7 @@ import { ContextWindowBreakdown, computeContextWindowBreakdown, estimateTokens }
 import { ChatMessage, CompletionMeta, IdeHostAdapter, ModelUsageUpdate, ToolDefinition } from '../../core/hostAdapter';
 import { runHarnessPipeline } from '../../core/harnessOrchestrator';
 import { createRunTelemetryWiring, launchCoordinatedRun } from '../shared/runSessionCoordinator';
+import { dispatchSharedHarnessApi } from '../shared/harnessApiDispatcher';
 import {
   AttachedContextFile,
   deleteSpecSession,
@@ -380,8 +381,26 @@ export function activate(context: vscode.ExtensionContext) {
 
     let activeAdapter: WebUiHostAdapter | undefined;
     let activeAbortController: AbortController | undefined;
+    let activeModelOverride: string | undefined;
     let isRunning = false;
     const cts = new vscode.CancellationTokenSource();
+
+    const respondRpc = (requestId: unknown, status: number, body: Record<string, unknown>) => {
+      if (typeof requestId === 'string' && requestId) {
+        void panel.webview.postMessage({ type: 'rpc_response', requestId, status, body });
+      }
+    };
+
+    const sharedApiCtx = {
+      getWorkspaceRoot: () => workspaceRoot,
+      getModelOverride: () => activeModelOverride,
+      setModelOverride: (next: string | undefined) => {
+        activeModelOverride = next;
+      },
+      broadcast: (event: Record<string, unknown>) => {
+        void panel.webview.postMessage(event);
+      },
+    };
 
     panel.onDidDispose(() => {
       activeAbortController?.abort();
@@ -419,33 +438,88 @@ export function activate(context: vscode.ExtensionContext) {
         return;
       }
 
-      if (msg.action === 'view_spec') {
-        const spec = await loadSpecSession(workspaceRoot, String(msg.specId ?? '')).catch(() => undefined);
-        if (spec) {
-          void panel.webview.postMessage({ type: 'spec_loaded', spec });
+      if (msg.action === 'rpc') {
+        const method = typeof msg.method === 'string' ? msg.method : 'GET';
+        const endpoint = typeof msg.endpoint === 'string' ? msg.endpoint : '';
+        const body =
+          msg.body && typeof msg.body === 'object' && !Array.isArray(msg.body)
+            ? (msg.body as Record<string, unknown>)
+            : {};
+        try {
+          const result = await dispatchSharedHarnessApi(method, endpoint, body, sharedApiCtx);
+          if (result) {
+            respondRpc(msg.requestId, result.status, result.body);
+          } else {
+            respondRpc(msg.requestId, 404, { error: `Unsupported RPC route: ${method} ${endpoint}` });
+          }
+        } catch (err: unknown) {
+          respondRpc(msg.requestId, 500, { error: err instanceof Error ? err.message : String(err) });
         }
         return;
       }
 
-      if (msg.action === 'delete_spec') {
-        await deleteSpecSession(workspaceRoot, String(msg.specId ?? '')).catch(() => false);
+      if (msg.action === 'view_spec' || msg.action === 'loadSpec') {
+        const specId = String(msg.specId ?? msg.id ?? '');
+        const spec = await loadSpecSession(workspaceRoot, specId).catch(() => undefined);
+        if (spec) {
+          void panel.webview.postMessage({ type: 'spec_loaded', spec });
+        }
+        respondRpc(msg.requestId, spec ? 200 : 404, { spec });
+        return;
+      }
+
+      if (msg.action === 'delete_spec' || msg.action === 'deleteSpec') {
+        const specId = String(msg.specId ?? msg.id ?? '');
+        const deleted = await deleteSpecSession(workspaceRoot, specId).catch(() => false);
         const specs = await listSpecSessions(workspaceRoot).catch(() => []);
         void panel.webview.postMessage({ type: 'specs_updated', specs });
+        respondRpc(msg.requestId, deleted ? 200 : 404, { deleted, specs });
         return;
       }
 
       if (msg.action === 'get_config') {
         const config = await loadHarnessConfig(workspaceRoot).catch(() => ({ reviewer: { qualityTools: [] } }));
         void panel.webview.postMessage({ type: 'config_loaded', config });
+        respondRpc(msg.requestId, 200, { config, modelOverride: activeModelOverride });
         return;
       }
 
-      if (msg.action === 'save_config') {
+      if (msg.action === 'save_config' || msg.action === 'saveConfig') {
         try {
           const config = await saveHarnessConfig(workspaceRoot, msg.config);
+          if ('modelOverride' in msg) {
+            activeModelOverride =
+              typeof msg.modelOverride === 'string' && msg.modelOverride.trim()
+                ? msg.modelOverride.trim()
+                : undefined;
+          }
           void panel.webview.postMessage({ type: 'config_loaded', config });
+          respondRpc(msg.requestId, 200, { config, modelOverride: activeModelOverride });
         } catch (err: unknown) {
-          vscode.window.showErrorMessage(err instanceof Error ? err.message : String(err));
+          const message = err instanceof Error ? err.message : String(err);
+          vscode.window.showErrorMessage(message);
+          respondRpc(msg.requestId, 400, { error: message });
+        }
+        return;
+      }
+
+      if (msg.action === 'updateImprovement') {
+        try {
+          const result = await dispatchSharedHarnessApi(
+            'PATCH',
+            '/api/improvements',
+            {
+              id: msg.id,
+              status: msg.status,
+              rejectionNote: msg.rejectionNote,
+            },
+            sharedApiCtx
+          );
+          if (result) {
+            respondRpc(msg.requestId, result.status, result.body);
+          }
+        } catch (err: unknown) {
+          respondRpc(msg.requestId, 500, { error: err instanceof Error ? err.message : String(err) });
         }
         return;
       }
@@ -524,7 +598,8 @@ export function activate(context: vscode.ExtensionContext) {
       }
 
       if (msg.action === 'theme') {
-        const theme = msg.theme === 'light' ? 'light' : msg.theme === 'dark' ? 'dark' : undefined;
+        const theme =
+          msg.theme === 'light' || msg.theme === 'dark' || msg.theme === 'cyberpunk' ? msg.theme : undefined;
         if (theme) {
           await saveSavedTheme(theme).catch(() => {});
         }

@@ -18,11 +18,13 @@ export const ROUTING_ROLES: RoleDefinitionMeta[] = [
     id: 'developer',
     label: 'Developer',
     description: 'Implements Apex, LWC, Flows, and Salesforce metadata packages.',
+    supportsEscalation: false,
   },
   {
     id: 'tester',
     label: 'Tester',
     description: 'Authors unit/Jest tests and validates Salesforce deployment gates.',
+    supportsEscalation: false,
   },
   {
     id: 'reviewer',

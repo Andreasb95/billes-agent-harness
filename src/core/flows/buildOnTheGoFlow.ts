@@ -3,6 +3,7 @@ import { wrapToolsWithBudget } from '../../providers/llmDecorators';
 import { createFeatureBranch, isGitRepo } from '../../tools/gitTools';
 import { createScopedTools } from '../../tools/scopedFileTools';
 import { createSfCliTool, createSfOrgListTool, isProductionOrg } from '../../tools/sfCliTool';
+import { createWorkspaceCommandTool } from '../../tools/workspaceCommandTool';
 import { loadSfdxProjectInfo } from '../../utils/sfdxProject';
 import { runLocalMetadataPreflightGate } from '../gates/localMetadataPreflightGate';
 import { ChatMessage, IdeHostAdapter } from '../hostAdapter';
@@ -173,6 +174,15 @@ async function runInteractiveCodingLoop(
             ]
           : []),
         createSfOrgListTool(adapter.workspaceRoot),
+        ...(!(harnessConfig.features?.salesforce ?? true) || harnessConfig.workspaceCommands?.enabled
+          ? [
+              createWorkspaceCommandTool(
+                adapter.workspaceRoot,
+                harnessConfig.sandbox,
+                harnessConfig.workspaceCommands
+              ),
+            ]
+          : []),
         ...(adapter.getExternalTools?.() ?? []),
       ].filter((t) => isToolAllowed(t.name, devPolicy.allowedTools)),
       { maxToolCalls: harnessConfig.budgets.maxToolCallsPerAgent }

@@ -11,6 +11,15 @@ import { runSalesforceValidationGate } from '../../core/gates/salesforceValidati
 import { listSpecSessions, loadSpecSession } from '../../core/specStore';
 import { readRoleMd } from '../../core/stages/pipelineHelpers';
 import { loadLatestEvalReport } from '../../evals/evalRunner';
+import {
+  MAX_HTTP_BODY_BYTES,
+  PayloadTooLargeError,
+  extractAuthToken,
+  isLoopbackHost,
+  readBoundedBody,
+  timingSafeEqualToken,
+  validateLocalRequestOriginAndHost,
+} from '../shared/httpSecurity';
 import { assertNotProductionOrg, isProductionOrg, listAuthenticatedOrgs } from '../../tools/sfCliTool';
 
 export const MCP_LATEST_PROTOCOL_VERSION = '2025-06-18';
@@ -575,19 +584,43 @@ export interface McpHttpServerHandle {
  */
 export async function startMcpHttpServer(
   defaultWorkspace: string,
-  options?: { port?: number; host?: string }
+  options?: { port?: number; host?: string; authToken?: string }
 ): Promise<McpHttpServerHandle> {
   const host = options?.host ?? '127.0.0.1';
   const requestedPort = options?.port ?? 3333;
+  const authToken = options?.authToken?.trim() || process.env.BILLES_MCP_AUTH_TOKEN?.trim() || undefined;
+  if (!isLoopbackHost(host) && !authToken) {
+    throw new Error(
+      `Refusing to bind MCP HTTP server to non-loopback host "${host}" without an auth token. Pass --auth-token or set BILLES_MCP_AUTH_TOKEN.`
+    );
+  }
   const activeSessions = new Set<string>();
+  let actualPort = requestedPort;
 
   const server = http.createServer(async (req, res) => {
-    const urlPath = (req.url ?? '/').split('?')[0];
+    const parsedUrl = new URL(req.url ?? '/', `http://${host}:${actualPort || 80}`);
+    const urlPath = parsedUrl.pathname;
+
+    const originCheck = validateLocalRequestOriginAndHost(req, host, actualPort);
+    if (!originCheck.ok) {
+      res.writeHead(originCheck.status, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: originCheck.error }));
+      return;
+    }
 
     if (req.method === 'GET' && urlPath === '/health') {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ status: 'ok', protocolVersion: MCP_LATEST_PROTOCOL_VERSION }));
       return;
+    }
+
+    if (authToken) {
+      const provided = extractAuthToken(req, parsedUrl);
+      if (!provided || !timingSafeEqualToken(provided, authToken)) {
+        res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: 'Unauthorized: missing or invalid Bearer token.' }));
+        return;
+      }
     }
 
     if (urlPath !== '/mcp' && urlPath !== '/') {
@@ -624,11 +657,17 @@ export async function startMcpHttpServer(
       return;
     }
 
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    let rawBody: string;
+    try {
+      rawBody = (await readBoundedBody(req, MAX_HTTP_BODY_BYTES)).trim();
+    } catch (err: unknown) {
+      if (err instanceof PayloadTooLargeError) {
+        res.writeHead(413, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32000, message: err.message } }));
+        return;
+      }
+      throw err;
     }
-    const rawBody = Buffer.concat(chunks).toString('utf-8').trim();
     if (!rawBody) {
       res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Empty body' } }));
@@ -700,7 +739,7 @@ export async function startMcpHttpServer(
   });
 
   const addr = server.address();
-  const actualPort = typeof addr === 'object' && addr ? addr.port : requestedPort;
+  actualPort = typeof addr === 'object' && addr ? addr.port : requestedPort;
 
   return {
     url: `http://${host}:${actualPort}/mcp`,

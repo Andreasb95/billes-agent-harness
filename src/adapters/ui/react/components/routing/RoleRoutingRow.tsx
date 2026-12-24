@@ -7,6 +7,7 @@ export interface RoleDefinitionMeta {
   id: string;
   label: string;
   description: string;
+  supportsEscalation?: boolean;
 }
 
 interface RoleRoutingRowProps {
@@ -29,14 +30,41 @@ function formatContextWindow(tokens: number): string {
   return `${Math.round(tokens / 1000)}k ctx`;
 }
 
+function formatMultiplier(multiplier?: number): string | null {
+  if (typeof multiplier !== 'number' || Number.isNaN(multiplier)) return null;
+  return `${Number(multiplier.toFixed(2))}x`;
+}
+
+function formatModelOptionLabel(model: AvailableModelMetadata): string {
+  const mult = formatMultiplier(model.billingMultiplier);
+  return mult ? `${model.label} · ${mult}` : model.label;
+}
+
 function ModelCapabilityBadges({ model }: { model?: AvailableModelMetadata }) {
   if (!model) return null;
   const tierLabel =
     model.tier === 'fast' ? 'Fast' : model.tier === 'reasoning' ? 'Reasoning' : 'Balanced';
+  const mult = formatMultiplier(model.billingMultiplier);
+  const multTone =
+    model.billingMultiplier === 0
+      ? ' free'
+      : typeof model.billingMultiplier === 'number' && model.billingMultiplier <= 0.33
+        ? ' low'
+        : typeof model.billingMultiplier === 'number' && model.billingMultiplier > 1
+          ? ' high'
+          : '';
   return (
     <div className="routing-cap-badges">
       <span className={`routing-tier-badge tier-${model.tier}`}>{tierLabel}</span>
       <span className="routing-ctx-badge">{formatContextWindow(model.contextWindow)}</span>
+      {mult && (
+        <span
+          className={`routing-multiplier-badge${multTone}`}
+          title="Copilot premium request billing multiplier"
+        >
+          {mult}
+        </span>
+      )}
     </div>
   );
 }
@@ -81,7 +109,7 @@ export const RoleRoutingRow: React.FC<RoleRoutingRowProps> = ({
             )}
             {availableModels.map((m) => (
               <option key={m.id} value={m.id}>
-                {m.label}
+                {formatModelOptionLabel(m)}
               </option>
             ))}
           </select>
@@ -90,31 +118,41 @@ export const RoleRoutingRow: React.FC<RoleRoutingRowProps> = ({
       </td>
 
       <td>
-        <div className="routing-model-cell">
-          <select
-            className="form-control"
-            value={escalationModel}
-            onChange={(e) => onChangeEscalation(e.target.value)}
-            aria-label={`Escalation model for ${roleMeta.id}`}
-          >
-            {!availableModels.some((m) => m.id === escalationModel) && (
-              <option value={escalationModel}>{escalationModel} (Configured)</option>
-            )}
-            {availableModels.map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.label}
-              </option>
-            ))}
-          </select>
-          <ModelCapabilityBadges model={escalationMeta} />
-        </div>
+        {roleMeta.supportsEscalation === false ? (
+          <span className="muted-caption" data-testid={`escalation-disabled-${roleMeta.id}`}>
+            Disabled (uses primary)
+          </span>
+        ) : (
+          <div className="routing-model-cell">
+            <select
+              className="form-control"
+              value={escalationModel}
+              onChange={(e) => onChangeEscalation(e.target.value)}
+              aria-label={`Escalation model for ${roleMeta.id}`}
+            >
+              {!availableModels.some((m) => m.id === escalationModel) && (
+                <option value={escalationModel}>{escalationModel} (Configured)</option>
+              )}
+              {availableModels.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {formatModelOptionLabel(m)}
+                </option>
+              ))}
+            </select>
+            <ModelCapabilityBadges model={escalationMeta} />
+          </div>
+        )}
       </td>
 
       <td>
         <div className="routing-path-indicator" title="Resolution path on retry and fallback">
           <span className="routing-path-node">{primaryModel}</span>
-          <ArrowRight size={12} strokeWidth={2} aria-hidden="true" />
-          <span className="routing-path-node">{escalationModel}</span>
+          {roleMeta.supportsEscalation !== false && (
+            <>
+              <ArrowRight size={12} strokeWidth={2} aria-hidden="true" />
+              <span className="routing-path-node">{escalationModel}</span>
+            </>
+          )}
           <ArrowRight size={12} strokeWidth={2} aria-hidden="true" />
           <span className="routing-path-node muted">{globalFallback}</span>
         </div>

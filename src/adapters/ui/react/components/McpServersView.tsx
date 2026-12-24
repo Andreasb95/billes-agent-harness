@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { fetchFromHost } from '../transport';
 import {
   Check,
   ChevronDown,
@@ -260,22 +261,17 @@ export const McpServersView: React.FC<McpServersViewProps> = ({
   const loadServers = useCallback(async () => {
     setLoading(true);
     try {
-      const [mcpRes, cfgRes] = await Promise.all([
-        fetch('/api/mcp'),
-        fetch('/api/config').catch(() => null),
+      const [data, cfgData] = await Promise.all([
+        fetchFromHost<{ servers?: McpServerConfigItem[]; error?: string }>('/api/mcp'),
+        fetchFromHost<{ config?: { onePassword?: { secrets?: OnePasswordSecretRefItem[] } } }>('/api/config').catch(
+          () => null
+        ),
       ]);
-      const data = (await mcpRes.json()) as { servers?: McpServerConfigItem[]; error?: string };
-      if (!mcpRes.ok) {
-        throw new Error(data.error || 'Failed to load MCP servers');
-      }
-      const list = data.servers || [];
+      const list = data?.servers || [];
       setServers(list);
       onServerCountChange?.(list.filter((s) => !s.disabled).length);
 
-      if (cfgRes && cfgRes.ok) {
-        const cfgData = (await cfgRes.json()) as {
-          config?: { onePassword?: { secrets?: OnePasswordSecretRefItem[] } };
-        };
+      if (cfgData) {
         setOnePasswordSecrets(cfgData.config?.onePassword?.secrets || []);
       }
     } catch (err: unknown) {
@@ -291,16 +287,12 @@ export const McpServersView: React.FC<McpServersViewProps> = ({
 
   const upsertServer = async (entry: McpServerConfigItem, successMsg?: string) => {
     try {
-      const res = await fetch('/api/mcp', {
+      const data = await fetchFromHost<{ servers?: McpServerConfigItem[]; error?: string }>('/api/mcp', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(entry),
       });
-      const data = (await res.json()) as { servers?: McpServerConfigItem[]; error?: string };
-      if (!res.ok) {
-        throw new Error(data.error || 'Failed to save MCP server');
-      }
-      const list = data.servers || [];
+      const list = data?.servers || [];
       setServers(list);
       onServerCountChange?.(list.filter((s) => !s.disabled).length);
       if (successMsg) {
@@ -363,12 +355,11 @@ export const McpServersView: React.FC<McpServersViewProps> = ({
 
   const handleDeleteServer = async (name: string) => {
     try {
-      const res = await fetch(`/api/mcp?name=${encodeURIComponent(name)}`, { method: 'DELETE' });
-      const data = (await res.json()) as { servers?: McpServerConfigItem[]; error?: string };
-      if (!res.ok) {
-        throw new Error(data.error || 'Failed to delete MCP server');
-      }
-      const list = data.servers || [];
+      const data = await fetchFromHost<{ servers?: McpServerConfigItem[]; error?: string }>(
+        `/api/mcp?name=${encodeURIComponent(name)}`,
+        { method: 'DELETE' }
+      );
+      const list = data?.servers || [];
       setServers(list);
       onServerCountChange?.(list.filter((s) => !s.disabled).length);
       onNotify(`Removed MCP server "${name}"`, 'success');
@@ -380,26 +371,28 @@ export const McpServersView: React.FC<McpServersViewProps> = ({
   const handleTestConnection = async (server: McpServerConfigItem) => {
     setTestResults((prev) => ({ ...prev, [server.name]: { testing: true } }));
     try {
-      const res = await fetch('/api/mcp/test', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(server),
-      });
-      const data = (await res.json()) as { ok?: boolean; toolCount?: number; tools?: string[]; error?: string };
+      const data = await fetchFromHost<{ ok?: boolean; toolCount?: number; tools?: string[]; error?: string }>(
+        '/api/mcp/test',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(server),
+        }
+      );
       setTestResults((prev) => ({
         ...prev,
         [server.name]: {
           testing: false,
-          ok: Boolean(data.ok),
-          toolCount: data.toolCount ?? 0,
-          tools: data.tools ?? [],
-          error: data.error,
+          ok: Boolean(data?.ok),
+          toolCount: data?.toolCount ?? 0,
+          tools: data?.tools ?? [],
+          error: data?.error,
         },
       }));
-      if (data.ok) {
+      if (data?.ok) {
         onNotify(`Connected to "${server.name}" (${data.toolCount ?? 0} tools)`, 'success');
       } else {
-        onNotify(data.error || `Connection test failed for "${server.name}"`, 'error');
+        onNotify(data?.error || `Connection test failed for "${server.name}"`, 'error');
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Connection test failed';

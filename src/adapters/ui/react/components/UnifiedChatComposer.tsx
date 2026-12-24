@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { fetchFromHost } from '../transport';
 import {
   Bot,
   FileCode2,
@@ -116,10 +117,9 @@ export const UnifiedChatComposer: React.FC<UnifiedChatComposerProps> = ({
   useEffect(() => {
     if (slashCommands) return;
     let cancelled = false;
-    void fetch(`/api/chat/commands?provider=${encodeURIComponent(activeProvider)}`)
-      .then((r) => r.json())
-      .then((data: { commands?: SlashCommandOption[] }) => {
-        if (!cancelled && Array.isArray(data.commands) && data.commands.length > 0) {
+    void fetchFromHost<{ commands?: SlashCommandOption[] }>(`/api/chat/commands?provider=${encodeURIComponent(activeProvider)}`)
+      .then((data) => {
+        if (!cancelled && data && Array.isArray(data.commands) && data.commands.length > 0) {
           setFetchedCommands(data.commands);
         }
       })
@@ -135,10 +135,9 @@ export const UnifiedChatComposer: React.FC<UnifiedChatComposerProps> = ({
     if (triggerType !== '#') return;
     let cancelled = false;
     const timer = setTimeout(() => {
-      void fetch(`/api/chat/files?q=${encodeURIComponent(triggerQuery)}`)
-        .then((r) => r.json())
-        .then((data: { files?: string[] }) => {
-          if (!cancelled && Array.isArray(data.files)) {
+      void fetchFromHost<{ files?: string[] }>(`/api/chat/files?q=${encodeURIComponent(triggerQuery)}`)
+        .then((data) => {
+          if (!cancelled && data && Array.isArray(data.files)) {
             setFileSuggestions(data.files);
           }
         })

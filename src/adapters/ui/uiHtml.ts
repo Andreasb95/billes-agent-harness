@@ -19,12 +19,20 @@ function resolveUiClientScript(): string {
   throw new Error('React UI client bundle (dist/ui-client.js) not found. Run "npm run build" first.');
 }
 
-export function getUiHtml(transport: 'http' | 'vscode', initialTheme?: 'light' | 'dark' | 'cyberpunk'): string {
+export function getUiHtml(
+  transport: 'http' | 'vscode',
+  initialTheme?: 'light' | 'dark' | 'cyberpunk',
+  authToken?: string
+): string {
   const serverThemeLiteral =
     initialTheme === 'light' || initialTheme === 'dark' || initialTheme === 'cyberpunk'
       ? JSON.stringify(initialTheme)
       : 'null';
   const clientScript = resolveUiClientScript().replace(/<\/script>/gi, '<\\/script>');
+  const tokenScript =
+    transport === 'http' && authToken
+      ? `<script>window.__BILLES_HARNESS_TOKEN__ = ${JSON.stringify(authToken)};</script>\n`
+      : '';
 
   return `<!DOCTYPE html>
 <html lang="en"${initialTheme ? ` data-theme="${initialTheme}"` : ''}>
@@ -60,7 +68,7 @@ ${transport === 'http' ? '<script src="https://cdn.jsdelivr.net/npm/mermaid@11/d
 </div>
 <div id="root"></div>
 <script>window.__BILLES_HARNESS_TRANSPORT__ = '${transport}';</script>
-<script>${clientScript}</script>
+${tokenScript}<script>${clientScript}</script>
 </body>
 </html>`;
 }

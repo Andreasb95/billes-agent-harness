@@ -148,7 +148,11 @@ export class UsageTracker {
   }
 
   checkBudget(summary: WorkflowUsageSummary = this.getSummary()): void {
-    if (this.maxCreditsPerRun !== undefined && summary.totalAiCredits > this.maxCreditsPerRun) {
+    if (
+      this.maxCreditsPerRun !== undefined &&
+      this.maxCreditsPerRun > 0 &&
+      summary.totalAiCredits > this.maxCreditsPerRun
+    ) {
       throw new BudgetExceededError(
         `Run AI credit budget exceeded (${summary.totalAiCredits.toFixed(4)} > ${this.maxCreditsPerRun}).`,
         summary

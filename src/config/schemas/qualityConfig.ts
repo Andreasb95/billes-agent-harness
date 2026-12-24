@@ -172,10 +172,12 @@ export const DEFAULT_GIT_WORKTREE_CONFIG = {
 
 export const SwarmExecutionConfigSchema = z.object({
   bestOfN: z.number().int().min(1).max(5).default(1),
+  splitSmallPackages: z.boolean().default(false),
 });
 
 export const DEFAULT_SWARM_EXECUTION_CONFIG = {
   bestOfN: 1,
+  splitSmallPackages: false,
 } as const;
 
 export const TelemetryExportConfigSchema = z.object({
@@ -203,6 +205,15 @@ export const DEFAULT_SCRATCH_ORG_CONFIG = {
   durationDays: 7,
   deleteOnComplete: false,
 } as const;
+
+export const WorkspaceCommandsConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  allowedCommands: z.array(z.string().min(1)).optional(),
+  timeoutMs: z.number().int().min(1000).max(600_000).default(120_000),
+  maxOutputChars: z.number().int().min(500).max(100_000).default(16_000),
+});
+
+export type WorkspaceCommandsConfig = z.infer<typeof WorkspaceCommandsConfigSchema>;
 
 export const SandboxModeSchema = z.enum(['auto', 'copilot', 'docker', 'none']);
 
@@ -296,6 +307,7 @@ export const HarnessConfigSchema = z
     telemetry: TelemetryExportConfigSchema.optional(),
     validation: ValidationConfigSchema.default({ ...DEFAULT_VALIDATION_CONFIG }),
     sandbox: CopilotSandboxConfigSchema.default({ ...DEFAULT_COPILOT_SANDBOX_CONFIG }),
+    workspaceCommands: WorkspaceCommandsConfigSchema.optional(),
     agents: AgentsConfigSchema.optional(),
     reviewer: z
       .object({

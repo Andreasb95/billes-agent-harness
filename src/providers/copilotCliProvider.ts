@@ -413,22 +413,41 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
 
     const fusionTier =
       params.modelId === 'fusion' ? (params.tier === 'reasoning' ? 'high' : 'standard') : undefined;
+    const canSendReasoningEffort =
+      Boolean(params.reasoningEffort) &&
+      Boolean(params.modelId) &&
+      params.modelId !== 'auto' &&
+      params.modelId !== 'fusion';
 
-    try {
+    const buildCreateSessionConfig = (includeReasoningEffort: boolean) => {
       const sandboxConfig = buildCopilotSdkSandboxConfig(options?.sandbox);
-      const session = await client.createSession({
+      return {
         ...(params.modelId ? { model: params.modelId } : {}),
         ...(fusionTier ? { fusionTier } : {}),
-        ...(params.reasoningEffort ? { reasoningEffort: params.reasoningEffort } : {}),
+        ...(includeReasoningEffort && canSendReasoningEffort ? { reasoningEffort: params.reasoningEffort } : {}),
         ...(options?.workingDirectory ? { workingDirectory: options.workingDirectory } : {}),
-        ...(params.systemContent ? { systemMessage: { mode: 'append', content: params.systemContent } } : {}),
+        ...(params.systemContent ? { systemMessage: { mode: 'append' as const, content: params.systemContent } } : {}),
         streaming: true,
         sandboxConfig,
         availableTools: params.tools.map((t) => t.name),
         infiniteSessions: { enabled: false },
         onPermissionRequest: approveAll,
         tools: buildSdkTools(params.tools, params.onToolTokens),
-      });
+      };
+    };
+
+    try {
+      let session: CopilotSessionLike;
+      try {
+        session = await client.createSession(buildCreateSessionConfig(true));
+      } catch (innerErr: unknown) {
+        const innerMsg = innerErr instanceof Error ? innerErr.message : String(innerErr);
+        if (canSendReasoningEffort && /reasoning effort is not supported/i.test(innerMsg)) {
+          session = await client.createSession(buildCreateSessionConfig(false));
+        } else {
+          throw innerErr;
+        }
+      }
       if (params.sessionKey) {
         activeSessions.set(params.sessionKey, session);
       }

@@ -1117,7 +1117,7 @@ test('applySkillProposal creates new skill and updates existing skill on accept'
       ]);
       const patchRes = await fetch(`${server.url}/api/improvements`, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Billes-Token': server.authToken },
         body: JSON.stringify({ id: apiProp.id, status: 'accepted' }),
       });
       assert.equal(patchRes.status, 200);

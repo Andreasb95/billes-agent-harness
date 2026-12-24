@@ -274,8 +274,8 @@ export async function resolveDeveloperBlockers(
         content: [
           'Developer packages reported blockers during implementation.',
           'Respond ONLY in concise, human-readable Markdown with bullet points (do NOT output raw JSON or a SwarmPlan JSON object).',
-          'Answer all technical, dependency, architecture, and file-scope questions using the approved brief and architecture below.',
-          'ONLY escalate pure business-rule questions that are genuinely missing from the approved brief (prefix any such line with "ESCALATE_TO_HUMAN:").',
+          'Answer all technical, dependency, architecture, file-scope, and implementation questions autonomously within the boundaries of the approved ArchitectBrief, Acceptance Criteria, and Design Decisions below.',
+          'Do NOT escalate or ask the human user — make a concrete, spec-compliant architectural decision so the Developer can proceed immediately.',
           '',
           `Feature: ${brief.featureTitle}`,
           `Business Summary: ${brief.businessSummary}`,
@@ -306,9 +306,8 @@ export async function resolveDeveloperBlockers(
 
   const architectResponse = formatArchitectBlockerResponse(rawArchitectResponse);
   const structuralBlocker = isStructuralArchitectureBlocker(blocked, plan);
-  const canAutoResolve =
-    shouldAutoResolveBlockers(blocked, previousGuidance) &&
-    !/ESCALATE_TO_HUMAN:/i.test(rawArchitectResponse);
+  // Autonomous resolution: Developer <-> Architect must resolve blockers within the approved spec without interrupting the human.
+  const canAutoResolve = true;
 
   if (canAutoResolve) {
     let updatedPlan: SwarmPlan | undefined;

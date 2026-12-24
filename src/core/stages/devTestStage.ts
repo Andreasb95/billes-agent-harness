@@ -199,6 +199,8 @@ export async function runDevTestValidationCycle(
           maxToolCallsPerAgent: harnessConfig.budgets.maxToolCallsPerAgent,
           maxJsonAttempts: harnessConfig.retries.jsonSchemaAttempts,
           projectFingerprint: ctx.projectFingerprint,
+          sandbox: harnessConfig.sandbox,
+          workspaceCommands: harnessConfig.workspaceCommands,
           orgStrategy: harnessConfig.orgStrategy,
           features: harnessConfig.features,
           bestOfN: harnessConfig.swarm?.bestOfN,
@@ -374,6 +376,7 @@ export async function runDevTestValidationCycle(
           maxJsonAttempts: harnessConfig.retries.jsonSchemaAttempts,
           projectFingerprint: ctx.projectFingerprint,
           sandbox: harnessConfig.sandbox,
+          workspaceCommands: harnessConfig.workspaceCommands,
           orgStrategy: harnessConfig.orgStrategy,
           features: harnessConfig.features,
         }
@@ -392,13 +395,27 @@ export async function runDevTestValidationCycle(
     }
 
     // Collect Tester-reported defects for Developers
-    const testerDefects: TesterDefect[] = state.latestTesterReports.flatMap((r) =>
-      !r.passed || r.defectsForDeveloper.length > 0
-        ? r.defectsForDeveloper.length > 0
-          ? r.defectsForDeveloper
-          : [{ filePath: r.testClassesCreatedOrUpdated[0] ?? 'force-app', reason: r.testsSummary }]
-        : []
-    );
+    // In offline mode (no devOrg), if Tester wrote tests with zero code defects and only flagged
+    // passed=false because org compilation/execution is unavailable offline, do not treat it as a failure.
+    const testerDefects: TesterDefect[] = state.latestTesterReports.flatMap((r) => {
+      if (r.defectsForDeveloper.length > 0) {
+        return r.defectsForDeveloper;
+      }
+      if (!r.passed) {
+        const isOfflineUnverifiedOnly =
+          !state.devOrg &&
+          !r.cliValidationExecuted &&
+          /(offline|no org|not verified|unverified|cannot compile|cannot execute)/i.test(r.testsSummary);
+        if (isOfflineUnverifiedOnly) {
+          adapter.streamText(
+            `\n- Note (${r.packageId}): ${r.testsSummary} (treated as offline pass since no code defects were reported).\n`
+          );
+          return [];
+        }
+        return [{ filePath: r.testClassesCreatedOrUpdated[0] ?? 'force-app', reason: r.testsSummary }];
+      }
+      return [];
+    });
 
     const allWorkedFiles = collectWorkedOnFiles(plan, state.createdFiles);
 

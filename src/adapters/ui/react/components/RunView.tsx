@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   ChevronDown,
   Copy,
+  ExternalLink,
   FileCode2,
   FileJson,
   FileSpreadsheet,
@@ -348,6 +349,19 @@ export const RunView: React.FC<RunViewProps> = ({
                 Cycle {cycle.cycle}/{cycle.maxCycles}
               </span>
             )}
+            {activeSpec?.prUrl && (
+              <a
+                href={activeSpec.prUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="btn-secondary btn-sm btn-with-icon"
+                style={{ textDecoration: 'none' }}
+                title={activeSpec.prUrl}
+              >
+                <ExternalLink size={13} strokeWidth={2} aria-hidden="true" />
+                <span>Open PR</span>
+              </a>
+            )}
             {!isRunning && activeSpec && (
               <button
                 type="button"
@@ -378,7 +392,9 @@ export const RunView: React.FC<RunViewProps> = ({
                 <span className="telemetry-label">AI Credits</span>
                 <span className="telemetry-value">
                   {usageSummary ? usageSummary.totalAiCredits.toFixed(4) : '0.0000'}
-                  {usageSummary?.maxCreditsPerRun !== undefined ? ` / ${usageSummary.maxCreditsPerRun}` : ''}
+                  {usageSummary?.maxCreditsPerRun !== undefined && usageSummary.maxCreditsPerRun > 0
+                    ? ` / ${usageSummary.maxCreditsPerRun}`
+                    : ''}
                 </span>
               </div>
               <div className="telemetry-metric">
@@ -409,6 +425,28 @@ export const RunView: React.FC<RunViewProps> = ({
             </div>
           );
         })() : null}
+
+        {!isChatMode && (modelUsages.length > 0 || (activeSpec?.routingDecisions?.length ?? 0) > 0) && (
+          <div className="run-agent-models-strip" aria-label="Models used per agent role">
+            <span className="run-agent-models-label">Agent Models</span>
+            <div className="run-agent-models-pills">
+              {ROLE_META.filter((r) => salesforceEnabled || r.id !== 'deploy-manager').map((r) => {
+                const roleUsage = [...modelUsages].reverse().find((m) => m.role === r.id);
+                const roleRoute = [...(activeSpec?.routingDecisions ?? [])]
+                  .reverse()
+                  .find((d) => d.role === r.id);
+                const modelName = roleUsage?.model ?? roleRoute?.selectedModel;
+                if (!modelName) return null;
+                return (
+                  <span key={r.id} className="run-agent-model-pill" title={`Role: ${r.label} (${roleUsage?.tier ?? 'standard'})`}>
+                    <span className="run-agent-model-role">{r.label}:</span>
+                    <code>{modelName}</code>
+                  </span>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         <div className="tabs-bar">
           <button type="button" className={`tab-btn${activeRunTab === 'feed' ? ' active' : ''}`} data-tab="feed" onClick={() => onSelectTab('feed')}>

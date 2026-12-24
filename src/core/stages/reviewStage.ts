@@ -298,7 +298,7 @@ export async function runReviewerRoundLoop(
         const reason = await adapter.promptInput(
           'Override Justification',
           'Provide a justification for overriding the Reviewer findings (saved in spec and PR):',
-          { requireHuman: true }
+          { requireHuman: true, defaultValue: 'Human override without additional details' }
         );
         session.reviewOverride = {
           reason: reason.trim() || 'Human override without additional details',

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { AlertTriangle, ArrowRight, Ban, Box, Folder, Globe, RotateCcw, Shield } from 'lucide-react';
 import { HarnessConfig } from '../types';
+import { fetchFromHost } from '../transport';
 import { Select } from './Select';
 import { ToggleSwitch } from './ToggleSwitch';
 
@@ -35,13 +36,12 @@ export const SandboxView: React.FC<SandboxViewProps> = ({
 
   const loadRollbacks = async () => {
     try {
-      const res = await fetch('/api/rollback');
-      if (res.ok) {
-        const data = await res.json();
+      const data = await fetchFromHost<{ snapshots?: Array<{ runId: string; targetOrg: string; createdAt: string; files: unknown[] }> }>('/api/rollback');
+      if (data) {
         setRollbacks(Array.isArray(data.snapshots) ? data.snapshots : []);
       }
     } catch {
-      // Ignore in offline/VS Code webview mode
+      // Ignore if host doesn't support rollback snapshots
     }
   };
 
@@ -55,13 +55,12 @@ export const SandboxView: React.FC<SandboxViewProps> = ({
   const handleRollback = async (runId: string, dryRun: boolean) => {
     setRollbackStatus(`${dryRun ? 'Dry-run validating' : 'Rolling back'} ${runId}...`);
     try {
-      const res = await fetch('/api/rollback', {
+      const data = await fetchFromHost<{ message?: string; success?: boolean }>('/api/rollback', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ runId, dryRun }),
       });
-      const data = await res.json();
-      setRollbackStatus(data.message || (res.ok ? 'Succeeded' : 'Failed'));
+      setRollbackStatus(data?.message || (data?.success !== false ? 'Succeeded' : 'Failed'));
     } catch (err) {
       setRollbackStatus(err instanceof Error ? err.message : 'Rollback request failed');
     }

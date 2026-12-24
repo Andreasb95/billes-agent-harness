@@ -19,7 +19,21 @@ export interface AvailableModelMetadata {
   provider: LlmProviderName;
   tier: 'fast' | 'balanced' | 'reasoning';
   contextWindow: number;
+  /** Copilot premium request billing multiplier (e.g. 0, 0.33, 1, 3), when known. */
+  billingMultiplier?: number;
 }
+
+const COPILOT_MULTIPLIERS_FALLBACK: Record<string, number> = {
+  'gpt-4.1': 0,
+  'gpt-4.1-mini': 0,
+  'gpt-4o': 0,
+  'gpt-4o-mini': 0,
+  'claude-haiku-4.5': 0.33,
+  'o4-mini': 0.33,
+  'claude-sonnet-4.5': 1,
+  o3: 1,
+  'claude-opus-4.5': 3,
+};
 
 const CONTEXT_WINDOWS_BY_MODEL: Record<string, number> = {
   'fusion': 200_000,
@@ -108,6 +122,11 @@ export async function fetchAllAvailableModelsWithMetadata(
             seen.add(m.id);
             const rawCtx = (m as { capabilities?: { limits?: { max_context_window_tokens?: number } } })
               ?.capabilities?.limits?.max_context_window_tokens;
+            const rawMultiplier = (m as { billing?: { multiplier?: number } })?.billing?.multiplier;
+            const billingMultiplier =
+              typeof rawMultiplier === 'number' && !Number.isNaN(rawMultiplier)
+                ? rawMultiplier
+                : COPILOT_MULTIPLIERS_FALLBACK[m.id];
             result.push({
               id: m.id,
               label: m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id,
@@ -117,6 +136,7 @@ export async function fetchAllAvailableModelsWithMetadata(
                 typeof rawCtx === 'number' && rawCtx > 0
                   ? rawCtx
                   : CONTEXT_WINDOWS_BY_MODEL[m.id] ?? 128_000,
+              ...(typeof billingMultiplier === 'number' ? { billingMultiplier } : {}),
             });
           }
         }
@@ -133,12 +153,14 @@ export async function fetchAllAvailableModelsWithMetadata(
     for (const opt of STATIC_MODELS_BY_PROVIDER[provider]) {
       if (seen.has(opt.id)) continue;
       seen.add(opt.id);
+      const billingMultiplier = provider === 'copilot' ? COPILOT_MULTIPLIERS_FALLBACK[opt.id] : undefined;
       result.push({
         id: opt.id,
         label: opt.label,
         provider,
         tier: inferTierFromModelId(opt.id, opt.tierHint),
         contextWindow: CONTEXT_WINDOWS_BY_MODEL[opt.id] ?? 128_000,
+        ...(typeof billingMultiplier === 'number' ? { billingMultiplier } : {}),
       });
     }
   }
@@ -182,12 +204,14 @@ export function listAllAvailableModelsWithMetadata(
       seen.add(opt.id);
       const tier: AvailableModelMetadata['tier'] =
         opt.tierHint === 'fast' ? 'fast' : opt.tierHint === 'reasoning' ? 'reasoning' : 'balanced';
+      const billingMultiplier = provider === 'copilot' ? COPILOT_MULTIPLIERS_FALLBACK[opt.id] : undefined;
       result.push({
         id: opt.id,
         label: opt.label,
         provider,
         tier,
         contextWindow: CONTEXT_WINDOWS_BY_MODEL[opt.id] ?? 128_000,
+        ...(typeof billingMultiplier === 'number' ? { billingMultiplier } : {}),
       });
     }
   }

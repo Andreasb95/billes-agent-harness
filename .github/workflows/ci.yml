@@ -11,8 +11,12 @@ permissions:
 
 jobs:
   verify:
-    name: Verify
-    runs-on: ubuntu-latest
+    name: Verify (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -23,4 +27,15 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - run: npm test
-      - run: npm run eval:list
+      - name: Verify no leaked test artifacts in specs/
+        shell: bash
+        run: |
+          if [ -d specs ] && [ -n "$(ls -A specs)" ]; then
+            echo "ERROR: specs/ contains unexpected files after npm test:"
+            ls -la specs
+            exit 1
+          fi
+      - name: Run offline eval replay regression check
+        run: node dist/cli.js eval --replay test/fixtures/sample-recording.json --offline
+      - name: Verify VSIX packaging
+        run: npm run package:vsix

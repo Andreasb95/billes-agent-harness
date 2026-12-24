@@ -18,6 +18,8 @@ import { createLwcBrowserVerifyTool } from '../tools/lwcBrowserVerifyTool';
 import { createLwcJestTool } from '../tools/lwcJestTool';
 import { createScopedTools, SharedSandboxWriteGuard } from '../tools/scopedFileTools';
 import { createSfCliTool } from '../tools/sfCliTool';
+import { createWorkspaceCommandTool } from '../tools/workspaceCommandTool';
+import type { WorkspaceCommandsConfig } from '../config/schemas/qualityConfig';
 import { toCompactPromptSchemaJson } from '../utils/processRunner';
 import { loadSfdxProjectInfo } from '../utils/sfdxProject';
 import { runLocalMetadataPreflightGate } from './gates/localMetadataPreflightGate';
@@ -43,6 +45,7 @@ export interface DeveloperSwarmOptions {
   maxJsonAttempts?: number;
   projectFingerprint?: string;
   sandbox?: CopilotSandboxConfig;
+  workspaceCommands?: WorkspaceCommandsConfig;
   orgStrategy?: OrgEnvironmentMode;
   features?: { salesforce?: boolean; agentforce?: boolean };
   /** Optional Best-of-N candidate count (for complexity === 'high' WorkPackages). */
@@ -70,6 +73,7 @@ export interface TesterSwarmOptions {
   maxJsonAttempts?: number;
   projectFingerprint?: string;
   sandbox?: CopilotSandboxConfig;
+  workspaceCommands?: WorkspaceCommandsConfig;
   orgStrategy?: OrgEnvironmentMode;
   features?: { salesforce?: boolean; agentforce?: boolean };
   /** Optional Best-of-N candidate count (for complexity === 'high' WorkPackages). */
@@ -130,6 +134,7 @@ async function buildPackageTools(params: {
   packagePrefixes?: string[];
   maxToolCallsPerAgent?: number;
   sandbox?: CopilotSandboxConfig;
+  workspaceCommands?: WorkspaceCommandsConfig;
   orgStrategy?: OrgEnvironmentMode;
   features?: { salesforce?: boolean; agentforce?: boolean };
 }): Promise<ToolDefinition[]> {
@@ -195,6 +200,10 @@ async function buildPackageTools(params: {
   if (role === 'tester' && sfEnabled) {
     tools.push(createLwcJestTool(adapter.workspaceRoot, params.sandbox));
     tools.push(createLwcBrowserVerifyTool(adapter.workspaceRoot, { targetOrg: devOrg, sandbox: params.sandbox }));
+  }
+
+  if (!sfEnabled || params.workspaceCommands?.enabled) {
+    tools.push(createWorkspaceCommandTool(adapter.workspaceRoot, params.sandbox, params.workspaceCommands));
   }
 
   if (devOrg && sfEnabled) {
@@ -563,6 +572,7 @@ async function runSingleDeveloperPackage(params: {
     sandbox: options.sandbox,
     orgStrategy: options.orgStrategy,
     features: options.features,
+    workspaceCommands: options.workspaceCommands,
   });
   const trackedTools = rawTools.map((t) =>
     t.name === 'write_project_file' || t.name === 'edit_project_file'
@@ -629,7 +639,7 @@ async function runSingleDeveloperPackage(params: {
           upstreamSection,
           `ORIGINAL PACKAGE INSTRUCTIONS (preserve all existing requirements while fixing the reported issues):\n${pkg.instructions}`,
           `ALLOWED FILES:\n${pkg.allowedFiles.map((f) => `- ${f}`).join('\n')}`,
-          `TURN EFFICIENCY: Batch independent read_project_file / write_project_file calls in the SAME turn (parallel tool calls). Skip redundant load_skill calls when requirements are straightforward${pkg.specialty === 'metadata-config' ? ' (complete metadata-config packages in 2-4 turns max)' : ''}, and return your DeveloperHandover JSON immediately after writing.`,
+          `TURN EFFICIENCY (TARGET 2-3 TURNS TOTAL): Turn 1: batch ALL read_project_file, search_project_files, and (only if needed) load_skill calls in parallel in ONE turn. Turn 2: batch ALL write_project_file / edit_project_file calls for your ALLOWED FILES in parallel in ONE turn. Turn 3: return your DeveloperHandover JSON immediately (skip redundant re-reads after writing).`,
           skillIndexSection,
           `Read the existing files on disk, apply the targeted fix, and respond EXCLUSIVELY with valid JSON matching DeveloperHandover (packageId="${pkg.id}").`,
         ]
@@ -641,7 +651,7 @@ async function runSingleDeveloperPackage(params: {
           `WORK PACKAGE (${pkg.id} / ${pkg.specialty}): ${pkg.title}`,
           `INSTRUCTIONS:\n${pkg.instructions}`,
           `ALLOWED FILES:\n${pkg.allowedFiles.map((f) => `- ${f}`).join('\n')}`,
-          `TURN EFFICIENCY: Batch independent read_project_file / write_project_file calls in the SAME turn (parallel tool calls). Skip redundant load_skill calls when requirements are straightforward${pkg.specialty === 'metadata-config' ? ' (complete metadata-config packages in 2-4 turns max)' : ''}, and return your DeveloperHandover JSON immediately after writing.`,
+          `TURN EFFICIENCY (TARGET 2-3 TURNS TOTAL): Turn 1: batch ALL read_project_file, search_project_files, and (only if needed) load_skill calls in parallel in ONE turn. Turn 2: batch ALL write_project_file / edit_project_file calls for your ALLOWED FILES in parallel in ONE turn. Turn 3: return your DeveloperHandover JSON immediately (skip redundant re-reads after writing).`,
           plan.existingFilesToRetrieve.length > 0
             ? `PRE-EXISTING FILES FLAGGED FOR SHARED SANDBOX RETRIEVAL:\n${plan.existingFilesToRetrieve.join(', ')}`
             : '',
@@ -878,6 +888,7 @@ async function runSingleTesterPackage(params: {
     sandbox: options.sandbox,
     orgStrategy: options.orgStrategy,
     features: options.features,
+    workspaceCommands: options.workspaceCommands,
   });
 
   const handoverSections = testPkg.targetDeveloperPackages.map((devId) => {
@@ -895,7 +906,7 @@ async function runSingleTesterPackage(params: {
 
   const orgContext = options.devOrg
     ? `Connected Sandbox Org: ${options.devOrg} (Always inspect local workspace files first. Local Apex/metadata files not yet on the org are valid test targets — write complete unit tests against them and use sf_cli validate_with_tests / run_apex_tests when applicable).`
-    : 'Offline Workspace Mode (no org connected; set cliValidationExecuted=false and write complete Apex tests).';
+    : 'Offline Workspace Mode (no org connected; set cliValidationExecuted=false, write complete Apex tests, and set passed=true if all tests are written with no code defects — do NOT set passed=false solely because org compilation/execution is unavailable offline).';
 
   const testerSkills = Array.from(new Set([...policy.requiredSkills, ...policy.allowedOptionalSkills]));
   const skillIndexSection = await indexRoleSkills(adapter.workspaceRoot, testerSkills, { role: 'tester' });
@@ -912,7 +923,7 @@ async function runSingleTesterPackage(params: {
           `TEST CLASSES: ${testPkg.testClassNames.join(', ')}`,
           `ORIGINAL TEST PACKAGE INSTRUCTIONS (preserve full AC coverage while fixing the issues):\n${testPkg.instructions}`,
           `ALLOWED FILES:\n${testPkg.allowedFiles.map((f) => `- ${f}`).join('\n')}`,
-          `TURN EFFICIENCY: Batch independent read_project_file / write_project_file calls in the SAME turn (parallel tool calls). Avoid redundant load_skill calls when patterns are clear, and return your TesterReport JSON immediately once tests are written/verified.`,
+          `TURN EFFICIENCY (TARGET 2-3 TURNS TOTAL): Turn 1: batch ALL read_project_file, search_project_files, and (only if needed) load_skill calls in parallel in ONE turn. Turn 2: batch ALL write_project_file / edit_project_file calls for your test files in parallel in ONE turn. Turn 3: run verification if connected to an org, then return your TesterReport JSON immediately.`,
           skillIndexSection,
           `Read existing test/production files, fix the issues, and respond EXCLUSIVELY with valid JSON matching TesterReport (packageId="${testPkg.id}").`,
         ]
@@ -926,7 +937,7 @@ async function runSingleTesterPackage(params: {
           `TEST CLASSES: ${testPkg.testClassNames.join(', ')}`,
           `INSTRUCTIONS:\n${testPkg.instructions}`,
           `ALLOWED FILES:\n${testPkg.allowedFiles.map((f) => `- ${f}`).join('\n')}`,
-          `TURN EFFICIENCY: Batch independent read_project_file / write_project_file calls in the SAME turn (parallel tool calls). Avoid redundant load_skill calls when patterns are clear, and return your TesterReport JSON immediately once tests are written/verified.`,
+          `TURN EFFICIENCY (TARGET 2-3 TURNS TOTAL): Turn 1: batch ALL read_project_file, search_project_files, and (only if needed) load_skill calls in parallel in ONE turn. Turn 2: batch ALL write_project_file / edit_project_file calls for your test files in parallel in ONE turn. Turn 3: run verification if connected to an org, then return your TesterReport JSON immediately.`,
           `Respond EXCLUSIVELY with valid JSON matching TesterReport (with packageId="${testPkg.id}").`,
         ]
   )

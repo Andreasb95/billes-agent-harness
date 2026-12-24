@@ -1,9 +1,19 @@
 import assert from 'node:assert/strict';
+import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import test from 'node:test';
+import test, { after } from 'node:test';
+
+const TEST_SPECS_ROOT = fsSync.mkdtempSync(path.join(os.tmpdir(), 'billes-settings-mcp-specs-'));
+const PREV_SPECS_ROOT = process.env.BILLES_SPECS_ROOT;
+process.env.BILLES_SPECS_ROOT = TEST_SPECS_ROOT;
+after(() => {
+  if (PREV_SPECS_ROOT === undefined) delete process.env.BILLES_SPECS_ROOT;
+  else process.env.BILLES_SPECS_ROOT = PREV_SPECS_ROOT;
+  fsSync.rmSync(TEST_SPECS_ROOT, { recursive: true, force: true });
+});
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import {
@@ -137,11 +147,12 @@ test('MCP config CRUD and testMcpServerConnection work against .mcp.json and Str
 test('Web UI REST API supports /api/mcp CRUD and /api/config feature toggles', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-webui-mcp-'));
   const server = await startWebUiServer(tmpDir, { port: 0, openBrowser: false, skipOrgLookup: true });
+  const authHeaders = { 'X-Billes-Token': server.authToken };
 
   try {
     const putMcp = await fetch(`${server.url}/api/mcp`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         name: 'local-tools',
         transport: 'stdio',
@@ -156,12 +167,12 @@ test('Web UI REST API supports /api/mcp CRUD and /api/config feature toggles', a
     assert.equal(putData.servers.length, 1);
     assert.equal(putData.servers[0].name, 'local-tools');
 
-    const getMcp = await fetch(`${server.url}/api/mcp`);
+    const getMcp = await fetch(`${server.url}/api/mcp`, { headers: authHeaders });
     assert.equal(getMcp.status, 200);
     const getData = (await getMcp.json()) as { servers: Array<{ name: string }> };
     assert.equal(getData.servers.length, 1);
 
-    const delMcp = await fetch(`${server.url}/api/mcp?name=local-tools`, { method: 'DELETE' });
+    const delMcp = await fetch(`${server.url}/api/mcp?name=local-tools`, { method: 'DELETE', headers: authHeaders });
     assert.equal(delMcp.status, 200);
     const delData = (await delMcp.json()) as { deleted: boolean; servers: unknown[] };
     assert.equal(delData.deleted, true);
@@ -171,7 +182,7 @@ test('Web UI REST API supports /api/mcp CRUD and /api/config feature toggles', a
     const cfg = await loadHarnessConfig(tmpDir);
     const postCfg = await fetch(`${server.url}/api/config`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         config: {
           ...cfg,
@@ -407,21 +418,22 @@ test('Web UI /api/chat/files lists workspace files for # mentions', async () => 
   await fs.mkdir(path.join(tmpDir, 'src'), { recursive: true });
   await fs.writeFile(path.join(tmpDir, 'src', 'hello.ts'), 'export const x = 1;\n', 'utf-8');
   const server = await startWebUiServer(tmpDir, { port: 0, openBrowser: false, skipOrgLookup: true });
+  const authHeaders = { 'X-Billes-Token': server.authToken };
 
   try {
-    const res = await fetch(`${server.url}/api/chat/files?q=hello`);
+    const res = await fetch(`${server.url}/api/chat/files?q=hello`, { headers: authHeaders });
     assert.equal(res.status, 200);
     const data = (await res.json()) as { files: string[] };
     assert.ok(data.files.includes('src/hello.ts'));
 
-    const cmdCopilot = await fetch(`${server.url}/api/chat/commands?provider=copilot`);
+    const cmdCopilot = await fetch(`${server.url}/api/chat/commands?provider=copilot`, { headers: authHeaders });
     assert.equal(cmdCopilot.status, 200);
     const copilotData = (await cmdCopilot.json()) as { provider: string; commands: Array<{ command: string }> };
     assert.equal(copilotData.provider, 'copilot');
     assert.ok(copilotData.commands.some((c) => c.command === '/plan'));
     assert.ok(copilotData.commands.some((c) => c.command === '/copilot-sandbox'));
 
-    const cmdAnthropic = await fetch(`${server.url}/api/chat/commands?provider=anthropic`);
+    const cmdAnthropic = await fetch(`${server.url}/api/chat/commands?provider=anthropic`, { headers: authHeaders });
     assert.equal(cmdAnthropic.status, 200);
     const anthropicData = (await cmdAnthropic.json()) as { provider: string; commands: Array<{ command: string }> };
     assert.equal(anthropicData.provider, 'anthropic');

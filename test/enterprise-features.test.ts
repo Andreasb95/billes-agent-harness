@@ -1,8 +1,18 @@
 import assert from 'node:assert/strict';
+import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import test from 'node:test';
+import test, { after } from 'node:test';
+
+const TEST_SPECS_ROOT = fsSync.mkdtempSync(path.join(os.tmpdir(), 'billes-ent-specs-'));
+const PREV_SPECS_ROOT = process.env.BILLES_SPECS_ROOT;
+process.env.BILLES_SPECS_ROOT = TEST_SPECS_ROOT;
+after(() => {
+  if (PREV_SPECS_ROOT === undefined) delete process.env.BILLES_SPECS_ROOT;
+  else process.env.BILLES_SPECS_ROOT = PREV_SPECS_ROOT;
+  fsSync.rmSync(TEST_SPECS_ROOT, { recursive: true, force: true });
+});
 import {
   computeBlastRadius,
   buildLocalDependencyGraph,

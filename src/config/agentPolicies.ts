@@ -98,6 +98,7 @@ export const ROLE_POLICIES: Record<SddRole, RolePolicy> = {
       'write_project_file',
       'edit_project_file',
       'sf_cli',
+      'run_workspace_command',
       'mcp_salesforce-ai-atlas_*',
     ],
     allowedSfOperations: ['retrieve', 'soql_query', 'describe_sobject', 'validate', 'validate_with_tests'],
@@ -124,6 +125,7 @@ export const ROLE_POLICIES: Record<SddRole, RolePolicy> = {
       'sf_cli',
       'run_lwc_jest',
       'verify_lwc_browser',
+      'run_workspace_command',
       'mcp_salesforce-ai-atlas_*',
     ],
     allowedSfOperations: [

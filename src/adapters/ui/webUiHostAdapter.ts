@@ -161,7 +161,11 @@ export class WebUiHostAdapter implements IdeHostAdapter {
       this.pendingGates.set(gateId, (val) => {
         const str = typeof val === 'string' ? val.trim() : '';
         if (!str) {
-          reject(new Error(`No input provided for "${title}".`));
+          if (options?.defaultValue) {
+            resolve(options.defaultValue);
+          } else {
+            reject(new Error(`No input provided for "${title}".`));
+          }
         } else {
           resolve(str);
         }

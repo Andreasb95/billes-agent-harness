@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
-import { Check, MessageSquare, Minimize2, Plus, Trash2, X, XCircle } from 'lucide-react';
+import { Check, ExternalLink, MessageSquare, Minimize2, Plus, Trash2, X, XCircle } from 'lucide-react';
 import {
   ConfiguredProviderOption,
   GateRequestEvent,
@@ -215,6 +215,18 @@ export const GateModal: React.FC<GateModalProps> = ({ gate, activeSpec, minimize
           </div>
 
           <div className="app-modal-footer" id="gateActions">
+            {(gate.prUrl || activeSpec?.prUrl) && (
+              <a
+                href={String(gate.prUrl || activeSpec?.prUrl)}
+                target="_blank"
+                rel="noreferrer"
+                className="btn-secondary btn-sm btn-with-icon"
+                style={{ marginRight: 'auto', textDecoration: 'none' }}
+              >
+                <ExternalLink size={13} strokeWidth={2} aria-hidden="true" />
+                <span>Open Pull Request</span>
+              </a>
+            )}
             {gate.kind === 'approval' && (
               <>
                 <button type="button" className="btn-danger btn-with-icon" onClick={() => onResolve(gate.gateId, false)}>
@@ -313,6 +325,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [useWorktrees, setUseWorktrees] = useState<boolean>(
     qualityConfig?.git?.useWorktrees ?? false
   );
+  const [splitSmallPackages, setSplitSmallPackages] = useState<boolean>(
+    qualityConfig?.swarm?.splitSmallPackages ?? false
+  );
   const [provider, setProvider] = useState<string>(qualityConfig?.provider || 'copilot');
   const [model, setModel] = useState<string>(modelOverride || '');
   const [tierFast, setTierFast] = useState<string>(qualityConfig?.models?.fast || '');
@@ -321,7 +336,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [roleModels, setRoleModels] = useState<Record<string, string>>(qualityConfig?.models?.roles || {});
   const [maxToolCalls, setMaxToolCalls] = useState(qualityConfig?.budgets?.maxToolCallsPerAgent ?? 30);
   const [maxAgentTurns, setMaxAgentTurns] = useState(qualityConfig?.budgets?.maxAgentTurns ?? 25);
-  const [maxCredits, setMaxCredits] = useState(qualityConfig?.budgets?.maxCreditsPerRun ?? 10);
+  const [maxCredits, setMaxCredits] = useState<string>(
+    qualityConfig?.budgets?.maxCreditsPerRun !== undefined && qualityConfig.budgets.maxCreditsPerRun > 0
+      ? String(qualityConfig.budgets.maxCreditsPerRun)
+      : ''
+  );
   const [qualityTools, setQualityTools] = useState(qualityConfig?.reviewer?.qualityTools || []);
   const [opEnabled, setOpEnabled] = useState(Boolean(qualityConfig?.onePassword?.enabled));
   const [opAccount, setOpAccount] = useState(qualityConfig?.onePassword?.account || '');
@@ -338,6 +357,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         enforceLocalPreflight !== (qualityConfig.validation?.enforceLocalMetadataPreflight ?? true) ||
         enforceLwcBrowserQa !== (qualityConfig.validation?.enforceLwcBrowserQa ?? false) ||
         useWorktrees !== (qualityConfig.git?.useWorktrees ?? false) ||
+        splitSmallPackages !== (qualityConfig.swarm?.splitSmallPackages ?? false) ||
         provider !== (qualityConfig.provider || 'copilot') ||
         model !== (modelOverride || '') ||
         tierFast !== (qualityConfig.models?.fast || '') ||
@@ -346,7 +366,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         JSON.stringify(roleModels) !== JSON.stringify(qualityConfig.models?.roles || {}) ||
         Number(maxToolCalls) !== (qualityConfig.budgets?.maxToolCallsPerAgent ?? 30) ||
         Number(maxAgentTurns) !== (qualityConfig.budgets?.maxAgentTurns ?? 25) ||
-        Number(maxCredits) !== (qualityConfig.budgets?.maxCreditsPerRun ?? 10) ||
+        (maxCredits.trim() ? Number(maxCredits) : undefined) !==
+          (qualityConfig.budgets?.maxCreditsPerRun && qualityConfig.budgets.maxCreditsPerRun > 0
+            ? qualityConfig.budgets.maxCreditsPerRun
+            : undefined) ||
         JSON.stringify(qualityTools) !== JSON.stringify(qualityConfig.reviewer?.qualityTools || []) ||
         opEnabled !== Boolean(qualityConfig.onePassword?.enabled) ||
         opAccount !== (qualityConfig.onePassword?.account || '') ||
@@ -363,6 +386,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setEnforceLocalPreflight(qualityConfig.validation?.enforceLocalMetadataPreflight ?? true);
     setEnforceLwcBrowserQa(qualityConfig.validation?.enforceLwcBrowserQa ?? false);
     setUseWorktrees(qualityConfig.git?.useWorktrees ?? false);
+    setSplitSmallPackages(qualityConfig.swarm?.splitSmallPackages ?? false);
     setProvider(qualityConfig.provider || 'copilot');
     setModel(modelOverride || '');
     setTierFast(qualityConfig.models?.fast || '');
@@ -371,7 +395,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setRoleModels(qualityConfig.models?.roles || {});
     setMaxToolCalls(qualityConfig.budgets?.maxToolCallsPerAgent ?? 30);
     setMaxAgentTurns(qualityConfig.budgets?.maxAgentTurns ?? 25);
-    setMaxCredits(qualityConfig.budgets?.maxCreditsPerRun ?? 10);
+    setMaxCredits(
+      qualityConfig.budgets?.maxCreditsPerRun !== undefined && qualityConfig.budgets.maxCreditsPerRun > 0
+        ? String(qualityConfig.budgets.maxCreditsPerRun)
+        : ''
+    );
     setQualityTools(qualityConfig.reviewer?.qualityTools || []);
     setOpEnabled(Boolean(qualityConfig.onePassword?.enabled));
     setOpAccount(qualityConfig.onePassword?.account || '');
@@ -406,6 +434,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           ...(qualityConfig?.git || { worktreesDir: '.harness/worktrees', cleanupWorktreeOnComplete: true }),
           useWorktrees,
         },
+        swarm: {
+          ...(qualityConfig?.swarm || { bestOfN: 1, splitSmallPackages: false }),
+          splitSmallPackages,
+        },
         validation: {
           ...(qualityConfig?.validation || {
             minApexCoveragePct: 75,
@@ -424,12 +456,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           ...(qualityConfig?.budgets || {
             maxToolCallsPerAgent: 30,
             maxAgentTurns: 25,
-            maxCreditsPerRun: 10,
             maxTokensPerRun: 250000,
           }),
           maxToolCallsPerAgent: Number(maxToolCalls) || 30,
           maxAgentTurns: Number(maxAgentTurns) || 25,
-          maxCreditsPerRun: Number(maxCredits) || 10,
+          maxCreditsPerRun:
+            maxCredits.trim() && Number(maxCredits) > 0 ? Number(maxCredits) : undefined,
         },
         reviewer: {
           qualityTools,
@@ -612,7 +644,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     label=""
                   />
                 </div>
-                <div className="cap-toggle-row" style={{ borderBottom: 'none', paddingBottom: 0 }}>
+                <div className="cap-toggle-row">
                   <div>
                     <strong>Git Worktree Isolation</strong>
                     <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
@@ -623,6 +655,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     id="gitWorktreesToggle"
                     checked={useWorktrees}
                     onCheckedChange={setUseWorktrees}
+                    label=""
+                  />
+                </div>
+                <div className="cap-toggle-row" style={{ borderBottom: 'none', paddingBottom: 0 }}>
+                  <div>
+                    <strong>Split Into Smaller Packages</strong>
+                    <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                      Off by default (consolidated packages minimize turns). Enable to split classes/triggers into granular packages — note: this spawns more agent sessions and can significantly increase token usage and AI credits.
+                    </div>
+                    {splitSmallPackages && (
+                      <div style={{ marginTop: 6, fontSize: '0.75rem', color: 'var(--status-warning-text, #f59e0b)' }}>
+                        ⚠ Granular mode active: Expect higher token consumption, more LLM turns, and increased AI credit usage.
+                      </div>
+                    )}
+                  </div>
+                  <ToggleSwitch
+                    id="splitSmallPackagesToggle"
+                    checked={splitSmallPackages}
+                    onCheckedChange={setSplitSmallPackages}
                     label=""
                   />
                 </div>
@@ -778,7 +829,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
             <div style={{ marginTop: 10 }}>
               <label htmlFor="budgetCreditsInput">Max Credits per Run</label>
-              <input id="budgetCreditsInput" type="number" step="0.5" value={maxCredits} onChange={(e) => setMaxCredits(Number(e.target.value))} />
+              <input
+                id="budgetCreditsInput"
+                type="number"
+                step="0.5"
+                min="0"
+                placeholder="Unlimited (no cap)"
+                value={maxCredits}
+                onChange={(e) => setMaxCredits(e.target.value)}
+              />
             </div>
           </div>
         )}

@@ -73,6 +73,7 @@ export async function runBusinessDeveloperStage(
       role: 'user',
       content: [
         'Convert the following stakeholder feature request into a structured ArchitectBrief.',
+        'TURN EFFICIENCY: If you need to inspect existing files, batch all search_project_files / read_project_file calls in ONE single parallel turn, then return your ArchitectBrief JSON immediately on the next turn.',
         `Respond EXCLUSIVELY with valid JSON matching this schema:\n${briefJsonSchema}`,
         `FEATURE REQUEST:\n${effectiveRequest}`,
         attachedSection,
@@ -229,12 +230,17 @@ export async function runArchitectStage(
   ]
     .filter(Boolean)
     .join('\n\n');
+  const splitSmallPackages = Boolean(harnessConfig.swarm?.splitSmallPackages);
+  const archPackagingGuidance = splitSmallPackages
+    ? 'GRANULAR PACKAGE SPLITTING & TURN EFFICIENCY: Split independent components, classes, triggers, flows, and test suites into smaller, focused developerPackages and testPackages (parallelizable by specialty/layer) so failures isolate cleanly to individual packages. Batch all file reads/searches in ONE single parallel turn, then return your SwarmPlan JSON immediately.'
+    : 'PACKAGE CONSOLIDATION & TURN EFFICIENCY: Group tightly coupled files (e.g., Trigger + Handler + Batch, or related test classes) into 1-2 consolidated developerPackages and 1 consolidated testPackage rather than splitting each class into its own package. Only split into multiple packages when domains are genuinely independent (e.g., Apex backend vs LWC frontend vs declarative metadata). Batch all file reads/searches in ONE single parallel turn, then return your SwarmPlan JSON immediately.';
   const archMessages: ChatMessage[] = [
     { role: 'system', content: archSystemPrompt },
     {
       role: 'user',
       content: [
         'Decompose this ArchitectBrief into conflict-free developerPackages and testPackages.',
+        archPackagingGuidance,
         `Respond EXCLUSIVELY with valid JSON matching this schema:\n${swarmPlanJsonSchema}`,
         `ARCHITECT BRIEF:\n${JSON.stringify(brief)}`,
         blastRadiusSection,

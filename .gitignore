@@ -16,3 +16,4 @@ bootstrap.mjs.txt
 .harness/worktrees/
 .harness/chat-sessions/
 specs/
+.sf/

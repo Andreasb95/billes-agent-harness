@@ -132,7 +132,8 @@ test('WebUiHostAdapter resolves approval/input gates and getUiHtml renders both 
 
   const httpHtml = getUiHtml('http');
   const vscodeHtml = getUiHtml('vscode');
-  assert.match(httpHtml, /EventSource\("\/api\/events"\)|EventSource\('\/api\/events'\)/);
+  assert.match(httpHtml, /EventSource\(/);
+  assert.match(httpHtml, /\/api\/events/);
   assert.match(vscodeHtml, /acquireVsCodeApi/);
   assert.match(httpHtml, /contextFilesInput/);
   assert.match(httpHtml, /specList/);
@@ -154,8 +155,9 @@ test('startWebUiServer reports isSalesforceProject and allows switching workspac
   await fs.writeFile(path.join(tmpDir2, 'sfdx-project.json'), '{"packageDirectories":[]}', 'utf8');
 
   const server = await startWebUiServer(tmpDir1, { openBrowser: false, stateFilePath, skipOrgLookup: true });
+  const authHeaders = { 'X-Billes-Token': server.authToken };
   try {
-    const res1 = await fetch(`${server.url}/api/context`);
+    const res1 = await fetch(`${server.url}/api/context`, { headers: authHeaders });
     assert.equal(res1.status, 200);
     const ctx1 = (await res1.json()) as { workspaceRoot: string; isSalesforceProject: boolean };
     assert.equal(ctx1.workspaceRoot, tmpDir1);
@@ -163,7 +165,7 @@ test('startWebUiServer reports isSalesforceProject and allows switching workspac
 
     const res2 = await fetch(`${server.url}/api/workspace`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ workspaceRoot: tmpDir2 }),
     });
     assert.equal(res2.status, 200);
@@ -174,7 +176,7 @@ test('startWebUiServer reports isSalesforceProject and allows switching workspac
 
     const resBad = await fetch(`${server.url}/api/workspace`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ workspaceRoot: path.join(tmpDir2, 'does-not-exist') }),
     });
     assert.equal(resBad.status, 400);
@@ -199,10 +201,11 @@ test('getUiHtml renders upgraded tabs, settings modal, and stop button', () => {
 test('startWebUiServer serves /api/config, /api/cancel, and DELETE /api/spec', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-ui-api-'));
   const server = await startWebUiServer(tmpDir, { openBrowser: false, persistWorkspace: false });
+  const authHeaders = { 'X-Billes-Token': server.authToken };
   try {
     const cfgRes = await fetch(`${server.url}/api/config`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         config: {
           retries: {
@@ -243,10 +246,10 @@ test('startWebUiServer serves /api/config, /api/cancel, and DELETE /api/spec', a
     assert.equal(cfgJson.config.reviewer.qualityTools[0].id, 'sf-code-analyzer');
     assert.equal(cfgJson.modelOverride, 'claude-sonnet-4');
 
-    const cancelRes = await fetch(`${server.url}/api/cancel`, { method: 'POST' });
+    const cancelRes = await fetch(`${server.url}/api/cancel`, { method: 'POST', headers: authHeaders });
     assert.equal(cancelRes.status, 200);
 
-    const delMissing = await fetch(`${server.url}/api/spec?id=nonexistent-spec`, { method: 'DELETE' });
+    const delMissing = await fetch(`${server.url}/api/spec?id=nonexistent-spec`, { method: 'DELETE', headers: authHeaders });
     assert.equal(delMissing.status, 404);
   } finally {
     server.close();
@@ -468,13 +471,14 @@ test('getUiHtml renders Context Window tab, usage bar, startup overlay, skipTest
 test('startWebUiServer exposes evalScenarios in /api/context and serves /api/evals', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-ui-evals-'));
   const server = await startWebUiServer(tmpDir, { openBrowser: false, persistWorkspace: false, skipOrgLookup: true });
+  const authHeaders = { 'X-Billes-Token': server.authToken };
   try {
-    const ctxRes = await fetch(`${server.url}/api/context`);
+    const ctxRes = await fetch(`${server.url}/api/context`, { headers: authHeaders });
     assert.equal(ctxRes.status, 200);
     const ctxJson = (await ctxRes.json()) as { evalScenarios: Array<{ id: string }> };
     assert.equal(ctxJson.evalScenarios.length, 7);
 
-    const evalsRes = await fetch(`${server.url}/api/evals`);
+    const evalsRes = await fetch(`${server.url}/api/evals`, { headers: authHeaders });
     assert.equal(evalsRes.status, 200);
     const evalsJson = (await evalsRes.json()) as { scenarios: Array<{ id: string }> };
     assert.equal(evalsJson.scenarios.length, 7);
@@ -804,7 +808,7 @@ test('startWebUiServer persists Light/Dark theme locally in ui-state.json across
     try {
       const res = await fetch(`${server1.url}/api/theme`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Billes-Token': server1.authToken },
         body: JSON.stringify({ theme: 'light' }),
       });
       assert.equal(res.status, 200);

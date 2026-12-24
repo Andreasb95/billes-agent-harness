@@ -5,6 +5,7 @@ import type {
 } from '../../../config/schemas/modelRoutingConfig';
 import type { RoutingDecision } from '../../../core/modelRouter';
 import type { AvailableModelMetadata } from '../../../providers/providerFactory';
+import { fetchFromHost } from './transport';
 
 export interface RoutingConfigResponse {
   config: ModelRoutingConfig;
@@ -32,47 +33,43 @@ export interface RoutingApiClient {
 }
 
 export async function fetchRoutingConfig(): Promise<RoutingConfigResponse> {
-  const res = await fetch('/api/routing/config');
-  if (!res.ok) {
-    const errBody = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
-    throw new Error(errBody?.error || `HTTP ${res.status}`);
+  const data = await fetchFromHost<RoutingConfigResponse>('/api/routing/config');
+  if (!data) {
+    throw new Error('Failed to load routing configuration.');
   }
-  return (await res.json()) as RoutingConfigResponse;
+  return data;
 }
 
 export async function saveRoutingConfig(
   config: ModelRoutingConfig
 ): Promise<{ config: ModelRoutingConfig }> {
-  const res = await fetch('/api/routing/config', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ config }),
-  });
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const err = new Error(body?.error || `HTTP ${res.status}`) as RoutingApiError;
-    err.status = res.status;
-    if (Array.isArray(body?.issues)) {
-      err.issues = body.issues as RoutingValidationIssue[];
+  try {
+    const data = await fetchFromHost<{ config: ModelRoutingConfig }>('/api/routing/config', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ config }),
+    });
+    if (!data) {
+      throw new Error('Failed to save routing configuration.');
     }
-    throw err;
+    return data;
+  } catch (err: unknown) {
+    throw err as RoutingApiError;
   }
-  return body as { config: ModelRoutingConfig };
 }
 
 export async function simulateRouting(
   payload: SimulateRoutingRequest
 ): Promise<{ decision: RoutingDecision }> {
-  const res = await fetch('/api/routing/simulate', {
+  const data = await fetchFromHost<{ decision: RoutingDecision }>('/api/routing/simulate', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(body?.error || `HTTP ${res.status}`);
+  if (!data) {
+    throw new Error('Failed to simulate model routing.');
   }
-  return body as { decision: RoutingDecision };
+  return data;
 }
 
 export const defaultRoutingApiClient: RoutingApiClient = {

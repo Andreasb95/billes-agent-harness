@@ -146,7 +146,8 @@ async function main() {
     if (args.includes('--http')) {
       const port = Number(getFlagValue(args, '--port') || '3333') || 3333;
       const host = getFlagValue(args, '--host') ?? '127.0.0.1';
-      const handle = await startMcpHttpServer(workspaceRoot, { port, host });
+      const authToken = getFlagValue(args, '--auth-token') ?? process.env.BILLES_MCP_AUTH_TOKEN;
+      const handle = await startMcpHttpServer(workspaceRoot, { port, host, authToken });
       console.log(`Billes Agent Harness MCP 2025-06-18 Streamable HTTP server listening at ${handle.url}`);
       await new Promise<void>((resolve) => {
         const shutdown = () => {

@@ -315,12 +315,14 @@ export class ModelRouter {
       };
     }
 
-    // 2. Escalation State
+    // 2. Escalation State (disabled for execution-only roles: developer & tester)
+    const escalationDisabledForRole = request.role === 'developer' || request.role === 'tester';
     const escalationThreshold = profile.maxRetriesBeforeEscalation ?? 1;
     const shouldEscalate =
-      attemptNumber > escalationThreshold ||
-      Boolean(request.previousAttemptFailed) ||
-      Boolean(request.escalationReason);
+      !escalationDisabledForRole &&
+      (attemptNumber > escalationThreshold ||
+        Boolean(request.previousAttemptFailed) ||
+        Boolean(request.escalationReason));
     if (shouldEscalate) {
       const roleChain = request.role ? profile.roleEscalationChains[request.role] : undefined;
       const chain = roleChain && roleChain.length > 0 ? roleChain : profile.escalationChain;

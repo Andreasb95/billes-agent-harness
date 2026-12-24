@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { fetchFromHost } from '../transport';
 import {
   Maximize2,
   Minimize2,
@@ -70,10 +71,9 @@ export const FloatingAiChat: React.FC<FloatingAiChatProps> = ({
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
-    void fetch(`/api/chat/commands?provider=${encodeURIComponent(activeProvider)}`)
-      .then((r) => r.json())
-      .then((data: { commands?: SlashCommandOption[] }) => {
-        if (!cancelled && Array.isArray(data.commands) && data.commands.length > 0) {
+    void fetchFromHost<{ commands?: SlashCommandOption[] }>(`/api/chat/commands?provider=${encodeURIComponent(activeProvider)}`)
+      .then((data) => {
+        if (!cancelled && data && Array.isArray(data.commands) && data.commands.length > 0) {
           setSlashCommands(data.commands);
         }
       })
@@ -96,7 +96,7 @@ export const FloatingAiChat: React.FC<FloatingAiChatProps> = ({
       }
       setSending(true);
       try {
-        const res = await fetch('/api/chat/compact', {
+        const data = await fetchFromHost<{ summary?: string; error?: string }>('/api/chat/compact', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -104,9 +104,8 @@ export const FloatingAiChat: React.FC<FloatingAiChatProps> = ({
             modelOverride: selectedModel || undefined,
           }),
         });
-        const data = (await res.json()) as { summary?: string; error?: string };
-        if (!res.ok) {
-          throw new Error(data.error || 'Failed to compact conversation');
+        if (!data) {
+          throw new Error('Failed to compact conversation');
         }
         setMessages([
           {
@@ -154,7 +153,13 @@ export const FloatingAiChat: React.FC<FloatingAiChatProps> = ({
     setSending(true);
 
     try {
-      const res = await fetch('/api/chat', {
+      const data = await fetchFromHost<{
+        reply?: string;
+        model?: string;
+        toolsUsed?: Array<{ name: string; ok: boolean }>;
+        usage?: Partial<Omit<SessionChatUsage, 'turns'>>;
+        error?: string;
+      }>('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -166,15 +171,8 @@ export const FloatingAiChat: React.FC<FloatingAiChatProps> = ({
           attachedFiles: payload.attachedFiles,
         }),
       });
-      const data = (await res.json()) as {
-        reply?: string;
-        model?: string;
-        toolsUsed?: Array<{ name: string; ok: boolean }>;
-        usage?: Partial<Omit<SessionChatUsage, 'turns'>>;
-        error?: string;
-      };
-      if (!res.ok) {
-        throw new Error(data.error || 'Chat request failed');
+      if (!data) {
+        throw new Error('Chat request failed');
       }
       if (data.usage) {
         setSessionUsage((prev) => accumulateSessionChatUsage(prev, data.usage));

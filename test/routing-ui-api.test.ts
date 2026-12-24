@@ -1,8 +1,18 @@
 import assert from 'node:assert/strict';
+import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import test from 'node:test';
+import test, { after } from 'node:test';
+
+const TEST_SPECS_ROOT = fsSync.mkdtempSync(path.join(os.tmpdir(), 'billes-routing-api-specs-'));
+const PREV_SPECS_ROOT = process.env.BILLES_SPECS_ROOT;
+process.env.BILLES_SPECS_ROOT = TEST_SPECS_ROOT;
+after(() => {
+  if (PREV_SPECS_ROOT === undefined) delete process.env.BILLES_SPECS_ROOT;
+  else process.env.BILLES_SPECS_ROOT = PREV_SPECS_ROOT;
+  fsSync.rmSync(TEST_SPECS_ROOT, { recursive: true, force: true });
+});
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { ProfileToolbar } from '../src/adapters/ui/react/components/routing/ProfileToolbar';
@@ -16,10 +26,11 @@ import { listAllAvailableModelsWithMetadata } from '../src/providers/providerFac
 test('Routing REST API: GET/PUT /api/routing/config and POST /api/routing/simulate', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-routing-api-'));
   const server = await startWebUiServer(tmpDir, { port: 0, openBrowser: false });
+  const authHeaders = { 'X-Billes-Token': server.authToken };
 
   try {
     // 1. GET /api/routing/config falls back to default config and returns model metadata
-    const getRes = await fetch(`${server.url}/api/routing/config`);
+    const getRes = await fetch(`${server.url}/api/routing/config`, { headers: authHeaders });
     assert.equal(getRes.status, 200);
     const getData = (await getRes.json()) as {
       config: typeof DEFAULT_MODEL_ROUTING_CONFIG;
@@ -32,7 +43,7 @@ test('Routing REST API: GET/PUT /api/routing/config and POST /api/routing/simula
     // 2. PUT /api/routing/config rejects invalid config with 400 + structured issues
     const badRes = await fetch(`${server.url}/api/routing/config`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         config: {
           version: 1,
@@ -53,7 +64,7 @@ test('Routing REST API: GET/PUT /api/routing/config and POST /api/routing/simula
     updated.profiles.balanced.roleDefaults.developer = 'gpt-4.1';
     const putRes = await fetch(`${server.url}/api/routing/config`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ config: updated }),
     });
     assert.equal(putRes.status, 200);
@@ -65,7 +76,7 @@ test('Routing REST API: GET/PUT /api/routing/config and POST /api/routing/simula
     // 4. POST /api/routing/simulate evaluates ModelRouter deterministically
     const simRes1 = await fetch(`${server.url}/api/routing/simulate`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         profile: 'balanced',
         role: 'developer',
@@ -80,10 +91,10 @@ test('Routing REST API: GET/PUT /api/routing/config and POST /api/routing/simula
 
     const simRes2 = await fetch(`${server.url}/api/routing/simulate`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         profile: 'balanced',
-        role: 'developer',
+        role: 'reviewer',
         attemptNumber: 2,
         estimatedTokens: 5000,
       }),
@@ -91,11 +102,11 @@ test('Routing REST API: GET/PUT /api/routing/config and POST /api/routing/simula
     assert.equal(simRes2.status, 200);
     const sim2 = (await simRes2.json()) as { decision: { selectedModel: string; matchedRule: string } };
     assert.equal(sim2.decision.selectedModel, 'claude-opus-4.5');
-    assert.equal(sim2.decision.matchedRule, 'escalation:role:developer');
+    assert.equal(sim2.decision.matchedRule, 'escalation:role:reviewer');
 
     const simRes3 = await fetch(`${server.url}/api/routing/simulate`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         profile: 'balanced',
         role: 'developer',
@@ -186,6 +197,10 @@ test('Frontend routing components: ProfileToolbar dirty/valid save states, RoleR
   assert.match(tableHtml, /200k ctx/);
   assert.match(tableHtml, /Reasoning/);
   assert.match(tableHtml, /Balanced/);
+  assert.match(tableHtml, /0\.33x/);
+  assert.match(tableHtml, /1x/);
+  assert.match(tableHtml, /data-testid="escalation-disabled-developer"/);
+  assert.match(tableHtml, /data-testid="escalation-disabled-tester"/);
 
   // LiveSimulator renders inputs cleanly
   const simHtml = renderToStaticMarkup(

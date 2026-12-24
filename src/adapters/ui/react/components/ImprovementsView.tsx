@@ -39,21 +39,22 @@ type ChangeKind = 'create' | 'update' | 'prompt' | 'guardrail' | 'workflow';
 function getChangeMeta(p: ImprovementProposal): {
   kind: ChangeKind;
   badgeText: string;
+  targetKindLabel: 'Skill' | 'Role' | 'Guardrail' | 'Workflow';
   targetName?: string;
 } {
   if (p.skillAction === 'create') {
-    return { kind: 'create', badgeText: 'New Skill', targetName: p.targetName };
+    return { kind: 'create', badgeText: 'New Skill', targetKindLabel: 'Skill', targetName: p.targetName };
   }
   if (p.skillAction === 'update' || p.targetType === 'skill') {
-    return { kind: 'update', badgeText: 'Skill Update', targetName: p.targetName };
+    return { kind: 'update', badgeText: 'Update Skill', targetKindLabel: 'Skill', targetName: p.targetName };
   }
   if (p.targetType === 'guardrail') {
-    return { kind: 'guardrail', badgeText: 'Guardrail', targetName: p.targetName };
+    return { kind: 'guardrail', badgeText: 'Guardrail', targetKindLabel: 'Guardrail', targetName: p.targetName };
   }
   if (p.targetType === 'workflow') {
-    return { kind: 'workflow', badgeText: 'Workflow', targetName: p.targetName };
+    return { kind: 'workflow', badgeText: 'Workflow', targetKindLabel: 'Workflow', targetName: p.targetName };
   }
-  return { kind: 'prompt', badgeText: 'Agent Prompt', targetName: p.targetName };
+  return { kind: 'prompt', badgeText: 'Role Prompt', targetKindLabel: 'Role', targetName: p.targetName };
 }
 
 function ChangeKindIcon({ kind, size = 14 }: { kind: ChangeKind; size?: number }) {
@@ -324,7 +325,12 @@ export const ImprovementsView: React.FC<ImprovementsViewProps> = ({
                       aria-expanded={isExpanded}
                       onClick={() => setExpandedId(isExpanded ? '' : p.id)}
                     >
-                      <span className={`imp-min-dot ${dotClass}`} aria-hidden="true" />
+                      <span
+                        className={`imp-min-priority-pill ${dotClass}`}
+                        title={`Priority: ${p.priority}`}
+                      >
+                        {p.priority.toUpperCase()}
+                      </span>
                       <div className="imp-min-row-text">
                         <div className="imp-min-title-line">
                           <span className="imp-min-id mono">{shortCode}</span>
@@ -335,7 +341,7 @@ export const ImprovementsView: React.FC<ImprovementsViewProps> = ({
                           </span>
                         </div>
                         <span className="imp-min-meta mono">
-                          {meta.targetName ? `${meta.targetName} · ` : ''}
+                          {meta.targetName ? `${meta.targetKindLabel}: ${meta.targetName} · ` : `${meta.targetKindLabel} · `}
                           {p.source.flowType}
                           {p.source.featureTitle ? ` · ${p.source.featureTitle}` : ''}
                           {p.createdAt ? ` · ${formatShortDate(p.createdAt)}` : ''}
@@ -357,7 +363,8 @@ export const ImprovementsView: React.FC<ImprovementsViewProps> = ({
                               setRejectingId(rejectingId === p.id ? null : p.id);
                             }}
                           >
-                            <X size={14} strokeWidth={2.1} aria-hidden="true" />
+                            <X size={13} strokeWidth={2.2} aria-hidden="true" />
+                            <span>Dismiss</span>
                           </button>
                           <button
                             type="button"
@@ -367,13 +374,20 @@ export const ImprovementsView: React.FC<ImprovementsViewProps> = ({
                                 ? 'Create New Skill'
                                 : p.skillAction === 'update'
                                   ? '+ Add to Existing Skill'
-                                  : 'Approve & Apply'
+                                  : 'Apply'
                             }
                             aria-label={`Approve ${p.title}`}
                             disabled={isBusy}
                             onClick={() => void handleStatusChange(p.id, 'accepted')}
                           >
-                            <Check size={14} strokeWidth={2.3} aria-hidden="true" />
+                            <Check size={13} strokeWidth={2.4} aria-hidden="true" />
+                            <span>
+                              {p.skillAction === 'create'
+                                ? 'Create Skill'
+                                : p.skillAction === 'update'
+                                  ? 'Update Skill'
+                                  : 'Apply'}
+                            </span>
                           </button>
                         </div>
                       )}
@@ -440,7 +454,10 @@ export const ImprovementsView: React.FC<ImprovementsViewProps> = ({
                       {p.proposedChange && (
                         <div className="imp-min-diff-wrap">
                           <div className="imp-min-diff-head">
-                            <span className="mono">Proposed change{meta.targetName ? ` → ${meta.targetName}` : ''}</span>
+                            <span className="mono">
+                              Proposed {meta.targetKindLabel}
+                              {meta.targetName ? ` → ${meta.targetName}` : ''}
+                            </span>
                             <button
                               type="button"
                               className="imp-min-copy-btn"

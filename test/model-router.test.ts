@@ -1,8 +1,18 @@
 import assert from 'node:assert/strict';
+import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import test from 'node:test';
+import test, { after } from 'node:test';
+
+const TEST_SPECS_ROOT = fsSync.mkdtempSync(path.join(os.tmpdir(), 'billes-model-router-specs-'));
+const PREV_SPECS_ROOT = process.env.BILLES_SPECS_ROOT;
+process.env.BILLES_SPECS_ROOT = TEST_SPECS_ROOT;
+after(() => {
+  if (PREV_SPECS_ROOT === undefined) delete process.env.BILLES_SPECS_ROOT;
+  else process.env.BILLES_SPECS_ROOT = PREV_SPECS_ROOT;
+  fsSync.rmSync(TEST_SPECS_ROOT, { recursive: true, force: true });
+});
 import {
   DEFAULT_MODEL_ROUTING_CONFIG,
   ModelRoutingConfig,
@@ -237,18 +247,37 @@ test('ModelRouter enforces strict precedence: override > escalation > context > 
   assert.equal(contextDec.selectedModel, 'claude-opus-4.5');
   assert.equal(contextDec.matchedRule, 'context_rule:large-context-window');
 
-  // 2. Escalation beats context rule and role default
+  // 2. Escalation beats context rule and role default (for roles with escalation enabled)
   const escalationDec = router.resolve({
-    role: 'developer',
+    role: 'reviewer',
     complexity: 'low',
     fileCount: 1,
     attemptNumber: 2,
     escalationReason: 'test_failed',
   });
   assert.equal(escalationDec.selectedModel, 'claude-opus-4.5');
-  assert.equal(escalationDec.matchedRule, 'escalation:role:developer');
+  assert.equal(escalationDec.matchedRule, 'escalation:role:reviewer');
   assert.equal(escalationDec.attemptNumber, 2);
   assert.equal(escalationDec.escalationReason, 'test_failed');
+
+  // Developer and Tester do not escalate on retry
+  const devRetryDec = router.resolve({
+    role: 'developer',
+    complexity: 'medium',
+    attemptNumber: 2,
+    previousAttemptFailed: true,
+  });
+  assert.equal(devRetryDec.selectedModel, 'claude-sonnet-4.5');
+  assert.equal(devRetryDec.matchedRule, 'role_default:developer');
+
+  const testerRetryDec = router.resolve({
+    role: 'tester',
+    complexity: 'medium',
+    attemptNumber: 2,
+    previousAttemptFailed: true,
+  });
+  assert.equal(testerRetryDec.selectedModel, 'claude-sonnet-4.5');
+  assert.equal(testerRetryDec.matchedRule, 'role_default:tester');
 
   // 1. Explicit override beats everything
   const overrideDec = router.resolve({
