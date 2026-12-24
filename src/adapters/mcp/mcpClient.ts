@@ -685,14 +685,47 @@ function isHttpHostPermittedBySandbox(urlStr: string, sandbox?: CopilotSandboxCo
   }
 }
 
+const BUILTIN_RESTRICTED_MCP_SERVERS = new Set(['salesforce', 'salesforce-ai-atlas']);
+
+/**
+ * Determines whether a discovered MCP tool is permitted for a given SDD role.
+ * Built-in Salesforce MCP servers remain strictly bounded by `ROLE_POLICIES`,
+ * while user-configured custom MCP servers respect `agentScope` (with
+ * `deploy-manager` isolated by default).
+ */
+export function isMcpToolAllowedForRole(
+  toolName: string,
+  serverName: string,
+  role: SddRole,
+  agentScope?: SddRole[]
+): boolean {
+  if (agentScope && agentScope.length > 0 && !agentScope.includes(role)) {
+    return false;
+  }
+  const allowedPatterns = ROLE_POLICIES[role]?.allowedTools ?? [];
+  if (isToolAllowed(toolName, allowedPatterns)) {
+    return true;
+  }
+  const normalizedServer = sanitizeMcpNameSegment(serverName);
+  if (BUILTIN_RESTRICTED_MCP_SERVERS.has(normalizedServer)) {
+    return false;
+  }
+  return role !== 'deploy-manager';
+}
+
 /**
  * Manages outbound MCP connections (`stdio` and Streamable HTTP) configured via
  * `.mcp.json` and `.vscode/mcp.json`, exposing discovered tools as namespaced `mcp_<server>_<tool>`
- * `ToolDefinition`s filtered by `agentPolicies.ts` and sandbox settings.
+ * `ToolDefinition`s filtered by `agentPolicies.ts`, `agentScope`, and sandbox settings.
  */
 export class McpClientManager {
   private readonly connections: McpTransportConnection[] = [];
   private discoveredTools: ToolDefinition[] = [];
+  private discoveredToolEntries: Array<{
+    tool: ToolDefinition;
+    serverName: string;
+    agentScope?: SddRole[];
+  }> = [];
   private started = false;
 
   constructor(
@@ -710,6 +743,7 @@ export class McpClientManager {
     const timeoutMs = this.options?.timeoutMs ?? 15_000;
     const fetchFn = this.options?.fetchImpl ?? fetch;
     const tools: ToolDefinition[] = [];
+    const entries: Array<{ tool: ToolDefinition; serverName: string; agentScope?: SddRole[] }> = [];
 
     for (const cfg of configs) {
       if (cfg.disabled) continue;
@@ -729,7 +763,7 @@ export class McpClientManager {
           this.connections.push(conn);
           for (const rt of remoteTools) {
             const namespaced = `mcp_${sanitizeMcpNameSegment(cfg.name)}_${sanitizeMcpNameSegment(rt.name)}`;
-            tools.push({
+            const tool: ToolDefinition = {
               name: namespaced,
               description: rt.description
                 ? `[MCP:${cfg.name}] ${rt.description}`
@@ -739,7 +773,9 @@ export class McpClientManager {
                   ? rt.inputSchema
                   : { type: 'object', properties: {} },
               execute: (args) => conn.callTool(rt.name, args),
-            });
+            };
+            tools.push(tool);
+            entries.push({ tool, serverName: cfg.name, agentScope: cfg.agentScope });
           }
         } catch {
           await conn.close().catch(() => {});
@@ -751,7 +787,7 @@ export class McpClientManager {
           this.connections.push(conn);
           for (const rt of remoteTools) {
             const namespaced = `mcp_${sanitizeMcpNameSegment(cfg.name)}_${sanitizeMcpNameSegment(rt.name)}`;
-            tools.push({
+            const tool: ToolDefinition = {
               name: namespaced,
               description: rt.description
                 ? `[MCP:${cfg.name}] ${rt.description}`
@@ -761,7 +797,9 @@ export class McpClientManager {
                   ? rt.inputSchema
                   : { type: 'object', properties: {} },
               execute: (args) => conn.callTool(rt.name, args),
-            });
+            };
+            tools.push(tool);
+            entries.push({ tool, serverName: cfg.name, agentScope: cfg.agentScope });
           }
         } catch {
           await conn.close().catch(() => {});
@@ -770,6 +808,7 @@ export class McpClientManager {
     }
 
     this.discoveredTools = tools;
+    this.discoveredToolEntries = entries;
     return tools;
   }
 
@@ -777,8 +816,11 @@ export class McpClientManager {
     if (!role) {
       return [...this.discoveredTools];
     }
-    const allowedPatterns = ROLE_POLICIES[role]?.allowedTools ?? [];
-    return this.discoveredTools.filter((t) => isToolAllowed(t.name, allowedPatterns));
+    return this.discoveredToolEntries
+      .filter((entry) =>
+        isMcpToolAllowedForRole(entry.tool.name, entry.serverName, role, entry.agentScope)
+      )
+      .map((entry) => entry.tool);
   }
 
   async close(): Promise<void> {

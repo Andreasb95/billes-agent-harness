@@ -13,6 +13,7 @@ import {
   FlaskConical,
   GripVertical,
   Lock,
+  Plug,
   Rocket,
   RotateCcw,
   Search,
@@ -23,9 +24,17 @@ import {
   Zap,
 } from 'lucide-react';
 import { fetchFromHost } from '../transport';
-import { HarnessConfig, ProviderModelOption, RolePolicySummary, SkillMetaItem } from '../types';
+import {
+  HarnessConfig,
+  McpServerConfigItem,
+  ProviderModelOption,
+  RolePolicySummary,
+  SddRole,
+  SkillMetaItem,
+} from '../types';
 import { MarkdownView } from './MarkdownView';
 import { Select } from './Select';
+import { ToggleSwitch } from './ToggleSwitch';
 
 interface AgentsSkillsViewProps {
   qualityConfig?: HarnessConfig;
@@ -170,6 +179,84 @@ export const AgentsSkillsView: React.FC<AgentsSkillsViewProps> = ({
   );
   const [roleModels, setRoleModels] = useState<Record<string, string>>(qualityConfig?.models?.roles || {});
   const [saving, setSaving] = useState(false);
+
+  // Connected MCP Servers state (synced with /api/mcp)
+  const [mcpServers, setMcpServers] = useState<McpServerConfigItem[]>([]);
+  const [mcpSavingName, setMcpSavingName] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchFromHost<{ servers?: McpServerConfigItem[] }>('/api/mcp')
+      .then((res) => {
+        if (!cancelled && Array.isArray(res?.servers)) {
+          setMcpServers(res.servers);
+        }
+      })
+      .catch(() => {
+        // Optional in SSR / offline views
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const getMcpLockReason = (server: McpServerConfigItem, roleId: SddRole): string | null => {
+    if (server.disabled) {
+      return 'Paused in MCP Servers';
+    }
+    const normalized = server.name.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+    if (normalized === 'salesforce' && roleId !== 'architect') {
+      return 'Locked to Solution Architect by security policy';
+    }
+    if (
+      normalized === 'salesforce-ai-atlas' &&
+      (roleId === 'business-developer' || roleId === 'deploy-manager')
+    ) {
+      return 'Locked by security policy for this role';
+    }
+    if (normalized !== 'salesforce' && normalized !== 'salesforce-ai-atlas' && roleId === 'deploy-manager') {
+      return 'Deploy Manager is isolated from external MCPs';
+    }
+    return null;
+  };
+
+  const getPermittedRolesForServer = (server: McpServerConfigItem): SddRole[] =>
+    FLOW_ROLES.map((r) => r.id as SddRole).filter((r) => !getMcpLockReason({ ...server, disabled: false }, r));
+
+  const isMcpEnabledForRole = (server: McpServerConfigItem, roleId: SddRole): boolean => {
+    if (getMcpLockReason(server, roleId)) return false;
+    const scope = server.agentScope || [];
+    return scope.length === 0 || scope.includes(roleId);
+  };
+
+  const toggleMcpForRole = async (server: McpServerConfigItem, roleId: SddRole, enable: boolean) => {
+    const permitted = getPermittedRolesForServer(server);
+    const currentScope = server.agentScope && server.agentScope.length > 0 ? server.agentScope : permitted;
+    const nextScope = enable
+      ? Array.from(new Set([...currentScope, roleId]))
+      : currentScope.filter((r) => r !== roleId);
+
+    setMcpSavingName(server.name);
+    try {
+      const payload =
+        nextScope.length === 0
+          ? { ...server, agentScope: [], disabled: true }
+          : {
+              ...server,
+              agentScope: nextScope.length === permitted.length ? [] : nextScope,
+            };
+      const res = await fetchFromHost<{ servers?: McpServerConfigItem[] }>('/api/mcp', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (Array.isArray(res?.servers)) {
+        setMcpServers(res.servers);
+      }
+    } finally {
+      setMcpSavingName(null);
+    }
+  };
 
   // Skill Content Preview Modal state
   const [previewSkill, setPreviewSkill] = useState<string | null>(null);
@@ -1283,6 +1370,94 @@ export const AgentsSkillsView: React.FC<AgentsSkillsViewProps> = ({
                           </code>
                         ))}
                       </div>
+                    </div>
+                  )}
+                </div>
+
+                <div
+                  style={{
+                    marginTop: 12,
+                    padding: 10,
+                    borderRadius: 8,
+                    background: 'var(--bg-subtle)',
+                    border: '1px solid var(--border-subtle)',
+                    fontSize: '0.78rem',
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      marginBottom: 8,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700 }}>
+                      <Plug size={13} strokeWidth={2.1} />
+                      <span>Connected MCP Integrations</span>
+                    </div>
+                    <span className="pill" style={{ fontSize: '0.64rem' }}>
+                      Synced with MCP Servers
+                    </span>
+                  </div>
+
+                  {mcpServers.length === 0 ? (
+                    <div style={{ color: 'var(--text-muted)', fontSize: '0.75rem' }}>
+                      No MCP servers configured yet. Add one in the <strong>MCP Servers</strong> tab to connect it to roles.
+                    </div>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      {mcpServers.map((srv) => {
+                        const roleId = activeRole.id as SddRole;
+                        const lockReason = getMcpLockReason(srv, roleId);
+                        const enabled = isMcpEnabledForRole(srv, roleId);
+                        return (
+                          <div
+                            key={srv.name}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 8,
+                              padding: '6px 8px',
+                              borderRadius: 6,
+                              background: 'var(--bg-surface)',
+                              border: '1px solid var(--border-subtle)',
+                            }}
+                          >
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6 }}>
+                                <span>{srv.name}</span>
+                                <span className="pill" style={{ fontSize: '0.62rem' }}>
+                                  {srv.transport}
+                                </span>
+                              </div>
+                              {lockReason && (
+                                <div style={{ color: 'var(--text-muted)', fontSize: '0.7rem', marginTop: 2 }}>
+                                  {lockReason}
+                                </div>
+                              )}
+                            </div>
+                            {lockReason ? (
+                              <span
+                                className="pill"
+                                title={lockReason}
+                                style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: '0.66rem' }}
+                              >
+                                <Lock size={11} />
+                                <span>Locked</span>
+                              </span>
+                            ) : (
+                              <ToggleSwitch
+                                checked={enabled}
+                                disabled={mcpSavingName === srv.name}
+                                label={`Toggle ${srv.name} for ${activeRole.label}`}
+                                onCheckedChange={(checked) => void toggleMcpForRole(srv, roleId, checked)}
+                              />
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
                 </div>

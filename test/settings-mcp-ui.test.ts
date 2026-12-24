@@ -8,6 +8,7 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import {
   deleteMcpServerConfig,
+  isMcpToolAllowedForRole,
   loadAllMcpServerConfigs,
   loadMcpServerConfigs,
   testMcpServerConnection,
@@ -15,6 +16,7 @@ import {
 } from '../src/adapters/mcp/mcpClient';
 import { formatColoredDiff, resolveTerminalChatContextBlocks } from '../src/adapters/cli/terminalChat';
 import { applySuggestionToBuffer } from '../src/adapters/cli/terminalPrompt';
+import { createCopilotCliProvider } from '../src/providers/copilotCliProvider';
 import { FloatingAiChat } from '../src/adapters/ui/react/components/FloatingAiChat';
 import { LauncherView } from '../src/adapters/ui/react/components/LauncherView';
 import { McpServersView } from '../src/adapters/ui/react/components/McpServersView';
@@ -33,19 +35,23 @@ test('HarnessConfig features.salesforce and features.agentforce default true and
     const defaults = getDefaultHarnessConfig();
     assert.equal(defaults.features.salesforce, true);
     assert.equal(defaults.features.agentforce, true);
+    assert.equal(defaults.swarm.splitSmallPackages, false);
 
     const loadedDefault = await loadHarnessConfig(tmpDir);
     assert.equal(loadedDefault.features.salesforce, true);
     assert.equal(loadedDefault.features.agentforce, true);
+    assert.equal(loadedDefault.swarm.splitSmallPackages, false);
 
     await saveHarnessConfig(tmpDir, {
       ...loadedDefault,
       features: { salesforce: false, agentforce: false },
+      swarm: { ...loadedDefault.swarm, splitSmallPackages: true },
     });
 
     const reloaded = await loadHarnessConfig(tmpDir);
     assert.equal(reloaded.features.salesforce, false);
     assert.equal(reloaded.features.agentforce, false);
+    assert.equal(reloaded.swarm.splitSmallPackages, true);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
@@ -213,6 +219,84 @@ test('resolveTerminalChatContextBlocks resolves #config, #mcp, /skill:, and #fil
   }
 });
 
+test('copilotCliProvider omits reasoningEffort for auto model and retries without it if unsupported', async () => {
+  const createConfigs: Array<Record<string, unknown>> = [];
+  const handlers: Array<(ev: { type: string; data?: unknown }) => void> = [];
+  const provider = createCopilotCliProvider({
+    modelOverride: 'auto',
+    timeoutMs: 500,
+    clientFactory: () => ({
+      start: async () => {},
+      stop: async () => [],
+      forceStop: async () => {},
+      listModels: async () => [],
+      createSession: async (cfg) => {
+        createConfigs.push(cfg as Record<string, unknown>);
+        return {
+          on: (fn: (ev: { type: string; data?: unknown }) => void) => {
+            handlers.push(fn);
+            return () => {};
+          },
+          send: async () => {
+            setTimeout(() => {
+              for (const h of handlers) {
+                h({ type: 'assistant.message', data: { content: 'ok' } });
+                h({ type: 'session.idle' });
+              }
+            }, 5);
+            return 'msg-1';
+          },
+          abort: async () => {},
+          destroy: async () => {},
+        } as unknown as Awaited<ReturnType<import('@github/copilot-sdk').CopilotClient['createSession']>>;
+      },
+    }),
+  });
+
+  const out = await provider([{ role: 'user', content: 'hi' }], [], 'reasoning', {
+    reasoningEffort: 'high',
+    sessionKey: 'test-auto',
+  });
+  assert.equal(out, 'ok');
+  assert.equal(createConfigs.length, 1);
+  assert.equal('reasoningEffort' in createConfigs[0], false);
+  await provider.dispose().catch(() => {});
+});
+
+test('isMcpToolAllowedForRole enforces ROLE_POLICIES for built-in servers and respects agentScope for custom MCPs', () => {
+  // Built-in salesforce MCP remains strictly limited to architect
+  assert.equal(isMcpToolAllowedForRole('mcp_salesforce_query', 'salesforce', 'architect'), true);
+  assert.equal(isMcpToolAllowedForRole('mcp_salesforce_query', 'salesforce', 'developer', ['developer']), false);
+  assert.equal(isMcpToolAllowedForRole('mcp_salesforce_query', 'salesforce', 'architect', ['developer']), false);
+
+  // Built-in salesforce-ai-atlas respects both ROLE_POLICIES and agentScope
+  assert.equal(isMcpToolAllowedForRole('mcp_salesforce-ai-atlas_search', 'salesforce-ai-atlas', 'developer'), true);
+  assert.equal(
+    isMcpToolAllowedForRole('mcp_salesforce-ai-atlas_search', 'salesforce-ai-atlas', 'developer', ['reviewer']),
+    false
+  );
+  assert.equal(
+    isMcpToolAllowedForRole('mcp_salesforce-ai-atlas_search', 'salesforce-ai-atlas', 'deploy-manager'),
+    false
+  );
+
+  // Custom MCP server (e.g. github) respects agentScope and keeps deploy-manager isolated
+  assert.equal(isMcpToolAllowedForRole('mcp_github_get_issue', 'github', 'developer'), true);
+  assert.equal(isMcpToolAllowedForRole('mcp_github_get_issue', 'github', 'deploy-manager'), false);
+  assert.equal(
+    isMcpToolAllowedForRole('mcp_github_get_issue', 'github', 'deploy-manager', ['deploy-manager']),
+    false
+  );
+  assert.equal(
+    isMcpToolAllowedForRole('mcp_github_get_issue', 'github', 'developer', ['developer', 'reviewer']),
+    true
+  );
+  assert.equal(
+    isMcpToolAllowedForRole('mcp_github_get_issue', 'github', 'tester', ['developer', 'reviewer']),
+    false
+  );
+});
+
 test('React SSR renders McpServersView and Sidebar MCP navigation entry', () => {
   const mcpHtml = renderToStaticMarkup(
     React.createElement(McpServersView, {
@@ -374,4 +458,82 @@ test('resolveTerminalChatContextBlocks resolves #config, #mcp, /skill:, and #fil
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('copilotCliProvider omits reasoningEffort for auto model and retries without it if unsupported', async () => {
+  const createConfigs: Array<Record<string, unknown>> = [];
+  const handlers: Array<(ev: { type: string; data?: unknown }) => void> = [];
+  const provider = createCopilotCliProvider({
+    modelOverride: 'auto',
+    timeoutMs: 500,
+    clientFactory: () => ({
+      start: async () => {},
+      stop: async () => [],
+      forceStop: async () => {},
+      listModels: async () => [],
+      createSession: async (cfg) => {
+        createConfigs.push(cfg as Record<string, unknown>);
+        return {
+          on: (fn: (ev: { type: string; data?: unknown }) => void) => {
+            handlers.push(fn);
+            return () => {};
+          },
+          send: async () => {
+            setTimeout(() => {
+              for (const h of handlers) {
+                h({ type: 'assistant.message', data: { content: 'ok' } });
+                h({ type: 'session.idle' });
+              }
+            }, 5);
+            return 'msg-1';
+          },
+          abort: async () => {},
+          destroy: async () => {},
+        } as unknown as Awaited<ReturnType<import('@github/copilot-sdk').CopilotClient['createSession']>>;
+      },
+    }),
+  });
+
+  const out = await provider([{ role: 'user', content: 'hi' }], [], 'reasoning', {
+    reasoningEffort: 'high',
+    sessionKey: 'test-auto',
+  });
+  assert.equal(out, 'ok');
+  assert.equal(createConfigs.length, 1);
+  assert.equal('reasoningEffort' in createConfigs[0], false);
+  await provider.dispose().catch(() => {});
+});
+
+test('isMcpToolAllowedForRole enforces ROLE_POLICIES for built-in servers and respects agentScope for custom MCPs', () => {
+  // Built-in salesforce MCP remains strictly limited to architect
+  assert.equal(isMcpToolAllowedForRole('mcp_salesforce_query', 'salesforce', 'architect'), true);
+  assert.equal(isMcpToolAllowedForRole('mcp_salesforce_query', 'salesforce', 'developer', ['developer']), false);
+  assert.equal(isMcpToolAllowedForRole('mcp_salesforce_query', 'salesforce', 'architect', ['developer']), false);
+
+  // Built-in salesforce-ai-atlas respects both ROLE_POLICIES and agentScope
+  assert.equal(isMcpToolAllowedForRole('mcp_salesforce-ai-atlas_search', 'salesforce-ai-atlas', 'developer'), true);
+  assert.equal(
+    isMcpToolAllowedForRole('mcp_salesforce-ai-atlas_search', 'salesforce-ai-atlas', 'developer', ['reviewer']),
+    false
+  );
+  assert.equal(
+    isMcpToolAllowedForRole('mcp_salesforce-ai-atlas_search', 'salesforce-ai-atlas', 'deploy-manager'),
+    false
+  );
+
+  // Custom MCP server (e.g. github) respects agentScope and keeps deploy-manager isolated
+  assert.equal(isMcpToolAllowedForRole('mcp_github_get_issue', 'github', 'developer'), true);
+  assert.equal(isMcpToolAllowedForRole('mcp_github_get_issue', 'github', 'deploy-manager'), false);
+  assert.equal(
+    isMcpToolAllowedForRole('mcp_github_get_issue', 'github', 'deploy-manager', ['deploy-manager']),
+    false
+  );
+  assert.equal(
+    isMcpToolAllowedForRole('mcp_github_get_issue', 'github', 'developer', ['developer', 'reviewer']),
+    true
+  );
+  assert.equal(
+    isMcpToolAllowedForRole('mcp_github_get_issue', 'github', 'tester', ['developer', 'reviewer']),
+    false
+  );
 });
