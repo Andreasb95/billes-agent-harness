@@ -44,16 +44,17 @@ async function captureFileSnapshots(
   workspaceRoot: string,
   relFiles: string[]
 ): Promise<Record<string, string | null>> {
-  const snapshots: Record<string, string | null> = {};
-  for (const rel of relFiles) {
-    const full = path.resolve(workspaceRoot, rel);
-    try {
-      snapshots[rel] = await fs.readFile(full, 'utf-8');
-    } catch {
-      snapshots[rel] = null;
-    }
-  }
-  return snapshots;
+  const entries = await Promise.all(
+    relFiles.map(async (rel) => {
+      const full = path.resolve(workspaceRoot, rel);
+      try {
+        return [rel, await fs.readFile(full, 'utf-8')] as const;
+      } catch {
+        return [rel, null] as const;
+      }
+    })
+  );
+  return Object.fromEntries(entries);
 }
 
 /**
@@ -74,8 +75,9 @@ export async function saveStepCheckpoint(
   const dir = getCheckpointsDir(workspaceRoot, session.id);
   await fs.mkdir(dir, { recursive: true });
 
-  const existing = await listStepCheckpoints(workspaceRoot, session.id);
-  const seq = String(existing.length + 1).padStart(3, '0');
+  const existingEntries = await fs.readdir(dir).catch(() => [] as string[]);
+  const existingCount = existingEntries.filter((e) => e.endsWith('.json')).length;
+  const seq = String(existingCount + 1).padStart(3, '0');
   const tag = opts.packageId ?? opts.role ?? opts.stage;
   const safeTag = tag.replace(/[^a-zA-Z0-9._-]/g, '_');
   const checkpointId = `${seq}-${safeTag}`;
@@ -92,7 +94,7 @@ export async function saveStepCheckpoint(
     ...(opts.packageId ? { packageId: opts.packageId } : {}),
     label: opts.label ?? `Stage ${opts.stage}${opts.packageId ? ` (${opts.packageId})` : opts.role ? ` (${opts.role})` : ''}`,
     createdAt: new Date().toISOString(),
-    sessionSnapshot: JSON.parse(JSON.stringify(session)) as SpecSession,
+    sessionSnapshot: structuredClone(session),
     fileSnapshots,
     ...(session.usageSummary ? { usageSummary: session.usageSummary } : {}),
   };
@@ -116,16 +118,18 @@ export async function listStepCheckpoints(
     return [];
   }
   const jsonFiles = entries.filter((e) => e.endsWith('.json')).sort();
-  const out: StepCheckpoint[] = [];
-  for (const file of jsonFiles) {
-    try {
-      const raw = await fs.readFile(path.join(dir, file), 'utf-8');
-      out.push(JSON.parse(raw) as StepCheckpoint);
-    } catch {
-      // Skip malformed checkpoint file
-    }
-  }
-  return out;
+  const parsed = await Promise.all(
+    jsonFiles.map(async (file): Promise<StepCheckpoint | undefined> => {
+      try {
+        const raw = await fs.readFile(path.join(dir, file), 'utf-8');
+        return JSON.parse(raw) as StepCheckpoint;
+      } catch {
+        // Skip malformed checkpoint file
+        return undefined;
+      }
+    })
+  );
+  return parsed.filter((cp): cp is StepCheckpoint => cp !== undefined);
 }
 
 /**
@@ -166,14 +170,16 @@ export async function restoreStepCheckpoint(
   workspaceRoot: string,
   checkpoint: StepCheckpoint
 ): Promise<SpecSession> {
-  for (const [rel, content] of Object.entries(checkpoint.fileSnapshots)) {
-    const full = path.resolve(workspaceRoot, rel);
-    if (content === null) {
-      await fs.rm(full, { force: true }).catch(() => {});
-    } else {
-      await fs.mkdir(path.dirname(full), { recursive: true });
-      await fs.writeFile(full, content, 'utf-8');
-    }
-  }
-  return JSON.parse(JSON.stringify(checkpoint.sessionSnapshot)) as SpecSession;
+  await Promise.all(
+    Object.entries(checkpoint.fileSnapshots).map(async ([rel, content]) => {
+      const full = path.resolve(workspaceRoot, rel);
+      if (content === null) {
+        await fs.rm(full, { force: true }).catch(() => {});
+      } else {
+        await fs.mkdir(path.dirname(full), { recursive: true });
+        await fs.writeFile(full, content, 'utf-8');
+      }
+    })
+  );
+  return structuredClone(checkpoint.sessionSnapshot);
 }

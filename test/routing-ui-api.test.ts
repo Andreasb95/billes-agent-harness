@@ -18,6 +18,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { ProfileToolbar } from '../src/adapters/ui/react/components/routing/ProfileToolbar';
 import { RoleRoutingTable } from '../src/adapters/ui/react/components/routing/RoleRoutingTable';
 import { LiveSimulator } from '../src/adapters/ui/react/components/routing/LiveSimulator';
+import { validateRoutingDraft } from '../src/adapters/ui/react/components/routing/validateRoutingDraft';
 import { startWebUiServer } from '../src/adapters/ui/webUiServer';
 import { DEFAULT_MODEL_ROUTING_CONFIG } from '../src/config/schemas/modelRoutingConfig';
 import { validateModelRoutingConfigWithIssues } from '../src/config/schemas/modelRoutingSchema';
@@ -231,4 +232,65 @@ test('Frontend routing components: ProfileToolbar dirty/valid save states, RoleR
   if (!validation.success) {
     assert.ok(validation.issues.some((i) => i.path.includes('fallbackChains')));
   }
+});
+
+test('validateRoutingDraft mirrors ModelRoutingConfigSchema rules without Zod', () => {
+  const validRes = validateRoutingDraft(DEFAULT_MODEL_ROUTING_CONFIG);
+  assert.equal(validRes.success, true);
+
+  // Missing defaultProfile
+  const missingDefault = structuredClone(DEFAULT_MODEL_ROUTING_CONFIG);
+  missingDefault.defaultProfile = 'non-existent';
+  const r1 = validateRoutingDraft(missingDefault);
+  assert.equal(r1.success, false);
+  if (!r1.success) assert.ok(r1.issues.some((i) => i.path === 'defaultProfile'));
+
+  // Self-referencing fallback chain
+  const selfRef = structuredClone(DEFAULT_MODEL_ROUTING_CONFIG);
+  selfRef.profiles.balanced.fallbackChains['claude-sonnet-4.5'] = ['claude-sonnet-4.5'];
+  const r2 = validateRoutingDraft(selfRef);
+  assert.equal(r2.success, false);
+  if (!r2.success) assert.ok(r2.issues.some((i) => i.path.includes('fallbackChains') && i.message.includes('cannot reference itself')));
+
+  // Circular fallback chain
+  const circular = structuredClone(DEFAULT_MODEL_ROUTING_CONFIG);
+  circular.profiles.balanced.fallbackChains = {
+    'model-a': ['model-b'],
+    'model-b': ['model-a'],
+  };
+  const r3 = validateRoutingDraft(circular);
+  assert.equal(r3.success, false);
+  if (!r3.success) assert.ok(r3.issues.some((i) => i.message.includes('Circular fallback chain')));
+
+  // minInputTokens > maxInputTokens
+  const badTokens = structuredClone(DEFAULT_MODEL_ROUTING_CONFIG);
+  badTokens.profiles.balanced.contextRules = [
+    {
+      id: 'bad-range',
+      when: { minInputTokens: 50_000, maxInputTokens: 10_000 },
+      targetModel: 'claude-sonnet-4.5',
+    },
+  ];
+  const r4 = validateRoutingDraft(badTokens);
+  assert.equal(r4.success, false);
+  if (!r4.success) assert.ok(r4.issues.some((i) => i.message.includes('minInputTokens')));
+
+  // Whitespace in model ID
+  const wsModel = structuredClone(DEFAULT_MODEL_ROUTING_CONFIG);
+  wsModel.profiles.balanced.globalDefault = 'claude sonnet';
+  const r5 = validateRoutingDraft(wsModel);
+  assert.equal(r5.success, false);
+  if (!r5.success) assert.ok(r5.issues.some((i) => i.path === 'profiles.balanced.globalDefault' && i.message.includes('whitespace')));
+
+  // Missing targetModel and targetTier on context rule
+  const missingTarget = structuredClone(DEFAULT_MODEL_ROUTING_CONFIG);
+  missingTarget.profiles.balanced.contextRules = [
+    {
+      id: 'no-target',
+      when: { minInputTokens: 1000 },
+    },
+  ];
+  const r6 = validateRoutingDraft(missingTarget);
+  assert.equal(r6.success, false);
+  if (!r6.success) assert.ok(r6.issues.some((i) => i.message.includes('targetModel or targetTier')));
 });

@@ -78,11 +78,15 @@ export function formatAttachedFilesSection(files: AttachedContextFile[]): string
 /**
  * Loads a role markdown prompt from the workspace or bundled agent assets.
  */
-export async function readRoleMd(workspaceRoot: string, role: SddRole): Promise<string> {
+export async function readRoleMd(
+  workspaceRoot: string,
+  role: SddRole,
+  preloadedConfig?: HarnessConfig
+): Promise<string> {
   const rolePath = await resolveAgentFile(workspaceRoot, 'roles', `${role}.md`);
   let prompt = await fs.readFile(rolePath, 'utf-8');
   try {
-    const cfg = await loadHarnessConfig(workspaceRoot);
+    const cfg = preloadedConfig ?? (await loadHarnessConfig(workspaceRoot));
     const userRequired = cfg.agents?.roleRequiredSkills?.[role] ?? [];
     if (userRequired.length > 0) {
       const preloaded = await preloadRoleSkills(workspaceRoot, userRequired, { disabledSkills: [] });
@@ -103,14 +107,18 @@ export async function readRoleMd(workspaceRoot: string, role: SddRole): Promise<
 /**
  * Loads all 6 role markdown prompts in parallel.
  */
-export async function loadAllRolePrompts(workspaceRoot: string): Promise<RolePrompts> {
+export async function loadAllRolePrompts(
+  workspaceRoot: string,
+  preloadedConfig?: HarnessConfig
+): Promise<RolePrompts> {
+  const cfg = preloadedConfig ?? (await loadHarnessConfig(workspaceRoot).catch(() => undefined));
   const [businessDeveloper, architect, developer, tester, reviewer, deployManager] = await Promise.all([
-    readRoleMd(workspaceRoot, 'business-developer'),
-    readRoleMd(workspaceRoot, 'architect'),
-    readRoleMd(workspaceRoot, 'developer'),
-    readRoleMd(workspaceRoot, 'tester'),
-    readRoleMd(workspaceRoot, 'reviewer'),
-    readRoleMd(workspaceRoot, 'deploy-manager'),
+    readRoleMd(workspaceRoot, 'business-developer', cfg),
+    readRoleMd(workspaceRoot, 'architect', cfg),
+    readRoleMd(workspaceRoot, 'developer', cfg),
+    readRoleMd(workspaceRoot, 'tester', cfg),
+    readRoleMd(workspaceRoot, 'reviewer', cfg),
+    readRoleMd(workspaceRoot, 'deploy-manager', cfg),
   ]);
   return {
     'business-developer': businessDeveloper,
@@ -445,9 +453,9 @@ export async function initPipelineContext(
 
   await persistSession(adapter, session);
 
-  const [rolePrompts, harnessConfig, skills, fingerprint] = await Promise.all([
-    loadAllRolePrompts(adapter.workspaceRoot),
-    loadHarnessConfig(adapter.workspaceRoot),
+  const harnessConfig = await loadHarnessConfig(adapter.workspaceRoot);
+  const [rolePrompts, skills, fingerprint] = await Promise.all([
+    loadAllRolePrompts(adapter.workspaceRoot, harnessConfig),
     discoverSkills(adapter.workspaceRoot).catch(() => []),
     buildCodebaseFingerprint(adapter.workspaceRoot),
   ]);

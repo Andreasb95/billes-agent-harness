@@ -1,11 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import {
+import type {
   CircuitBreakerConfig,
   ModelRoutingConfig,
   RoutingProfile,
   RoutingValidationIssue,
-  validateModelRoutingConfigWithIssues,
 } from '../../../../../config/schemas/modelRoutingSchema';
+import { validateRoutingDraft } from './validateRoutingDraft';
 import type { AvailableModelMetadata } from '../../../../../providers/providerFactory';
 import {
   RoutingApiClient,
@@ -72,7 +72,7 @@ export const ModelRoutingSettingsPage: React.FC<ModelRoutingSettingsPageProps> =
 
   const validation = useMemo(() => {
     if (!draftConfig) return { success: true as const, issues: [] as RoutingValidationIssue[] };
-    const res = validateModelRoutingConfigWithIssues(draftConfig);
+    const res = validateRoutingDraft(draftConfig);
     return res.success
       ? { success: true as const, issues: [] as RoutingValidationIssue[] }
       : { success: false as const, issues: res.issues };

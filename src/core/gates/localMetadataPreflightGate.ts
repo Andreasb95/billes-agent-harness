@@ -15,6 +15,14 @@ export interface LocalPreflightResult {
 
 const VALID_ENTITY_REGEX = /^&(amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);/;
 
+function countNewlines(text: string, from: number, to: number): number {
+  let count = 0;
+  for (let i = from; i < to; i++) {
+    if (text.charCodeAt(i) === 10) count++;
+  }
+  return count;
+}
+
 /**
  * Lightweight XML well-formedness & Salesforce `<apiVersion>` checker.
  * Catches unescaped `&`, mismatched/unclosed tags, and malformed `<apiVersion>` in <5ms.
@@ -50,6 +58,8 @@ export function validateSalesforceXmlContent(xml: string): { lineNumber?: number
   const stack: Array<{ tag: string; line: number }> = [];
   const tagRegex = /<\?[\s\S]*?\?>|<!DOCTYPE[^>]*>|<(\/?)([A-Za-z_][A-Za-z0-9_.:-]*)(\s[^<>]*?)?(\/?)>/g;
   let match: RegExpExecArray | null;
+  let currentLine = 1;
+  let lastScanIdx = 0;
 
   while ((match = tagRegex.exec(stripped)) !== null) {
     const full = match[0];
@@ -57,7 +67,9 @@ export function validateSalesforceXmlContent(xml: string): { lineNumber?: number
     const isClosing = match[1] === '/';
     const tagName = match[2];
     const isSelfClosing = match[4] === '/';
-    const lineNumber = stripped.slice(0, match.index).split(/\r?\n/).length;
+    currentLine += countNewlines(stripped, lastScanIdx, match.index);
+    lastScanIdx = match.index;
+    const lineNumber = currentLine;
 
     if (isSelfClosing) continue;
 
@@ -92,7 +104,7 @@ export function validateSalesforceXmlContent(xml: string): { lineNumber?: number
   if (apiMatch) {
     const ver = apiMatch[1];
     if (!/^\d+\.\d+$/.test(ver) || Number(ver) < 20) {
-      const lineNumber = stripped.slice(0, apiMatch.index ?? 0).split(/\r?\n/).length;
+      const lineNumber = 1 + countNewlines(stripped, 0, apiMatch.index ?? 0);
       return {
         lineNumber,
         problem: `Invalid <apiVersion>${ver}</apiVersion>: expected format like "62.0".`,

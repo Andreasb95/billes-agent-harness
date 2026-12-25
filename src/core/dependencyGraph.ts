@@ -77,48 +77,53 @@ function addNode(graph: MetadataDependencyGraph, node: MetadataNode): void {
   }
 }
 
+const edgeKeySets = new WeakMap<MetadataDependencyGraph, Set<string>>();
+
+function getEdgeKeySet(graph: MetadataDependencyGraph): Set<string> {
+  let set = edgeKeySets.get(graph);
+  if (!set) {
+    set = new Set<string>();
+    for (const e of graph.edges) {
+      set.add(`${e.from}\0${e.to}\0${e.kind}`);
+    }
+    edgeKeySets.set(graph, set);
+  }
+  return set;
+}
+
 function addEdge(graph: MetadataDependencyGraph, edge: DependencyEdge): void {
   if (edge.from === edge.to) {
     return;
   }
-  const dup = graph.edges.some((e) => e.from === edge.from && e.to === edge.to && e.kind === edge.kind);
-  if (!dup) {
+  const key = `${edge.from}\0${edge.to}\0${edge.kind}`;
+  const keySet = getEdgeKeySet(graph);
+  if (!keySet.has(key)) {
+    keySet.add(key);
     graph.edges.push(edge);
   }
 }
 
-function extractSObjectMentions(content: string): string[] {
-  const matches = new Set<string>();
-  const customMatches = content.match(/\b[A-Za-z][A-Za-z0-9_]*__(?:c|mdt|e|b)\b/g) ?? [];
-  for (const m of customMatches) {
-    matches.add(m);
-  }
-  const stdObjects = [
-    'Account',
-    'Contact',
-    'Opportunity',
-    'Case',
-    'Lead',
-    'Task',
-    'Event',
-    'Order',
-    'OrderItem',
-    'Quote',
-    'Contract',
-    'Asset',
-    'Campaign',
-    'Product2',
-    'Pricebook2',
-    'PricebookEntry',
-    'User',
-  ];
-  for (const std of stdObjects) {
-    if (new RegExp(`\\b${std}\\b`).test(content)) {
-      matches.add(std);
-    }
-  }
-  return Array.from(matches);
-}
+const STD_SOBJECTS = new Set([
+  'Account',
+  'Contact',
+  'Opportunity',
+  'Case',
+  'Lead',
+  'Task',
+  'Event',
+  'Order',
+  'OrderItem',
+  'Quote',
+  'Contract',
+  'Asset',
+  'Campaign',
+  'Product2',
+  'Pricebook2',
+  'PricebookEntry',
+  'User',
+]);
+const CUSTOM_SOBJECT_REGEX = /^[A-Za-z][A-Za-z0-9_]*__(?:c|mdt|e|b)$/;
+const IDENTIFIER_TOKEN_REGEX = /\b[A-Za-z_][A-Za-z0-9_]*\b/g;
 
 export interface AtlasIntelligenceIndex {
   symbols?: Array<{
@@ -256,10 +261,34 @@ export async function buildLocalDependencyGraph(workspaceRoot: string): Promise<
   const apexClassNames = new Set<string>();
   const apexFiles: Array<{ rel: string; name: string; strippedContent: string; isTest: boolean }> = [];
 
+  const fileMatchesTarget = (rel: string): boolean =>
+    rel.endsWith('.cls') ||
+    rel.endsWith('.trigger') ||
+    rel.endsWith('.genAiFunction-meta.xml') ||
+    rel.endsWith('.flow-meta.xml') ||
+    rel.endsWith('.validationRule-meta.xml') ||
+    rel.endsWith('.permissionset-meta.xml') ||
+    /\/lwc\/([^/]+)\/\1\.js$/.test(rel);
+
+  const filesToRead = allFiles.filter(
+    (rel) => fileMatchesTarget(rel) && !rel.endsWith('.validationRule-meta.xml')
+  );
+  const fileContents = new Map<string, string>();
+  const READ_BATCH_SIZE = 32;
+  for (let i = 0; i < filesToRead.length; i += READ_BATCH_SIZE) {
+    const batch = filesToRead.slice(i, i + READ_BATCH_SIZE);
+    const loaded = await Promise.all(
+      batch.map(async (rel) => [rel, await fs.readFile(path.join(workspaceRoot, rel), 'utf-8').catch(() => '')] as const)
+    );
+    for (const [rel, content] of loaded) {
+      fileContents.set(rel, content);
+    }
+  }
+
   for (const rel of allFiles) {
     if (rel.endsWith('.cls')) {
       const name = path.basename(rel, '.cls');
-      const rawContent = await fs.readFile(path.join(workspaceRoot, rel), 'utf-8').catch(() => '');
+      const rawContent = fileContents.get(rel) ?? '';
       const ast = analyzeApexAst(rawContent);
       const isTest = ast.isTestClass || /Test$/i.test(name);
       apexClassNames.add(name);
@@ -273,7 +302,7 @@ export async function buildLocalDependencyGraph(workspaceRoot: string): Promise<
       });
     } else if (rel.endsWith('.trigger')) {
       const name = path.basename(rel, '.trigger');
-      const rawContent = await fs.readFile(path.join(workspaceRoot, rel), 'utf-8').catch(() => '');
+      const rawContent = fileContents.get(rel) ?? '';
       const ast = analyzeApexAst(rawContent);
       const onMatch = ast.strippedSource.match(/\btrigger\s+[A-Za-z0-9_]+\s+on\s+([A-Za-z0-9_]+)/i);
       const sobject = onMatch?.[1];
@@ -291,7 +320,7 @@ export async function buildLocalDependencyGraph(workspaceRoot: string): Promise<
       apexFiles.push({ rel, name: `TRIGGER:${name}`, strippedContent: ast.strippedSource, isTest: false });
     } else if (rel.endsWith('.genAiFunction-meta.xml')) {
       const name = path.basename(rel, '.genAiFunction-meta.xml');
-      const content = await fs.readFile(path.join(workspaceRoot, rel), 'utf-8').catch(() => '');
+      const content = fileContents.get(rel) ?? '';
       addNode(graph, { id: `GenAiFunction:${name}`, name, kind: 'GenAiFunction', filePath: rel });
       const targetMatch = content.match(/<invocationTarget>\s*([^<]+?)\s*<\/invocationTarget>/);
       const typeMatch = content.match(/<invocationTargetType>\s*([^<]+?)\s*<\/invocationTargetType>/);
@@ -308,7 +337,7 @@ export async function buildLocalDependencyGraph(workspaceRoot: string): Promise<
       }
     } else if (rel.endsWith('.flow-meta.xml')) {
       const name = path.basename(rel, '.flow-meta.xml');
-      const content = await fs.readFile(path.join(workspaceRoot, rel), 'utf-8').catch(() => '');
+      const content = fileContents.get(rel) ?? '';
       addNode(graph, { id: `Flow:${name}`, name, kind: 'Flow', filePath: rel });
       for (const m of content.matchAll(/<actionName>([^<]+)<\/actionName>/g)) {
         const clsName = m[1].trim();
@@ -341,7 +370,7 @@ export async function buildLocalDependencyGraph(workspaceRoot: string): Promise<
       }
     } else if (rel.endsWith('.permissionset-meta.xml')) {
       const name = path.basename(rel, '.permissionset-meta.xml');
-      const content = await fs.readFile(path.join(workspaceRoot, rel), 'utf-8').catch(() => '');
+      const content = fileContents.get(rel) ?? '';
       addNode(graph, { id: `PermissionSet:${name}`, name, kind: 'PermissionSet', filePath: rel });
       for (const m of content.matchAll(/<apexClass>([^<]+)<\/apexClass>/g)) {
         const clsName = m[1].trim();
@@ -356,7 +385,7 @@ export async function buildLocalDependencyGraph(workspaceRoot: string): Promise<
     } else if (/\/lwc\/([^/]+)\/\1\.js$/.test(rel)) {
       const m = rel.match(/\/lwc\/([^/]+)\//);
       const name = m?.[1] ?? path.basename(rel, '.js');
-      const content = await fs.readFile(path.join(workspaceRoot, rel), 'utf-8').catch(() => '');
+      const content = fileContents.get(rel) ?? '';
       addNode(graph, { id: `LightningComponentBundle:${name}`, name, kind: 'LightningComponentBundle', filePath: rel });
       for (const imp of content.matchAll(/@salesforce\/apex\/([A-Za-z0-9_]+)\./g)) {
         const clsName = imp[1];
@@ -384,20 +413,23 @@ export async function buildLocalDependencyGraph(workspaceRoot: string): Promise<
       ? `ApexTrigger:${item.name.slice('TRIGGER:'.length)}`
       : `ApexClass:${item.name}`;
 
-    for (const targetClass of apexClassNames) {
-      if (targetClass === item.name) continue;
-      if (new RegExp(`\\b${targetClass}\\b`).test(item.strippedContent)) {
+    const seenTokens = new Set<string>();
+    for (const m of item.strippedContent.matchAll(IDENTIFIER_TOKEN_REGEX)) {
+      const token = m[0];
+      if (seenTokens.has(token)) continue;
+      seenTokens.add(token);
+
+      if (token !== item.name && apexClassNames.has(token)) {
         addEdge(graph, {
           from: fromId,
-          to: `ApexClass:${targetClass}`,
+          to: `ApexClass:${token}`,
           kind: item.isTest ? 'tests' : 'calls',
         });
       }
-    }
-
-    for (const sobj of extractSObjectMentions(item.strippedContent)) {
-      addNode(graph, { id: `SObject:${sobj}`, name: sobj, kind: 'SObject' });
-      addEdge(graph, { from: fromId, to: `SObject:${sobj}`, kind: 'references-object' });
+      if (STD_SOBJECTS.has(token) || CUSTOM_SOBJECT_REGEX.test(token)) {
+        addNode(graph, { id: `SObject:${token}`, name: token, kind: 'SObject' });
+        addEdge(graph, { from: fromId, to: `SObject:${token}`, kind: 'references-object' });
+      }
     }
   }
 
@@ -541,10 +573,10 @@ export function computeBlastRadius(
   }
 
   // Second hop: if a seed is an Apex class, also include tests of its direct callers
-  for (const callerName of callers) {
-    const callerId = `ApexClass:${callerName}`;
+  const callerIds = new Set(Array.from(callers, (c) => `ApexClass:${c}`));
+  if (callerIds.size > 0) {
     for (const edge of graph.edges) {
-      if (edge.to === callerId) {
+      if (callerIds.has(edge.to)) {
         const secondHop = graph.nodes.get(edge.from);
         if (secondHop?.kind === 'ApexClass' && secondHop.isTestClass) {
           impactedTestClasses.add(secondHop.name);

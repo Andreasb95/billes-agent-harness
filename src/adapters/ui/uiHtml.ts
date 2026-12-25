@@ -2,7 +2,22 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { getUiStyles } from './client/styles';
 
+let cachedUiClientScript:
+  | { filePath: string; mtimeMs: number; escapedScript: string }
+  | undefined;
+
 function resolveUiClientScript(): string {
+  if (cachedUiClientScript) {
+    try {
+      const stat = fs.statSync(cachedUiClientScript.filePath);
+      if (stat.mtimeMs === cachedUiClientScript.mtimeMs) {
+        return cachedUiClientScript.escapedScript;
+      }
+    } catch {
+      cachedUiClientScript = undefined;
+    }
+  }
+
   const candidates = [
     path.join(__dirname, 'ui-client.js'),
     path.join(process.cwd(), 'dist', 'ui-client.js'),
@@ -12,7 +27,10 @@ function resolveUiClientScript(): string {
   for (const p of candidates) {
     try {
       if (fs.existsSync(p)) {
-        return fs.readFileSync(p, 'utf-8');
+        const stat = fs.statSync(p);
+        const escapedScript = fs.readFileSync(p, 'utf-8').replace(/<\/script>/gi, '<\\/script>');
+        cachedUiClientScript = { filePath: p, mtimeMs: stat.mtimeMs, escapedScript };
+        return escapedScript;
       }
     } catch {}
   }
@@ -28,7 +46,7 @@ export function getUiHtml(
     initialTheme === 'light' || initialTheme === 'dark' || initialTheme === 'cyberpunk'
       ? JSON.stringify(initialTheme)
       : 'null';
-  const clientScript = resolveUiClientScript().replace(/<\/script>/gi, '<\\/script>');
+  const clientScript = resolveUiClientScript();
   const tokenScript =
     transport === 'http' && authToken
       ? `<script>window.__BILLES_HARNESS_TOKEN__ = ${JSON.stringify(authToken)};</script>\n`

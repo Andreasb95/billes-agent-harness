@@ -162,7 +162,12 @@ export type SpecSummary = Omit<
 
 const LEGACY_SPECS_DIR_NAME = path.join('.harness', 'specs');
 
+let cachedHarnessRoot: string | undefined;
+
 function resolveHarnessRoot(): string {
+  if (cachedHarnessRoot !== undefined) {
+    return cachedHarnessRoot;
+  }
   let dir = __dirname;
   for (let i = 0; i < 6; i++) {
     const pkgPath = path.join(dir, 'package.json');
@@ -170,6 +175,7 @@ function resolveHarnessRoot(): string {
       try {
         const pkg = JSON.parse(fsSync.readFileSync(pkgPath, 'utf-8')) as { name?: string };
         if (pkg.name === 'billes-agent-harness' || pkg.name === 'billes-agent-harness') {
+          cachedHarnessRoot = dir;
           return dir;
         }
       } catch {}
@@ -178,7 +184,8 @@ function resolveHarnessRoot(): string {
     if (parent === dir) break;
     dir = parent;
   }
-  return process.cwd();
+  cachedHarnessRoot = process.cwd();
+  return cachedHarnessRoot;
 }
 
 export function getSpecsRoot(): string {
@@ -287,33 +294,37 @@ export async function listSpecSessions(workspaceRoot: string): Promise<SpecSumma
     return [];
   }
 
-  const sessions: SpecSummary[] = [];
-  for (const file of entries) {
-    if (!file.endsWith('.json')) continue;
-    try {
-      const raw = await fs.readFile(path.join(dir, file), 'utf-8');
-      const parsed = JSON.parse(raw) as SpecSession;
-      sessions.push({
-        id: parsed.id,
-        flowMode: parsed.flowMode,
-        agentRole: parsed.agentRole,
-        featureTitle: parsed.featureTitle,
-        featureRequest: parsed.featureRequest,
-        status: parsed.status,
-        currentStage: parsed.currentStage,
-        devOrg: parsed.devOrg,
-        baseBranch: parsed.baseBranch,
-        featureBranch: parsed.featureBranch,
-        briefApproved: parsed.briefApproved,
-        planApproved: parsed.planApproved,
-        lastError: parsed.lastError,
-        createdAt: parsed.createdAt,
-        updatedAt: parsed.updatedAt,
-      });
-    } catch {
-      // Ignore malformed spec files
-    }
-  }
+  const jsonFiles = entries.filter((file) => file.endsWith('.json'));
+  const loaded = await Promise.all(
+    jsonFiles.map(async (file): Promise<SpecSummary | undefined> => {
+      try {
+        const raw = await fs.readFile(path.join(dir, file), 'utf-8');
+        const parsed = JSON.parse(raw) as SpecSession;
+        return {
+          id: parsed.id,
+          flowMode: parsed.flowMode,
+          agentRole: parsed.agentRole,
+          featureTitle: parsed.featureTitle,
+          featureRequest: parsed.featureRequest,
+          status: parsed.status,
+          currentStage: parsed.currentStage,
+          devOrg: parsed.devOrg,
+          baseBranch: parsed.baseBranch,
+          featureBranch: parsed.featureBranch,
+          briefApproved: parsed.briefApproved,
+          planApproved: parsed.planApproved,
+          lastError: parsed.lastError,
+          createdAt: parsed.createdAt,
+          updatedAt: parsed.updatedAt,
+        };
+      } catch {
+        // Ignore malformed spec files
+        return undefined;
+      }
+    })
+  );
 
-  return sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  return loaded
+    .filter((s): s is SpecSummary => s !== undefined)
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }

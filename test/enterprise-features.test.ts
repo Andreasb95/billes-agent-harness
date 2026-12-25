@@ -94,6 +94,51 @@ test('dependencyGraph builds local metadata graph, computes blast radius, and re
   });
 });
 
+test('dependencyGraph single-pass token scan detects class calls, test edges, and custom/standard SObjects', async () => {
+  await withTempDir(async (ws) => {
+    await fs.writeFile(
+      path.join(ws, 'sfdx-project.json'),
+      JSON.stringify({ packageDirectories: [{ path: 'force-app', default: true }], sourceApiVersion: '62.0' })
+    );
+    const clsDir = path.join(ws, 'force-app/main/default/classes');
+    await fs.mkdir(clsDir, { recursive: true });
+    await fs.writeFile(
+      path.join(clsDir, 'InvoiceHelper.cls'),
+      'public with sharing class InvoiceHelper { public static void calc(List<Invoice__c> items) {} }'
+    );
+    await fs.writeFile(
+      path.join(clsDir, 'InvoiceService.cls'),
+      'public with sharing class InvoiceService { public static void run(Account a) { InvoiceHelper.calc(new List<Invoice__c>()); } }'
+    );
+    await fs.writeFile(
+      path.join(clsDir, 'InvoiceServiceTest.cls'),
+      '@IsTest private class InvoiceServiceTest { @IsTest static void testRun() { InvoiceService.run(new Account()); } }'
+    );
+
+    const graph = await buildLocalDependencyGraph(ws);
+    assert.ok(
+      graph.edges.some(
+        (e) => e.from === 'ApexClass:InvoiceService' && e.to === 'ApexClass:InvoiceHelper' && e.kind === 'calls'
+      )
+    );
+    assert.ok(
+      graph.edges.some(
+        (e) => e.from === 'ApexClass:InvoiceServiceTest' && e.to === 'ApexClass:InvoiceService' && e.kind === 'tests'
+      )
+    );
+    assert.ok(
+      graph.edges.some(
+        (e) => e.from === 'ApexClass:InvoiceService' && e.to === 'SObject:Invoice__c' && e.kind === 'references-object'
+      )
+    );
+    assert.ok(
+      graph.edges.some(
+        (e) => e.from === 'ApexClass:InvoiceService' && e.to === 'SObject:Account' && e.kind === 'references-object'
+      )
+    );
+  });
+});
+
 test('checkpointStore saves per-WorkPackage snapshots and restores workspace files on time-travel resume', async () => {
   await withTempDir(async (ws) => {
     const fileRel = 'force-app/main/default/classes/OrderHelper.cls';
@@ -121,12 +166,22 @@ test('checkpointStore saves per-WorkPackage snapshots and restores workspace fil
       label: 'Developer dev-1',
     });
     assert.equal(cp.packageId, 'dev-1');
+    assert.equal(cp.checkpointId, '001-dev-1');
 
-    // Mutate file after checkpoint
+    // Mutate file after checkpoint and verify sequential checkpoint numbering
     await fs.writeFile(full, 'public with sharing class OrderHelper { /* broken v2 */ }', 'utf-8');
+    const cp2 = await saveStepCheckpoint(ws, session, {
+      stage: 'development-and-test',
+      role: 'developer',
+      packageId: 'dev-2',
+      label: 'Developer dev-2',
+    });
+    assert.equal(cp2.checkpointId, '002-dev-2');
 
     const checkpoints = await listStepCheckpoints(ws, session.id);
-    assert.equal(checkpoints.length, 1);
+    assert.equal(checkpoints.length, 2);
+    assert.equal(checkpoints[0].checkpointId, '001-dev-1');
+    assert.equal(checkpoints[1].checkpointId, '002-dev-2');
 
     const found = await findCheckpointForTarget(ws, session.id, 'dev-1');
     assert.ok(found);

@@ -57,6 +57,9 @@ function escapeWindowsCmdArg(arg: string): string {
   return `"${escaped}"`;
 }
 
+let cachedPathEnv: string | undefined;
+const windowsCmdCache = new Map<string, { kind: 'direct' | 'cmd'; path: string }>();
+
 async function resolveWindowsCommand(command: string): Promise<{ kind: 'direct' | 'cmd'; path: string }> {
   if (path.isAbsolute(command) || command.includes('/') || command.includes('\\')) {
     const lower = command.toLowerCase();
@@ -71,19 +74,34 @@ async function resolveWindowsCommand(command: string): Promise<{ kind: 'direct' 
     return { kind: 'cmd', path: command };
   }
 
-  const pathEntries = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
+  const currentPathEnv = process.env.PATH;
+  if (currentPathEnv !== cachedPathEnv) {
+    windowsCmdCache.clear();
+    cachedPathEnv = currentPathEnv;
+  }
+
+  const cached = windowsCmdCache.get(lower);
+  if (cached) {
+    return cached;
+  }
+
+  const pathEntries = (currentPathEnv ?? '').split(path.delimiter).filter(Boolean);
   for (const dir of pathEntries) {
     const exeCandidate = path.join(dir, `${command}.exe`);
     try {
       await fs.access(exeCandidate);
-      return { kind: 'direct', path: exeCandidate };
+      const resolved = { kind: 'direct' as const, path: exeCandidate };
+      windowsCmdCache.set(lower, resolved);
+      return resolved;
     } catch {}
 
     for (const ext of ['.cmd', '.bat']) {
       const shimCandidate = path.join(dir, `${command}${ext}`);
       try {
         await fs.access(shimCandidate);
-        return { kind: 'cmd', path: shimCandidate };
+        const resolved = { kind: 'cmd' as const, path: shimCandidate };
+        windowsCmdCache.set(lower, resolved);
+        return resolved;
       } catch {}
     }
   }
