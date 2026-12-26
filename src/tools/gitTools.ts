@@ -1,4 +1,5 @@
 import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { z } from 'zod';
 import { ToolDefinition } from '../core/hostAdapter';
@@ -173,6 +174,83 @@ export async function removeGitWorktree(workspaceRoot: string, worktreePath: str
   await execGit(['worktree', 'remove', '--force', absTarget], workspaceRoot).catch(() => {});
   await fs.rm(absTarget, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => {});
   await execGit(['worktree', 'prune'], workspaceRoot).catch(() => {});
+}
+
+export interface WorktreeFileMergeResult {
+  merged: boolean;
+  conflict: boolean;
+  filePath: string;
+  message?: string;
+}
+
+/**
+ * Merges a single relative file from a developer worktree back into `primaryRoot`.
+ * When `previousOwner` is undefined, the file is copied directly.
+ * When another worktree already modified the same file in this round, performs a 3-way
+ * `git merge-file` against HEAD (falling back to conflict detection if non-git or overlapping).
+ */
+export async function mergeWorktreeFile(
+  primaryRoot: string,
+  worktreeRoot: string,
+  relFile: string,
+  previousOwner?: string
+): Promise<WorktreeFileMergeResult> {
+  const normRel = relFile.replace(/\\/g, '/').replace(/^\/+/, '');
+  const srcPath = path.resolve(worktreeRoot, normRel);
+  const dstPath = path.resolve(primaryRoot, normRel);
+
+  const srcContent = await fs.readFile(srcPath, 'utf-8').catch(() => undefined);
+  if (srcContent === undefined) {
+    return { merged: false, conflict: false, filePath: normRel, message: 'Source file not found in worktree.' };
+  }
+
+  if (!previousOwner) {
+    await fs.mkdir(path.dirname(dstPath), { recursive: true });
+    await fs.writeFile(dstPath, srcContent, 'utf-8');
+    return { merged: true, conflict: false, filePath: normRel };
+  }
+
+  const currentDstContent = await fs.readFile(dstPath, 'utf-8').catch(() => undefined);
+  if (currentDstContent === srcContent) {
+    return { merged: true, conflict: false, filePath: normRel };
+  }
+
+  if (!(await isGitRepo(primaryRoot))) {
+    return {
+      merged: false,
+      conflict: true,
+      filePath: normRel,
+      message: `Merge conflict on "${normRel}" between "${previousOwner}" and current worktree (non-git workspace).`,
+    };
+  }
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-merge-'));
+  try {
+    const baseShow = await execGit(['show', `HEAD:${normRel}`], primaryRoot);
+    const baseContent = baseShow.exitCode === 0 ? baseShow.stdout : '';
+    const currentTmp = path.join(tmpDir, 'current');
+    const baseTmp = path.join(tmpDir, 'base');
+    const incomingTmp = path.join(tmpDir, 'incoming');
+
+    await fs.writeFile(currentTmp, currentDstContent ?? '', 'utf-8');
+    await fs.writeFile(baseTmp, baseContent, 'utf-8');
+    await fs.writeFile(incomingTmp, srcContent, 'utf-8');
+
+    const mergeRes = await execGit(['merge-file', '-p', currentTmp, baseTmp, incomingTmp], primaryRoot);
+    if (mergeRes.exitCode === 0) {
+      await fs.mkdir(path.dirname(dstPath), { recursive: true });
+      await fs.writeFile(dstPath, mergeRes.stdout, 'utf-8');
+      return { merged: true, conflict: false, filePath: normRel };
+    }
+    return {
+      merged: false,
+      conflict: true,
+      filePath: normRel,
+      message: `3-way merge conflict on "${normRel}" between "${previousOwner}" and current worktree.`,
+    };
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 export async function createGitWorktree(

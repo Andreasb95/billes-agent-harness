@@ -68,7 +68,7 @@ export function createSwarmPlanSchema(allowedPackagePrefixes: string[] = ['force
       openQuestions: z.array(OpenQuestionSchema).default([]),
       designDecisions: z.array(DesignDecisionSchema).default([]),
       developerPackages: z.array(workPackageSchema).min(1).max(8),
-      testPackages: z.array(testPackageSchema).min(1).max(4),
+      testPackages: z.array(testPackageSchema).max(4).default([]),
     })
     .superRefine(validateSwarmPlanSemantics);
 }

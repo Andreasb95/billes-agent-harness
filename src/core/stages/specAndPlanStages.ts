@@ -232,14 +232,14 @@ export async function runArchitectStage(
     .join('\n\n');
   const splitSmallPackages = Boolean(harnessConfig.swarm?.splitSmallPackages);
   const archPackagingGuidance = splitSmallPackages
-    ? 'GRANULAR PACKAGE SPLITTING & TURN EFFICIENCY: Split independent components, classes, triggers, flows, and test suites into smaller, focused developerPackages and testPackages (parallelizable by specialty/layer) so failures isolate cleanly to individual packages. Batch all file reads/searches in ONE single parallel turn, then return your SwarmPlan JSON immediately.'
-    : 'PACKAGE CONSOLIDATION & TURN EFFICIENCY: Group tightly coupled files (e.g., Trigger + Handler + Batch, or related test classes) into 1-2 consolidated developerPackages and 1 consolidated testPackage rather than splitting each class into its own package. Only split into multiple packages when domains are genuinely independent (e.g., Apex backend vs LWC frontend vs declarative metadata). Batch all file reads/searches in ONE single parallel turn, then return your SwarmPlan JSON immediately.';
+    ? 'GRANULAR PACKAGE SPLITTING & TURN EFFICIENCY: Split independent components, classes, triggers, and flows into smaller, focused developerPackages (parallelizable by specialty/layer) so failures isolate cleanly and each package can run in its own isolated worktree. Leave testPackages as [] (the Coordinator will generate testPackages from the merged developer worktrees and handovers). Batch all file reads/searches in ONE single parallel turn, then return your SwarmPlan JSON immediately.'
+    : 'PACKAGE CONSOLIDATION & TURN EFFICIENCY: Group tightly coupled files (e.g., Trigger + Handler + Batch) into 1-2 consolidated developerPackages rather than splitting each class into its own package. Only split into multiple packages when domains are genuinely independent (e.g., Apex backend vs LWC frontend vs declarative metadata). Leave testPackages as [] (the Coordinator will generate testPackages from the merged developer worktrees and handovers). Batch all file reads/searches in ONE single parallel turn, then return your SwarmPlan JSON immediately.';
   const archMessages: ChatMessage[] = [
     { role: 'system', content: archSystemPrompt },
     {
       role: 'user',
       content: [
-        'Decompose this ArchitectBrief into conflict-free developerPackages and testPackages.',
+        'Decompose this ArchitectBrief into conflict-free developerPackages (leave testPackages as [] so the Coordinator derives them from the merged developer output).',
         archPackagingGuidance,
         `Respond EXCLUSIVELY with valid JSON matching this schema:\n${swarmPlanJsonSchema}`,
         `ARCHITECT BRIEF:\n${JSON.stringify(brief)}`,
@@ -269,9 +269,12 @@ export async function runArchitectStage(
       const devPreview = plan.developerPackages
         .map((p) => `- **${p.title}** (\`${p.id}\`, \`${p.specialty}\`) -> ${p.allowedFiles.join(', ')}`)
         .join('\n');
-      const testPreview = plan.testPackages
-        .map((p) => `- **${p.title}** (\`${p.id}\`, classes: ${p.testClassNames.join(', ')}) -> ${p.allowedFiles.join(', ')}`)
-        .join('\n');
+      const testPreview =
+        plan.testPackages.length > 0
+          ? plan.testPackages
+              .map((p) => `- **${p.title}** (\`${p.id}\`, classes: ${p.testClassNames.join(', ')}) -> ${p.allowedFiles.join(', ')}`)
+              .join('\n')
+          : '- *(Deferred to Coordinator after Developer worktrees are merged)*';
 
       emitText(
         [

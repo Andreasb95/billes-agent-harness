@@ -1,0 +1,218 @@
+import * as path from 'node:path';
+import { DeveloperHandover } from '../../config/schemas/developerHandover';
+import { SwarmPlan, TestPackage, WorkPackage } from '../../config/schemas/swarmPlan';
+import { mergeWorktreeFile } from '../../tools/gitTools';
+import { DeveloperWorktreeResult } from '../swarmScheduler';
+import { DevTestCycleState } from './devTestStage';
+
+export interface WorktreeMergeConflict {
+  filePath: string;
+  pkgA: string;
+  pkgB: string;
+  message: string;
+}
+
+export interface CoordinatorResult {
+  mergedFiles: string[];
+  conflicts: WorktreeMergeConflict[];
+  testPackages: TestPackage[];
+  synthesizedTestPackages: boolean;
+}
+
+function toPascalIdentifier(raw: string): string {
+  const parts = raw
+    .replace(/[^A-Za-z0-9]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  const joined = parts.map((p) => p.charAt(0).toUpperCase() + p.slice(1)).join('');
+  if (!joined) return 'Feature';
+  return /^[A-Za-z]/.test(joined) ? joined : `Sf${joined}`;
+}
+
+function inferClassesDir(files: string[], defaultPrefix: string): string {
+  for (const f of files) {
+    const idx = f.indexOf('/classes/');
+    if (idx !== -1) {
+      return f.slice(0, idx + '/classes/'.length);
+    }
+  }
+  const normPrefix = defaultPrefix.endsWith('/') ? defaultPrefix : `${defaultPrefix}/`;
+  return `${normPrefix}main/default/classes/`;
+}
+
+function extractApexAndTriggerNames(files: string[]): string[] {
+  const names: string[] = [];
+  const seen = new Set<string>();
+  for (const f of files) {
+    const m = f.match(/\/([A-Za-z][A-Za-z0-9_]*)\.(cls|trigger)$/);
+    if (m && !/Test$/i.test(m[1]) && !seen.has(m[1])) {
+      seen.add(m[1]);
+      names.push(m[1]);
+    }
+  }
+  return names;
+}
+
+function extractLwcTestFiles(files: string[]): string[] {
+  const lwcDirs = new Set<string>();
+  for (const f of files) {
+    const m = f.match(/^(.*\/lwc\/([A-Za-z][A-Za-z0-9_]*))\//);
+    if (m) {
+      lwcDirs.add(`${m[1]}/__tests__/${m[2]}.test.js`);
+    }
+  }
+  return Array.from(lwcDirs);
+}
+
+/**
+ * Deterministically builds TestPackages from the merged Developer WorkPackages,
+ * actual delivered files, and DeveloperHandover metadata when the Architect
+ * deferred test planning (`plan.testPackages.length === 0`).
+ */
+export function synthesizeTestPackagesFromDeveloperOutput(params: {
+  plan: SwarmPlan;
+  handovers: DeveloperHandover[];
+  workedFilesByPackage: Map<string, Set<string>>;
+  packagePrefixes?: string[];
+}): TestPackage[] {
+  const { plan, handovers, workedFilesByPackage, packagePrefixes = ['force-app/'] } = params;
+  const defaultPrefix = packagePrefixes[0] ?? 'force-app/';
+  const handoverByPkg = new Map(handovers.map((h) => [h.packageId, h]));
+  const usedTestClasses = new Set<string>();
+  const usedAllowedFiles = new Set<string>(
+    plan.developerPackages.flatMap((p) => p.allowedFiles.map((f) => f.replace(/\\/g, '/')))
+  );
+
+  const testPackages: TestPackage[] = [];
+
+  for (const pkg of plan.developerPackages) {
+    const worked = Array.from(workedFilesByPackage.get(pkg.id) ?? pkg.allowedFiles);
+    const handover = handoverByPkg.get(pkg.id);
+    const allPkgFiles = Array.from(
+      new Set([
+        ...pkg.allowedFiles,
+        ...worked,
+        ...(handover?.filesWritten ?? []),
+      ])
+    ).map((f) => f.replace(/\\/g, '/'));
+
+    const apexNames = extractApexAndTriggerNames(allPkgFiles);
+    const lwcTests = extractLwcTestFiles(allPkgFiles);
+    const classesDir = inferClassesDir(allPkgFiles, defaultPrefix);
+
+    const baseName = apexNames[0]
+      ? `${apexNames[0]}Test`
+      : `${toPascalIdentifier(pkg.id.replace(/^wp-/, ''))}Test`;
+
+    let testClassName = baseName.slice(0, 40);
+    let suffix = 2;
+    while (usedTestClasses.has(testClassName)) {
+      testClassName = `${baseName.slice(0, 37)}_${suffix++}`;
+    }
+    usedTestClasses.add(testClassName);
+
+    const clsPath = `${classesDir}${testClassName}.cls`;
+    const metaPath = `${classesDir}${testClassName}.cls-meta.xml`;
+    const candidateAllowed = [clsPath, metaPath, ...lwcTests].filter((f) => !usedAllowedFiles.has(f));
+    for (const f of candidateAllowed) {
+      usedAllowedFiles.add(f);
+    }
+
+    if (candidateAllowed.length === 0) {
+      continue;
+    }
+
+    const handoverNotes: string[] = [];
+    if (handover?.summary) handoverNotes.push(`Developer summary: ${handover.summary}`);
+    if (handover?.entryPoints.length) handoverNotes.push(`Entry points: ${handover.entryPoints.join(', ')}`);
+    if (handover?.mockableCollaborators.length) {
+      handoverNotes.push(`Mockable collaborators: ${handover.mockableCollaborators.join(', ')}`);
+    }
+    if (handover?.notesForTester) handoverNotes.push(`Notes for Tester: ${handover.notesForTester}`);
+
+    const tpId = `tp-${pkg.id.replace(/^wp-/, '')}`;
+    testPackages.push({
+      id: tpId,
+      title: `Verify ${pkg.title}`,
+      instructions: [
+        `Write and run unit/integration tests covering developer package "${pkg.id}" (${pkg.title}).`,
+        `Delivered files: ${allPkgFiles.join(', ')}.`,
+        ...handoverNotes,
+      ].join(' '),
+      targetDeveloperPackages: [pkg.id],
+      testClassNames: [testClassName],
+      allowedFiles: candidateAllowed,
+    });
+  }
+
+  return testPackages;
+}
+
+/**
+ * Coordinator stage: merges all isolated developer worktrees back into the primary
+ * workspace, detects any merge conflicts, and synthesizes `testPackages` from the
+ * actual delivered files and handovers if not already defined.
+ */
+export async function coordinateDeveloperWorktrees(params: {
+  primaryWorkspaceRoot: string;
+  plan: SwarmPlan;
+  state: DevTestCycleState;
+  worktreeResults: DeveloperWorktreeResult[];
+  handovers: DeveloperHandover[];
+  packagePrefixes?: string[];
+}): Promise<CoordinatorResult> {
+  const { primaryWorkspaceRoot, plan, state, worktreeResults, handovers, packagePrefixes } = params;
+  const mergedOwnerByFile = new Map<string, string>();
+  const mergedFiles: string[] = [];
+  const conflicts: WorktreeMergeConflict[] = [];
+
+  try {
+    for (const wt of worktreeResults) {
+      const pkgWorked = state.developerWorkedFilesByPackage.get(wt.packageId) ?? new Set<string>();
+      for (const relFile of wt.writtenFiles) {
+        const normRel = relFile.replace(/\\/g, '/').replace(/^\/+/, '');
+        const previousOwner = mergedOwnerByFile.get(normRel);
+        const res = await mergeWorktreeFile(primaryWorkspaceRoot, wt.worktreeRoot, normRel, previousOwner);
+        if (res.conflict) {
+          conflicts.push({
+            filePath: normRel,
+            pkgA: previousOwner ?? 'unknown',
+            pkgB: wt.packageId,
+            message: res.message ?? `Merge conflict on "${normRel}".`,
+          });
+        } else if (res.merged) {
+          mergedOwnerByFile.set(normRel, wt.packageId);
+          mergedFiles.push(normRel);
+          state.createdFiles.add(normRel);
+          pkgWorked.add(normRel);
+        }
+      }
+      state.developerWorkedFilesByPackage.set(wt.packageId, pkgWorked);
+    }
+  } finally {
+    await Promise.all(worktreeResults.map((wt) => wt.cleanup().catch(() => {})));
+  }
+
+  let testPackages = plan.testPackages;
+  let synthesizedTestPackages = false;
+
+  if (testPackages.length === 0) {
+    testPackages = synthesizeTestPackagesFromDeveloperOutput({
+      plan,
+      handovers,
+      workedFilesByPackage: state.developerWorkedFilesByPackage,
+      packagePrefixes,
+    });
+    plan.testPackages = testPackages;
+    state.activeTestPackages = testPackages;
+    synthesizedTestPackages = true;
+  }
+
+  return {
+    mergedFiles: Array.from(new Set(mergedFiles)),
+    conflicts,
+    testPackages,
+    synthesizedTestPackages,
+  };
+}

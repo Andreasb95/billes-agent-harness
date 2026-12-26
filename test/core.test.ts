@@ -28,6 +28,11 @@ import {
 } from '../src/config/schemas/qualityConfig.ts';
 import { ReviewVerdictSchema } from '../src/config/schemas/reviewVerdict.ts';
 import { SwarmPlanSchema, TestPackage, WorkPackage } from '../src/config/schemas/swarmPlan.ts';
+import {
+  coordinateDeveloperWorktrees,
+  synthesizeTestPackagesFromDeveloperOutput,
+} from '../src/core/stages/coordinatorStage.ts';
+import { createDevTestCycleState } from '../src/core/stages/devTestStage.ts';
 import { TesterReportSchema } from '../src/config/schemas/testerReport.ts';
 import {
   addImprovementProposals,
@@ -1372,5 +1377,133 @@ test('agents config disables skills and appends project-specific roleInstruction
     assert.ok(devPrompt.includes('Always use Nebula Logger in Apex classes.'));
   } finally {
     await fs.rm(tmpWs, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 }).catch(() => {});
+  }
+});
+
+test('SwarmPlanSchema allows empty testPackages and Coordinator merges worktrees and synthesizes TestPackages', async () => {
+  const plan = SwarmPlanSchema.parse({
+    architectureSummary: 'Service and trigger split into independent developer packages.',
+    complexity: 'medium',
+    complexityRationale: 'Two independent components.',
+    suggestedBranchName: 'feature/coord-test',
+    detectedMockingPattern: 'System.StubProvider',
+    developerPackages: [
+      {
+        id: 'wp-service',
+        specialty: 'apex-backend',
+        title: 'Account Tier Service',
+        instructions: 'Implement AccountTierService class.',
+        allowedFiles: [
+          'force-app/main/default/classes/AccountTierService.cls',
+          'force-app/main/default/classes/AccountTierService.cls-meta.xml',
+        ],
+        dependsOn: [],
+      },
+      {
+        id: 'wp-lwc',
+        specialty: 'lwc-frontend',
+        title: 'Tier Badge LWC',
+        instructions: 'Implement tierBadge LWC component.',
+        allowedFiles: [
+          'force-app/main/default/lwc/tierBadge/tierBadge.js',
+          'force-app/main/default/lwc/tierBadge/tierBadge.js-meta.xml',
+        ],
+        dependsOn: ['wp-service'],
+      },
+    ],
+    testPackages: [],
+  });
+  assert.equal(plan.testPackages.length, 0);
+
+  const primaryRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-coord-primary-'));
+  const wt1 = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-coord-wt1-'));
+  const wt2 = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-coord-wt2-'));
+  let wt1Cleaned = false;
+  let wt2Cleaned = false;
+
+  try {
+    await fs.mkdir(path.join(wt1, 'force-app/main/default/classes'), { recursive: true });
+    await fs.writeFile(
+      path.join(wt1, 'force-app/main/default/classes/AccountTierService.cls'),
+      'public class AccountTierService {}',
+      'utf-8'
+    );
+    await fs.writeFile(
+      path.join(wt1, 'force-app/main/default/classes/AccountTierService.cls-meta.xml'),
+      '<ApexClass xmlns="http://soap.sforce.com/2006/04/metadata"><apiVersion>62.0</apiVersion></ApexClass>',
+      'utf-8'
+    );
+
+    await fs.mkdir(path.join(wt2, 'force-app/main/default/lwc/tierBadge'), { recursive: true });
+    await fs.writeFile(
+      path.join(wt2, 'force-app/main/default/lwc/tierBadge/tierBadge.js'),
+      'export default class TierBadge {}',
+      'utf-8'
+    );
+
+    const state = createDevTestCycleState(plan, undefined, new Set());
+    const result = await coordinateDeveloperWorktrees({
+      primaryWorkspaceRoot: primaryRoot,
+      plan,
+      state,
+      worktreeResults: [
+        {
+          packageId: 'wp-service',
+          worktreeRoot: wt1,
+          isGitWorktree: false,
+          writtenFiles: [
+            'force-app/main/default/classes/AccountTierService.cls',
+            'force-app/main/default/classes/AccountTierService.cls-meta.xml',
+          ],
+          cleanup: async () => {
+            wt1Cleaned = true;
+          },
+        },
+        {
+          packageId: 'wp-lwc',
+          worktreeRoot: wt2,
+          isGitWorktree: false,
+          writtenFiles: ['force-app/main/default/lwc/tierBadge/tierBadge.js'],
+          cleanup: async () => {
+            wt2Cleaned = true;
+          },
+        },
+      ],
+      handovers: [
+        {
+          packageId: 'wp-service',
+          status: 'completed',
+          summary: 'Implemented AccountTierService.',
+          filesWritten: ['force-app/main/default/classes/AccountTierService.cls'],
+          entryPoints: ['AccountTierService.assignTier'],
+          mockableCollaborators: [],
+          fixedClaims: [],
+          blockers: [],
+          notesForTester: 'Verify tier assignment.',
+        },
+      ],
+      packagePrefixes: ['force-app/'],
+    });
+
+    assert.equal(wt1Cleaned, true);
+    assert.equal(wt2Cleaned, true);
+    assert.equal(result.conflicts.length, 0);
+    assert.equal(result.mergedFiles.length, 3);
+    assert.equal(result.synthesizedTestPackages, true);
+    assert.equal(result.testPackages.length, 2);
+    assert.equal(result.testPackages[0].id, 'tp-service');
+    assert.deepEqual(result.testPackages[0].testClassNames, ['AccountTierServiceTest']);
+    assert.ok(result.testPackages[0].allowedFiles.includes('force-app/main/default/classes/AccountTierServiceTest.cls'));
+    assert.ok(result.testPackages[1].allowedFiles.includes('force-app/main/default/lwc/tierBadge/__tests__/tierBadge.test.js'));
+
+    const mergedApex = await fs.readFile(
+      path.join(primaryRoot, 'force-app/main/default/classes/AccountTierService.cls'),
+      'utf-8'
+    );
+    assert.equal(mergedApex, 'public class AccountTierService {}');
+  } finally {
+    await fs.rm(primaryRoot, { recursive: true, force: true }).catch(() => {});
+    await fs.rm(wt1, { recursive: true, force: true }).catch(() => {});
+    await fs.rm(wt2, { recursive: true, force: true }).catch(() => {});
   }
 });

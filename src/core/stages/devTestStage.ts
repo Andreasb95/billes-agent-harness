@@ -13,9 +13,10 @@ import { saveStepCheckpoint } from '../checkpointStore';
 import { routeFailuresToPackages } from '../gates/errorRouter';
 import { runLocalMetadataPreflightGate } from '../gates/localMetadataPreflightGate';
 import { runSalesforceValidationGate, ValidationGateResult } from '../gates/salesforceValidationGate';
-import { runDeveloperSwarm, runTesterSwarm } from '../swarmScheduler';
+import { runDeveloperSwarm, runTesterSwarm, DeveloperWorktreeResult } from '../swarmScheduler';
 import { assertNotAborted } from '../telemetry';
 import { resolveDeveloperBlockers } from './blockerResolutionStage';
+import { coordinateDeveloperWorktrees, synthesizeTestPackagesFromDeveloperOutput } from './coordinatorStage';
 import { SpecSession } from '../specStore';
 import { PipelineContext, persistSession } from './pipelineHelpers';
 
@@ -181,6 +182,7 @@ export async function runDevTestValidationCycle(
 
     if (state.activeDevPackages.length > 0) {
       const roundHandovers: DeveloperHandover[] = [];
+      const worktreeResults: DeveloperWorktreeResult[] = [];
       const roundSummaries = await runDeveloperSwarm(
         state.activeDevPackages,
         brief,
@@ -203,6 +205,8 @@ export async function runDevTestValidationCycle(
           workspaceCommands: harnessConfig.workspaceCommands,
           orgStrategy: harnessConfig.orgStrategy,
           features: harnessConfig.features,
+          usePackageWorktrees: true,
+          worktreeResults,
           bestOfN: harnessConfig.swarm?.bestOfN,
           cycle,
         }
@@ -214,6 +218,48 @@ export async function runDevTestValidationCycle(
         state.developerHandovers = roundHandovers;
         session.developerHandovers = roundHandovers;
       }
+
+      const coordResult = await coordinateDeveloperWorktrees({
+        primaryWorkspaceRoot: adapter.workspaceRoot,
+        plan,
+        state,
+        worktreeResults,
+        handovers: roundHandovers,
+        packagePrefixes: sfdxInfo.packagePrefixes,
+      });
+      if (coordResult.mergedFiles.length > 0) {
+        adapter.streamText(
+          `- **Coordinator** merged ${coordResult.mergedFiles.length} file(s) from ${worktreeResults.length} developer worktree(s).\n`
+        );
+      }
+      if (coordResult.synthesizedTestPackages) {
+        session.plan = plan;
+        adapter.streamText(
+          `- **Coordinator** synthesized ${coordResult.testPackages.length} test package(s) from merged developer deliverables.\n`
+        );
+      }
+      if (coordResult.conflicts.length > 0) {
+        if (cycle < maxCycles) {
+          const conflictFeedback = new Map<string, string[]>();
+          const affectedIds = new Set<string>();
+          for (const c of coordResult.conflicts) {
+            for (const id of [c.pkgA, c.pkgB]) {
+              affectedIds.add(id);
+              conflictFeedback.set(id, [...(conflictFeedback.get(id) ?? []), c.message]);
+            }
+          }
+          state.activeDevPackages = plan.developerPackages.filter((p) => affectedIds.has(p.id));
+          state.devFeedbackByPackage = conflictFeedback;
+          adapter.streamText(
+            `\n> **Coordinator Merge Conflict:** Routing ${coordResult.conflicts.length} conflict(s) back to developers.\n`
+          );
+          continue;
+        }
+        throw new Error(
+          `Coordinator worktree merge conflict(s): ${coordResult.conflicts.map((c) => c.message).join('; ')}`
+        );
+      }
+
       syncCycleStateToSession(state, session);
       await persistSession(adapter, session);
       for (const pkg of state.activeDevPackages) {
@@ -354,6 +400,21 @@ export async function runDevTestValidationCycle(
     if (skipTests) {
       adapter.streamText('\n**skipTests enabled** — skipping Tester swarm and Apex test execution.\n');
       return;
+    }
+
+    if (state.activeTestPackages.length === 0 && plan.testPackages.length === 0) {
+      const synthesized = synthesizeTestPackagesFromDeveloperOutput({
+        plan,
+        handovers: state.developerHandovers,
+        workedFilesByPackage: state.developerWorkedFilesByPackage,
+        packagePrefixes: sfdxInfo.packagePrefixes,
+      });
+      if (synthesized.length > 0) {
+        plan.testPackages = synthesized;
+        session.plan = plan;
+        state.activeTestPackages = synthesized;
+        await persistSession(adapter, session);
+      }
     }
 
     // Handover to Tester Swarm

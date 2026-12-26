@@ -30,6 +30,14 @@ import { discoverSkills, indexRoleSkills } from './skillLoader';
 import { generateValidatedJson } from './stages/pipelineHelpers';
 import { assertNotAborted, wrapToolsWithTelemetry } from './telemetry';
 
+export interface DeveloperWorktreeResult {
+  packageId: string;
+  worktreeRoot: string;
+  isGitWorktree: boolean;
+  writtenFiles: string[];
+  cleanup: () => Promise<void>;
+}
+
 export interface DeveloperSwarmOptions {
   devOrg?: string;
   retrievedFiles: Set<string>;
@@ -48,6 +56,10 @@ export interface DeveloperSwarmOptions {
   workspaceCommands?: WorkspaceCommandsConfig;
   orgStrategy?: OrgEnvironmentMode;
   features?: { salesforce?: boolean; agentforce?: boolean };
+  /** Run each developer package in its own isolated git worktree / temp workspace for Coordinator merge. */
+  usePackageWorktrees?: boolean;
+  /** Populated with each developer package's isolated worktree & written files when `usePackageWorktrees` is true. */
+  worktreeResults?: DeveloperWorktreeResult[];
   /** Optional Best-of-N candidate count (for complexity === 'high' WorkPackages). */
   bestOfN?: number;
   /** Optional deterministic candidate scorer hook used in Best-of-N selection / tests. */
@@ -230,10 +242,26 @@ async function buildPackageTools(params: {
 async function prepareIsolatedCandidateWorkspace(
   primaryRoot: string,
   pkg: WorkPackage,
-  candidateIdx: number
+  candidateIdx: number,
+  extraSeedFiles: Array<{ sourceRoot: string; relPath: string }> = []
 ): Promise<{ workspaceRoot: string; isGitWorktree: boolean; cleanup: () => Promise<void> }> {
   const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   const wtRel = path.join('.harness', 'worktrees', `bestof-${pkg.id}-c${candidateIdx}-${stamp}`);
+
+  const seedExtraFiles = async (targetRoot: string): Promise<void> => {
+    for (const item of extraSeedFiles) {
+      const src = path.resolve(item.sourceRoot, item.relPath);
+      const dst = path.resolve(targetRoot, item.relPath);
+      const exists = await fs
+        .access(src)
+        .then(() => true)
+        .catch(() => false);
+      if (exists) {
+        await fs.mkdir(path.dirname(dst), { recursive: true });
+        await fs.cp(src, dst, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+  };
 
   if (await isGitRepo(primaryRoot)) {
     try {
@@ -255,6 +283,7 @@ async function prepareIsolatedCandidateWorkspace(
           await fs.cp(src, dst, { recursive: true, force: true }).catch(() => {});
         }
       }
+      await seedExtraFiles(wt.worktreePath);
       return {
         workspaceRoot: wt.worktreePath,
         isGitWorktree: true,
@@ -278,6 +307,7 @@ async function prepareIsolatedCandidateWorkspace(
       await fs.cp(src, dst, { recursive: true, force: true }).catch(() => {});
     }
   }
+  await seedExtraFiles(tmpDir);
   return {
     workspaceRoot: tmpDir,
     isGitWorktree: false,
@@ -525,8 +555,9 @@ async function runSingleDeveloperPackage(params: {
   packagePrefixes: string[];
   cycle: number;
   suppressStatusEmit?: boolean;
+  onFilesWritten?: (files: string[]) => void;
 }): Promise<void> {
-  const { pkg, plan, systemPrompt, adapter, options, completedSummaries, packagePrefixes, cycle, suppressStatusEmit } = params;
+  const { pkg, plan, systemPrompt, adapter, options, completedSummaries, packagePrefixes, cycle, suppressStatusEmit, onFilesWritten } = params;
   const policy = ROLE_POLICIES.developer;
 
   assertNotAborted(adapter);
@@ -695,6 +726,7 @@ async function runSingleDeveloperPackage(params: {
     );
 
     const verification = verifyDeveloperHandover(handover, actualWrittenInInvocation);
+    onFilesWritten?.(Array.from(actualWrittenInInvocation));
     options.handovers?.push(verification.handover);
     if (verification.warnings.length > 0) {
       options.handoverWarnings?.push(...verification.warnings);
@@ -777,6 +809,7 @@ export async function runDeveloperSwarm(
     .filter(Boolean)
     .join('\n\n');
   const cycle = options.cycle ?? 1;
+  const completedWorktreeOutputs = new Map<string, { worktreeRoot: string; files: string[] }>();
 
   emitInitialPackageStatuses(adapter, 'developer', activePackages, cycle);
 
@@ -796,6 +829,82 @@ export async function runDeveloperSwarm(
       remaining.delete(pkg.id);
 
       const bestOfN = Math.max(1, options.bestOfN ?? 1);
+      const runIsolatedPackage = async (): Promise<void> => {
+        if (options.usePackageWorktrees) {
+          const extraSeedFiles: Array<{ sourceRoot: string; relPath: string }> = [];
+          for (const f of options.retrievedFiles) {
+            extraSeedFiles.push({ sourceRoot: adapter.workspaceRoot, relPath: f });
+          }
+          for (const f of options.createdFiles ?? []) {
+            extraSeedFiles.push({ sourceRoot: adapter.workspaceRoot, relPath: f });
+          }
+          for (const depId of pkg.dependsOn) {
+            const depOut = completedWorktreeOutputs.get(depId);
+            if (depOut) {
+              for (const f of depOut.files) {
+                extraSeedFiles.push({ sourceRoot: depOut.worktreeRoot, relPath: f });
+              }
+            }
+          }
+          const wtHandle = await prepareIsolatedCandidateWorkspace(
+            adapter.workspaceRoot,
+            pkg,
+            cycle,
+            extraSeedFiles
+          );
+          const wtAdapter: IdeHostAdapter = {
+            ...adapter,
+            workspaceRoot: wtHandle.workspaceRoot,
+            streamText: (md) => adapter.streamText(md),
+            reportProgress: (s) => adapter.reportProgress(s),
+            requestApproval: (t, d, o) => adapter.requestApproval(t, d, o),
+            promptInput: (t, p, o) => adapter.promptInput(t, p, o),
+            generateCompletion: (m, t, tier, meta) => adapter.generateCompletion(m, t, tier, meta),
+          };
+          let writtenFiles: string[] = [];
+          try {
+            await runSingleDeveloperPackage({
+              pkg,
+              brief,
+              plan,
+              systemPrompt: sharedDeveloperSystemPrompt,
+              adapter: wtAdapter,
+              options,
+              completedSummaries,
+              packagePrefixes: sfdxInfo.packagePrefixes,
+              cycle,
+              onFilesWritten: (files) => {
+                writtenFiles = files;
+              },
+            });
+            completedWorktreeOutputs.set(pkg.id, { worktreeRoot: wtHandle.workspaceRoot, files: writtenFiles });
+            options.worktreeResults?.push({
+              packageId: pkg.id,
+              worktreeRoot: wtHandle.workspaceRoot,
+              isGitWorktree: wtHandle.isGitWorktree,
+              writtenFiles,
+              cleanup: wtHandle.cleanup,
+            });
+          } catch (err) {
+            await wtHandle.cleanup().catch(() => {});
+            throw err;
+          }
+          return;
+        }
+
+        await runSingleDeveloperPackage({
+          pkg,
+          brief,
+          plan,
+          systemPrompt: sharedDeveloperSystemPrompt,
+          adapter,
+          options,
+          completedSummaries,
+          packagePrefixes: sfdxInfo.packagePrefixes,
+          cycle,
+        });
+      };
+
       const task = (
         bestOfN > 1 && plan.complexity === 'high'
           ? runSpeculativeBestOfNDeveloperPackage({
@@ -810,17 +919,7 @@ export async function runDeveloperSwarm(
               packagePrefixes: sfdxInfo.packagePrefixes,
               cycle,
             })
-          : runSingleDeveloperPackage({
-              pkg,
-              brief,
-              plan,
-              systemPrompt: sharedDeveloperSystemPrompt,
-              adapter,
-              options,
-              completedSummaries,
-              packagePrefixes: sfdxInfo.packagePrefixes,
-              cycle,
-            })
+          : runIsolatedPackage()
       ).finally(() => running.delete(task));
 
       running.add(task);
