@@ -127,10 +127,10 @@ export async function selectWithArrows<T extends string>(
 }
 
 /**
- * Applies a selected `/` or `#` suggestion into the current input buffer.
+ * Applies a selected `/`, `#`, or `@` suggestion into the current input buffer.
  */
 export function applySuggestionToBuffer(buffer: string, insertText: string): string {
-  const match = buffer.match(/(?:^|\s)([/#])([^\s]*)$/);
+  const match = buffer.match(/(?:^|\s)([/#@])([^\s]*)$/);
   if (!match) return insertText;
   const symbol = match[1];
   const idx = buffer.lastIndexOf(symbol);
@@ -144,9 +144,13 @@ export async function promptWithLiveSuggestions(
   promptLabel: string,
   getSuggestions: (buffer: string) => Promise<LiveSuggestionItem[]>,
   historyList: string[],
-  fallbackRl?: readline.Interface
+  fallbackRl?: readline.Interface,
+  footerLine?: string
 ): Promise<string | null> {
   if (!process.stdin.isTTY || !process.stdout.isTTY || typeof process.stdin.setRawMode !== 'function') {
+    if (footerLine) {
+      console.log(footerLine);
+    }
     if (!fallbackRl) return null;
     try {
       return await fallbackRl.question(promptLabel);
@@ -160,32 +164,39 @@ export async function promptWithLiveSuggestions(
   let suggestionIdx = 0;
   let dismissed = false;
   let historyIdx = historyList.length;
-  let renderedMenuLines = 0;
+  let renderedExtraLines = 0;
 
   const clearMenu = () => {
-    if (renderedMenuLines > 0) {
-      process.stdout.write(`\n\x1b[0J\x1b[${renderedMenuLines}A`);
-      renderedMenuLines = 0;
+    if (renderedExtraLines > 0) {
+      process.stdout.write(`\n\x1b[0J\x1b[${renderedExtraLines}A`);
+      renderedExtraLines = 0;
     }
   };
 
   const render = () => {
-    // Move to start of current input line, clear from cursor down, print prompt + buffer + menu
+    // Move to start of current input line, clear from cursor down, print prompt + buffer + menu + footer
     process.stdout.write(`\r\x1b[0J${promptLabel}${buffer}`);
+    const extraLines: string[] = [];
     if (!dismissed && suggestions.length > 0) {
       const visible = suggestions.slice(0, 7);
-      const menuLines = visible.map((item, idx) => {
+      for (let idx = 0; idx < visible.length; idx++) {
+        const item = visible[idx];
         const active = idx === suggestionIdx;
         const pointer = active ? `${ANSI.cyan}❯${ANSI.reset}` : ' ';
         const text = active ? `${ANSI.cyan}${ANSI.bold}${item.label}${ANSI.reset}` : item.label;
         const hint = item.hint ? ` ${ANSI.dim}— ${item.hint}${ANSI.reset}` : '';
-        return `  ${pointer} ${text}${hint}`;
-      });
-      process.stdout.write('\n' + menuLines.join('\n'));
-      renderedMenuLines = menuLines.length;
-      process.stdout.write(`\x1b[${renderedMenuLines}A\r\x1b[${stripAnsi(promptLabel).length + buffer.length}C`);
+        extraLines.push(`  ${pointer} ${text}${hint}`);
+      }
+    }
+    if (footerLine) {
+      extraLines.push(footerLine);
+    }
+    if (extraLines.length > 0) {
+      process.stdout.write('\n' + extraLines.join('\n'));
+      renderedExtraLines = extraLines.length;
+      process.stdout.write(`\x1b[${renderedExtraLines}A\r\x1b[${stripAnsi(promptLabel).length + buffer.length}C`);
     } else {
-      renderedMenuLines = 0;
+      renderedExtraLines = 0;
     }
   };
 
@@ -246,8 +257,8 @@ export async function promptWithLiveSuggestions(
         if (!dismissed && suggestions.length > 0) {
           const item = suggestions[suggestionIdx] || suggestions[0];
           const isPartialSlash = /^\/[^\s]*$/.test(buffer) && buffer !== item.insertText.trim();
-          const isPartialHash = /(?:^|\s)#[^\s]*$/.test(buffer) && !buffer.endsWith(' ');
-          if (isPartialSlash || isPartialHash) {
+          const isPartialMention = /(?:^|\s)[#@][^\s]*$/.test(buffer) && !buffer.endsWith(' ');
+          if (isPartialSlash || isPartialMention) {
             buffer = applySuggestionToBuffer(buffer, item.insertText);
             suggestions = [];
             render();

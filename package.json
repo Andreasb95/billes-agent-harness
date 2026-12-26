@@ -1,6 +1,6 @@
 {
   "name": "billes-agent-harness",
-  "displayName": "Billes Agent Harness",
+  "displayName": "Bille's Agent Harness",
   "description": "Multi-Agent Salesforce Development Harness (SDD, System Design & Build on the Go)",
   "version": "0.1.0",
   "publisher": "andreasb95",
@@ -31,18 +31,18 @@
     "commands": [
       {
         "command": "billes-agent-harness.runPipeline",
-        "title": "Billes Agent Harness: Run Feature Pipeline"
+        "title": "Bille's Agent Harness: Run Feature Pipeline"
       },
       {
         "command": "billes-agent-harness.openUi",
-        "title": "Billes Agent Harness: Open Visual UI"
+        "title": "Bille's Agent Harness: Open Visual UI"
       }
     ],
     "languageModelTools": [
       {
         "name": "billes-agent-harness_runPipeline",
         "toolReferenceName": "billesAgentHarness",
-        "displayName": "Billes Agent Harness Multi-Agent Pipeline",
+        "displayName": "Bille's Agent Harness Multi-Agent Pipeline",
         "userDescription": "Run the 6-agent Spec-Driven Development Salesforce pipeline (Business Dev, Architect, Developer Swarm, Tester, Critical Reviewer, Deploy Manager).",
         "modelDescription": "Executes the deterministic 6-agent Salesforce Spec-Driven Development (SDD) pipeline: Business Developer specification, Solution Architect planning and feature branching, shared-sandbox retrieve-before-coding, parallel Developer Swarm, Tester Swarm with Apex CLI validation, Critical Code Reviewer (with configured quality tools) and branch push, and human-approved Deploy Manager. Provide the stakeholder's featureRequest and optional devOrg / baseBranch.",
         "canBeReferencedInPrompt": true,

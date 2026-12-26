@@ -236,7 +236,7 @@ export function formatEvalScorecardMarkdown(report: EvalSuiteReport): string {
   });
 
   const summaryLines = [
-    `# Billes Agent Harness Evaluation Scorecard`,
+    `# Bille's Agent Harness Evaluation Scorecard`,
     '',
     `- **Timestamp:** ${report.timestamp}`,
     `- **Provider:** \`${report.provider}\`${report.modelOverride ? ` (model: \`${report.modelOverride}\`)` : ''}`,

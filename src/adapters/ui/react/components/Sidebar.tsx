@@ -98,7 +98,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
               <Layers size={16} strokeWidth={2.2} />
             </div>
             <div className="brand-text">
-              <span className="brand-name">Billes Agent Harness</span>
+              <span className="brand-name">Bille's Agent Harness</span>
               <span className="brand-sub">Multi-Agent Dev Harness</span>
             </div>
           </div>

@@ -276,11 +276,11 @@ function createVsCodeHostAdapter(
 }
 
 export function activate(context: vscode.ExtensionContext) {
-  const outputChannel = vscode.window.createOutputChannel('Billes Agent Harness');
+  const outputChannel = vscode.window.createOutputChannel("Bille's Agent Harness");
 
   const lmTool = vscode.lm.registerTool<RunPipelineToolInput>(PIPELINE_TOOL_NAME, {
     prepareInvocation: async (options) => ({
-      invocationMessage: `Running Billes Agent Harness pipeline: ${options.input.featureRequest.slice(0, 80)}`,
+      invocationMessage: `Running Bille's Agent Harness pipeline: ${options.input.featureRequest.slice(0, 80)}`,
     }),
     invoke: async (options, token) => {
       const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
@@ -289,7 +289,7 @@ export function activate(context: vscode.ExtensionContext) {
       }
 
       outputChannel.show(true);
-      outputChannel.appendLine(`\n=== Billes Agent Harness Pipeline Started ===`);
+      outputChannel.appendLine(`\n=== Bille's Agent Harness Pipeline Started ===`);
       outputChannel.appendLine(`Feature: ${options.input.featureRequest}`);
 
       const cfg = await loadHarnessConfig(workspaceRoot).catch(() => undefined);
@@ -308,7 +308,7 @@ export function activate(context: vscode.ExtensionContext) {
 
       await runHarnessPipeline(options.input.featureRequest, adapter);
       return new vscode.LanguageModelToolResult([
-        new vscode.LanguageModelTextPart(adapter.getTranscript() || 'Billes Agent Harness pipeline completed.'),
+        new vscode.LanguageModelTextPart(adapter.getTranscript() || "Bille's Agent Harness pipeline completed."),
       ]);
     },
   });
@@ -321,7 +321,7 @@ export function activate(context: vscode.ExtensionContext) {
     }
 
     const featureRequest = await vscode.window.showInputBox({
-      title: 'Billes Agent Harness: Run Feature Pipeline',
+      title: "Bille's Agent Harness: Run Feature Pipeline",
       prompt: 'Describe the Salesforce feature or change you want to build:',
       ignoreFocusOut: true,
     });
@@ -342,7 +342,7 @@ export function activate(context: vscode.ExtensionContext) {
     await vscode.window.withProgress(
       {
         location: vscode.ProgressLocation.Notification,
-        title: 'Billes Agent Harness',
+        title: "Bille's Agent Harness",
         cancellable: true,
       },
       async (progress, token) => {
@@ -372,7 +372,7 @@ export function activate(context: vscode.ExtensionContext) {
 
     const panel = vscode.window.createWebviewPanel(
       'billesVisualUi',
-      'Billes Agent Harness',
+      "Bille's Agent Harness",
       vscode.ViewColumn.One,
       { enableScripts: true, retainContextWhenHidden: true }
     );

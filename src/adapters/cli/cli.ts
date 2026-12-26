@@ -59,18 +59,19 @@ async function main() {
         '  --help, -h                Show this help message',
         '',
         'Commands:',
-        '  billes-harness chat [prompt]      Start interactive terminal AI chat (/ commands, # mentions, MCP tools)',
+        '  billes-harness                    Start interactive terminal AI CLI (Copilot/Claude-style)',
+        '  billes-harness chat [prompt]      Start interactive terminal AI chat (/ commands, @/# mentions, MCP tools)',
+        '  billes-harness sdd ["request"]    Run the 6-agent SDD pipeline (or pass a prompt directly)',
         '  billes-harness ui                 Open the visual browser UI widget',
         '  billes-harness config [get|set]   View or update .harness/harness.config.json (e.g. set features.salesforce false)',
         '  billes-harness mcp [list|test]    List/test outbound MCP servers, or start inbound MCP 2025-06-18 server (--http)',
         '  billes-harness specs              List open and completed specs in this project',
         '  billes-harness rollback [runId]   Reverse-deploy a pre-deploy snapshot (supports --dry-run, --org)',
         '  billes-harness blast-radius <q>   Analyze local + Tooling API metadata dependency blast radius',
-        '  billes-harness eval [--trials k]  Run the Billes Agent Harness benchmark evaluation suite (pass@k & pass^k)',
+        "  billes-harness eval [--trials k]  Run the Bille's Agent Harness benchmark evaluation suite (pass@k & pass^k)",
         '  billes-harness eval --replay <p>  Re-run a recorded run against evals with current model/skills',
         '  billes-harness eval --list        List all available Salesforce benchmark scenarios',
         '  billes-harness update [--check]   Check for and install the latest GitHub Release',
-        '  billes-harness                    Start in interactive terminal mode',
       ].join('\n')
     );
     return;
@@ -86,7 +87,7 @@ async function main() {
         );
         console.log('Run "billes-harness update" to install.');
       } else {
-        console.log(`Billes Agent Harness is up to date (v${status.currentVersion}).`);
+        console.log(`Bille's Agent Harness is up to date (v${status.currentVersion}).`);
       }
       return;
     }
@@ -148,7 +149,7 @@ async function main() {
       const host = getFlagValue(args, '--host') ?? '127.0.0.1';
       const authToken = getFlagValue(args, '--auth-token') ?? process.env.BILLES_MCP_AUTH_TOKEN;
       const handle = await startMcpHttpServer(workspaceRoot, { port, host, authToken });
-      console.log(`Billes Agent Harness MCP 2025-06-18 Streamable HTTP server listening at ${handle.url}`);
+      console.log(`Bille's Agent Harness MCP 2025-06-18 Streamable HTTP server listening at ${handle.url}`);
       await new Promise<void>((resolve) => {
         const shutdown = () => {
           void handle.close().then(resolve);
@@ -210,7 +211,7 @@ async function main() {
 
   if (args[0] === 'eval') {
     if (args.includes('--list')) {
-      console.log('Available Billes Agent Harness Benchmark Scenarios:\n');
+      console.log("Available Bille's Agent Harness Benchmark Scenarios:\n");
       for (const s of EVAL_SCENARIOS) {
         console.log(`  - ${s.id} [${s.domain}]: ${s.title}`);
         console.log(`      ${s.featureRequest}\n`);
@@ -308,6 +309,7 @@ async function main() {
     const initialMode = args.includes('--ask') ? 'ask' : 'agent';
     const continueLast = args.includes('--continue') || args.includes('-c');
     const autoApprove = args.includes('--yes') || args.includes('-y');
+    const classicMode = args.includes('--classic');
     const initialFiles: Array<{ name: string; content: string }> = [];
     const consumed = new Set<number>([0]);
     for (let i = 1; i < args.length; i++) {
@@ -336,10 +338,13 @@ async function main() {
       oneShotPrompt,
       continueLast,
       autoApprove,
+      classicMode,
     });
     return;
   }
 
+  const isExplicitSdd = args[0] === 'sdd' || args[0] === 'run';
+  const sddArgs = isExplicitSdd ? args.slice(1) : args;
   const providerFlag = getFlagValue(args, '--provider');
   const modelOverride = getFlagValue(args, '--model');
   const projectDir = getFlagValue(args, '--project') ?? getFlagValue(args, '--cwd');
@@ -372,7 +377,7 @@ async function main() {
       modelOverride,
       openBrowser: !noOpen,
     });
-    console.log(`\nBilles Agent Harness Visual UI running at ${url}`);
+    console.log(`\nBille's Agent Harness Visual UI running at ${url}`);
     console.log('Press Ctrl+C to stop the server.\n');
     await new Promise<void>((resolve) => {
       const shutdown = () => {
@@ -396,17 +401,17 @@ async function main() {
 
   const attachedFiles: AttachedContextFile[] = [];
   const consumedIndexes = new Set<number>();
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
+  for (let i = 0; i < sddArgs.length; i++) {
+    const arg = sddArgs[i];
     if (
-      ['--dev-org', '--org', '--base-branch', '--provider', '--model', '--resume', '--resume-from', '--project', '--cwd'].includes(arg)
+      ['--dev-org', '--org', '--base-branch', '--provider', '--model', '--resume', '--resume-from', '--project', '--cwd', '--agent'].includes(arg)
     ) {
       consumedIndexes.add(i);
-      if (i + 1 < args.length) consumedIndexes.add(i + 1);
+      if (i + 1 < sddArgs.length) consumedIndexes.add(i + 1);
     } else if (arg === '--file') {
       consumedIndexes.add(i);
-      if (i + 1 < args.length) {
-        const relOrAbs = args[i + 1];
+      if (i + 1 < sddArgs.length) {
+        const relOrAbs = sddArgs[i + 1];
         consumedIndexes.add(i + 1);
         const fullPath = path.resolve(workspaceRoot, relOrAbs);
         const content = await fs.readFile(fullPath, 'utf-8');
@@ -415,10 +420,26 @@ async function main() {
     }
   }
 
-  let featureRequest = args
+  let featureRequest = sddArgs
     .filter((arg, idx) => !arg.startsWith('-') && !consumedIndexes.has(idx))
     .join(' ')
     .trim();
+
+  // Default interactive CLI mode (like `claude` / `copilot`) when invoked without a feature request or --resume
+  if (!isExplicitSdd && !featureRequest && !resumeSpecId && !resumeFrom) {
+    await runTerminalChat({
+      workspaceRoot,
+      providerFlag,
+      modelOverride,
+      initialMode: args.includes('--ask') ? 'ask' : 'agent',
+      initialAgent: normalizeAgentRole(getFlagValue(args, '--agent')),
+      initialFiles: attachedFiles,
+      continueLast: args.includes('--continue') || args.includes('-c'),
+      autoApprove,
+      classicMode: args.includes('--classic'),
+    });
+    return;
+  }
 
   const harnessConfig = await loadHarnessConfig(workspaceRoot).catch(() => undefined);
   if (harnessConfig) {
@@ -483,7 +504,7 @@ async function main() {
 
   if (!featureRequest && !resumeSpecId) {
     featureRequest = await adapter.promptInput(
-      'Billes Agent Harness',
+      "Bille's Agent Harness",
       'Describe the Salesforce feature or change you want to build:',
       { requireHuman: true }
     );

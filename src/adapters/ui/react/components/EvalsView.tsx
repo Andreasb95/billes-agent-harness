@@ -135,7 +135,7 @@ export const EvalsView: React.FC<EvalsViewProps> = ({
           <div>
             <h3 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
               <Award size={18} strokeWidth={2} className="text-accent" aria-hidden="true" />
-              <span>Billes Agent Harness Benchmark Suite</span>
+              <span>Bille's Agent Harness Benchmark Suite</span>
               <span className="pill">100-Point Rubric</span>
             </h3>
             <p className="evals-subtitle">

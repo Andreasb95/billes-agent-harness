@@ -687,7 +687,7 @@ export async function dispatchSharedHarnessApi(
       ? `Active Agent Persona: ${selectedAgent} (respond and operate from this SDD role's perspective).`
       : '';
     const systemPrompt = [
-      'You are the Billes Agent Harness AI Assistant.',
+      "You are the Bille's Agent Harness AI Assistant.",
       `Workspace: ${currentWorkspaceRoot}`,
       `Mode: ${mode === 'agent' ? 'Agent (can read, search, and edit workspace files + call MCP tools)' : 'Ask (read-only workspace inspection + MCP tools)'}.`,
       agentRoleSection,

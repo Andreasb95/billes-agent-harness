@@ -5,19 +5,32 @@ import { z } from 'zod';
 import { SddRole } from '../../config/agentPolicies';
 import { loadHarnessConfig } from '../../config/schemas/qualityConfig';
 import { execCommandWithSandbox } from '../../core/dockerSandbox';
+import { runHarnessPipeline } from '../../core/harnessOrchestrator';
 import { ToolDefinition } from '../../core/hostAdapter';
 import { discoverSkills, loadSkillContent } from '../../core/skillLoader';
 import { normalizeAgentRole } from '../../core/specStore';
+import { UsageTracker } from '../../core/usageTracker';
 import { createUnifiedLlmProvider, resolveProviderName } from '../../providers/providerFactory';
 import { createScopedTools } from '../../tools/scopedFileTools';
 import { hydrateOnePasswordSecrets } from '../../utils/onePassword';
 import { execLocalCommand, toSchemaJson } from '../../utils/processRunner';
 import { McpClientManager } from '../mcp/mcpClient';
+import { CliHostAdapter } from './cliHostAdapter';
 import {
   LiveSuggestionItem,
   promptWithLiveSuggestions,
   selectWithArrows,
 } from './terminalPrompt';
+import {
+  describeToolAction,
+  formatCompactTokens,
+  formatToolResultLine,
+  renderBottomStatusBar,
+  renderMarkdownForTerminal,
+  renderPromptDivider,
+  renderWelcomeBanner,
+} from './terminalRenderer';
+import { runTerminalTui } from './terminalTui';
 
 export interface TerminalChatOptions {
   workspaceRoot: string;
@@ -29,6 +42,7 @@ export interface TerminalChatOptions {
   oneShotPrompt?: string;
   continueLast?: boolean;
   autoApprove?: boolean;
+  classicMode?: boolean;
 }
 
 export interface PersistedChatSession {
@@ -56,6 +70,7 @@ const CORE_SLASH_COMMANDS = [
   '/fix',
   '/test',
   '/review',
+  '/sdd',
   '/mcp',
   '/compact',
   '/agent',
@@ -118,13 +133,13 @@ export function formatColoredDiff(oldText: string, newText: string, maxLines = 4
   return out.join('\n');
 }
 
-async function saveChatSession(workspaceRoot: string, session: PersistedChatSession): Promise<void> {
+export async function saveChatSession(workspaceRoot: string, session: PersistedChatSession): Promise<void> {
   const dir = path.join(workspaceRoot, CHAT_SESSIONS_REL);
   await fs.mkdir(dir, { recursive: true });
   await fs.writeFile(path.join(dir, `${session.id}.json`), JSON.stringify(session, null, 2), 'utf-8');
 }
 
-async function listChatSessions(workspaceRoot: string): Promise<PersistedChatSession[]> {
+export async function listChatSessions(workspaceRoot: string): Promise<PersistedChatSession[]> {
   const dir = path.join(workspaceRoot, CHAT_SESSIONS_REL);
   const files = await fs.readdir(dir).catch(() => [] as string[]);
   const sessions: PersistedChatSession[] = [];
@@ -143,7 +158,7 @@ async function listChatSessions(workspaceRoot: string): Promise<PersistedChatSes
   return sessions.sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
 }
 
-async function listWorkspaceFilesForCompletion(workspaceRoot: string, query: string): Promise<string[]> {
+export async function listWorkspaceFilesForCompletion(workspaceRoot: string, query: string): Promise<string[]> {
   const q = query.toLowerCase();
   const results: string[] = [];
   const SKIP = new Set(['node_modules', '.git', 'dist', '.harness', '.vscode']);
@@ -188,7 +203,12 @@ export async function resolveTerminalChatContextBlocks(
     }
   }
 
-  const hashTags = Array.from(new Set(Array.from(text.matchAll(/#([A-Za-z0-9_./-]+)/g)).map((m) => m[1])));
+  const hashTags = Array.from(
+    new Set([
+      ...Array.from(text.matchAll(/#([A-Za-z0-9_./-]+)/g)).map((m) => m[1]),
+      ...Array.from(text.matchAll(/(?:^|\s)@([A-Za-z0-9_./-]+)/g)).map((m) => m[1]),
+    ])
+  );
   for (const tag of hashTags.slice(0, 8)) {
     if (tag === 'git-diff') {
       const diffRes = await execLocalCommand('git', ['diff', '--stat'], workspaceRoot, 5000).catch(() => undefined);
@@ -228,6 +248,15 @@ const ShellInputSchema = z.object({
 });
 
 export async function runTerminalChat(options: TerminalChatOptions): Promise<void> {
+  const useTui =
+    !options.classicMode &&
+    !options.oneShotPrompt &&
+    Boolean(process.stdin.isTTY && process.stdout.isTTY && typeof process.stdin.setRawMode === 'function');
+  if (useTui) {
+    await runTerminalTui(options);
+    return;
+  }
+
   const { workspaceRoot } = options;
   const harnessConfig = await loadHarnessConfig(workspaceRoot).catch(() => undefined);
   if (harnessConfig?.onePassword?.enabled) {
@@ -242,6 +271,12 @@ export async function runTerminalChat(options: TerminalChatOptions): Promise<voi
   let history: Array<{ role: 'user' | 'assistant'; content: string }> = [];
   let sessionId = `chat-${Date.now().toString(36)}`;
   let alwaysApproveMutations = Boolean(options.autoApprove);
+  const maxContextTokens = harnessConfig?.budgets?.maxTokensPerRun ?? 128_000;
+  let lastContextTokens = 0;
+  const usageTracker = new UsageTracker({
+    maxCreditsPerRun: harnessConfig?.budgets?.maxCreditsPerRun,
+    maxTokensPerRun: harnessConfig?.budgets?.maxTokensPerRun,
+  });
 
   if (options.continueLast) {
     const recent = await listChatSessions(workspaceRoot);
@@ -350,6 +385,7 @@ export async function runTerminalChat(options: TerminalChatOptions): Promise<voi
     const wrappedTools: ToolDefinition[] = candidateTools.map((tool) => ({
       ...tool,
       execute: async (rawArgs: unknown) => {
+        const started = Date.now();
         if (tool.name === 'write_project_file' || tool.name === 'edit_project_file') {
           const rec = (rawArgs && typeof rawArgs === 'object' ? rawArgs : {}) as Record<string, unknown>;
           const fp = String(rec.filePath ?? '');
@@ -360,14 +396,27 @@ export async function runTerminalChat(options: TerminalChatOptions): Promise<voi
             const existing = await fs.readFile(path.resolve(workspaceRoot, fp), 'utf-8').catch(() => '');
             previewDiff = formatColoredDiff(existing, rec.content);
           }
-          const ok = await confirmAction(`${tool.name}: ${fp}`, previewDiff);
+          const header = `${ANSI.cyan}╭─ ${tool.name === 'edit_project_file' ? 'Edit' : 'Write'}: ${fp} ─${ANSI.reset}`;
+          const ok = await confirmAction(`${tool.name}: ${fp}`, previewDiff ? `${header}\n${previewDiff}` : header);
           if (!ok) {
             throw new Error(`User declined ${tool.name} on "${fp}".`);
           }
         } else if (tool.name !== 'run_shell_command') {
-          process.stdout.write(`${ANSI.dim}  ⚙ ${tool.name}...${ANSI.reset}\n`);
+          clearSpinner();
+          process.stdout.write(`${ANSI.dim}  ⠋ ${describeToolAction(tool.name, rawArgs)}...${ANSI.reset}\n`);
         }
-        return tool.execute(rawArgs);
+
+        try {
+          const result = await tool.execute(rawArgs);
+          if (tool.name !== 'run_shell_command') {
+            console.log(formatToolResultLine(tool.name, rawArgs, Date.now() - started, true));
+          }
+          return result;
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.log(formatToolResultLine(tool.name, rawArgs, Date.now() - started, false, msg));
+          throw err;
+        }
       },
     }));
 
@@ -375,7 +424,7 @@ export async function runTerminalChat(options: TerminalChatOptions): Promise<voi
       ? `Active Agent Persona: ${activeAgent} (respond and operate from this SDD role's perspective).`
       : '';
     const systemPrompt = [
-      'You are the Billes Agent Harness Terminal AI Assistant.',
+      "You are the Bille's Agent Harness Terminal AI Assistant.",
       `Workspace: ${workspaceRoot}`,
       `Mode: ${mode === 'agent' ? 'Agent (read, search, edit files, run_shell_command, MCP tools)' : 'Ask (read-only inspection + MCP tools)'}.`,
       agentSection,
@@ -425,6 +474,13 @@ export async function runTerminalChat(options: TerminalChatOptions): Promise<voi
       onModelSelected: (info) => {
         usedModel = info.model;
       },
+      onUsage: (u) => {
+        usageTracker.recordUsage({ ...u, provider: providerName });
+        const turnTotal = (u.inputTokens ?? 0) + (u.cacheReadTokens ?? 0) + (u.outputTokens ?? 0);
+        if (turnTotal > 0) {
+          lastContextTokens = turnTotal;
+        }
+      },
       onTextDelta: (delta) => {
         if (!streamedAny) {
           clearSpinner();
@@ -435,6 +491,7 @@ export async function runTerminalChat(options: TerminalChatOptions): Promise<voi
       },
     });
 
+    const turnStart = Date.now();
     try {
       const reply = await provider(messages, wrappedTools, 'standard', {
         role: activeAgent ?? 'developer',
@@ -443,11 +500,16 @@ export async function runTerminalChat(options: TerminalChatOptions): Promise<voi
       });
       clearSpinner();
       if (!streamedAny) {
-        console.log(`\n${ANSI.cyan}${ANSI.bold}[${usedModel}]${ANSI.reset}\n${reply}`);
+        console.log(`\n${ANSI.cyan}${ANSI.bold}◆ ${usedModel}${ANSI.reset}\n${renderMarkdownForTerminal(reply)}`);
       } else {
         process.stdout.write('\n');
       }
-      console.log('');
+      const elapsedSec = ((Date.now() - turnStart) / 1000).toFixed(1);
+      const summary = usageTracker.getSummary();
+      const ctxUsed = lastContextTokens || Math.ceil(history.reduce((acc, m) => acc + m.content.length, 0) / 4);
+      console.log(
+        `${ANSI.dim}  ⏱ ${elapsedSec}s · ${mode} · ${usedModel} · ctx ${formatCompactTokens(ctxUsed)}/${formatCompactTokens(maxContextTokens)} · ${summary.totalAiCredits.toFixed(4)} credits${ANSI.reset}\n`
+      );
       history.push({ role: 'assistant', content: reply });
       await saveChatSession(workspaceRoot, {
         id: sessionId,
@@ -476,15 +538,22 @@ export async function runTerminalChat(options: TerminalChatOptions): Promise<voi
       return;
     }
 
-    console.log(
-      `${ANSI.bold}${ANSI.cyan}Billes Agent Harness — Terminal AI Chat${ANSI.reset} ` +
-        `${ANSI.dim}(provider: ${providerName}, mode: ${mode}, session: ${sessionId}, mcp tools: ${mcpTools.length})${ANSI.reset}`
+    const branchRes = await execLocalCommand('git', ['rev-parse', '--abbrev-ref', 'HEAD'], workspaceRoot, 2500).catch(
+      () => undefined
     );
-    if (history.length > 0) {
-      console.log(`${ANSI.dim}Resumed session "${sessionId}" (${history.length} messages).${ANSI.reset}`);
-    }
+    const gitBranch = branchRes?.exitCode === 0 ? branchRes.stdout.trim() : undefined;
+    const projectLabel = path.basename(workspaceRoot) || workspaceRoot;
+
     console.log(
-      `${ANSI.dim}Type / for commands, # for files/context (#git-diff, #mcp, #config), ↑/↓ + Enter/Tab to pick suggestions, Ctrl+C to abort, /exit to quit.${ANSI.reset}\n`
+      renderWelcomeBanner({
+        workspaceName: projectLabel,
+        gitBranch,
+        provider: providerName,
+        model: modelOverride,
+        mode,
+        mcpToolsCount: mcpTools.length,
+        resumedSession: history.length > 0 ? { id: sessionId, messagesCount: history.length } : undefined,
+      })
     );
 
     const useTtyRaw = Boolean(process.stdin.isTTY && process.stdout.isTTY);
@@ -496,18 +565,19 @@ export async function runTerminalChat(options: TerminalChatOptions): Promise<voi
         });
 
     const getSuggestions = async (buf: string): Promise<LiveSuggestionItem[]> => {
-      const hashMatch = buf.match(/(?:^|\s)#([A-Za-z0-9_./-]*)$/);
-      if (hashMatch) {
-        const q = hashMatch[1] || '';
+      const mentionMatch = buf.match(/(?:^|\s)([#@])([A-Za-z0-9_./-]*)$/);
+      if (mentionMatch) {
+        const prefix = mentionMatch[1];
+        const q = mentionMatch[2] || '';
         const builtins: LiveSuggestionItem[] = [
-          { label: '#git-diff', insertText: '#git-diff ', hint: 'git status & diff' },
-          { label: '#mcp', insertText: '#mcp ', hint: 'MCP tools' },
-          { label: '#config', insertText: '#config ', hint: 'harness config' },
+          { label: `${prefix}git-diff`, insertText: `${prefix}git-diff `, hint: 'git status & diff' },
+          { label: `${prefix}mcp`, insertText: `${prefix}mcp `, hint: 'MCP tools' },
+          { label: `${prefix}config`, insertText: `${prefix}config `, hint: 'harness config' },
         ].filter((b) => b.label.slice(1).startsWith(q));
         const files = await listWorkspaceFilesForCompletion(workspaceRoot, q);
         return [
           ...builtins,
-          ...files.map((f) => ({ label: `#${f}`, insertText: `#${f} `, hint: 'file' })),
+          ...files.map((f) => ({ label: `${prefix}${f}`, insertText: `${prefix}${f} `, hint: 'file' })),
         ].slice(0, 7);
       }
       if (/^\/[^\s]*$/.test(buf)) {
@@ -527,10 +597,24 @@ export async function runTerminalChat(options: TerminalChatOptions): Promise<voi
     try {
       while (true) {
         const agentTag = activeAgent ? `${ANSI.magenta}@${activeAgent}${ANSI.reset} ` : '';
-        const modeTag = mode === 'agent' ? `${ANSI.green}agent${ANSI.reset}` : `${ANSI.yellow}ask${ANSI.reset}`;
-        const promptLabel = `${agentTag}[${modeTag}] > `;
+        const modeTag = mode === 'agent' ? `${ANSI.green}● agent${ANSI.reset}` : `${ANSI.yellow}○ ask${ANSI.reset}`;
+        const branchTag = gitBranch ? `${ANSI.dim}${gitBranch}${ANSI.reset} · ` : '';
+        const statusLine = `${branchTag}${agentTag}${modeTag} ${ANSI.dim}· ${modelOverride || providerName}${ANSI.reset}`;
+        console.log(renderPromptDivider(statusLine));
+        const promptLabel = `${ANSI.cyan}${ANSI.bold}❯${ANSI.reset} `;
+        const summary = usageTracker.getSummary();
+        const estimatedCtx = Math.ceil(history.reduce((acc, m) => acc + m.content.length, 0) / 4);
+        const footerLine = renderBottomStatusBar({
+          contextTokens: lastContextTokens || estimatedCtx,
+          maxContextTokens,
+          inputTokens: summary.totalInputTokens,
+          outputTokens: summary.totalOutputTokens,
+          cacheReadTokens: summary.totalCacheReadTokens,
+          aiCredits: summary.totalAiCredits,
+          calls: summary.totalCalls,
+        });
 
-        const line = await promptWithLiveSuggestions(promptLabel, getSuggestions, userHistory, rl);
+        const line = await promptWithLiveSuggestions(promptLabel, getSuggestions, userHistory, rl, footerLine);
         if (line === null) {
           break;
         }
@@ -542,6 +626,7 @@ export async function runTerminalChat(options: TerminalChatOptions): Promise<voi
         if (trimmed === '/clear') {
           history = [];
           pendingFiles = [];
+          lastContextTokens = 0;
           sessionId = `chat-${Date.now().toString(36)}`;
           console.log(`${ANSI.dim}Conversation cleared (new session: ${sessionId}).${ANSI.reset}`);
           continue;
@@ -578,6 +663,7 @@ export async function runTerminalChat(options: TerminalChatOptions): Promise<voi
             [
               `${ANSI.bold}Slash Commands:${ANSI.reset}`,
               '  /plan, /explain, /fix, /test, /review, /mcp',
+              '  /sdd <request>      Launch the 6-agent SDD pipeline for a feature request',
               '  /skill:<name>       Load a workspace skill into context',
               '  /compact            Summarize conversation history to save tokens',
               '  /mode <agent|ask>   Switch between Agent (edit + shell) and Ask (read-only)',
@@ -634,6 +720,42 @@ export async function runTerminalChat(options: TerminalChatOptions): Promise<voi
             console.log(`${ANSI.dim}Attached "${fileArg}" for next message.${ANSI.reset}`);
           } catch (err: unknown) {
             console.log(`${ANSI.red}Failed to read "${fileArg}": ${err instanceof Error ? err.message : String(err)}${ANSI.reset}`);
+          }
+          continue;
+        }
+        if (trimmed === '/sdd' || trimmed.startsWith('/sdd ')) {
+          const req = trimmed.slice(4).trim();
+          const featureReq =
+            req ||
+            (await promptWithLiveSuggestions(`${ANSI.cyan}SDD feature request > ${ANSI.reset}`, async () => [], [], rl))?.trim();
+          if (!featureReq) {
+            console.log(`${ANSI.dim}Cancelled SDD pipeline.${ANSI.reset}`);
+            continue;
+          }
+          const sddProvider = createUnifiedLlmProvider({
+            provider: providerName,
+            modelOverride,
+            tierModels: harnessConfig?.models,
+            maxAgentTurns: harnessConfig?.budgets?.maxAgentTurns,
+            sandbox: harnessConfig?.sandbox,
+            workingDirectory: workspaceRoot,
+          });
+          const sddAdapter = new CliHostAdapter(
+            workspaceRoot,
+            undefined,
+            undefined,
+            alwaysApproveMutations,
+            sddProvider,
+            false,
+            undefined,
+            (role) => mcpManager.getTools(role)
+          );
+          try {
+            await runHarnessPipeline(featureReq, sddAdapter);
+          } catch (err: unknown) {
+            console.error(`${ANSI.red}SDD Error:${ANSI.reset}`, err instanceof Error ? err.message : String(err));
+          } finally {
+            await sddProvider.dispose().catch(() => {});
           }
           continue;
         }

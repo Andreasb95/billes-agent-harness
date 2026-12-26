@@ -300,7 +300,7 @@ async function listMcpResources(defaultWorkspace: string): Promise<
     resources.push({
       uri: 'billes://evals/latest',
       name: 'Latest Evaluation Scorecard',
-      description: `Latest Billes Agent Harness benchmark evaluation report (${latestEval.timestamp})`,
+      description: `Latest Bille's Agent Harness benchmark evaluation report (${latestEval.timestamp})`,
       mimeType: 'application/json',
     });
   }

@@ -1,4 +1,4 @@
-# Billes Agent Harness (`billes-agent-harness`)
+# Bille's Agent Harness (`billes-agent-harness`)
 
 <a href="https://buymeacoffee.com/andreasb95"><img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Donate-yellow.svg?logo=buy-me-a-coffee" alt="Buy Me A Coffee" /></a>
 
@@ -188,16 +188,16 @@ Launch the React-based Visual UI (`billes-harness ui`) for a full interactive wo
 
 The VS Code extension uses the modern **Language Model Tool** (`vscode.lm.registerTool`) and **Custom Agent** APIs (replacing legacy deprecated Chat Participants):
 
-- **Copilot Chat Custom Agent**: Select **Billes Agent Harness** from the Copilot Chat Agent Picker (defined in [.github/agents/agent-harness.agent.md](.github/agents/agent-harness.agent.md)) and describe your Salesforce feature.
+- **Copilot Chat Custom Agent**: Select **Bille's Agent Harness** from the Copilot Chat Agent Picker (defined in [.github/agents/agent-harness.agent.md](.github/agents/agent-harness.agent.md)) and describe your Salesforce feature.
 - **Copilot Chat Tool Reference**: In Agent Mode, reference `#billesAgentHarness` directly in your prompt.
-- **Command Palette (Visual UI)**: Run `Billes Agent Harness: Open Visual UI` (`Ctrl+Shift+P` / `Cmd+Shift+P`) to open the interactive Webview widget with a 7-step visual progress bar and inline approval/selection cards.
-- **Command Palette (Quick Input)**: Run `Billes Agent Harness: Run Feature Pipeline` to execute the pipeline with live progress in the Output Channel.
+- **Command Palette (Visual UI)**: Run `Bille's Agent Harness: Open Visual UI` (`Ctrl+Shift+P` / `Cmd+Shift+P`) to open the interactive Webview widget with a 7-step visual progress bar and inline approval/selection cards.
+- **Command Palette (Quick Input)**: Run `Bille's Agent Harness: Run Feature Pipeline` to execute the pipeline with live progress in the Output Channel.
 
 ---
 
 ## Support
 
-If you find **Billes Agent Harness** useful in your workflow, consider buying me a coffee:
+If you find **Bille's Agent Harness** useful in your workflow, consider buying me a coffee:
 
 <a href="https://buymeacoffee.com/andreasb95">
   <img src="https://img.buymeacoffee.com/button-api/?text=Buy%20me%20a%20coffee&emoji=%E2%98%95&slug=andreasb95&button_colour=FFDD00&font_colour=000000&font_family=Cookie&outline_colour=000000&coffee_colour=ffffff" alt="Buy Me A Coffee" />

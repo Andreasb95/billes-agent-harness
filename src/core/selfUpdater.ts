@@ -273,7 +273,7 @@ export async function applyGitHubReleaseUpdate(options?: SelfUpdaterOptions): Pr
       newVersion: check.latestVersion,
       dependenciesUpdated: depsChanged,
       restartRequired: true,
-      message: `Updated Billes Agent Harness from v${check.currentVersion} to v${check.latestVersion}.`,
+      message: `Updated Bille's Agent Harness from v${check.currentVersion} to v${check.latestVersion}.`,
     };
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 150 }).catch(() => {});
