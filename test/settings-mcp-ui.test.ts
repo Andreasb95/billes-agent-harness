@@ -411,6 +411,74 @@ test('React SSR hides Development Sandbox, Sandbox Sync, and Deploy Manager when
   );
   assert.ok(chatFabHtml.includes('floatingAiChatFab'));
   assert.ok(chatFabHtml.includes('AI Chat'));
+
+  const contextHtml = renderToStaticMarkup(
+    React.createElement(RunView, {
+      activeRunTab: 'context',
+      activeRunFlowMode: 'sdd',
+      salesforceEnabled: true,
+      isRunning: false,
+      liveStatus: 'Idle',
+      stageIndex: 1,
+      cycle: null,
+      usageSummary: null,
+      rawFeed: '',
+      activeSpec: null,
+      packageStatuses: [],
+      toolActivities: [],
+      agentActivities: [],
+      modelUsages: [],
+      contextWindows: [
+        {
+          role: 'developer',
+          packageId: 'pkg-core',
+          model: 'claude-sonnet-4-5',
+          totalTokens: 12000,
+          maxPromptTokens: 200000,
+          segments: {
+            system: 4000,
+            tools: 2500,
+            user: 3500,
+            assistant: 1200,
+            toolResults: 800,
+          },
+          details: {
+            systemParts: [
+              { name: 'Role Instructions & Guardrails', tokens: 2200 },
+              { name: 'Preloaded Skills', tokens: 1800 },
+            ],
+            userParts: [
+              { name: 'Spec & Work Package', tokens: 2500 },
+              { name: 'Blast Radius & Dependencies', tokens: 1000 },
+            ],
+            toolItems: [
+              { name: 'write_project_file', tokens: 1500 },
+              { name: 'read_project_file', tokens: 1000 },
+            ],
+            messageCounts: { system: 1, user: 1, assistant: 2 },
+          },
+          calibrated: true,
+          timestamp: new Date().toISOString(),
+        },
+      ],
+      activeGate: null,
+      onSelectTab: () => {},
+      onChatReply: () => {},
+      onChatApprove: () => {},
+      onChatCancel: () => {},
+      onStopRun: () => {},
+      onResumeSpec: () => {},
+      onNavigate: () => {},
+      onToast: () => {},
+    })
+  );
+  assert.ok(contextHtml.includes('System Prompt Breakdown'));
+  assert.ok(contextHtml.includes('User / Task Breakdown'));
+  assert.ok(contextHtml.includes('Tool Definitions (2)'));
+  assert.ok(contextHtml.includes('Preloaded Skills'));
+  assert.ok(contextHtml.includes('Blast Radius &amp; Dependencies'));
+  assert.ok(contextHtml.includes('write_project_file'));
+  assert.ok(contextHtml.includes('Calibrated'));
 });
 
 test('Web UI /api/chat/files lists workspace files for # mentions', async () => {

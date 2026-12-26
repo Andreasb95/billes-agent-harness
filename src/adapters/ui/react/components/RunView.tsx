@@ -150,6 +150,8 @@ export const RunView: React.FC<RunViewProps> = ({
   const [copiedTurnIdx, setCopiedTurnIdx] = useState<number | null>(null);
   const [reviewFilter, setReviewFilter] = useState<'all' | 'critical' | 'major' | 'minor'>('all');
   const [selectedDagPkgId, setSelectedDagPkgId] = useState<string | null>(null);
+  const [collapsedContextKeys, setCollapsedContextKeys] = useState<Record<string, boolean>>({});
+  const [showAllToolsKeys, setShowAllToolsKeys] = useState<Record<string, boolean>>({});
 
   const feedRef = useRef<HTMLDivElement>(null);
   const streamRef = useRef<HTMLDivElement>(null);
@@ -1082,20 +1084,215 @@ export const RunView: React.FC<RunViewProps> = ({
                 <span className="empty-feed">Context window telemetry will appear here once agents run.</span>
               ) : (
                 contextWindows.map((cw) => {
+                  const cardKey = `${cw.role}-${cw.packageId || ''}`;
                   const pct = cw.maxPromptTokens ? Math.min(100, (cw.totalTokens / cw.maxPromptTokens) * 100) : 0;
                   const level = pct >= 90 ? 'danger' : pct >= 75 ? 'warn' : 'ok';
+                  const denom = cw.maxPromptTokens && cw.maxPromptTokens > 0 ? cw.maxPromptTokens : Math.max(1, cw.totalTokens);
+                  const promptTotal = Math.max(1, cw.totalTokens);
+                  const segs = [
+                    { key: 'system', label: 'System Prompt', tokens: cw.segments.system, cls: 'seg-system' },
+                    { key: 'tools', label: 'Tool Definitions', tokens: cw.segments.tools, cls: 'seg-tools' },
+                    { key: 'user', label: 'User / Task', tokens: cw.segments.user, cls: 'seg-user' },
+                    { key: 'assistant', label: 'Assistant', tokens: cw.segments.assistant, cls: 'seg-assistant' },
+                    { key: 'toolResults', label: 'Tool Results', tokens: cw.segments.toolResults, cls: 'seg-tool-results' },
+                  ];
+                  const isCollapsed = Boolean(collapsedContextKeys[cardKey]);
+                  const showAllTools = Boolean(showAllToolsKeys[cardKey]);
+                  const toolItems = cw.details?.toolItems ?? [];
+                  const visibleTools = showAllTools ? toolItems : toolItems.slice(0, 8);
+                  const systemParts = cw.details?.systemParts ?? [];
+                  const userParts = cw.details?.userParts ?? [];
+
                   return (
-                    <div key={`${cw.role}-${cw.packageId || ''}`} className="subcard" style={{ marginBottom: 10 }}>
+                    <div key={cardKey} className="subcard context-agent-card" data-testid={`context-card-${cw.role}`} style={{ marginBottom: 12 }}>
                       <div className="context-card-head">
-                        <h4 style={{ margin: 0 }}>{cw.role}{cw.packageId ? ` (${cw.packageId})` : ''} &mdash; {cw.model}</h4>
-                        <span className="context-pct-label">{pct.toFixed(1)}%</span>
+                        <div className="context-card-title-group">
+                          <h4 style={{ margin: 0 }}>
+                            {cw.role}
+                            {cw.packageId ? ` (${cw.packageId})` : ''}
+                            {cw.model ? ` — ${cw.model}` : ''}
+                          </h4>
+                          <span className={`context-cal-badge ${cw.calibrated ? 'calibrated' : 'estimated'}`}>
+                            {cw.calibrated ? 'Calibrated' : 'Estimated'}
+                          </span>
+                        </div>
+                        <div className="context-card-right">
+                          <span className="context-pct-label">
+                            {cw.totalTokens.toLocaleString()}
+                            {cw.maxPromptTokens ? ` / ${cw.maxPromptTokens.toLocaleString()} (${pct.toFixed(1)}%)` : ' tokens'}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn-secondary btn-xs"
+                            aria-expanded={!isCollapsed}
+                            onClick={() =>
+                              setCollapsedContextKeys((prev) => ({ ...prev, [cardKey]: !prev[cardKey] }))
+                            }
+                          >
+                            {isCollapsed ? 'Details' : 'Hide'}
+                          </button>
+                        </div>
                       </div>
-                      <div className="context-progress-track" role="progressbar" aria-valuenow={Math.round(pct)} aria-valuemin={0} aria-valuemax={100}>
-                        <div className={`context-progress-fill level-${level}`} style={{ width: `${pct}%` }} />
+
+                      <div
+                        className="context-stacked-track"
+                        role="progressbar"
+                        aria-valuenow={Math.round(pct)}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        title={`Total: ${cw.totalTokens.toLocaleString()} tokens`}
+                      >
+                        {segs.map((s) => {
+                          if (s.tokens <= 0) return null;
+                          const widthPct = Math.max(0.5, (s.tokens / denom) * 100);
+                          const sharePct = ((s.tokens / promptTotal) * 100).toFixed(1);
+                          return (
+                            <div
+                              key={s.key}
+                              className={`context-stacked-seg ${s.cls}`}
+                              style={{ width: `${Math.min(100, widthPct)}%` }}
+                              title={`${s.label}: ${s.tokens.toLocaleString()} tokens (${sharePct}%)`}
+                            />
+                          );
+                        })}
+                        {cw.maxPromptTokens && pct >= 90 ? (
+                          <span className={`context-level-dot level-${level}`} title={`${pct.toFixed(1)}% of context window`} />
+                        ) : null}
                       </div>
-                      <p style={{ fontSize: '0.8rem', color: 'var(--text-muted)', margin: '6px 0 0' }}>
-                        {cw.totalTokens.toLocaleString()} / {(cw.maxPromptTokens ?? 0).toLocaleString()} tokens
-                      </p>
+
+                      <div className="context-segment-legend">
+                        {segs.map((s) => {
+                          const sharePct = ((s.tokens / promptTotal) * 100).toFixed(1);
+                          return (
+                            <span key={s.key} className={`context-seg-pill${s.tokens === 0 ? ' is-zero' : ''}`}>
+                              <span className={`context-seg-dot ${s.cls}`} />
+                              <span className="context-seg-name">{s.label}:</span>
+                              <strong>{s.tokens.toLocaleString()}</strong>
+                              <span className="context-seg-pct">({sharePct}%)</span>
+                            </span>
+                          );
+                        })}
+                      </div>
+
+                      {!isCollapsed && cw.details && (
+                        <div className="context-details-grid">
+                          <div className="context-detail-box">
+                            <div className="context-detail-box-head">
+                              <span>System Prompt Breakdown</span>
+                              <span>{cw.segments.system.toLocaleString()} tok</span>
+                            </div>
+                            {systemParts.length === 0 ? (
+                              <span className="context-detail-empty">No system prompt sections</span>
+                            ) : (
+                              <div className="context-detail-list">
+                                {systemParts.map((part) => {
+                                  const partPct = ((part.tokens / promptTotal) * 100).toFixed(1);
+                                  const barW = Math.min(100, (part.tokens / Math.max(1, cw.segments.system)) * 100);
+                                  return (
+                                    <div key={part.name} className="context-detail-row">
+                                      <div className="context-detail-row-top">
+                                        <span className="context-detail-name">{part.name}</span>
+                                        <span className="context-detail-val">
+                                          {part.tokens.toLocaleString()} <small>({partPct}%)</small>
+                                        </span>
+                                      </div>
+                                      <div className="context-mini-track">
+                                        <div className="context-mini-fill seg-system" style={{ width: `${barW}%` }} />
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="context-detail-box">
+                            <div className="context-detail-box-head">
+                              <span>User / Task Breakdown</span>
+                              <span>{cw.segments.user.toLocaleString()} tok</span>
+                            </div>
+                            {userParts.length === 0 ? (
+                              <span className="context-detail-empty">No user prompt sections</span>
+                            ) : (
+                              <div className="context-detail-list">
+                                {userParts.map((part) => {
+                                  const partPct = ((part.tokens / promptTotal) * 100).toFixed(1);
+                                  const barW = Math.min(100, (part.tokens / Math.max(1, cw.segments.user)) * 100);
+                                  return (
+                                    <div key={part.name} className="context-detail-row">
+                                      <div className="context-detail-row-top">
+                                        <span className="context-detail-name">{part.name}</span>
+                                        <span className="context-detail-val">
+                                          {part.tokens.toLocaleString()} <small>({partPct}%)</small>
+                                        </span>
+                                      </div>
+                                      <div className="context-mini-track">
+                                        <div className="context-mini-fill seg-user" style={{ width: `${barW}%` }} />
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="context-detail-box">
+                            <div className="context-detail-box-head">
+                              <span>Tool Definitions ({toolItems.length})</span>
+                              <span>{cw.segments.tools.toLocaleString()} tok</span>
+                            </div>
+                            {toolItems.length === 0 ? (
+                              <span className="context-detail-empty">No tools attached</span>
+                            ) : (
+                              <div className="context-detail-list">
+                                {visibleTools.map((tool) => {
+                                  const toolPct = ((tool.tokens / promptTotal) * 100).toFixed(1);
+                                  const barW = Math.min(100, (tool.tokens / Math.max(1, cw.segments.tools)) * 100);
+                                  return (
+                                    <div key={tool.name} className="context-detail-row">
+                                      <div className="context-detail-row-top">
+                                        <code className="context-detail-code">{tool.name}</code>
+                                        <span className="context-detail-val">
+                                          {tool.tokens.toLocaleString()} <small>({toolPct}%)</small>
+                                        </span>
+                                      </div>
+                                      <div className="context-mini-track">
+                                        <div className="context-mini-fill seg-tools" style={{ width: `${barW}%` }} />
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                                {toolItems.length > 8 && (
+                                  <button
+                                    type="button"
+                                    className="btn-secondary btn-xs"
+                                    style={{ alignSelf: 'flex-start', marginTop: 4 }}
+                                    onClick={() =>
+                                      setShowAllToolsKeys((prev) => ({ ...prev, [cardKey]: !prev[cardKey] }))
+                                    }
+                                  >
+                                    {showAllTools ? 'Show top 8 tools' : `Show all ${toolItems.length} tools`}
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="context-detail-box context-detail-box-compact">
+                            <div className="context-detail-box-head">
+                              <span>Conversation &amp; Results</span>
+                              <span>{(cw.segments.assistant + cw.segments.toolResults).toLocaleString()} tok</span>
+                            </div>
+                            <div className="context-msg-stats">
+                              <span>System msgs: <strong>{cw.details.messageCounts.system}</strong></span>
+                              <span>User msgs: <strong>{cw.details.messageCounts.user}</strong></span>
+                              <span>Assistant msgs: <strong>{cw.details.messageCounts.assistant}</strong></span>
+                              <span>Assistant: <strong>{cw.segments.assistant.toLocaleString()} tok</strong></span>
+                              <span>Tool results: <strong>{cw.segments.toolResults.toLocaleString()} tok</strong></span>
+                            </div>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   );
                 })

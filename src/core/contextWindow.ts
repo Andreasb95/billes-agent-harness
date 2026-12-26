@@ -15,6 +15,7 @@ export interface ContextWindowDetailItem {
 
 export interface ContextWindowDetails {
   systemParts: ContextWindowDetailItem[];
+  userParts?: ContextWindowDetailItem[];
   toolItems: ContextWindowDetailItem[];
   messageCounts: {
     system: number;
@@ -45,53 +46,100 @@ export function estimateTokens(text: string): number {
   return Math.ceil(text.length / 4);
 }
 
-function splitSystemContentParts(messages: ChatMessage[]): ContextWindowDetailItem[] {
+function addDetailPart(parts: ContextWindowDetailItem[], name: string, text: string): void {
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return;
+  }
+  const tokens = estimateTokens(trimmed);
+  const existing = parts.find((p) => p.name === name);
+  if (existing) existing.tokens += tokens;
+  else parts.push({ name, tokens });
+}
+
+function splitBySectionMatchers(
+  messages: ChatMessage[],
+  role: 'system' | 'user',
+  defaultLabel: string,
+  matchLine: (line: string) => string | undefined
+): ContextWindowDetailItem[] {
   const parts: ContextWindowDetailItem[] = [];
-  const systemMsgs = messages.filter((m) => m.role === 'system');
-  if (systemMsgs.length === 0) {
+  const roleMsgs = messages.filter((m) => m.role === role);
+  if (roleMsgs.length === 0) {
     return parts;
   }
 
-  const combined = systemMsgs.map((m) => m.content).join('\n\n');
+  const combined = roleMsgs.map((m) => m.content).join('\n\n');
   const lines = combined.split(/\r?\n/);
-  let currentLabel = 'Role Instructions & Guardrails';
+  let currentLabel = defaultLabel;
   let buffer: string[] = [];
 
-  const flush = () => {
-    const text = buffer.join('\n').trim();
-    if (!text) {
-      return;
-    }
-    const tokens = estimateTokens(text);
-    const existing = parts.find((p) => p.name === currentLabel);
-    if (existing) existing.tokens += tokens;
-    else parts.push({ name: currentLabel, tokens });
-    buffer = [];
-  };
-
   for (const line of lines) {
-    const headingMatch = line.match(/^#{1,3}\s+(.+)$/);
-    if (headingMatch) {
-      const heading = headingMatch[1].trim();
-      const lower = heading.toLowerCase();
-      let mapped: string | undefined;
-      if (lower.includes('skill')) mapped = 'Preloaded Skills';
-      else if (lower.includes('reference') || lower.includes('sandbox')) mapped = 'References & Sandbox Rules';
-      else if (lower.includes('fingerprint') || lower.includes('codebase') || lower.includes('project')) {
-        mapped = 'Codebase Context';
-      } else if (lower.includes('output') || lower.includes('schema') || lower.includes('format')) {
-        mapped = 'Output Schema & Format';
-      }
-      if (mapped && mapped !== currentLabel) {
-        flush();
-        currentLabel = mapped;
-      }
+    const mapped = matchLine(line);
+    if (mapped && mapped !== currentLabel) {
+      addDetailPart(parts, currentLabel, buffer.join('\n'));
+      currentLabel = mapped;
+      buffer = [];
     }
     buffer.push(line);
   }
-  flush();
+  addDetailPart(parts, currentLabel, buffer.join('\n'));
 
   return parts.sort((a, b) => b.tokens - a.tokens);
+}
+
+function splitSystemContentParts(messages: ChatMessage[]): ContextWindowDetailItem[] {
+  return splitBySectionMatchers(messages, 'system', 'Role Instructions & Guardrails', (line) => {
+    if (/^Available skills:/i.test(line)) return 'Available Skills Index';
+    if (/^FEATURE CONSTRAINT:/i.test(line)) return 'Feature Constraints';
+    if (/^(SFDX Package Directories|Repository Mode):/i.test(line)) return 'Codebase Context';
+
+    const headingMatch = line.match(/^#{1,3}\s+(.+)$/);
+    if (!headingMatch) return undefined;
+
+    const lower = headingMatch[1].trim().toLowerCase();
+    if (lower.includes('skill')) return 'Preloaded Skills';
+    if (lower.includes('reference') || lower.includes('sandbox')) return 'References & Sandbox Rules';
+    if (lower.includes('fingerprint') || lower.includes('codebase') || lower.includes('project')) {
+      return 'Codebase Context';
+    }
+    if (lower.includes('output') || lower.includes('schema') || lower.includes('format')) {
+      return 'Output Schema & Format';
+    }
+    return undefined;
+  });
+}
+
+function splitUserContentParts(messages: ChatMessage[]): ContextWindowDetailItem[] {
+  return splitBySectionMatchers(messages, 'user', 'Task Instructions', (line) => {
+    if (/^Respond EXCLUSIVELY with valid JSON/i.test(line)) return 'JSON Output Schema';
+    if (/^FEATURE REQUEST:/i.test(line)) return 'Feature Request';
+    if (/^(ARCHITECT BRIEF|APPROVED BRIEF|SWARM PLAN|WORK PACKAGE|PACKAGE SPECIFICATION):/i.test(line)) {
+      return 'Spec & Work Package';
+    }
+    if (/^(ATTACHED FILES|ATTACHED CONTEXT|USER ATTACHMENTS):/i.test(line)) return 'Attached Files';
+    if (/^(BLAST RADIUS|DEPENDENCY GRAPH|AFFECTED FILES):/i.test(line)) return 'Blast Radius & Dependencies';
+    if (/^(DESIGN DECISIONS|OPEN QUESTIONS):/i.test(line)) return 'Design Decisions';
+    if (/^(TEST FAILURES|VALIDATION ERRORS|REVIEW ISSUES|BLOCKER):/i.test(line)) {
+      return 'Errors & Review Feedback';
+    }
+
+    const headingMatch = line.match(/^#{1,3}\s+(.+)$/);
+    if (!headingMatch) return undefined;
+
+    const lower = headingMatch[1].trim().toLowerCase();
+    if (lower.includes('schema') || lower.includes('json')) return 'JSON Output Schema';
+    if (lower.includes('attach')) return 'Attached Files';
+    if (lower.includes('blast') || lower.includes('depend')) return 'Blast Radius & Dependencies';
+    if (lower.includes('brief') || lower.includes('spec') || lower.includes('package') || lower.includes('plan')) {
+      return 'Spec & Work Package';
+    }
+    if (lower.includes('decision') || lower.includes('question')) return 'Design Decisions';
+    if (lower.includes('error') || lower.includes('failure') || lower.includes('review') || lower.includes('issue')) {
+      return 'Errors & Review Feedback';
+    }
+    return undefined;
+  });
 }
 
 /**
@@ -130,6 +178,7 @@ export function computeContextWindowBreakdown(params: {
   }
 
   const rawSystemParts = splitSystemContentParts(params.messages);
+  const rawUserParts = splitUserContentParts(params.messages);
   const rawToolItems: ContextWindowDetailItem[] = params.tools
     .map((t) => ({
       name: t.name,
@@ -168,6 +217,7 @@ export function computeContextWindowBreakdown(params: {
       segments: scaled,
       details: {
         systemParts: rawSystemParts.map((p) => ({ name: p.name, tokens: Math.round(p.tokens * scale) })),
+        userParts: rawUserParts.map((p) => ({ name: p.name, tokens: Math.round(p.tokens * scale) })),
         toolItems: rawToolItems.map((t) => ({ name: t.name, tokens: Math.round(t.tokens * scale) })),
         messageCounts: { system: systemCount, user: userCount, assistant: assistantCount },
       },
@@ -185,6 +235,7 @@ export function computeContextWindowBreakdown(params: {
     segments: { system, tools, user, assistant, toolResults },
     details: {
       systemParts: rawSystemParts,
+      userParts: rawUserParts,
       toolItems: rawToolItems,
       messageCounts: { system: systemCount, user: userCount, assistant: assistantCount },
     },

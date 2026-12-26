@@ -2078,6 +2078,190 @@ export function getViewStyles(): string {
   .context-progress-fill.level-danger {
     background: var(--status-danger);
   }
+  .context-card-title-group {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .context-card-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .context-cal-badge {
+    font-size: 0.7rem;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+  }
+  .context-cal-badge.calibrated {
+    color: var(--status-ok, #22c55e);
+    background: rgba(34, 197, 94, 0.1);
+    border-color: rgba(34, 197, 94, 0.25);
+  }
+  .context-cal-badge.estimated {
+    color: var(--text-muted);
+    background: var(--bg-surface-2);
+  }
+  .context-stacked-track {
+    position: relative;
+    display: flex;
+    width: 100%;
+    height: 10px;
+    border-radius: 999px;
+    background: var(--bg-surface-3);
+    overflow: hidden;
+    gap: 1px;
+  }
+  .context-stacked-seg {
+    height: 100%;
+    transition: width 0.2s ease;
+  }
+  .context-stacked-seg.seg-system,
+  .context-seg-dot.seg-system,
+  .context-mini-fill.seg-system {
+    background: #6366f1;
+  }
+  .context-stacked-seg.seg-tools,
+  .context-seg-dot.seg-tools,
+  .context-mini-fill.seg-tools {
+    background: #f59e0b;
+  }
+  .context-stacked-seg.seg-user,
+  .context-seg-dot.seg-user,
+  .context-mini-fill.seg-user {
+    background: #06b6d4;
+  }
+  .context-stacked-seg.seg-assistant,
+  .context-seg-dot.seg-assistant {
+    background: #10b981;
+  }
+  .context-stacked-seg.seg-tool-results,
+  .context-seg-dot.seg-tool-results {
+    background: #ec4899;
+  }
+  .context-segment-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 14px;
+    margin-top: 8px;
+    font-size: 0.78rem;
+  }
+  .context-seg-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: var(--text-secondary);
+  }
+  .context-seg-pill.is-zero {
+    opacity: 0.55;
+  }
+  .context-seg-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .context-seg-name {
+    color: var(--text-muted);
+  }
+  .context-seg-pct {
+    color: var(--text-muted);
+    font-size: 0.72rem;
+  }
+  .context-details-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 10px;
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-subtle);
+  }
+  .context-detail-box {
+    background: var(--bg-surface-2);
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .context-detail-box-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 0.76rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+    padding-bottom: 4px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .context-detail-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .context-detail-row {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .context-detail-row-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    font-size: 0.75rem;
+  }
+  .context-detail-name {
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .context-detail-code {
+    font-size: 0.72rem;
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .context-detail-val {
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .context-detail-val small {
+    color: var(--text-muted);
+    font-size: 0.7rem;
+  }
+  .context-mini-track {
+    width: 100%;
+    height: 4px;
+    border-radius: 999px;
+    background: var(--bg-surface-3);
+    overflow: hidden;
+  }
+  .context-mini-fill {
+    height: 100%;
+    border-radius: 999px;
+  }
+  .context-detail-empty {
+    font-size: 0.75rem;
+    color: var(--text-muted);
+  }
+  .context-msg-stats {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 14px;
+    font-size: 0.76rem;
+    color: var(--text-muted);
+  }
+  .context-msg-stats strong {
+    color: var(--text-primary);
+  }
   .evals-header-row {
     display: flex;
     justify-content: space-between;

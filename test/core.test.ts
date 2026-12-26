@@ -1205,8 +1205,31 @@ test('computeContextWindowBreakdown populates detailed systemParts and per-tool 
   assert.equal(breakdown.totalTokens, 500);
   assert.ok(breakdown.details);
   assert.ok(breakdown.details.systemParts.length >= 2);
+  assert.ok((breakdown.details.userParts?.length ?? 0) >= 1);
   assert.equal(breakdown.details.toolItems.length, 2);
   assert.equal(breakdown.details.messageCounts.user, 1);
+
+  const sddBreakdown = computeContextWindowBreakdown({
+    role: 'architect',
+    model: 'claude-sonnet-4-5',
+    messages: [
+      {
+        role: 'system',
+        content: 'You are Solution Architect.\n\nAvailable skills:\n- apex: Apex rules\n\nFEATURE CONSTRAINT: None',
+      },
+      {
+        role: 'user',
+        content:
+          'Plan the feature.\n\nRespond EXCLUSIVELY with valid JSON matching this schema:\n{"type":"object"}\n\nFEATURE REQUEST:\nBuild Account sync.\n\nATTACHED FILES:\n- spec.md',
+      },
+    ],
+    tools: [],
+  });
+  assert.ok(sddBreakdown.details?.systemParts.some((p) => p.name === 'Available Skills Index'));
+  assert.ok(sddBreakdown.details?.systemParts.some((p) => p.name === 'Feature Constraints'));
+  assert.ok(sddBreakdown.details?.userParts?.some((p) => p.name === 'JSON Output Schema'));
+  assert.ok(sddBreakdown.details?.userParts?.some((p) => p.name === 'Feature Request'));
+  assert.ok(sddBreakdown.details?.userParts?.some((p) => p.name === 'Attached Files'));
 });
 
 test('selfUpdater checks GitHub Releases and applies archive updates with dependency detection', async () => {
