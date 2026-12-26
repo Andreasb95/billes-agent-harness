@@ -2,31 +2,34 @@
 
 <a href="https://buymeacoffee.com/andreasb95"><img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Donate-yellow.svg?logo=buy-me-a-coffee" alt="Buy Me A Coffee" /></a>
 
-A deterministic multi-agent harness for Salesforce delivery supporting **SDD Flow** (Spec-Driven Development), **System Design** (Architect Sparring), and **Build on the Go** (Rapid Prototyping). It orchestrates up to 6 specialized agents from business requirement intake through architecture, shared-sandbox synchronization, parallel development, Apex unit testing with codebase-native mocking, critical code review, Git branch push, human approval, and Salesforce CLI deployment.
+A deterministic multi-agent engineering harness for **any Git/software repository**—with optional, first-class **Salesforce DX & Agentforce DX** support. It supports **SDD Flow** (Spec-Driven Development), **System Design** (Architect Sparring), and **Build on the Go** (Rapid Prototyping), orchestrating up to 6 specialized agents from requirement intake through architecture, parallel development, automated testing, critical code review, Git branch push, human approval, and optional deployment.
 
-## 6-Agent Workflow
+> **General Repo Mode vs. Salesforce Mode:** Disable `features.salesforce` (in `.harness/harness.config.json` or **Settings → Capabilities**) to run the harness in **General Git Repository Mode** for any codebase—skipping Salesforce org prompts, SFDX metadata gates, and Deploy Manager while keeping the full SDD workflow, parallel Developer/Tester swarms, quality gates, and Git PR handoffs.
+
+## Multi-Agent Workflow (SDD Flow)
 
 ```mermaid
 flowchart TD
     Start(["Stakeholder Feature Request"]) --> BD["1. Business Developer - Translates request into ArchitectBrief and Acceptance Criteria"]
     BD --> G1{"Human approves spec?"}
     G1 -- "No" --> Stop1(["Aborted"])
-    G1 -- "Yes" --> Arch["2. Solution Architect - Evaluates complexity, detects mocking pattern, builds SwarmPlan"]
+    G1 -- "Yes" --> Arch["2. Solution Architect - Evaluates complexity, detects patterns, plans developerPackages"]
     Arch --> G2{"Human approves plan & picks base branch"}
     G2 -- "No" --> Stop2(["Aborted"])
-    G2 -- "Yes" --> Branch["Create Feature Branch & Shared Sandbox Retrieve before coding"]
-    Branch --> Dev["3. Developer Swarm - Parallel DAG: Apex, Triggers, Flows, LWC, Metadata (sf_cli retrieve/query/validate)"]
-    Dev -- "Technical Handover" --> Test["4. Tester Swarm - Codebase mocking, Assert.*, CLI validate_with_tests"]
+    G2 -- "Yes" --> Branch["Create Feature Branch (+ optional Shared Sandbox Retrieve)"]
+    Branch --> Dev["3. Developer Swarm - Parallel DAG in isolated worktrees per package"]
+    Dev -- "Worktrees & Technical Handover" --> Coord["Coordinator - Merges worktrees, checks conflicts & synthesizes TestPackages"]
+    Coord --> Test["4. Tester Swarm - Automated unit/integration tests, coverage & validation"]
     BD -. "Authoritative Acceptance Criteria" .-> Test
-    Test --> TestGate{"Validation & Apex tests pass?"}
+    Test --> TestGate{"Tests & validation pass?"}
     TestGate -- "No (return failures)" --> Dev
-    TestGate -- "Yes" --> Rev["5. Critical Code Reviewer - Simplicity, security, mocking + SonarQube / Code Analyzer / PMD / ESLint"]
+    TestGate -- "Yes" --> Rev["5. Critical Code Reviewer - Simplicity, security, best practices + SonarQube / ESLint / PMD / Code Analyzer"]
     BD -. "Authoritative Acceptance Criteria" .-> Rev
     Rev --> RevGate{"Reviewer approves?"}
     RevGate -- "No (blocking issues)" --> Dev
     RevGate -- "Yes" --> Push["Commit & Push Feature Branch to origin"]
-    Push --> G3{"Human reviews & approves deploy + selects target org"}
-    G3 -- "Skip" --> DoneNoDeploy(["Handover Complete"])
+    Push --> G3{"Salesforce Deploy enabled & human approves?"}
+    G3 -- "Skip / General Repo Mode" --> DoneNoDeploy(["Handover Complete"])
     G3 -- "Approve" --> Deploy["6. Deploy Manager - Exclusive sf project deploy start locked to human-selected org"]
 ```
 
@@ -35,11 +38,12 @@ flowchart TD
 | Role | Purpose | Key Tools & Restrictions |
 | :--- | :--- | :--- |
 | **Business Developer** | Translates raw feature requests into `ArchitectBrief` JSON (single source of truth for acceptance criteria) | Read-only workspace inspection (`list_project_files`, `search_project_files`, `read_project_file`) |
-| **Solution Architect** | Evaluates complexity, receives deterministic codebase fingerprint, plans conflict-free WorkPackages | Read-only files (`search_project_files`, `read_project_file`), `load_skill`, `git_inspect`, `sf_org_list`, read-only `sf_cli` (`soql_query`, `describe_sobject`) |
-| **Developer** | Implements assigned `WorkPackage` (`allowedFiles` scoped) and emits validated `DeveloperHandover` JSON | `load_skill`, `search_project_files`, `read_project_file`, `edit_project_file`, `write_project_file` (with shared-sandbox retrieve & line-shrinkage guards), `sf_cli` (`retrieve`, `soql_query`, `describe_sobject`, `validate`) |
-| **Tester** | Verifies Business Developer Acceptance Criteria using Technical Handover, codebase mocking, LWC Jest, and Apex CLI validation + coverage | `load_skill`, `search_project_files`, `read_project_file`, `edit_project_file`, `write_project_file` (with `Assert.*` & `SeeAllData` guards), `run_lwc_jest`, `sf_cli` (`retrieve`, `soql_query`, `describe_sobject`, `validate_with_tests`, `run_apex_tests`) |
+| **Solution Architect** | Evaluates complexity, receives deterministic codebase fingerprint, plans conflict-free `developerPackages` (`testPackages` optional/deferred to Coordinator) | Read-only files (`search_project_files`, `read_project_file`), `load_skill`, `git_inspect`, plus `sf_org_list` / read-only `sf_cli` when Salesforce is enabled |
+| **Developer** | Implements assigned `WorkPackage` in an isolated Git worktree (`allowedFiles` scoped) and emits validated `DeveloperHandover` JSON | `load_skill`, `search_project_files`, `read_project_file`, `edit_project_file`, `write_project_file` (with line-shrinkage & optional shared-sandbox retrieve guards), plus `sf_cli` (`retrieve`, `soql_query`, `describe_sobject`, `validate`) when Salesforce is enabled |
+| **Coordinator** *(deterministic)* | Merges all Developer worktrees back into the workspace (with 3-way `git merge-file` conflict detection) and synthesizes `TestPackage`s from actual delivered files and handovers | Deterministic orchestration (`mergeWorktreeFile`, `synthesizeTestPackagesFromDeveloperOutput`, preflight & checkpointing) — zero LLM cost |
+| **Tester** | Verifies Business Developer Acceptance Criteria using Technical Handover, repo-native test patterns, and CLI validation + coverage | `load_skill`, `search_project_files`, `read_project_file`, `edit_project_file`, `write_project_file`, `run_workspace_command` (allowlisted), plus `run_lwc_jest` & `sf_cli` when Salesforce is enabled |
 | **Reviewer** | Critically audits Developer + Tester code for simplicity, best practices & quality gates | Read-only (`load_skill`, `list_project_files`, `search_project_files`, `read_project_file`, `git_diff`, `run_quality_tool`) |
-| **Deploy Manager** | Executes final deployment (including `0Af` Quick-Deploy when validated hashes match) after human sign-off | Exclusive `sf_deploy` tool locked to the exact human-approved target org |
+| **Deploy Manager** *(Salesforce mode)* | Executes final deployment (including `0Af` Quick-Deploy when validated hashes match) after human sign-off | Exclusive `sf_deploy` tool locked to the exact human-approved target org |
 
 ## Shared Development Sandbox Safeguard & Rollback
 
@@ -56,7 +60,7 @@ When a shared development sandbox is active:
 - **Automated PR / Copado-Ready Handoff & Review Pack**: Generates `.harness/handoffs/<specId>.md` and populates the GitHub/GitLab PR body with checked Acceptance Criteria from `TesterReport`, `0Af` Validation ID, Org Drift SHA-256 report, Quality Tool Scorecard, and auto-detected Pre-/Post-Deploy & Destructive flags (Permission Sets, Custom Metadata, Flows, Triggers/Validation Rules, deleted components).
 - **Append-Only KV-Cache & Off-Context Scratchpad (`.harness/scratch/`)**: Preserves prefix KV-caches 100% intact across turns (rolling Anthropic `cache_control` breakpoints & OpenAI `prompt_cache_key`), deterministically offloading oversized tool outputs (>12,000 chars) to `.harness/scratch/<session>/<toolCallId>.txt` with head/tail excerpts and triggering discrete history resets only at 65% of `maxPromptTokens`.
 - **Parallel `Promise.all` Tooling, Reasoning Budgets & Native Structured Outputs**: Executes independent tool calls concurrently while serializing writes to identical files via a per-file async write mutex. Supports configurable `reasoningEffort` / `thinkingBudgetTokens` across Anthropic Extended Thinking, OpenAI `/v1/responses` (with automatic `/chat/completions` fallback), and Gemini `thinkingConfig` (`thoughtSignature` preserved), plus grammar-constrained JSON Schema Structured Outputs.
-- **Git Worktree Isolation (`--worktree`), Speculative Best-of-N (`swarm.bestOfN`) & Dynamic Re-Planning**: Runs concurrent feature pipelines inside `.harness/worktrees/<specId>/` without switching branches in your primary workspace, evaluates `N` speculative candidates in isolated worktrees for `high`-complexity packages against pre-flight & compile gates, and dynamically triggers Solution Architect `SwarmPlan` re-planning on structural blockers.
+- **Git Worktree Isolation (`--worktree`), Per-Package Dev Worktrees & Coordinator Merge**: Runs concurrent feature pipelines inside `.harness/worktrees/<specId>/` without switching branches in your primary workspace, isolates each Developer `WorkPackage` in its own worktree, merges them via a deterministic **Coordinator** (3-way `git merge-file` + dynamic `TestPackage` synthesis from delivered files), evaluates `N` speculative candidates for `high`-complexity packages (`swarm.bestOfN`), and triggers Solution Architect `SwarmPlan` re-planning on structural blockers.
 - **MCP 2.0 Outbound Client (`.mcp.json`) & `2025-06-18` Inbound Server**: Dependency-free `stdio` + Streamable HTTP outbound client loading `.mcp.json` / `.vscode/mcp.json` (including `salesforce-ai-atlas`) with role/sandbox policy filtering, plus an inbound `2025-06-18` MCP server (`billes-harness mcp [--http --port 3333]`) exposing Tool Annotations, `resources/*` (`SpecSession`s, `ArchitectBrief`s, handoffs, eval scorecards), and `prompts/*` for all 6 SDD roles.
 - **Fast `ripgrep` Search, Structural Apex AST Lexer & LWC Browser-QA Gate**: Accelerates `search_project_files` with `rg --json` (falling back to Node.js), eliminates comment/string false positives via `apexAst.ts` + `.vscode/sf-intelligence-index.json`, and optionally runs visual/functional LWC Browser-QA (`validation.enforceLwcBrowserQa` / `verify_lwc_browser`) for DOM runtime, SLDS, LWS, and ARIA checks.
 - **Statistical `pass^k` Evals, OpenTelemetry GenAI & Prompt-Injection Security**: Supports `--trials <k>` reporting both `pass@k` and `pass^k` consistency, exports dependency-free OTLP/HTTP JSON `gen_ai.*` spans (`OTEL_EXPORTER_OTLP_ENDPOINT` / `telemetry.otlpEndpoint`), wraps untrusted PR comments, SOQL records, and attached files in `<untrusted_external_data>` boundaries, and auto-enables the Copilot OS sandbox when supported.
@@ -127,7 +131,7 @@ Link the CLI globally once from this repository:
 npm link
 ```
 
-Then run `billes-harness` from inside any Salesforce DX project (either interactively, via the Visual Browser UI, or with a feature prompt):
+Then run `billes-harness` from inside any Git or Salesforce DX project (either interactively, via the Visual Browser UI, or with a feature prompt):
 
 ```bash
 # Visual Browser UI widget (non-technical friendly)
@@ -136,7 +140,8 @@ billes-harness ui
 # Interactive terminal mode
 billes-harness
 
-# Direct prompt and flags
+# Direct prompt (General Git repo or Salesforce DX with --dev-org)
+billes-harness "Add rate-limiting middleware and unit tests for the REST API" --base-branch main
 billes-harness "Add an Account tier calculation service and trigger with validation rule" --dev-org dev-sandbox --base-branch main
 ```
 
@@ -176,6 +181,7 @@ Launch the React-based Visual UI (`billes-harness ui`) for a full interactive wo
 - **MCP Servers (`Governance → MCP Servers`)**: Register, enable/pause, edit, and test outbound `stdio` and Streamable `http` MCP servers in `.mcp.json` (gitignored), configure `env`/HTTP `headers` using **1Password**, `Env / .env` (`${env:VAR_NAME}`), or direct values, set **Tool Permissions** (`Auto-allow` / `Require approval`), and scope servers by SDD agent role.
 - **Floating General AI Chat (bottom-right)**: Unified chat drawer (sharing the same composer as **Active Run** chat) with `Agent` (read/write + MCP, default) and `Ask` (read-only + MCP) modes, optional **Bot-icon** agent role selector, model selector, drag-and-drop / paperclip file attachments, dynamic `/` slash commands (`/plan`, `/explain`, `/fix`, `/test`, `/review`, `/mcp`, `/compact`, `/skill:<name>`, and Copilot `.github/prompts/*.prompt.md`), and `#` context mentions (`#git-diff`, `#mcp`, `#config`, and live workspace files).
 - **Modern File Attachments**: Drag-and-drop or browse reference files in **Start Flow**, **Active Run** chat, and the floating **AI Chat**.
+- **Context Window Breakdown Inspector (`Active Run → Context Window`)**: Live per-agent stacked progress bar (`System Prompt`, `Tool Definitions`, `User / Task`, `Assistant`, `Tool Results`) with `Calibrated` / `Estimated` status, section-level breakdowns (`systemParts`, `userParts`), per-tool definition token counts, and per-tool result token tracking (`toolResultItems`), paired with compacted skill index descriptions to keep system prompts lean.
 - **Improvements Inbox & Eval-Gating**: Post-run evaluation agent distills friction and human review feedback into reusable **skill** (`.agent/skills/`) or **agent-role** (`.agent/roles/`) proposals, with one-click **"Test mod Eval Suite"** before/after scorecard diffs prior to acceptance.
 
 ### VS Code Copilot Chat & Command Palette
@@ -191,7 +197,7 @@ The VS Code extension uses the modern **Language Model Tool** (`vscode.lm.regist
 
 ## Support
 
-If you find **Billes Agent Harness** useful in your Salesforce workflow, consider buying me a coffee:
+If you find **Billes Agent Harness** useful in your workflow, consider buying me a coffee:
 
 <a href="https://buymeacoffee.com/andreasb95">
   <img src="https://img.buymeacoffee.com/button-api/?text=Buy%20me%20a%20coffee&emoji=%E2%98%95&slug=andreasb95&button_colour=FFDD00&font_colour=000000&font_family=Cookie&outline_colour=000000&coffee_colour=ffffff" alt="Buy Me A Coffee" />
