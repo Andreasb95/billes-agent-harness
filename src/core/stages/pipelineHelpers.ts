@@ -17,7 +17,7 @@ import { estimateTokens } from '../contextWindow';
 import { ChatMessage, CompletionMeta, GateMeta, IdeHostAdapter, ReviewGateResult, ToolDefinition } from '../hostAdapter';
 import { ModelRouter, RoutingDecision } from '../modelRouter';
 import { getModelContextWindow } from '../../providers/providerFactory';
-import { discoverSkills } from '../skillLoader';
+import { compactSkillDescription, discoverSkills } from '../skillLoader';
 import {
   AttachedContextFile,
   FlowMode,
@@ -492,7 +492,7 @@ export async function initPipelineContext(
     rolePrompts,
     harnessConfig,
     modelRouter,
-    skillIndex: skills.map((s) => `- ${s.name}: ${s.description}`).join('\n'),
+    skillIndex: skills.map((s) => `- ${s.name}: ${compactSkillDescription(s.description)}`).join('\n'),
     attachedSection: formatAttachedFilesSection(attachedFiles),
     projectFingerprint: fingerprint.promptSection || undefined,
     emitText,

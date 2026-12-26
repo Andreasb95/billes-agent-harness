@@ -2139,7 +2139,8 @@ export function getViewStyles(): string {
     background: #10b981;
   }
   .context-stacked-seg.seg-tool-results,
-  .context-seg-dot.seg-tool-results {
+  .context-seg-dot.seg-tool-results,
+  .context-mini-fill.seg-tool-results {
     background: #ec4899;
   }
   .context-segment-legend {
@@ -2174,6 +2175,7 @@ export function getViewStyles(): string {
   .context-details-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    align-items: start;
     gap: 10px;
     margin-top: 12px;
     padding-top: 10px;
@@ -2224,9 +2226,10 @@ export function getViewStyles(): string {
   .context-detail-code {
     font-size: 0.72rem;
     color: var(--text-primary);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    white-space: normal;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+    line-height: 1.3;
   }
   .context-detail-val {
     color: var(--text-secondary);

@@ -1224,12 +1224,19 @@ test('computeContextWindowBreakdown populates detailed systemParts and per-tool 
       },
     ],
     tools: [],
+    toolResultsTokens: 1200,
+    toolResultsByTool: {
+      read_project_file: 900,
+      search_project_files: 300,
+    },
   });
   assert.ok(sddBreakdown.details?.systemParts.some((p) => p.name === 'Available Skills Index'));
   assert.ok(sddBreakdown.details?.systemParts.some((p) => p.name === 'Feature Constraints'));
   assert.ok(sddBreakdown.details?.userParts?.some((p) => p.name === 'JSON Output Schema'));
   assert.ok(sddBreakdown.details?.userParts?.some((p) => p.name === 'Feature Request'));
   assert.ok(sddBreakdown.details?.userParts?.some((p) => p.name === 'Attached Files'));
+  assert.equal(sddBreakdown.details?.toolResultItems?.[0]?.name, 'read_project_file');
+  assert.equal(sddBreakdown.details?.toolResultItems?.[0]?.tokens, 900);
 });
 
 test('selfUpdater checks GitHub Releases and applies archive updates with dependency detection', async () => {

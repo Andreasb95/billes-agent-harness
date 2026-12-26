@@ -17,6 +17,7 @@ export interface ContextWindowDetails {
   systemParts: ContextWindowDetailItem[];
   userParts?: ContextWindowDetailItem[];
   toolItems: ContextWindowDetailItem[];
+  toolResultItems?: ContextWindowDetailItem[];
   messageCounts: {
     system: number;
     user: number;
@@ -153,6 +154,7 @@ export function computeContextWindowBreakdown(params: {
   messages: ChatMessage[];
   tools: ToolDefinition[];
   toolResultsTokens?: number;
+  toolResultsByTool?: Record<string, number>;
   actualInputTokens?: number;
   maxPromptTokens?: number;
 }): ContextWindowBreakdown {
@@ -191,6 +193,10 @@ export function computeContextWindowBreakdown(params: {
     .join('\n');
   const tools = estimateTokens(toolsText);
   const toolResults = Math.max(0, Math.round(params.toolResultsTokens ?? 0));
+  const rawToolResultItems: ContextWindowDetailItem[] = Object.entries(params.toolResultsByTool ?? {})
+    .filter(([, tokens]) => tokens > 0)
+    .map(([name, tokens]) => ({ name, tokens: Math.round(tokens) }))
+    .sort((a, b) => b.tokens - a.tokens);
 
   const rawTotal = system + tools + user + assistant + toolResults;
   const actual = params.actualInputTokens;
@@ -219,6 +225,14 @@ export function computeContextWindowBreakdown(params: {
         systemParts: rawSystemParts.map((p) => ({ name: p.name, tokens: Math.round(p.tokens * scale) })),
         userParts: rawUserParts.map((p) => ({ name: p.name, tokens: Math.round(p.tokens * scale) })),
         toolItems: rawToolItems.map((t) => ({ name: t.name, tokens: Math.round(t.tokens * scale) })),
+        ...(rawToolResultItems.length > 0
+          ? {
+              toolResultItems: rawToolResultItems.map((t) => ({
+                name: t.name,
+                tokens: Math.round(t.tokens * scale),
+              })),
+            }
+          : {}),
         messageCounts: { system: systemCount, user: userCount, assistant: assistantCount },
       },
       calibrated: true,
@@ -237,6 +251,7 @@ export function computeContextWindowBreakdown(params: {
       systemParts: rawSystemParts,
       userParts: rawUserParts,
       toolItems: rawToolItems,
+      ...(rawToolResultItems.length > 0 ? { toolResultItems: rawToolResultItems } : {}),
       messageCounts: { system: systemCount, user: userCount, assistant: assistantCount },
     },
     calibrated: false,

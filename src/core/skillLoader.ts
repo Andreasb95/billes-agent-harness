@@ -234,6 +234,32 @@ export async function preloadRoleSkills(
 }
 
 /**
+ * Compacts a verbose SKILL.md description into a concise single-line summary
+ * suitable for lazy-load skill indexes.
+ */
+export function compactSkillDescription(description: string, maxChars = 140): string {
+  const normalized = description.replace(/\s+/g, ' ').trim();
+  if (!normalized) {
+    return '';
+  }
+
+  // Strip verbose routing boilerplate ("TRIGGER when: ...", "DO NOT TRIGGER when: ...")
+  // when a concise leading summary is present.
+  const withoutRoutingNoise = normalized
+    .replace(/\s+(?:DO NOT TRIGGER|TRIGGER|ALWAYS ACTIVATE)\s+when\b[\s\S]*$/i, '')
+    .trim();
+  const base = withoutRoutingNoise.length >= 24 ? withoutRoutingNoise : normalized;
+
+  if (base.length <= maxChars) {
+    return base;
+  }
+  const cut = base.slice(0, maxChars - 1);
+  const lastSpace = cut.lastIndexOf(' ');
+  const trimmed = lastSpace > Math.floor(maxChars * 0.5) ? cut.slice(0, lastSpace) : cut;
+  return `${trimmed.replace(/[.,;:\s]+$/, '')}…`;
+}
+
+/**
  * Returns a compact index (name + description) for a role's skills so the agent
  * can lazy-load full SKILL.md instructions on demand via `load_skill`.
  */
@@ -252,7 +278,7 @@ export async function indexRoleSkills(
   for (const name of enabledNames) {
     const meta = byName.get(name);
     if (meta) {
-      lines.push(`- ${meta.name}: ${meta.description}`);
+      lines.push(`- ${meta.name}: ${compactSkillDescription(meta.description)}`);
     }
   }
   if (lines.length === 0) {

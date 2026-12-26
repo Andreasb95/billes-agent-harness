@@ -127,7 +127,7 @@ export function buildCopilotSdkSandboxConfig(
 
 export function buildSdkTools(
   tools: ToolDefinition[],
-  onToolTokens: (tokens: number) => void
+  onToolTokens: (tokens: number, toolName?: string) => void
 ): Tool<unknown>[] {
   return tools.map((t) => {
     const runtimeSchema: z.ZodType<unknown> =
@@ -143,7 +143,7 @@ export function buildSdkTools(
           const errMsg = `Invalid tool arguments for "${t.name}": ${parsed.error.issues
             .map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`)
             .join('; ')}`;
-          onToolTokens(estimateTokens(errMsg));
+          onToolTokens(estimateTokens(errMsg), t.name);
           return {
             textResultForLlm: errMsg,
             resultType: 'failure',
@@ -154,7 +154,7 @@ export function buildSdkTools(
         try {
           const res = await t.execute(parsed.data);
           const text = typeof res === 'string' ? res : JSON.stringify(res);
-          onToolTokens(estimateTokens(text));
+          onToolTokens(estimateTokens(text), t.name);
           if (res && typeof res === 'object' && 'error' in res && (res as { error?: unknown }).error) {
             const errText = String((res as { error: unknown }).error);
             return {
@@ -166,7 +166,7 @@ export function buildSdkTools(
           return res;
         } catch (err: unknown) {
           const errMsg = err instanceof Error ? err.message : String(err);
-          onToolTokens(estimateTokens(errMsg));
+          onToolTokens(estimateTokens(errMsg), t.name);
           return {
             textResultForLlm: errMsg,
             resultType: 'failure',
@@ -303,9 +303,10 @@ function reportUsageAndContext(params: {
   messages: ChatMessage[];
   tools: ToolDefinition[];
   toolResultsTokens: number;
+  toolResultsByTool?: Record<string, number>;
   options?: CopilotCliProviderOptions;
 }): void {
-  const { event, modelId, meta, messages, tools, toolResultsTokens, options } = params;
+  const { event, modelId, meta, messages, tools, toolResultsTokens, toolResultsByTool, options } = params;
   const d = event.data;
   const role = meta?.role ?? 'unknown';
   const usedModel = d.model || modelId || 'fusion';
@@ -331,6 +332,7 @@ function reportUsageAndContext(params: {
       messages,
       tools,
       toolResultsTokens,
+      toolResultsByTool,
       actualInputTokens: inputTokens > 0 ? inputTokens : undefined,
       maxPromptTokens: d.maxPromptTokens,
     })
@@ -404,7 +406,7 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
     reasoningEffort?: 'low' | 'medium' | 'high';
     systemContent: string;
     tools: ToolDefinition[];
-    onToolTokens: (tokens: number) => void;
+    onToolTokens: (tokens: number, toolName?: string) => void;
   }): Promise<{ session: CopilotSessionLike; isExisting: boolean }> {
     const existingSession = params.sessionKey ? activeSessions.get(params.sessionKey) : undefined;
     if (existingSession) {
@@ -471,11 +473,22 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
     messages: ChatMessage[];
     tools: ToolDefinition[];
     getToolResultsTokens: () => number;
+    getToolResultsByTool?: () => Record<string, number>;
     meta?: CompletionMeta;
     effectiveSignal?: AbortSignal;
   }): Promise<string> {
-    const { session, sessionKey, modelId, turnPrompt, messages, tools, getToolResultsTokens, meta, effectiveSignal } =
-      params;
+    const {
+      session,
+      sessionKey,
+      modelId,
+      turnPrompt,
+      messages,
+      tools,
+      getToolResultsTokens,
+      getToolResultsByTool,
+      meta,
+      effectiveSignal,
+    } = params;
 
     let turnCount = 0;
     let abortReasonError: Error | undefined;
@@ -509,6 +522,7 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
               messages,
               tools,
               toolResultsTokens: getToolResultsTokens(),
+              toolResultsByTool: getToolResultsByTool?.(),
               options,
             });
           } catch (err: unknown) {
@@ -614,6 +628,7 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
 
     const { systemContent, prompt, latestUserPrompt } = splitChatMessages(messages);
     let toolResultsTokens = 0;
+    const toolResultsByTool: Record<string, number> = {};
 
     const runWithModel = async (modelId?: string): Promise<string> => {
       const { session, isExisting } = await getOrCreateSession({
@@ -623,8 +638,11 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
         reasoningEffort: meta?.reasoningEffort ?? meta?.routingDecision?.reasoningEffort,
         systemContent,
         tools,
-        onToolTokens: (tokens) => {
+        onToolTokens: (tokens, toolName) => {
           toolResultsTokens += tokens;
+          if (toolName) {
+            toolResultsByTool[toolName] = (toolResultsByTool[toolName] ?? 0) + tokens;
+          }
         },
       });
 
@@ -636,6 +654,7 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
         messages,
         tools,
         getToolResultsTokens: () => toolResultsTokens,
+        getToolResultsByTool: () => ({ ...toolResultsByTool }),
         meta,
         effectiveSignal,
       });

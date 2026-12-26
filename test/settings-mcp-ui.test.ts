@@ -455,6 +455,7 @@ test('React SSR hides Development Sandbox, Sandbox Sync, and Deploy Manager when
               { name: 'write_project_file', tokens: 1500 },
               { name: 'read_project_file', tokens: 1000 },
             ],
+            toolResultItems: [{ name: 'read_project_file', tokens: 800 }],
             messageCounts: { system: 1, user: 1, assistant: 2 },
           },
           calibrated: true,

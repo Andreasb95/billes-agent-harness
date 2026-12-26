@@ -39,7 +39,7 @@ import { evaluateRunFriction } from '../src/core/evaluationAgent.ts';
 import { applySkillProposal } from '../src/core/skillApplier.ts';
 import { routeFailuresToPackages } from '../src/core/gates/errorRouter.ts';
 import { loadRoleReferences } from '../src/core/referenceLoader.ts';
-import { discoverSkills, indexRoleSkills, loadSkillContent, preloadRoleSkills } from '../src/core/skillLoader.ts';
+import { compactSkillDescription, discoverSkills, indexRoleSkills, loadSkillContent, preloadRoleSkills } from '../src/core/skillLoader.ts';
 import { createSpecId, listSpecSessions, loadSpecSession } from '../src/core/specStore.ts';
 import { createQualityToolsTool, runConfiguredQualityTool } from '../src/tools/qualityTools.ts';
 import { createScopedTools } from '../src/tools/scopedFileTools.ts';
@@ -433,7 +433,15 @@ test('indexRoleSkills returns compact index and read_project_file caps oversized
   assert.ok(index.includes('## Available Skills (lazy-load via load_skill only when needed)'));
   assert.ok(index.includes('- platform-apex-generate:'));
   assert.ok(index.includes('- platform-apex-test-generate:'));
-  assert.ok(index.length < 1500);
+  assert.ok(index.length < 450);
+
+  const compacted = compactSkillDescription(
+    'Generate Salesforce Flows. TRIGGER when: user says create a flow. DO NOT TRIGGER when: Apex triggers.'
+  );
+  assert.equal(compacted, 'Generate Salesforce Flows.');
+  const longCompacted = compactSkillDescription('A '.repeat(120), 80);
+  assert.ok(longCompacted.length <= 80);
+  assert.ok(longCompacted.endsWith('…'));
 
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-cap-'));
   try {

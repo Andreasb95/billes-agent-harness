@@ -1100,6 +1100,7 @@ export const RunView: React.FC<RunViewProps> = ({
                   const showAllTools = Boolean(showAllToolsKeys[cardKey]);
                   const toolItems = cw.details?.toolItems ?? [];
                   const visibleTools = showAllTools ? toolItems : toolItems.slice(0, 8);
+                  const toolResultItems = cw.details?.toolResultItems ?? [];
                   const systemParts = cw.details?.systemParts ?? [];
                   const userParts = cw.details?.userParts ?? [];
 
@@ -1251,7 +1252,7 @@ export const RunView: React.FC<RunViewProps> = ({
                                   return (
                                     <div key={tool.name} className="context-detail-row">
                                       <div className="context-detail-row-top">
-                                        <code className="context-detail-code">{tool.name}</code>
+                                        <code className="context-detail-code" title={tool.name}>{tool.name}</code>
                                         <span className="context-detail-val">
                                           {tool.tokens.toLocaleString()} <small>({toolPct}%)</small>
                                         </span>
@@ -1290,6 +1291,27 @@ export const RunView: React.FC<RunViewProps> = ({
                               <span>Assistant: <strong>{cw.segments.assistant.toLocaleString()} tok</strong></span>
                               <span>Tool results: <strong>{cw.segments.toolResults.toLocaleString()} tok</strong></span>
                             </div>
+                            {toolResultItems.length > 0 && (
+                              <div className="context-detail-list" style={{ marginTop: 6 }}>
+                                {toolResultItems.map((res) => {
+                                  const resPct = ((res.tokens / promptTotal) * 100).toFixed(1);
+                                  const barW = Math.min(100, (res.tokens / Math.max(1, cw.segments.toolResults)) * 100);
+                                  return (
+                                    <div key={res.name} className="context-detail-row">
+                                      <div className="context-detail-row-top">
+                                        <code className="context-detail-code" title={res.name}>{res.name}</code>
+                                        <span className="context-detail-val">
+                                          {res.tokens.toLocaleString()} <small>({resPct}%)</small>
+                                        </span>
+                                      </div>
+                                      <div className="context-mini-track">
+                                        <div className="context-mini-fill seg-tool-results" style={{ width: `${barW}%` }} />
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
                           </div>
                         </div>
                       )}
