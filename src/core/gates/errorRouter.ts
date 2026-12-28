@@ -29,26 +29,80 @@ export function routeFailuresToPackages(
   const brokenTestPackages = new Map<string, string[]>();
   const unmappedErrors: string[] = [];
 
-  const packageOwnsFile = (pkgId: string, allowedFiles: string[], filePath: string): boolean => {
-    if (allowedFiles.includes(filePath)) {
-      return true;
+  const normalizeRelPath = (p: string): string =>
+    p
+      .replace(/\\/g, '/')
+      .replace(/^\/+/, '')
+      .replace(/^unpackaged\//i, '')
+      .trim();
+
+  const extractComponentStem = (p: string): string => {
+    const clean = normalizeRelPath(p).replace(/-meta\.xml$/i, '');
+    const base = clean.split('/').pop() ?? '';
+    return base.replace(/\.[a-z0-9]+$/i, '').toLowerCase();
+  };
+
+  const getPackageCandidateFiles = (pkgId: string, allowedFiles: string[]): string[] => [
+    ...allowedFiles,
+    ...(workedFilesByPackage?.get(pkgId) ?? []),
+  ];
+
+  const packageOwnsFile = (
+    pkgId: string,
+    allowedFiles: string[],
+    filePath: string,
+    fullName?: string
+  ): boolean => {
+    const targetNorm = normalizeRelPath(filePath).toLowerCase();
+    const candidates = getPackageCandidateFiles(pkgId, allowedFiles);
+
+    if (targetNorm) {
+      for (const cand of candidates) {
+        const candNorm = normalizeRelPath(cand).toLowerCase();
+        if (!candNorm) continue;
+        if (
+          candNorm === targetNorm ||
+          candNorm.endsWith(`/${targetNorm}`) ||
+          targetNorm.endsWith(`/${candNorm}`)
+        ) {
+          return true;
+        }
+      }
     }
-    const worked = workedFilesByPackage?.get(pkgId);
-    return worked ? worked.has(filePath) : false;
+
+    const cleanFull = (fullName ?? '').trim().toLowerCase();
+    if (cleanFull && cleanFull !== 'unknown') {
+      const fullTail = cleanFull.includes('.') ? cleanFull.split('.').pop()! : cleanFull;
+      for (const cand of candidates) {
+        const stem = extractComponentStem(cand);
+        if (stem && (stem === cleanFull || stem === fullTail)) {
+          return true;
+        }
+      }
+    }
+
+    return false;
   };
 
   // 1. Route component compilation failures
   for (const failure of validationResult?.componentFailures ?? []) {
     const lineInfo = failure.lineNumber ? ` (line ${failure.lineNumber})` : '';
-    const msg = `${failure.filePath}${lineInfo}: ${failure.problem}`;
+    const label = failure.filePath || failure.fullName || 'UnknownComponent';
+    const msg = `${label}${lineInfo}: ${failure.problem}`;
 
-    const devOwner = developerPackages.find((pkg) => packageOwnsFile(pkg.id, pkg.allowedFiles, failure.filePath));
+    const devOwner = developerPackages.find((pkg) =>
+      packageOwnsFile(pkg.id, pkg.allowedFiles, failure.filePath, failure.fullName)
+    );
     if (devOwner) {
       appendError(brokenDeveloperPackages, devOwner.id, msg);
       continue;
     }
 
-    const testOwner = testPackages.find((pkg) => packageOwnsFile(pkg.id, pkg.allowedFiles, failure.filePath));
+    const testOwner = testPackages.find(
+      (pkg) =>
+        packageOwnsFile(pkg.id, pkg.allowedFiles, failure.filePath, failure.fullName) ||
+        pkg.testClassNames.some((tc) => tc.toLowerCase() === (failure.fullName ?? '').toLowerCase())
+    );
     if (testOwner) {
       appendError(brokenTestPackages, testOwner.id, msg);
       continue;
@@ -118,26 +172,44 @@ export function routeFailuresToPackages(
       for (const tp of targetTestPkgs) {
         appendError(brokenTestPackages, tp.id, msg);
       }
-    } else if (testPackages.length > 0) {
+    } else if (owningDevPkg && testPackages.length > 0) {
       appendError(brokenTestPackages, testPackages[0].id, msg);
     } else {
       unmappedErrors.push(msg);
     }
   }
 
-  // 3. Route Tester-reported defects directly to Developer packages
+  // 3. Route Tester-reported defects directly to Developer packages (ignoring external files outside the spec)
+  const isSpecificMetadataFile = (p: string): boolean =>
+    /\.(cls|trigger|flow-meta\.xml|validationRule-meta\.xml|permissionset-meta\.xml|field-meta\.xml|object-meta\.xml|layout-meta\.xml|js|html|css)(-meta\.xml)?$/i.test(
+      p.trim()
+    );
+
   for (const defect of testerDefects) {
     const testCtx = defect.testName ? ` [${defect.testName}]` : '';
     const msg = `${defect.filePath}${testCtx}: ${defect.reason}`;
 
-    if (defect.targetPackageId && developerPackages.some((p) => p.id === defect.targetPackageId)) {
-      appendError(brokenDeveloperPackages, defect.targetPackageId, msg);
+    const devOwner = developerPackages.find((pkg) =>
+      packageOwnsFile(pkg.id, pkg.allowedFiles, defect.filePath, defect.filePath)
+    );
+    if (devOwner) {
+      appendError(brokenDeveloperPackages, devOwner.id, msg);
       continue;
     }
 
-    const devOwner = developerPackages.find((pkg) => pkg.allowedFiles.includes(defect.filePath));
-    if (devOwner) {
-      appendError(brokenDeveloperPackages, devOwner.id, msg);
+    const testOwner = testPackages.find((tp) =>
+      packageOwnsFile(tp.id, tp.allowedFiles, defect.filePath, defect.filePath)
+    );
+    if (isSpecificMetadataFile(defect.filePath) && !testOwner) {
+      // Defect explicitly points to an external metadata/Apex file not owned by any spec package
+      unmappedErrors.push(msg);
+      continue;
+    }
+
+    if (defect.targetPackageId && developerPackages.some((p) => p.id === defect.targetPackageId)) {
+      appendError(brokenDeveloperPackages, defect.targetPackageId, msg);
+    } else if (testOwner) {
+      appendError(brokenTestPackages, testOwner.id, msg);
     } else {
       unmappedErrors.push(msg);
     }

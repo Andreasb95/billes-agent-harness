@@ -17,6 +17,122 @@ export interface BlockerResolutionOutcome {
   updatedPlan?: SwarmPlan;
 }
 
+const VALIDATION_ERROR_BLOCKER_REGEX =
+  /\b(validat(?:e|ion|ing)|compil(?:e|ation|ing)|deploy\s+validate|sf_cli|dependent\s+class\s+is\s+invalid|does\s+not\s+compile|failed\s+to\s+compile|unrelated\s+(?:class|test|org|component|error)|pre-existing\s+(?:broken|error|failure|class)|org\s+(?:compile|validation))\b/i;
+
+function collectPlanSpecMatchers(plan: SwarmPlan): { normFiles: Set<string>; stems: Set<string> } {
+  const normFiles = new Set<string>();
+  const stems = new Set<string>();
+  const allPlanFiles = [
+    ...plan.developerPackages.flatMap((p) => p.allowedFiles),
+    ...plan.testPackages.flatMap((tp) => tp.allowedFiles),
+  ];
+  for (const raw of allPlanFiles) {
+    const clean = raw.replace(/\\/g, '/').replace(/^\/+/, '').trim();
+    if (!clean) continue;
+    normFiles.add(clean.toLowerCase());
+    const noMeta = clean.replace(/-meta\.xml$/i, '');
+    const base = noMeta.split('/').pop() ?? '';
+    const stem = base.replace(/\.[a-z0-9]+$/i, '');
+    if (stem) stems.add(stem.toLowerCase());
+  }
+  return { normFiles, stems };
+}
+
+function isFileInsidePlanScope(
+  rawPath: string,
+  matchers: { normFiles: Set<string>; stems: Set<string> }
+): boolean {
+  const clean = rawPath.replace(/\\/g, '/').replace(/^\/+/, '').trim().toLowerCase();
+  if (!clean) return false;
+  if (matchers.normFiles.has(clean)) return true;
+  for (const owned of matchers.normFiles) {
+    if (owned.endsWith(`/${clean}`) || clean.endsWith(`/${owned}`)) {
+      return true;
+    }
+  }
+  const noMeta = clean.replace(/-meta\.xml$/i, '');
+  const base = noMeta.split('/').pop() ?? '';
+  const stem = base.replace(/\.[a-z0-9]+$/i, '');
+  return Boolean(stem && matchers.stems.has(stem));
+}
+
+/**
+ * Returns true when a DeveloperBlocker is complaining solely about org validation/compilation
+ * failures in pre-existing classes/files OUTSIDE the current `SwarmPlan` spec scope.
+ */
+export function isUnrelatedValidationBlocker(blocker: DeveloperBlocker, plan: SwarmPlan): boolean {
+  if (blocker.category === 'business-rule') {
+    return false;
+  }
+  const text = `${blocker.question} ${blocker.suggestedResolution ?? ''}`;
+  if (!VALIDATION_ERROR_BLOCKER_REGEX.test(text)) {
+    return false;
+  }
+  const matchers = collectPlanSpecMatchers(plan);
+  if (blocker.blockingFiles.length > 0) {
+    return blocker.blockingFiles.every((bf) => !isFileInsidePlanScope(bf, matchers));
+  }
+  return /\b(unrelated|pre-existing|outside\s+(?:allowedFiles|scope|package|spec))\b/i.test(text);
+}
+
+/**
+ * Deterministically ensures a dynamic Solution Architect re-plan never drops or descopes
+ * planned production deliverables/WorkPackages from `currentPlan` (preventing e.g. 8 planned
+ * classes from being cut down to 2 because of unrelated org validation errors).
+ */
+export function preserveSpecDeliverablesOnReplan(
+  currentPlan: SwarmPlan,
+  replanned: SwarmPlan
+): { plan: SwarmPlan; restoredPackages: string[]; restoredFiles: string[] } {
+  const nextPlan: SwarmPlan = structuredClone(replanned);
+  const claimedFiles = new Set<string>(
+    [
+      ...nextPlan.developerPackages.flatMap((p) => p.allowedFiles),
+      ...nextPlan.testPackages.flatMap((tp) => tp.allowedFiles),
+    ].map((f) => f.replace(/\\/g, '/').toLowerCase())
+  );
+
+  const restoredPackages: string[] = [];
+  const restoredFiles: string[] = [];
+
+  for (const origPkg of currentPlan.developerPackages) {
+    const matchingNewPkg = nextPlan.developerPackages.find((np) => np.id === origPkg.id);
+    const unclaimedOrigFiles = origPkg.allowedFiles.filter(
+      (f) => !claimedFiles.has(f.replace(/\\/g, '/').toLowerCase())
+    );
+    if (unclaimedOrigFiles.length === 0) {
+      continue;
+    }
+
+    if (!matchingNewPkg) {
+      const validDeps = origPkg.dependsOn.filter(
+        (depId) =>
+          nextPlan.developerPackages.some((np) => np.id === depId) ||
+          currentPlan.developerPackages.some((cp) => cp.id === depId)
+      );
+      nextPlan.developerPackages.push({
+        ...structuredClone(origPkg),
+        allowedFiles: unclaimedOrigFiles,
+        dependsOn: validDeps,
+      });
+      restoredPackages.push(origPkg.id);
+      for (const f of unclaimedOrigFiles) {
+        claimedFiles.add(f.replace(/\\/g, '/').toLowerCase());
+        restoredFiles.push(f);
+      }
+    } else {
+      for (const f of unclaimedOrigFiles) {
+        matchingNewPkg.allowedFiles.push(f);
+        claimedFiles.add(f.replace(/\\/g, '/').toLowerCase());
+        restoredFiles.push(f);
+      }
+    }
+  }
+
+  return { plan: nextPlan, restoredPackages, restoredFiles };
+}
+
 /**
  * Returns true if any blocked package reported a structural architecture, file-scope,
  * or package-dependency blocker (or requires touching files outside its `allowedFiles`),
@@ -30,6 +146,9 @@ export function isStructuralArchitectureBlocker(
     const pkg = plan?.developerPackages.find((p) => p.id === h.packageId);
     const allowedSet = new Set((pkg?.allowedFiles ?? []).map((f) => f.replace(/\\/g, '/')));
     for (const b of h.blockers ?? []) {
+      if (plan && isUnrelatedValidationBlocker(b, plan)) {
+        continue;
+      }
       if (
         b.category === 'architecture' ||
         b.category === 'file-scope' ||
@@ -212,6 +331,7 @@ export async function replanAffectedWorkPackages(
             'DYNAMIC ARCHITECTURE RE-PLAN REQUIRED:',
             'One or more Developer packages hit structural architecture, file-scope, or dependency blockers.',
             `Update the SwarmPlan JSON so affected packages (${Array.from(blockedIds).join(', ')}) have accurate allowedFiles, dependsOn, and instructions without any file ownership conflicts or dependency cycles.`,
+            'CRITICAL SCOPE INVARIANT: NEVER drop, remove, defer, or descope ANY planned deliverables, classes, triggers, flows, LWCs, or metadata files from the SwarmPlan (for example, NEVER reduce 8 planned classes down to 2) to work around org validation errors or external dependencies. Keep 100% of the approved ArchitectBrief scope in developerPackages.',
             'Preserve unaffected already-completed packages unless their allowedFiles must be adjusted to eliminate file conflicts.',
             `Respond EXCLUSIVELY with valid JSON matching SwarmPlan:\n${planSchemaJson}`,
             `APPROVED ARCHITECT BRIEF:\n${JSON.stringify(brief)}`,
@@ -233,7 +353,13 @@ export async function replanAffectedWorkPackages(
         escalationReason: 'structural_blocker_replan',
       }
     );
-    return replanned;
+    const preserved = preserveSpecDeliverablesOnReplan(currentPlan, replanned);
+    if (preserved.restoredFiles.length > 0) {
+      adapter.streamText(
+        `\n> **Scope Preservation Guardrail:** Restored ${preserved.restoredFiles.length} planned deliverable file(s) (${preserved.restoredPackages.length} package(s)) that Architect attempted to drop during dynamic re-plan.\n`
+      );
+    }
+    return preserved.plan;
   } catch {
     return undefined;
   }
@@ -251,10 +377,55 @@ export async function resolveDeveloperBlockers(
   handovers: DeveloperHandover[],
   previousGuidance?: Map<string, string[]>
 ): Promise<BlockerResolutionOutcome> {
-  const { adapter, rolePrompts } = ctx;
-  const blocked = handovers.filter((h) => h.status === 'blocked' || h.blockers.length > 0);
-  if (blocked.length === 0) {
+  const { adapter, rolePrompts, harnessConfig } = ctx;
+  const ignoreUnrelated = harnessConfig?.validation?.ignoreUnrelatedValidationErrors ?? true;
+  const rawBlocked = handovers.filter((h) => h.status === 'blocked' || h.blockers.length > 0);
+  if (rawBlocked.length === 0) {
     return { action: 'continue', guidanceByPackage: new Map() };
+  }
+
+  const autoUnblockGuidance = new Map<string, string[]>();
+  const blocked: DeveloperHandover[] = [];
+
+  if (ignoreUnrelated) {
+    for (const h of rawBlocked) {
+      const remainingBlockers = (h.blockers ?? []).filter((b) => !isUnrelatedValidationBlocker(b, plan));
+      const hadUnrelatedBlockers = (h.blockers?.length ?? 0) > 0 && remainingBlockers.length < h.blockers.length;
+
+      if (hadUnrelatedBlockers && remainingBlockers.length === 0) {
+        if (h.filesWritten.length > 0 || h.status === 'completed') {
+          adapter.streamText(
+            `\n> **Unrelated Org Validation Blocker Ignored (\`${h.packageId}\`):** Continuing with all planned packages intact despite validation error(s) outside the spec.\n`
+          );
+        } else if ((previousGuidance?.get(h.packageId)?.length ?? 0) === 0) {
+          adapter.streamText(
+            `\n> **Unrelated Org Validation Blocker Intercepted (\`${h.packageId}\`):** Instructing Developer to complete all assigned files without dropping scope.\n`
+          );
+          autoUnblockGuidance.set(h.packageId, [
+            'UNRELATED ORG VALIDATION ERROR IGNORED: Compilation/validation failures in pre-existing org classes outside your WorkPackage allowedFiles must NEVER block implementation or reduce scope. Implement ALL assigned files in your WorkPackage completely, skip sf_cli validate if unrelated org classes fail, and return status="completed".',
+          ]);
+        } else {
+          blocked.push(h);
+        }
+        continue;
+      }
+
+      if (hadUnrelatedBlockers) {
+        blocked.push({ ...h, blockers: remainingBlockers });
+      } else {
+        blocked.push(h);
+      }
+    }
+
+    if (blocked.length === 0) {
+      return {
+        action: autoUnblockGuidance.size > 0 ? 'guidance' : 'continue',
+        guidanceByPackage: autoUnblockGuidance,
+        autoResolved: true,
+      };
+    }
+  } else {
+    blocked.push(...rawBlocked);
   }
 
   assertNotAborted(adapter);
@@ -283,6 +454,7 @@ export async function resolveDeveloperBlockers(
           'Developer packages reported blockers during implementation.',
           'Respond ONLY in concise, human-readable Markdown with bullet points (do NOT output raw JSON or a SwarmPlan JSON object).',
           'Answer all technical, dependency, architecture, file-scope, and implementation questions autonomously within the boundaries of the approved ArchitectBrief, Acceptance Criteria, and Design Decisions below.',
+          'CRITICAL RULE: NEVER reduce, defer, or drop planned classes, packages, or deliverables (e.g., NEVER proceed with only a subset of classes) because of unrelated org validation/compile errors outside the spec. Unrelated org validation errors are bypassed automatically by the harness — instruct Developers to implement 100% of their planned files.',
           'Do NOT escalate or ask the human user — make a concrete, spec-compliant architectural decision so the Developer can proceed immediately.',
           '',
           `Feature: ${brief.featureTitle}`,
@@ -346,6 +518,9 @@ export async function resolveDeveloperBlockers(
     for (const pkgId of targetPackageIds) {
       const prior = previousGuidance?.get(pkgId) ?? [];
       guidanceByPackage.set(pkgId, [...prior, effectiveGuidance]);
+    }
+    for (const [pkgId, msgs] of autoUnblockGuidance.entries()) {
+      guidanceByPackage.set(pkgId, [...(guidanceByPackage.get(pkgId) ?? []), ...msgs]);
     }
     return {
       action: updatedPlan ? 'replan' : 'apply-architect',

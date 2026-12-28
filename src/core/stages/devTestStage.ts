@@ -347,8 +347,9 @@ export async function resolveExistingApexTestClasses(
     skippedNonExistent,
   };
 }
-async function requestUnmappedValidationBypass(
+async function resolveUnmappedValidationBypass(
   adapter: PipelineContext['adapter'],
+  ignoreAutomatically: boolean,
   gateLabel: string,
   result: ValidationGateResult,
   unmappedErrors: string[]
@@ -360,6 +361,18 @@ async function requestUnmappedValidationBypass(
     .slice(0, 12)
     .map((e) => `- ${e}`)
     .join('\n');
+
+  if (ignoreAutomatically) {
+    adapter.streamText(
+      [
+        `\n> **${gateLabel} — Unrelated Org Validation Error(s) Ignored:**`,
+        '> All worked-on spec files have zero scoped errors. Continuing pipeline automatically with all packages intact past unrelated org error(s):',
+        ...(details ? details.split('\n').map((line) => `> ${line}`) : ['> - (Unmapped org validation failure)']),
+        '',
+      ].join('\n')
+    );
+    return true;
+  }
 
   const description = [
     `${gateLabel} failed with org validation error(s) outside your worked-on files (for example, pre-existing broken or dependent classes in the sandbox org):`,
@@ -602,16 +615,19 @@ export async function runDevTestValidationCycle(
             state.devFeedbackByPackage = compileRepair.brokenDeveloperPackages;
             continue;
           }
-          const bypassed = await requestUnmappedValidationBypass(
+          const bypassed = await resolveUnmappedValidationBypass(
             adapter,
+            harnessConfig.validation.ignoreUnrelatedValidationErrors ?? true,
             'Developer Compile Gate',
             compileGate,
             compileRepair.unmappedErrors
           );
           if (bypassed) {
-            adapter.streamText(
-              '\n> **Compile Gate Bypass Approved:** Continuing past unrelated org validation error(s).\n'
-            );
+            if (!(harnessConfig.validation.ignoreUnrelatedValidationErrors ?? true)) {
+              adapter.streamText(
+                '\n> **Compile Gate Bypass Approved:** Continuing past unrelated org validation error(s).\n'
+              );
+            }
           } else if (
             !(adapter.skipTests || session.skipTests) &&
             plan.testPackages.length > 0 &&
@@ -706,9 +722,11 @@ export async function runDevTestValidationCycle(
       }
     }
 
-    // Collect Tester-reported defects for Developers
-    // In offline mode (no devOrg), if Tester wrote tests with zero code defects and only flagged
-    // passed=false because org compilation/execution is unavailable offline, do not treat it as a failure.
+    // Collect Tester-reported defects for Developers.
+    // Separate explicit code defects (`defectsForDeveloper`) from unattributed `passed=false` flags
+    // so unrelated org CLI compile/validation errors do not masquerade as Developer/Tester bugs when
+    // deterministic validation confirms zero scoped errors and all acceptance criteria are covered.
+    const unattributedFailedReports: TesterReport[] = [];
     const testerDefects: TesterDefect[] = state.latestTesterReports.flatMap((r) => {
       if (r.defectsForDeveloper.length > 0) {
         return r.defectsForDeveloper;
@@ -722,6 +740,11 @@ export async function runDevTestValidationCycle(
           adapter.streamText(
             `\n- Note (${r.packageId}): ${r.testsSummary} (treated as offline pass since no code defects were reported).\n`
           );
+          return [];
+        }
+        const hasFailedAc = r.acceptanceCriteriaCoverage?.some((ac) => ac.status === 'failed');
+        if (state.devOrg && !hasFailedAc) {
+          unattributedFailedReports.push(r);
           return [];
         }
         return [{ filePath: r.testClassesCreatedOrUpdated[0] ?? 'force-app', reason: r.testsSummary }];
@@ -833,12 +856,13 @@ export async function runDevTestValidationCycle(
           );
         }
 
-        // Include any existing @IsTest classes in the repo that cover the worked-on classes/triggers
+        // Include any existing @IsTest classes in the repo that directly cover the worked-on classes/triggers
         const combinedTestSet = new Set<string>(resolvedTestClasses);
+        let extraImpacted: string[] = [];
         try {
           const depGraph = await buildLocalDependencyGraph(adapter.workspaceRoot);
           const blast = computeBlastRadius(depGraph, existingWorkedFiles);
-          const extraImpacted = blast.impactedTestClasses.filter((cls) => !combinedTestSet.has(cls));
+          extraImpacted = blast.impactedTestClasses.filter((cls) => !combinedTestSet.has(cls));
           if (extraImpacted.length > 0) {
             for (const cls of extraImpacted) {
               combinedTestSet.add(cls);
@@ -864,6 +888,48 @@ export async function runDevTestValidationCycle(
           requiredTriggerNames,
         });
 
+        // If validation failed because an extraImpacted pre-existing repo test class (not part of plan.testPackages)
+        // failed compilation or assertions without any spec production class/trigger in its stacktrace,
+        // automatically re-validate strictly with the spec's own resolvedTestClasses.
+        if (
+          !state.latestValidationResult.success &&
+          extraImpacted.length > 0 &&
+          resolvedTestClasses.length > 0 &&
+          (harnessConfig.validation.ignoreUnrelatedValidationErrors ?? true)
+        ) {
+          const extraLower = new Set(extraImpacted.map((c) => c.toLowerCase()));
+          const prodStemsLower = new Set(
+            [...requiredApexClasses, ...requiredTriggerNames].map((c) => c.toLowerCase())
+          );
+          const hasExtraImpactedFailure =
+            state.latestValidationResult.componentFailures.some((cf) =>
+              extraLower.has((cf.fullName ?? '').toLowerCase())
+            ) ||
+            state.latestValidationResult.testFailures.some((tf) => {
+              if (!extraLower.has(tf.className.toLowerCase())) return false;
+              const lowerStack = (tf.stackTrace ?? '').toLowerCase();
+              for (const stem of prodStemsLower) {
+                if (lowerStack.includes(`class.${stem}.`) || lowerStack.includes(`trigger.${stem}`)) {
+                  return false;
+                }
+              }
+              return true;
+            });
+
+          if (hasExtraImpactedFailure) {
+            adapter.streamText(
+              `\n> **Excluding Broken Unrelated Repo Test(s) (${extraImpacted.join(', ')}):** Re-running Salesforce validation strictly with spec test class(es) (${resolvedTestClasses.join(', ')})...\n`
+            );
+            state.latestValidationResult = await runSalesforceValidationGate(adapter.workspaceRoot, state.devOrg, {
+              sourceDirs: existingWorkedFiles,
+              testClasses: resolvedTestClasses,
+              minCoveragePct: harnessConfig.validation.minApexCoveragePct,
+              requiredApexClasses,
+              requiredTriggerNames,
+            });
+          }
+        }
+
         if (state.latestValidationResult.success && state.latestValidationResult.jobId) {
           session.validatedDeployJob = {
             jobId: state.latestValidationResult.jobId,
@@ -884,6 +950,16 @@ export async function runDevTestValidationCycle(
       };
     } else {
       state.latestValidationResult = undefined;
+    }
+
+    // If deterministic org validation could not run (e.g. preflight failed), preserve any unattributed Tester failures
+    if (!state.latestValidationResult && unattributedFailedReports.length > 0) {
+      for (const r of unattributedFailedReports) {
+        testerDefects.push({
+          filePath: r.testClassesCreatedOrUpdated[0] ?? 'force-app',
+          reason: r.testsSummary,
+        });
+      }
     }
 
     const validationFailed = Boolean(state.latestValidationResult && !state.latestValidationResult.success);
@@ -916,21 +992,30 @@ export async function runDevTestValidationCycle(
     }
 
     if (
-      validationFailed &&
-      state.latestValidationResult &&
       repair.developerPackagesToRerun.length === 0 &&
-      repair.testPackagesToRerun.length === 0
+      repair.testPackagesToRerun.length === 0 &&
+      (validationFailed || repair.unmappedErrors.length > 0)
     ) {
-      const bypassed = await requestUnmappedValidationBypass(
+      const syntheticResult: ValidationGateResult = state.latestValidationResult ?? {
+        success: false,
+        componentFailures: [],
+        testFailures: [],
+        coverageWarnings: [],
+        rawErrorSummary: repair.unmappedErrors.join('; '),
+      };
+      const bypassed = await resolveUnmappedValidationBypass(
         adapter,
+        harnessConfig.validation.ignoreUnrelatedValidationErrors ?? true,
         'Salesforce Validation Gate',
-        state.latestValidationResult,
+        syntheticResult,
         repair.unmappedErrors
       );
       if (bypassed) {
-        adapter.streamText(
-          '\n> **Validation Gate Bypass Approved:** Continuing to Review despite unrelated org validation error(s).\n'
-        );
+        if (!(harnessConfig.validation.ignoreUnrelatedValidationErrors ?? true)) {
+          adapter.streamText(
+            '\n> **Validation Gate Bypass Approved:** Continuing to Review despite unrelated org validation error(s).\n'
+          );
+        }
         state.latestValidationResult = undefined;
         return;
       }

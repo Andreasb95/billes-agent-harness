@@ -43,7 +43,8 @@
     "enforceLwcBrowserQa": false,
     "enforceLocalMetadataPreflight": true,
     "requireTriggerCoverage": true,
-    "runLocalTestsOnMetadataChanges": false
+    "runLocalTestsOnMetadataChanges": false,
+    "ignoreUnrelatedValidationErrors": true
   },
   "reviewer": {
     "qualityTools": [

@@ -20,13 +20,20 @@ import { ROLE_POLICIES } from '../src/config/agentPolicies';
 import { DEFAULT_MODEL_ROUTING_CONFIG } from '../src/config/schemas/modelRoutingConfig';
 import { DeveloperSpecialtySchema, SwarmPlan } from '../src/config/schemas/swarmPlan';
 import { buildCodebaseFingerprint } from '../src/core/codebaseFingerprint';
-import { buildLocalDependencyGraph, computeBlastRadius } from '../src/core/dependencyGraph';
+import { buildLocalDependencyGraph, computeBlastRadius, analyzeFeatureBlastRadius } from '../src/core/dependencyGraph';
+import { routeFailuresToPackages } from '../src/core/gates/errorRouter';
 import { runLocalMetadataPreflightGate } from '../src/core/gates/localMetadataPreflightGate';
 import { IdeHostAdapter } from '../src/core/hostAdapter';
 import { ModelRouter } from '../src/core/modelRouter';
 import { maybeOffloadToolResult } from '../src/core/scratchpad';
 import { saveSpecSession, SpecSession } from '../src/core/specStore';
-import { isStructuralArchitectureBlocker, resolveDeveloperBlockers } from '../src/core/stages/blockerResolutionStage';
+import {
+  isStructuralArchitectureBlocker,
+  isUnrelatedValidationBlocker,
+  preserveSpecDeliverablesOnReplan,
+  resolveDeveloperBlockers,
+} from '../src/core/stages/blockerResolutionStage';
+import { compressDeployValidationResult } from '../src/tools/sfOutputFormatter';
 import { formatAttachedFilesSection, generateValidatedJson } from '../src/core/stages/pipelineHelpers';
 import { runDeveloperSwarm } from '../src/core/swarmScheduler';
 import { OtelGenAiExporter, wrapToolsWithTelemetry } from '../src/core/telemetry';
@@ -1212,5 +1219,273 @@ test('8. Agentforce DX specialty, SKILL.md, GenAi* XML & @InvocableMethod pre-fl
       { requireCompanionMeta: true }
     );
     assert.equal(okPreflight.success, true, JSON.stringify(okPreflight.failures));
+  });
+});
+
+// ============================================================================
+// 8. Unrelated Org Validation Errors Isolation & 8-Class Scope Preservation
+// ============================================================================
+test('8. Unrelated org validation errors do not trigger Architect scope reduction (8 -> 2 classes) or block SDD flow', async () => {
+  await withTempDir('billes-unrelated-val-', async (ws) => {
+    await fs.writeFile(
+      path.join(ws, 'sfdx-project.json'),
+      JSON.stringify({ packageDirectories: [{ path: 'force-app', default: true }], sourceApiVersion: '62.0' }),
+      'utf-8'
+    );
+    const clsDir = path.join(ws, 'force-app/main/default/classes');
+    await fs.mkdir(clsDir, { recursive: true });
+
+    // Pre-existing unrelated broken class & test touching Account
+    await fs.writeFile(
+      path.join(clsDir, 'LegacyBrokenAccountTest.cls'),
+      '@IsTest private class LegacyBrokenAccountTest { @IsTest static void broken() { Account a = new Account(Name = "x"); } }',
+      'utf-8'
+    );
+    await fs.writeFile(
+      path.join(clsDir, 'OrderSyncService.cls'),
+      'public with sharing class OrderSyncService { public static void sync(Account a) {} }',
+      'utf-8'
+    );
+    await fs.writeFile(
+      path.join(clsDir, 'OrderSyncServiceTest.cls'),
+      '@IsTest private class OrderSyncServiceTest { @IsTest static void testSync() { OrderSyncService.sync(new Account()); } }',
+      'utf-8'
+    );
+
+    // 8a. Blast radius for OrderSyncService or Account brief must NOT drag in LegacyBrokenAccountTest via SObject:Account
+    const graph = await buildLocalDependencyGraph(ws);
+    const serviceBlast = computeBlastRadius(graph, ['force-app/main/default/classes/OrderSyncService.cls']);
+    assert.deepEqual(serviceBlast.impactedTestClasses, ['OrderSyncServiceTest']);
+    assert.ok(!serviceBlast.impactedTestClasses.includes('LegacyBrokenAccountTest'));
+
+    const featureBlast = await analyzeFeatureBlastRadius(ws, [
+      'Create a new Class on Account to calculate Order discount Tiers',
+    ]);
+    assert.ok(
+      !featureBlast.impactedTestClasses.includes('LegacyBrokenAccountTest'),
+      'Generic words like Class/Account must not pull unrelated Account test classes into blast radius'
+    );
+
+    // Build an 8-class SwarmPlan across 4 WorkPackages (2 classes each)
+    const eightClassNames = [
+      'QuotePricingEngine',
+      'QuoteDiscountCalculator',
+      'QuoteTaxResolver',
+      'QuoteLineValidator',
+      'QuoteApprovalRouter',
+      'QuoteMarginGuard',
+      'QuoteSummaryBuilder',
+      'QuoteAuditLogger',
+    ];
+    const eightClassPlan: SwarmPlan = {
+      architectureSummary: '8-class Quote pricing engine architecture',
+      complexity: 'high',
+      complexityRationale: '8 coordinated classes across 4 packages',
+      suggestedBranchName: 'feature/quote-pricing-engine',
+      detectedMockingPattern: 'StubProvider',
+      existingFilesToRetrieve: [],
+      developerPackages: [0, 1, 2, 3].map((pkgIdx) => {
+        const c1 = eightClassNames[pkgIdx * 2];
+        const c2 = eightClassNames[pkgIdx * 2 + 1];
+        return {
+          id: `wp-quote-${pkgIdx + 1}`,
+          specialty: 'apex-backend' as const,
+          title: `Quote Package ${pkgIdx + 1}`,
+          instructions: `Implement ${c1} and ${c2}`,
+          requiredSkills: [],
+          allowedFiles: [
+            `force-app/main/default/classes/${c1}.cls`,
+            `force-app/main/default/classes/${c1}.cls-meta.xml`,
+            `force-app/main/default/classes/${c2}.cls`,
+            `force-app/main/default/classes/${c2}.cls-meta.xml`,
+          ],
+          dependsOn: pkgIdx > 0 ? [`wp-quote-${pkgIdx}`] : [],
+        };
+      }),
+      testPackages: [
+        {
+          id: 'tp-quote-suite',
+          title: 'Quote Suite Tests',
+          instructions: 'Test all 8 quote pricing classes',
+          targetDeveloperPackages: ['wp-quote-1', 'wp-quote-2', 'wp-quote-3', 'wp-quote-4'],
+          testClassNames: ['QuotePricingEngineTest'],
+          allowedFiles: [
+            'force-app/main/default/classes/QuotePricingEngineTest.cls',
+            'force-app/main/default/classes/QuotePricingEngineTest.cls-meta.xml',
+          ],
+        },
+      ],
+    };
+
+    // 8b. sf_cli compressDeployValidationResult marks scopedSuccess=true when only an unrelated org class fails
+    const compressed = compressDeployValidationResult(
+      {
+        status: 1,
+        message: 'Deploy failed',
+        result: {
+          success: false,
+          status: 'Failed',
+          numberComponentErrors: 1,
+          numberTestErrors: 0,
+          details: {
+            componentFailures: [
+              {
+                fileName: 'classes/UnrelatedLegacyOrgController.cls',
+                componentType: 'ApexClass',
+                fullName: 'UnrelatedLegacyOrgController',
+                lineNumber: 42,
+                problem: "Invalid field Bad_Field__c for SObject Account",
+              },
+            ],
+          },
+        },
+      },
+      {
+        scopedFiles: eightClassPlan.developerPackages.flatMap((p) => p.allowedFiles),
+        scopedTestClasses: ['QuotePricingEngineTest'],
+      }
+    ) as Record<string, unknown>;
+    assert.equal(compressed.scopedSuccess, true);
+    assert.equal(compressed.scopedComponentErrorCount, 0);
+    assert.equal(compressed.unrelatedComponentErrorCount, 1);
+    assert.match(String(compressed.guidance), /DO NOT set status="blocked"/);
+
+    // 8c. Developer blocker on an unrelated org validation failure is intercepted/ignored WITHOUT calling Architect!
+    const unrelatedBlockerHandover = {
+      packageId: 'wp-quote-1',
+      status: 'blocked' as const,
+      summary: 'Implemented QuotePricingEngine and QuoteDiscountCalculator, but org validation failed on UnrelatedLegacyOrgController.',
+      filesWritten: [
+        'force-app/main/default/classes/QuotePricingEngine.cls',
+        'force-app/main/default/classes/QuoteDiscountCalculator.cls',
+      ],
+      entryPoints: ['QuotePricingEngine'],
+      mockableCollaborators: [],
+      fixedClaims: [],
+      blockers: [
+        {
+          id: 'B-VAL-1',
+          category: 'dependency' as const,
+          question: 'sf_cli validate failed to compile UnrelatedLegacyOrgController.cls due to invalid field.',
+          blockingFiles: ['force-app/main/default/classes/UnrelatedLegacyOrgController.cls'],
+        },
+      ],
+    };
+    assert.equal(isUnrelatedValidationBlocker(unrelatedBlockerHandover.blockers[0], eightClassPlan), true);
+    assert.equal(isStructuralArchitectureBlocker([unrelatedBlockerHandover], eightClassPlan), false);
+
+    let architectCalled = false;
+    const brief: any = {
+      featureTitle: 'Quote Pricing Engine',
+      businessSummary: 'Build 8-class quote pricing engine',
+      userStory: 'As a sales rep...',
+      acceptanceCriteria: ['All 8 pricing components execute accurately'],
+      functionalRequirements: ['Calculate pricing, discount, tax, validation, approval, margin, summary, audit'],
+      nonFunctionalRequirements: [],
+      affectedDomains: ['apex'],
+      edgeCases: [],
+      assumptions: [],
+      openQuestions: [],
+      designDecisions: [],
+      architectPrompt: 'Design 8-class quote engine',
+    };
+
+    const blockerOutcome = await resolveDeveloperBlockers(
+      {
+        adapter: {
+          workspaceRoot: ws,
+          streamText: () => {},
+          reportProgress: () => {},
+          generateCompletion: async () => {
+            architectCalled = true;
+            return 'Should never be called';
+          },
+        },
+        rolePrompts: { architect: 'Architect' },
+        harnessConfig: { validation: { ignoreUnrelatedValidationErrors: true } },
+      } as any,
+      brief,
+      eightClassPlan,
+      [unrelatedBlockerHandover]
+    );
+    assert.equal(architectCalled, false, 'Architect must NOT be invoked for unrelated org validation blockers');
+    assert.equal(blockerOutcome.action, 'continue');
+    assert.equal(blockerOutcome.guidanceByPackage.size, 0);
+
+    // 8d. Even if Architect dynamically re-plans on a real blocker and attempts to drop 6 of 8 classes ("2 ud af 8 klasser"),
+    // preserveSpecDeliverablesOnReplan restores all 6 dropped classes/packages!
+    const shrunkTwoClassPlan: SwarmPlan = {
+      ...structuredClone(eightClassPlan),
+      developerPackages: [structuredClone(eightClassPlan.developerPackages[0])], // Only 2 out of 8 classes kept!
+    };
+    const preserved = preserveSpecDeliverablesOnReplan(eightClassPlan, shrunkTwoClassPlan);
+    assert.equal(preserved.plan.developerPackages.length, 4, 'All 4 packages must be preserved');
+    const preservedClsCount = preserved.plan.developerPackages
+      .flatMap((p) => p.allowedFiles)
+      .filter((f) => f.endsWith('.cls')).length;
+    assert.equal(preservedClsCount, 8, 'All 8 planned Apex classes must remain in the SwarmPlan');
+    assert.equal(preserved.restoredPackages.length, 3);
+
+    // 8e. errorRouter classifies unrelated org compile/test/defect errors as unmapped (0 packages to rerun),
+    // while still accurately matching Salesforce short paths ("classes/QuoteTaxResolver.cls") to owned packages!
+    const unrelatedRouting = routeFailuresToPackages(
+      eightClassPlan.developerPackages,
+      eightClassPlan.testPackages,
+      {
+        success: false,
+        componentFailures: [
+          {
+            filePath: 'classes/UnrelatedLegacyOrgController.cls',
+            componentType: 'ApexClass',
+            fullName: 'UnrelatedLegacyOrgController',
+            lineNumber: 42,
+            problem: 'Invalid field Bad_Field__c',
+          },
+        ],
+        testFailures: [
+          {
+            className: 'LegacyBrokenAccountTest',
+            methodName: 'broken',
+            message: 'System.DmlException',
+            stackTrace: 'Class.LegacyBrokenAccountTest.broken: line 4',
+          },
+        ],
+        coverageWarnings: [],
+      },
+      [
+        {
+          targetPackageId: 'wp-quote-1',
+          filePath: 'force-app/main/default/classes/UnrelatedLegacyOrgController.cls',
+          reason: 'Unrelated org class failed compile during validation',
+        },
+      ]
+    );
+    assert.equal(unrelatedRouting.developerPackagesToRerun.length, 0);
+    assert.equal(unrelatedRouting.testPackagesToRerun.length, 0);
+    assert.equal(unrelatedRouting.unmappedErrors.length, 3);
+
+    const ownedShortPathRouting = routeFailuresToPackages(
+      eightClassPlan.developerPackages,
+      eightClassPlan.testPackages,
+      {
+        success: false,
+        componentFailures: [
+          {
+            filePath: 'classes/QuoteTaxResolver.cls',
+            componentType: 'ApexClass',
+            fullName: 'QuoteTaxResolver',
+            lineNumber: 12,
+            problem: 'Variable does not exist: taxRate',
+          },
+        ],
+        testFailures: [],
+        coverageWarnings: [],
+      }
+    );
+    assert.deepEqual(
+      ownedShortPathRouting.developerPackagesToRerun.map((p) => p.id),
+      ['wp-quote-2', 'wp-quote-3', 'wp-quote-4'],
+      'Real compile error in QuoteTaxResolver (wp-quote-2) must still route to wp-quote-2 and its dependents'
+    );
   });
 });

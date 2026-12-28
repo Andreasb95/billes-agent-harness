@@ -584,7 +584,11 @@ async function runSingleDeveloperPackage(params: {
     ...plan.testPackages.flatMap((tp) => tp.allowedFiles),
   ];
 
-  const testerFilesForValidation = plan.testPackages.flatMap((tp) => tp.allowedFiles);
+  const specWideValidateFiles = [
+    ...plan.developerPackages.flatMap((p) => p.allowedFiles),
+    ...plan.testPackages.flatMap((tp) => tp.allowedFiles),
+    ...(options.createdFiles ?? []),
+  ];
   const actualWrittenInInvocation = new Set<string>();
   const rawTools = await buildPackageTools({
     adapter,
@@ -593,7 +597,7 @@ async function runSingleDeveloperPackage(params: {
     allowedFiles: pkg.allowedFiles,
     reservedFiles: otherPackageFiles,
     writtenFiles: devWorkedFiles,
-    extraValidateFiles: testerFilesForValidation,
+    extraValidateFiles: specWideValidateFiles,
     defaultTestClasses: plan.testPackages.flatMap((tp) => tp.testClassNames),
     createdFiles: options.createdFiles,
     devOrg: options.devOrg,
@@ -954,15 +958,12 @@ async function runSingleTesterPackage(params: {
     cycle,
   });
 
-  const targetDevFiles = testPkg.targetDeveloperPackages.flatMap((devId) => {
-    const tracked = options.developerWorkedFilesByPackage?.get(devId);
-    if (tracked && tracked.size > 0) {
-      return Array.from(tracked);
-    }
-    const devPkg = plan.developerPackages.find((p) => p.id === devId);
-    return devPkg ? devPkg.allowedFiles : [];
-  });
-  const testerWorkedFiles = new Set<string>([...testPkg.allowedFiles, ...targetDevFiles]);
+  const allDevSpecFiles = [
+    ...plan.developerPackages.flatMap((p) => p.allowedFiles),
+    ...Array.from(options.developerWorkedFilesByPackage?.values() ?? []).flatMap((set) => Array.from(set)),
+    ...(options.createdFiles ?? []),
+  ];
+  const testerWorkedFiles = new Set<string>([...testPkg.allowedFiles, ...allDevSpecFiles]);
 
   const otherPackageFiles = [
     ...plan.developerPackages.flatMap((p) => p.allowedFiles),

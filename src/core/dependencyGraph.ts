@@ -511,17 +511,38 @@ export function computeBlastRadius(
   toolingEdgesCount = 0
 ): BlastRadiusResult {
   const seedNodeIds = new Set<string>();
-  const normalizedSeeds = seeds.map((s) => s.trim()).filter(Boolean);
+  const normalizedSeeds = seeds
+    .map((s) => s.trim().replace(/\\/g, '/').replace(/^\/+/, ''))
+    .filter(Boolean);
 
   for (const [id, node] of graph.nodes.entries()) {
+    const lowerName = node.name.toLowerCase();
+    const lowerId = id.toLowerCase();
+    const lowerFilePath = node.filePath?.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+    const lowerFileBase = lowerFilePath ? path.posix.basename(lowerFilePath) : undefined;
+    const lowerFileStem = lowerFileBase
+      ? lowerFileBase.replace(/\.(cls|trigger|flow-meta\.xml|validationrule-meta\.xml|permissionset-meta\.xml|genai[a-z]*-meta\.xml|js|html|css)(-meta\.xml)?$/i, '')
+      : undefined;
+
     for (const seed of normalizedSeeds) {
       const lowerSeed = seed.toLowerCase();
-      if (
-        node.name.toLowerCase() === lowerSeed ||
-        id.toLowerCase() === lowerSeed ||
-        (node.filePath && node.filePath.toLowerCase().includes(lowerSeed))
-      ) {
+      const lowerSeedBase = path.posix.basename(lowerSeed);
+      const isPathSeed = lowerSeed.includes('/') || lowerSeed.includes('.');
+
+      if (!isPathSeed && (lowerName === lowerSeed || lowerId === lowerSeed)) {
         seedNodeIds.add(id);
+        break;
+      }
+      if (lowerFilePath) {
+        if (
+          lowerFilePath === lowerSeed ||
+          lowerFilePath.endsWith(`/${lowerSeed}`) ||
+          (isPathSeed && lowerFileBase === lowerSeedBase) ||
+          (!isPathSeed && lowerFileStem === lowerSeed)
+        ) {
+          seedNodeIds.add(id);
+          break;
+        }
       }
     }
   }
@@ -550,8 +571,27 @@ export function computeBlastRadius(
 
   for (const edge of graph.edges) {
     if (seedNodeIds.has(edge.to)) {
+      const targetNode = graph.nodes.get(edge.to);
       const callerNode = graph.nodes.get(edge.from);
       if (callerNode) {
+        // SObject nodes are shared across the entire org (e.g. Account, Opportunity).
+        // Do NOT pull unrelated Apex classes or @IsTest classes into callers/impactedTestClasses
+        // merely because they reference the same SObject; only surface object-level automation
+        // (Triggers, ValidationRules, Flows) when an SObject itself is a seed.
+        if (targetNode?.kind === 'SObject') {
+          if (callerNode.kind === 'ApexTrigger') {
+            impactedTriggers.add(callerNode.name);
+            collectNodeFile(edge.from);
+          } else if (callerNode.kind === 'Flow') {
+            impactedFlows.add(callerNode.name);
+            collectNodeFile(edge.from);
+          } else if (callerNode.kind === 'ValidationRule') {
+            impactedValidationRules.add(callerNode.name);
+            collectNodeFile(edge.from);
+          }
+          continue;
+        }
+
         callers.add(callerNode.name);
         collectNodeFile(edge.from);
         if (callerNode.kind === 'ApexTrigger') impactedTriggers.add(callerNode.name);
@@ -565,7 +605,7 @@ export function computeBlastRadius(
     }
     if (seedNodeIds.has(edge.from)) {
       const calleeNode = graph.nodes.get(edge.to);
-      if (calleeNode) {
+      if (calleeNode && calleeNode.kind !== 'SObject') {
         callees.add(calleeNode.name);
         collectNodeFile(edge.to);
       }
@@ -610,18 +650,28 @@ export async function analyzeFeatureBlastRadius(
   devOrg?: string
 ): Promise<BlastRadiusResult> {
   const graph = await buildLocalDependencyGraph(workspaceRoot);
+  const knownGraphNames = new Map<string, string>();
+  for (const node of graph.nodes.values()) {
+    knownGraphNames.set(node.name.toLowerCase(), node.name);
+  }
+
   const tokens = new Set<string>();
   const combined = textHints.join(' ');
   for (const m of combined.matchAll(/\b([A-Z][A-Za-z0-9_]{2,})\b/g)) {
-    tokens.add(m[1]);
+    const candidate = m[1];
+    const matched = knownGraphNames.get(candidate.toLowerCase());
+    if (matched) {
+      tokens.add(matched);
+    }
   }
   for (const m of combined.matchAll(/\b([A-Za-z][A-Za-z0-9_]*__(?:c|mdt|e|b))\b/g)) {
     tokens.add(m[1]);
   }
 
   let toolingEdgesCount = 0;
-  if (devOrg && tokens.size > 0) {
-    toolingEdgesCount = await enrichGraphFromToolingApi(workspaceRoot, devOrg, graph, Array.from(tokens));
+  const nonSObjectTokens = Array.from(tokens).filter((t) => !STD_SOBJECTS.has(t));
+  if (devOrg && nonSObjectTokens.length > 0) {
+    toolingEdgesCount = await enrichGraphFromToolingApi(workspaceRoot, devOrg, graph, nonSObjectTokens);
   }
 
   return computeBlastRadius(graph, Array.from(tokens), toolingEdgesCount);
@@ -635,8 +685,7 @@ export async function resolveTargetedTestClasses(
   modifiedFiles: string[]
 ): Promise<string[]> {
   const graph = await buildLocalDependencyGraph(workspaceRoot);
-  const seeds = modifiedFiles.map((f) => path.basename(f).replace(/\.(cls|trigger|flow-meta\.xml|js)$/i, ''));
-  const blast = computeBlastRadius(graph, seeds);
+  const blast = computeBlastRadius(graph, modifiedFiles);
   return blast.impactedTestClasses;
 }
 

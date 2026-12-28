@@ -322,6 +322,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [enforceLwcBrowserQa, setEnforceLwcBrowserQa] = useState<boolean>(
     qualityConfig?.validation?.enforceLwcBrowserQa ?? false
   );
+  const [ignoreUnrelatedValidationErrors, setIgnoreUnrelatedValidationErrors] = useState<boolean>(
+    qualityConfig?.validation?.ignoreUnrelatedValidationErrors ?? true
+  );
   const [useWorktrees, setUseWorktrees] = useState<boolean>(
     qualityConfig?.git?.useWorktrees ?? false
   );
@@ -356,6 +359,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         agentforceEnabled !== (qualityConfig.features?.agentforce ?? true) ||
         enforceLocalPreflight !== (qualityConfig.validation?.enforceLocalMetadataPreflight ?? true) ||
         enforceLwcBrowserQa !== (qualityConfig.validation?.enforceLwcBrowserQa ?? false) ||
+        ignoreUnrelatedValidationErrors !== (qualityConfig.validation?.ignoreUnrelatedValidationErrors ?? true) ||
         useWorktrees !== (qualityConfig.git?.useWorktrees ?? false) ||
         splitSmallPackages !== (qualityConfig.swarm?.splitSmallPackages ?? false) ||
         provider !== (qualityConfig.provider || 'copilot') ||
@@ -385,6 +389,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setAgentforceEnabled(qualityConfig.features?.agentforce ?? true);
     setEnforceLocalPreflight(qualityConfig.validation?.enforceLocalMetadataPreflight ?? true);
     setEnforceLwcBrowserQa(qualityConfig.validation?.enforceLwcBrowserQa ?? false);
+    setIgnoreUnrelatedValidationErrors(qualityConfig.validation?.ignoreUnrelatedValidationErrors ?? true);
     setUseWorktrees(qualityConfig.git?.useWorktrees ?? false);
     setSplitSmallPackages(qualityConfig.swarm?.splitSmallPackages ?? false);
     setProvider(qualityConfig.provider || 'copilot');
@@ -446,9 +451,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             enforceLocalMetadataPreflight: true,
             requireTriggerCoverage: true,
             runLocalTestsOnMetadataChanges: false,
+            ignoreUnrelatedValidationErrors: true,
           }),
           enforceLocalMetadataPreflight: enforceLocalPreflight,
           enforceLwcBrowserQa,
+          ignoreUnrelatedValidationErrors,
         },
         provider: provider as HarnessConfig['provider'],
         models: nextModels,
@@ -626,6 +633,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     checked={enforceLocalPreflight}
                     disabled={!salesforceEnabled}
                     onCheckedChange={setEnforceLocalPreflight}
+                    label=""
+                  />
+                </div>
+                <div className="cap-toggle-row">
+                  <div>
+                    <strong>Ignore Unrelated Org Validation Errors</strong>
+                    <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                      Continue the SDD pipeline with all planned packages intact when org validation fails solely on unrelated pre-existing classes outside your spec.
+                    </div>
+                  </div>
+                  <ToggleSwitch
+                    id="ignoreUnrelatedValidationToggle"
+                    checked={ignoreUnrelatedValidationErrors}
+                    disabled={!salesforceEnabled}
+                    onCheckedChange={setIgnoreUnrelatedValidationErrors}
                     label=""
                   />
                 </div>

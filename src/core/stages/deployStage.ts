@@ -11,7 +11,7 @@ import { createScopedTools } from '../../tools/scopedFileTools';
 import { createSfDeployTool, isProductionOrg, listAuthenticatedOrgs } from '../../tools/sfCliTool';
 import { wrapToolsWithTelemetry } from '../telemetry';
 import { BranchAndSyncResult } from './branchAndSyncStage';
-import { DevTestCycleState, computeFilesContentHash } from './devTestStage';
+import { DevTestCycleState, computeFilesContentHash, resolveExistingApexTestClasses } from './devTestStage';
 import { resolveTargetedTestClasses } from '../dependencyGraph';
 import { buildPrHandoffPack, savePrHandoffPack } from '../prHandoffPack';
 import { checkSharedSandboxConflicts, createRollbackSnapshot } from '../rollbackSnapshot';
@@ -266,10 +266,17 @@ export async function executeDeployManagerStage(
   const sfDeployTool = createSfDeployTool(adapter.workspaceRoot, targetDeployOrg, {
     allowedDeployFiles: allModifiedFiles,
   });
-  const graphTestClasses = await resolveTargetedTestClasses(adapter.workspaceRoot, allModifiedFiles).catch(() => []);
-  const allTestClasses = Array.from(
-    new Set([...plan.testPackages.flatMap((tp) => tp.testClassNames), ...graphTestClasses])
+  const plannedSpecTests = plan.testPackages.flatMap((tp) => tp.testClassNames);
+  const { testClasses: resolvedSpecTests } = await resolveExistingApexTestClasses(
+    adapter.workspaceRoot,
+    plannedSpecTests,
+    allModifiedFiles
   );
+  const graphTestClasses =
+    resolvedSpecTests.length === 0
+      ? await resolveTargetedTestClasses(adapter.workspaceRoot, allModifiedFiles).catch(() => [])
+      : [];
+  const allTestClasses = Array.from(new Set([...resolvedSpecTests, ...graphTestClasses]));
 
   // Feature #4: Pre-deploy rollback snapshot & Shared Sandbox SHA-256 conflict re-check
   await createRollbackSnapshot(adapter.workspaceRoot, session.id, targetDeployOrg, allModifiedFiles).catch(() => {});

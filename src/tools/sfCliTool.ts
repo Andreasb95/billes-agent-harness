@@ -147,7 +147,20 @@ export async function resolveScopedSourceDirs(
   }
 
   if (!requestedPaths || requestedPaths.length === 0) {
-    return Array.from(normalizedAllowed);
+    const existingAllowed: string[] = [];
+    for (const rel of normalizedAllowed) {
+      const exists = await fs
+        .stat(path.resolve(workspaceRoot, rel))
+        .then(() => true)
+        .catch(() => false);
+      if (exists) {
+        existingAllowed.push(rel);
+      }
+    }
+    if (existingAllowed.length === 0) {
+      return Array.from(normalizedAllowed);
+    }
+    return existingAllowed;
   }
 
   const resolved: string[] = [];
@@ -432,7 +445,10 @@ export function createSfCliTool(
           });
           cliArgs.push('--json');
           const res = await execSfDeploy(cliArgs, workspaceRoot, { targetOrg, waitMinutes: 30 });
-          return compressDeployValidationResult(parseJsonOrText(res.stdout, res.stderr, res.exitCode));
+          return compressDeployValidationResult(parseJsonOrText(res.stdout, res.stderr, res.exitCode), {
+            scopedFiles: options?.allowedValidateFiles,
+            scopedTestClasses: options?.defaultTestClasses,
+          });
         }
 
         case 'validate_with_tests': {
@@ -457,7 +473,10 @@ export function createSfCliTool(
           cliArgs.push('--test-level', 'RunSpecifiedTests', '--tests', ...testsToRun);
           cliArgs.push('--json');
           const res = await execSfDeploy(cliArgs, workspaceRoot, { targetOrg, waitMinutes: 45 });
-          return compressDeployValidationResult(parseJsonOrText(res.stdout, res.stderr, res.exitCode));
+          return compressDeployValidationResult(parseJsonOrText(res.stdout, res.stderr, res.exitCode), {
+            scopedFiles: options?.allowedValidateFiles,
+            scopedTestClasses: testsToRun,
+          });
         }
 
         case 'run_apex_tests': {
@@ -483,7 +502,10 @@ export function createSfCliTool(
             workspaceRoot,
             240_000
           );
-          return compressApexTestResult(parseJsonOrText(res.stdout, res.stderr, res.exitCode));
+          return compressApexTestResult(parseJsonOrText(res.stdout, res.stderr, res.exitCode), {
+            scopedFiles: options?.allowedValidateFiles,
+            scopedTestClasses: tests,
+          });
         }
 
         case 'run_agent_tests': {

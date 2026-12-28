@@ -137,6 +137,7 @@ export const ValidationConfigSchema = z.object({
   enforceLocalMetadataPreflight: z.boolean().default(true),
   requireTriggerCoverage: z.boolean().default(true),
   runLocalTestsOnMetadataChanges: z.boolean().default(false),
+  ignoreUnrelatedValidationErrors: z.boolean().default(true),
 });
 
 export const DEFAULT_VALIDATION_CONFIG = {
@@ -146,6 +147,7 @@ export const DEFAULT_VALIDATION_CONFIG = {
   enforceLocalMetadataPreflight: true,
   requireTriggerCoverage: true,
   runLocalTestsOnMetadataChanges: false,
+  ignoreUnrelatedValidationErrors: true,
 } as const;
 
 export const ContextEngineeringConfigSchema = z.object({
