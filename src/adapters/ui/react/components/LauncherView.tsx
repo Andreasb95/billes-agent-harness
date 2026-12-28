@@ -491,6 +491,26 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
                 <span className="preflight-key">Sandbox Mode</span>
                 <span className="preflight-val">{sandboxLabel}</span>
               </div>
+              <div className="preflight-row">
+                <span className="preflight-key">Execution Mode</span>
+                <button
+                  type="button"
+                  className="btn-link"
+                  onClick={onOpenSettings}
+                  title="Configure Autonomous Mode in Settings"
+                  style={{
+                    background: 'none',
+                    border: 'none',
+                    padding: 0,
+                    cursor: 'pointer',
+                    color: qualityConfig?.autonomy?.mode === 'spec-to-pr' ? 'var(--accent)' : 'inherit',
+                    fontWeight: qualityConfig?.autonomy?.mode === 'spec-to-pr' ? 600 : 500,
+                    fontSize: 'inherit',
+                  }}
+                >
+                  {qualityConfig?.autonomy?.mode === 'spec-to-pr' ? 'Autonomous (spec-to-pr)' : 'Interactive'}
+                </button>
+              </div>
             </div>
           </div>
 

@@ -17,6 +17,10 @@ import {
   compressSoqlResult,
   parseJsonOrText,
 } from './sfOutputFormatter';
+import {
+  detectLocalDependencyHints,
+  expandValidationScopeWithApexDependencies,
+} from './validationScope';
 
 export {
   assertNotProductionOrg,
@@ -198,6 +202,34 @@ export async function resolveScopedSourceDirs(
   return Array.from(new Set(resolved));
 }
 
+async function attachValidationScopeMetadata(params: {
+  formatted: unknown;
+  workspaceRoot: string;
+  allowedValidateFiles: Iterable<string>;
+  validationScope: string[];
+  addedDependencies: string[];
+}): Promise<unknown> {
+  if (!params.formatted || typeof params.formatted !== 'object') {
+    return params.formatted;
+  }
+  const payload = params.formatted as Record<string, unknown>;
+  const failures = Array.isArray(payload.componentFailures) ? payload.componentFailures : [];
+  const localDependencyHints =
+    payload.success === false && failures.length > 0
+      ? await detectLocalDependencyHints({
+          workspaceRoot: params.workspaceRoot,
+          failures,
+          allowedFiles: params.allowedValidateFiles,
+        })
+      : [];
+  return {
+    ...payload,
+    validationScope: params.validationScope,
+    ...(params.addedDependencies.length > 0 ? { addedDependencies: params.addedDependencies } : {}),
+    ...(localDependencyHints.length > 0 ? { localDependencyHints } : {}),
+  };
+}
+
 async function buildScopedDeployArgs(params: {
   subcommand: 'validate' | 'start';
   workspaceRoot: string;
@@ -206,7 +238,11 @@ async function buildScopedDeployArgs(params: {
   allowedFiles: Iterable<string>;
   actionLabel: string;
   targetOrg: string;
-}): Promise<string[]> {
+}): Promise<{
+  cliArgs: string[];
+  validationScope: string[];
+  addedDependencies: string[];
+}> {
   const requestedPaths = [...(params.sourceDirs ?? []), ...(params.sourceDir ? [params.sourceDir] : [])];
   const scopedDirs = await resolveScopedSourceDirs(
     params.workspaceRoot,
@@ -215,12 +251,26 @@ async function buildScopedDeployArgs(params: {
     params.actionLabel
   );
 
+  let validationScope = scopedDirs;
+  let addedDependencies: string[] = [];
+  if (params.subcommand === 'validate') {
+    const expanded = await expandValidationScopeWithApexDependencies({
+      workspaceRoot: params.workspaceRoot,
+      requestedPaths: scopedDirs,
+      allowedFiles: params.allowedFiles,
+      includeAllowedMetadata: true,
+      includeAllAllowedWorkedFiles: true,
+    });
+    validationScope = expanded.validationPaths;
+    addedDependencies = expanded.addedAllowedDependencies;
+  }
+
   const cliArgs = ['project', 'deploy', params.subcommand];
-  for (const dir of scopedDirs) {
+  for (const dir of validationScope) {
     cliArgs.push('--source-dir', dir);
   }
   cliArgs.push('--target-org', params.targetOrg);
-  return cliArgs;
+  return { cliArgs, validationScope, addedDependencies };
 }
 
 async function markPathAsRetrieved(
@@ -434,30 +484,39 @@ export function createSfCliTool(
         }
 
         case 'validate': {
-          const cliArgs = await buildScopedDeployArgs({
+          const allowedValidateFiles = options?.allowedValidateFiles ?? [];
+          const { cliArgs, validationScope, addedDependencies } = await buildScopedDeployArgs({
             subcommand: 'validate',
             workspaceRoot,
             sourceDir: args.sourceDir,
             sourceDirs: args.sourceDirs,
-            allowedFiles: options?.allowedValidateFiles ?? [],
+            allowedFiles: allowedValidateFiles,
             actionLabel: 'VALIDATION',
             targetOrg,
           });
           cliArgs.push('--json');
           const res = await execSfDeploy(cliArgs, workspaceRoot, { targetOrg, waitMinutes: 30 });
-          return compressDeployValidationResult(parseJsonOrText(res.stdout, res.stderr, res.exitCode), {
-            scopedFiles: options?.allowedValidateFiles,
+          const formatted = compressDeployValidationResult(parseJsonOrText(res.stdout, res.stderr, res.exitCode), {
+            scopedFiles: allowedValidateFiles,
             scopedTestClasses: options?.defaultTestClasses,
+          });
+          return attachValidationScopeMetadata({
+            formatted,
+            workspaceRoot,
+            allowedValidateFiles,
+            validationScope,
+            addedDependencies,
           });
         }
 
         case 'validate_with_tests': {
-          const cliArgs = await buildScopedDeployArgs({
+          const allowedValidateFiles = options?.allowedValidateFiles ?? [];
+          const { cliArgs, validationScope, addedDependencies } = await buildScopedDeployArgs({
             subcommand: 'validate',
             workspaceRoot,
             sourceDir: args.sourceDir,
             sourceDirs: args.sourceDirs,
-            allowedFiles: options?.allowedValidateFiles ?? [],
+            allowedFiles: allowedValidateFiles,
             actionLabel: 'VALIDATION',
             targetOrg,
           });
@@ -473,9 +532,16 @@ export function createSfCliTool(
           cliArgs.push('--test-level', 'RunSpecifiedTests', '--tests', ...testsToRun);
           cliArgs.push('--json');
           const res = await execSfDeploy(cliArgs, workspaceRoot, { targetOrg, waitMinutes: 45 });
-          return compressDeployValidationResult(parseJsonOrText(res.stdout, res.stderr, res.exitCode), {
-            scopedFiles: options?.allowedValidateFiles,
+          const formatted = compressDeployValidationResult(parseJsonOrText(res.stdout, res.stderr, res.exitCode), {
+            scopedFiles: allowedValidateFiles,
             scopedTestClasses: testsToRun,
+          });
+          return attachValidationScopeMetadata({
+            formatted,
+            workspaceRoot,
+            allowedValidateFiles,
+            validationScope,
+            addedDependencies,
           });
         }
 
@@ -502,10 +568,18 @@ export function createSfCliTool(
             workspaceRoot,
             240_000
           );
-          return compressApexTestResult(parseJsonOrText(res.stdout, res.stderr, res.exitCode), {
+          const formatted = compressApexTestResult(parseJsonOrText(res.stdout, res.stderr, res.exitCode), {
             scopedFiles: options?.allowedValidateFiles,
             scopedTestClasses: tests,
           });
+          if (formatted && typeof formatted === 'object') {
+            return {
+              warning:
+                'run_apex_tests runs against the target org’s currently deployed code, NOT un-deployed local changes. Use validate_with_tests to validate local changes.',
+              ...(formatted as Record<string, unknown>),
+            };
+          }
+          return formatted;
         }
 
         case 'run_agent_tests': {
@@ -562,7 +636,7 @@ export function createSfDeployTool(
         return parseJsonOrText(res.stdout, res.stderr, res.exitCode);
       }
 
-      const cliArgs = await buildScopedDeployArgs({
+      const { cliArgs } = await buildScopedDeployArgs({
         subcommand: 'start',
         workspaceRoot,
         sourceDir: args.sourceDir,

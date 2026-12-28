@@ -71,7 +71,7 @@ export function createRunRecorder(
             },
           };
         }
-        if (t.name === 'edit_project_file') {
+        if (t.name === 'edit_project_file' || t.name === 'fast_apply_file') {
           return {
             ...t,
             execute: async (args: unknown) => {

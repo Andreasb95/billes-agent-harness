@@ -1,9 +1,24 @@
-import { ROLE_POLICIES, SddRole, isToolAllowed, resolveEffectiveTier } from '../../config/agentPolicies';
+import {
+  BUILD_ON_THE_GO_POLICY,
+  ROLE_POLICIES,
+  SddRole,
+  isToolAllowed,
+  resolveEffectiveTier,
+} from '../../config/agentPolicies';
 import { wrapToolsWithBudget } from '../../providers/llmDecorators';
-import { createFeatureBranch, isGitRepo } from '../../tools/gitTools';
-import { createScopedTools } from '../../tools/scopedFileTools';
+import {
+  createFeatureBranch,
+  createGitDiffTool,
+  createGitInspectTool,
+  isGitRepo,
+} from '../../tools/gitTools';
+import { createLwcBrowserVerifyTool } from '../../tools/lwcBrowserVerifyTool';
+import { createLwcJestTool } from '../../tools/lwcJestTool';
+import { createQualityToolsTool } from '../../tools/qualityTools';
+import { createFastApplyHandler, createScopedTools } from '../../tools/scopedFileTools';
 import { createSfCliTool, createSfOrgListTool, isProductionOrg } from '../../tools/sfCliTool';
 import { createWorkspaceCommandTool } from '../../tools/workspaceCommandTool';
+import { formatChangedFiles } from '../../utils/codeFormatter';
 import { loadSfdxProjectInfo } from '../../utils/sfdxProject';
 import { runLocalMetadataPreflightGate } from '../gates/localMetadataPreflightGate';
 import { ChatMessage, IdeHostAdapter } from '../hostAdapter';
@@ -144,8 +159,9 @@ async function runInteractiveCodingLoop(
   const sessionKey = session.flowMode === 'sdd' ? `continue-${session.id}` : `proto-${session.id}`;
   const selectedRole = opts.selectedRole;
   const effectiveRole: SddRole = selectedRole ?? 'developer';
-  const devPolicy = ROLE_POLICIES.developer;
-  const effectivePolicy = ROLE_POLICIES[effectiveRole];
+  const effectivePolicy = selectedRole ? ROLE_POLICIES[selectedRole] : BUILD_ON_THE_GO_POLICY;
+  const sfEnabled = harnessConfig.features?.salesforce ?? true;
+  const agentforceEnabled = sfEnabled && (harnessConfig.features?.agentforce ?? true);
   const devReferences = await loadRoleReferences(
     adapter.workspaceRoot,
     effectivePolicy.references,
@@ -154,6 +170,11 @@ async function runInteractiveCodingLoop(
   const sfdxInfo = await loadSfdxProjectInfo(adapter.workspaceRoot);
   const createdFiles = new Set<string>(session.createdFiles ?? []);
   const writtenFiles = new Set<string>(session.createdFiles ?? []);
+
+  const enabledQualityTools = (harnessConfig.reviewer?.qualityTools ?? []).filter((t) => t.enabled);
+  const allowedSfOps = agentforceEnabled
+    ? effectivePolicy.allowedSfOperations
+    : effectivePolicy.allowedSfOperations.filter((op) => op !== 'run_agent_tests');
 
   const devTools = wrapToolsWithTelemetry(
     adapter,
@@ -164,17 +185,41 @@ async function runInteractiveCodingLoop(
           allowCreateUnderPrefixes: sfdxInfo.packagePrefixes,
           createdFiles,
           writtenFiles,
+          fastApplyFn:
+            (harnessConfig.budgets?.fastApplyEnabled ?? true)
+              ? createFastApplyHandler(adapter)
+              : undefined,
         }),
-        ...(session.devOrg
+        createGitInspectTool(adapter.workspaceRoot),
+        createGitDiffTool(adapter.workspaceRoot, session.baseBranch ?? adapter.baseBranch),
+        ...(sfEnabled
           ? [
-              createSfCliTool(adapter.workspaceRoot, devPolicy.allowedSfOperations, {
+              createLwcJestTool(adapter.workspaceRoot, harnessConfig.sandbox),
+              createLwcBrowserVerifyTool(adapter.workspaceRoot, {
+                targetOrg: session.devOrg,
+                sandbox: harnessConfig.sandbox,
+              }),
+              createSfOrgListTool(adapter.workspaceRoot),
+            ]
+          : []),
+        ...(session.devOrg && sfEnabled
+          ? [
+              createSfCliTool(adapter.workspaceRoot, allowedSfOps, {
                 defaultOrg: session.devOrg,
                 allowedValidateFiles: writtenFiles,
               }),
             ]
           : []),
-        createSfOrgListTool(adapter.workspaceRoot),
-        ...(!(harnessConfig.features?.salesforce ?? true) || harnessConfig.workspaceCommands?.enabled
+        ...(enabledQualityTools.length > 0
+          ? [
+              createQualityToolsTool(adapter.workspaceRoot, enabledQualityTools, {
+                targetFiles: Array.from(writtenFiles),
+                branch: session.featureBranch,
+                sandbox: harnessConfig.sandbox,
+              }),
+            ]
+          : []),
+        ...(!sfEnabled || harnessConfig.workspaceCommands?.enabled
           ? [
               createWorkspaceCommandTool(
                 adapter.workspaceRoot,
@@ -184,7 +229,7 @@ async function runInteractiveCodingLoop(
             ]
           : []),
         ...(adapter.getExternalTools?.() ?? []),
-      ].filter((t) => isToolAllowed(t.name, devPolicy.allowedTools)),
+      ].filter((t) => isToolAllowed(t.name, effectivePolicy.allowedTools)),
       { maxToolCalls: harnessConfig.budgets.maxToolCallsPerAgent }
     )
   );
@@ -200,6 +245,8 @@ async function runInteractiveCodingLoop(
         ? `Selected Agent Persona: ${selectedRole}.`
         : 'No specific agent selected — running freely with whatever skills are available (not all skills are required).',
       'You are having a direct, interactive coding chat with the user. Build, explain, or refine Salesforce code directly in the workspace using your file tools.',
+      'For existing files, prefer `edit_project_file` (targeted search/replace diffs) or `fast_apply_file` (broader edits with `// ... existing code ...`) instead of rewriting full files with `write_project_file`.',
+      'Format method signatures, constructors, and method calls on one line when they fit within ~120 characters (avoid putting every parameter on its own line).',
       `Create new files under: ${sfdxInfo.packagePrefixes.join(', ')}.`,
       'Respond in clear, concise Markdown (explain what you changed, show Mermaid diagrams or snippets when helpful, and suggest how to test). Do NOT wrap your reply in JSON.',
       session.devOrg && !adapter.skipTests
@@ -245,6 +292,10 @@ async function runInteractiveCodingLoop(
       messages.push({ role: 'assistant', content: reply });
       syncSessionChatMessages(session, messages);
 
+      await formatChangedFiles(adapter.workspaceRoot, Array.from(writtenFiles), {
+        autoFormat: harnessConfig.formatting?.autoFormat ?? true,
+        maxLineLength: harnessConfig.formatting?.maxLineLength ?? 120,
+      });
       const preflight = await runLocalMetadataPreflightGate(adapter.workspaceRoot, writtenFiles);
       const preflightWarning =
         !preflight.success && preflight.failures.length > 0

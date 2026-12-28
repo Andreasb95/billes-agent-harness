@@ -73,6 +73,53 @@ export async function listGitBranches(workspaceRoot: string): Promise<string[]> 
     .filter(Boolean);
 }
 
+async function branchExistsLocallyOrRemote(workspaceRoot: string, branchName: string): Promise<boolean> {
+  const localRef = await execGit(['rev-parse', '--verify', `refs/heads/${branchName}`], workspaceRoot);
+  if (localRef.exitCode === 0) {
+    return true;
+  }
+  const remoteRef = await execGit(['rev-parse', '--verify', `refs/remotes/origin/${branchName}`], workspaceRoot);
+  return remoteRef.exitCode === 0;
+}
+
+/**
+ * Ensures a newly created spec branch never collides with an existing local or remote
+ * branch (e.g. from another spec with the same suggestedBranchName).
+ */
+export async function resolveUniqueBranchName(
+  workspaceRoot: string,
+  desiredBranch: string,
+  sessionId?: string
+): Promise<string> {
+  const trimmed = desiredBranch.trim();
+  if (!BRANCH_NAME_REGEX.test(trimmed) || trimmed.includes('..')) {
+    throw new Error(`Invalid new branch name: "${desiredBranch}".`);
+  }
+
+  if (!(await branchExistsLocallyOrRemote(workspaceRoot, trimmed))) {
+    return trimmed;
+  }
+
+  const sanitizedSession = (sessionId ?? '')
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, 8);
+  if (sanitizedSession) {
+    const withSession = `${trimmed}-${sanitizedSession}`;
+    if (!(await branchExistsLocallyOrRemote(workspaceRoot, withSession))) {
+      return withSession;
+    }
+  }
+
+  for (let i = 2; i <= 100; i++) {
+    const candidate = `${trimmed}-${i}`;
+    if (!(await branchExistsLocallyOrRemote(workspaceRoot, candidate))) {
+      return candidate;
+    }
+  }
+
+  return `${trimmed}-${Date.now()}`;
+}
+
 export async function createFeatureBranch(
   workspaceRoot: string,
   baseBranch: string,

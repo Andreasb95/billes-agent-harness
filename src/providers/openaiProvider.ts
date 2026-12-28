@@ -8,6 +8,7 @@ import {
   resolveDiscreteCompactionThreshold,
   toStrictOpenAiJsonSchema,
 } from './httpRetry';
+import { executeToolBatch } from './llmDecorators';
 
 function shouldUseOpenAiResponsesApi(p: LoopParams): boolean {
   if (p.options.useResponsesApi === true) return true;
@@ -169,8 +170,10 @@ async function runOpenAiChatCompletionsLoop(p: LoopParams): Promise<string> {
       tool_calls: calls,
     });
 
-    const executedResults = await Promise.all(
-      calls.map(async (call, idx) => {
+    const executedResults = await executeToolBatch(calls, {
+      getToolName: (call) => call.function.name,
+      maxParallelToolCalls: p.options.maxParallelToolCalls,
+      worker: async (call, idx) => {
         let parsedArgs: unknown = {};
         try {
           parsedArgs = call.function.arguments ? JSON.parse(call.function.arguments) : {};
@@ -180,8 +183,8 @@ async function runOpenAiChatCompletionsLoop(p: LoopParams): Promise<string> {
         const callId = call.id || `oai-t${turn}-${idx}`;
         const executed = await executeAndPrepareToolResult(p, callId, call.function.name, parsedArgs);
         return { callId: call.id, executed };
-      })
-    );
+      },
+    });
 
     for (const item of executedResults) {
       toolResultsTokens += item.executed.tokens;
@@ -343,6 +346,17 @@ export async function runOpenAiLoop(p: LoopParams): Promise<string> {
     }
 
     const fnCalls = outputItems.filter((item) => item.type === 'function_call');
+    for (const item of outputItems) {
+      if (item.type === 'reasoning' && Array.isArray((item as { summary?: Array<{ text?: string }> }).summary)) {
+        const summaryText = ((item as { summary?: Array<{ text?: string }> }).summary ?? [])
+          .map((s) => s.text ?? '')
+          .filter(Boolean)
+          .join('\n');
+        if (summaryText) {
+          p.meta?.onReasoningDelta?.(`${summaryText}\n`);
+        }
+      }
+    }
     if (fnCalls.length === 0) {
       if (typeof data.output_text === 'string') {
         return data.output_text;
@@ -365,8 +379,10 @@ export async function runOpenAiLoop(p: LoopParams): Promise<string> {
       inputItems.push(item as Record<string, unknown>);
     }
 
-    const toolOutputs = await Promise.all(
-      fnCalls.map(async (call, idx) => {
+    const toolOutputs = await executeToolBatch(fnCalls, {
+      getToolName: (call) => call.name ?? '',
+      maxParallelToolCalls: p.options.maxParallelToolCalls,
+      worker: async (call, idx) => {
         let parsedArgs: unknown = {};
         try {
           parsedArgs = call.arguments ? JSON.parse(call.arguments) : {};
@@ -376,8 +392,8 @@ export async function runOpenAiLoop(p: LoopParams): Promise<string> {
         const callId = call.call_id ?? call.id ?? `resp-t${turn}-${idx}`;
         const executed = await executeAndPrepareToolResult(p, callId, call.name ?? '', parsedArgs);
         return { callId, executed };
-      })
-    );
+      },
+    });
 
     for (const out of toolOutputs) {
       toolResultsTokens += out.executed.tokens;

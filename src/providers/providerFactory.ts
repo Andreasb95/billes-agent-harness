@@ -408,6 +408,7 @@ export function createUnifiedLlmProvider(options?: UnifiedProviderOptions): Copi
     tierModels: options?.tierModels,
     timeoutMs: options?.timeoutMs,
     maxAgentTurns: options?.maxAgentTurns,
+    maxParallelToolCalls: options?.maxParallelToolCalls,
     maxHttpRetries: options?.maxHttpRetries,
     retryBaseDelayMs: options?.retryBaseDelayMs,
     enablePromptCaching: options?.enablePromptCaching,

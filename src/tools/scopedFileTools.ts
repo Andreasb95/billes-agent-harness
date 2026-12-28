@@ -2,6 +2,7 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { z } from 'zod';
 import { ToolDefinition } from '../core/hostAdapter';
+import type { IdeHostAdapter } from '../core/hostAdapter';
 import { loadSkillContent } from '../core/skillLoader';
 import { analyzeApexAst } from '../utils/apexAst';
 import { execLocalCommand, toSchemaJson } from '../utils/processRunner';
@@ -21,6 +22,46 @@ export interface WritePrerequisites {
   loadedSkills: Set<string>;
 }
 
+export interface FastApplyRequest {
+  filePath: string;
+  existingContent: string;
+  instructions: string;
+  codeEdit: string;
+}
+
+/**
+ * Builds a Fast Apply callback backed by the adapter's `fast` model tier.
+ */
+export function createFastApplyHandler(
+  adapter: IdeHostAdapter
+): (req: FastApplyRequest) => Promise<string> {
+  return async ({ filePath, existingContent, instructions, codeEdit }) => {
+    const systemPrompt = [
+      'You are a deterministic fast-apply code merge engine.',
+      'Merge the requested partial `codeEdit` (which uses `// ... existing code ...` or similar elision markers) into the existing file.',
+      'Preserve ALL untouched lines, comments, formatting, and indentation verbatim.',
+      'Output ONLY the complete updated file content with NO markdown code fences and NO commentary.',
+    ].join('\n');
+
+    const userPrompt = [
+      `FILE: ${filePath}`,
+      `INSTRUCTIONS: ${instructions}`,
+      `<existing_file>\n${existingContent}\n</existing_file>`,
+      `<code_edit>\n${codeEdit}\n</code_edit>`,
+    ].join('\n\n');
+
+    return adapter.generateCompletion(
+      [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+      [],
+      'fast',
+      { role: 'fast-apply', complexity: 'low' }
+    );
+  };
+}
+
 export interface ScopedFileToolOptions {
   allowCreateUnderPrefixes?: string[];
   reservedFiles?: string[];
@@ -31,6 +72,10 @@ export interface ScopedFileToolOptions {
   writePrerequisites?: WritePrerequisites;
   /** Optional override for ripgrep availability in deterministic unit tests. */
   useRipgrep?: boolean;
+  /** Optional Fast Apply callback backed by a fast-tier model. */
+  fastApplyFn?: (req: FastApplyRequest) => Promise<string>;
+  /** Line threshold above which overwriting an existing file requires overwriteExisting=true (default 60). */
+  overwriteExistingLineThreshold?: number;
 }
 
 const fileWriteLockQueues = new Map<string, Promise<void>>();
@@ -199,24 +244,161 @@ const WriteInputSchema = z.object({
   filePath: z.string().min(1),
   content: z.string(),
   allowShrink: z.boolean().optional(),
+  overwriteExisting: z.boolean().optional(),
 });
 
 const SingleEditHunkSchema = z.object({
   target: z.string().min(1),
   replacement: z.string(),
+  startLine: z.number().int().min(1).optional(),
+  endLine: z.number().int().min(1).optional(),
 });
 
 const EditInputSchema = z.object({
   filePath: z.string().min(1),
   target: z.string().min(1).optional(),
   replacement: z.string().optional(),
+  startLine: z.number().int().min(1).optional(),
+  endLine: z.number().int().min(1).optional(),
   edits: z.array(SingleEditHunkSchema).min(1).optional(),
+});
+
+const FastApplyInputSchema = z.object({
+  filePath: z.string().min(1),
+  instructions: z.string().min(1),
+  codeEdit: z.string().min(1),
 });
 
 const MAX_FULL_READ_LINES = 300;
 const MAX_FULL_READ_CHARS = 8_000;
 const MAX_SEARCH_FILE_BYTES = 1_500_000;
+const DEFAULT_OVERWRITE_LINE_THRESHOLD = 60;
 const IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', '.harness', '.sfdx', 'coverage']);
+
+function stripMarkdownCodeFences(text: string): string {
+  const trimmed = text.trim();
+  const match = trimmed.match(/^```[a-zA-Z0-9_-]*\r?\n([\s\S]*?)\r?\n```$/);
+  return match ? match[1] : text;
+}
+
+function getLeadingIndent(line: string): string {
+  const m = line.match(/^[ \t]*/);
+  return m ? m[0] : '';
+}
+
+function reindentReplacementLines(
+  targetLines: string[],
+  matchedFileLines: string[],
+  replacementText: string
+): string[] {
+  const firstNonEmptyTargetIdx = targetLines.findIndex((l) => l.trim().length > 0);
+  const targetBaseIndent =
+    firstNonEmptyTargetIdx >= 0 ? getLeadingIndent(targetLines[firstNonEmptyTargetIdx]) : '';
+  const fileBaseIndent =
+    firstNonEmptyTargetIdx >= 0 && matchedFileLines[firstNonEmptyTargetIdx] !== undefined
+      ? getLeadingIndent(matchedFileLines[firstNonEmptyTargetIdx])
+      : '';
+
+  const repLines = replacementText.split('\n');
+  if (targetBaseIndent === fileBaseIndent) {
+    return repLines;
+  }
+
+  return repLines.map((line) => {
+    if (line.trim().length === 0) return line;
+    if (targetBaseIndent && line.startsWith(targetBaseIndent)) {
+      return fileBaseIndent + line.slice(targetBaseIndent.length);
+    }
+    if (!targetBaseIndent) {
+      return fileBaseIndent + line;
+    }
+    return line;
+  });
+}
+
+function applySingleEditHunk(
+  existingContent: string,
+  hunk: { target: string; replacement: string; startLine?: number; endLine?: number },
+  cleanRel: string
+): string {
+  const eol = existingContent.includes('\r\n') ? '\r\n' : '\n';
+  const normalizedContent = eol === '\r\n' ? existingContent.replace(/\r\n/g, '\n') : existingContent;
+  const normalizedTarget = hunk.target.replace(/\r\n/g, '\n');
+  const normalizedReplacement = hunk.replacement.replace(/\r\n/g, '\n');
+
+  const allLines = normalizedContent.split('\n');
+  const startIdx = hunk.startLine !== undefined ? Math.max(0, hunk.startLine - 1) : 0;
+  const endIdx = hunk.endLine !== undefined ? Math.min(allLines.length, hunk.endLine) : allLines.length;
+  if (startIdx >= endIdx) {
+    throw new Error(
+      `INVALID LINE RANGE in "${cleanRel}": startLine=${hunk.startLine}, endLine=${hunk.endLine} (file has ${allLines.length} lines).`
+    );
+  }
+
+  const windowLines = allLines.slice(startIdx, endIdx);
+  const windowText = windowLines.join('\n');
+
+  // Fast path: exact match inside the target window
+  const firstExactIdx = windowText.indexOf(normalizedTarget);
+  if (firstExactIdx !== -1) {
+    const secondExactIdx = windowText.indexOf(normalizedTarget, firstExactIdx + 1);
+    if (secondExactIdx === -1 || hunk.startLine !== undefined || hunk.endLine !== undefined) {
+      const updatedWindow =
+        windowText.slice(0, firstExactIdx) +
+        normalizedReplacement +
+        windowText.slice(firstExactIdx + normalizedTarget.length);
+      const resultLines = [...allLines.slice(0, startIdx), ...updatedWindow.split('\n'), ...allLines.slice(endIdx)];
+      const joined = resultLines.join('\n');
+      return eol === '\r\n' ? joined.replace(/\n/g, '\r\n') : joined;
+    }
+    throw new Error(
+      `AMBIGUOUS EDIT TARGET in "${cleanRel}": matched multiple locations. Pass startLine/endLine or include more surrounding context.`
+    );
+  }
+
+  // Fallback path: line-by-line whitespace/indentation-tolerant match
+  const targetLines = normalizedTarget.split('\n');
+  const trimmedTargetLines = targetLines.map((l) => l.trim());
+  const matchIndices: number[] = [];
+
+  for (let i = 0; i <= windowLines.length - trimmedTargetLines.length; i++) {
+    let matches = true;
+    for (let j = 0; j < trimmedTargetLines.length; j++) {
+      if (windowLines[i + j].trim() !== trimmedTargetLines[j]) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) {
+      matchIndices.push(i);
+    }
+  }
+
+  if (matchIndices.length === 0) {
+    throw new Error(
+      `EDIT TARGET NOT FOUND in "${cleanRel}": Could not locate target snippet (${hunk.target.slice(0, 80).replace(/\r?\n/g, '\\n')}). Read the target section with read_project_file first.`
+    );
+  }
+
+  if (matchIndices.length > 1) {
+    const lineNums = matchIndices.map((idx) => startIdx + idx + 1).join(', ');
+    throw new Error(
+      `AMBIGUOUS EDIT TARGET in "${cleanRel}": matched ${matchIndices.length} locations (lines ${lineNums}). Pass startLine/endLine or include more surrounding lines.`
+    );
+  }
+
+  const matchStart = matchIndices[0];
+  const matchedFileLines = windowLines.slice(matchStart, matchStart + targetLines.length);
+  const replacementLines = reindentReplacementLines(targetLines, matchedFileLines, normalizedReplacement);
+  const updatedWindowLines = [
+    ...windowLines.slice(0, matchStart),
+    ...replacementLines,
+    ...windowLines.slice(matchStart + targetLines.length),
+  ];
+  const resultLines = [...allLines.slice(0, startIdx), ...updatedWindowLines, ...allLines.slice(endIdx)];
+  const joined = resultLines.join('\n');
+  return eol === '\r\n' ? joined.replace(/\n/g, '\r\n') : joined;
+}
 
 function resolveSafeWorkspacePath(workspaceRoot: string, relPath: string): { cleanRel: string; fullPath: string } {
   const trimmed = relPath.trim();
@@ -524,7 +706,7 @@ export function createScopedTools(
     {
       name: 'edit_project_file',
       description:
-        'Apply surgical target/replacement edits to an existing file within your allowedFiles (preferred over write_project_file when modifying existing classes, triggers, flows, or metadata so untouched lines are preserved).',
+        'Apply surgical search/replace diffs to an existing file within your allowedFiles (preferred over write_project_file so untouched lines are preserved and output tokens are minimized). Supports optional startLine/endLine anchors and whitespace-tolerant matching.',
       inputSchema: toSchemaJson(EditInputSchema),
       execute: async (rawArgs) => {
         const parsed = EditInputSchema.parse(rawArgs);
@@ -534,7 +716,14 @@ export function createScopedTools(
           parsed.edits && parsed.edits.length > 0
             ? parsed.edits
             : parsed.target !== undefined && parsed.replacement !== undefined
-              ? [{ target: parsed.target, replacement: parsed.replacement }]
+              ? [
+                  {
+                    target: parsed.target,
+                    replacement: parsed.replacement,
+                    startLine: parsed.startLine,
+                    endLine: parsed.endLine,
+                  },
+                ]
               : [];
 
         if (hunks.length === 0) {
@@ -554,24 +743,8 @@ export function createScopedTools(
           validateWritePermissions(cleanRel, true);
 
           let updated = existingContent;
-          const normalizedLf = existingContent.includes('\r\n');
           for (const hunk of hunks) {
-            let effectiveTarget = hunk.target;
-            if (!updated.includes(effectiveTarget) && normalizedLf) {
-              const crlfTarget = hunk.target.replace(/\r?\n/g, '\r\n');
-              if (updated.includes(crlfTarget)) {
-                effectiveTarget = crlfTarget;
-              }
-            }
-            if (!updated.includes(effectiveTarget)) {
-              throw new Error(
-                `EDIT TARGET NOT FOUND in "${cleanRel}": Could not locate exact target snippet (${hunk.target.slice(0, 80).replace(/\r?\n/g, '\\n')}). Read the target section with read_project_file first.`
-              );
-            }
-            const replacementText = normalizedLf
-              ? hunk.replacement.replace(/\r?\n/g, '\r\n')
-              : hunk.replacement;
-            updated = updated.replace(effectiveTarget, () => replacementText);
+            updated = applySingleEditHunk(updated, hunk, cleanRel);
           }
 
           validateContentGuards(cleanRel, updated);
@@ -584,16 +757,73 @@ export function createScopedTools(
         });
       },
     },
+    ...(options?.fastApplyFn
+      ? [
+          {
+            name: 'fast_apply_file',
+            description:
+              'Apply broader or multi-location edits to an existing file by providing ONLY the changed lines plus "// ... existing code ..." markers (merged via a fast apply model). Saves output tokens compared to rewriting the full file.',
+            inputSchema: toSchemaJson(FastApplyInputSchema),
+            execute: async (rawArgs: unknown) => {
+              const { filePath, instructions, codeEdit } = FastApplyInputSchema.parse(rawArgs);
+              const { cleanRel, fullPath } = resolveSafeWorkspacePath(workspaceRoot, filePath);
+
+              return withFileWriteLock(fullPath, async () => {
+                let existingContent: string;
+                try {
+                  existingContent = await fs.readFile(fullPath, 'utf-8');
+                } catch {
+                  throw new Error(
+                    `Cannot fast_apply_file "${cleanRel}" because it does not exist on disk yet. Use write_project_file to create new files.`
+                  );
+                }
+
+                validateWritePermissions(cleanRel, true);
+
+                const rawMerged = await options.fastApplyFn!({
+                  filePath: cleanRel,
+                  existingContent,
+                  instructions,
+                  codeEdit,
+                });
+                const mergedContent = stripMarkdownCodeFences(rawMerged);
+
+                const oldLines = existingContent.split(/\r?\n/).length;
+                const newLines = mergedContent.split(/\r?\n/).length;
+                if (oldLines >= 30 && newLines < Math.floor(oldLines * 0.65)) {
+                  throw new Error(
+                    `FAST APPLY SHRINKAGE GUARD: Merging "${cleanRel}" would shrink it from ${oldLines} to ${newLines} lines (>35% reduction), risking accidental loss of existing code. Use edit_project_file for targeted changes.`
+                  );
+                }
+
+                validateContentGuards(cleanRel, mergedContent);
+
+                await fs.writeFile(fullPath, mergedContent, 'utf-8');
+                writtenFiles?.add(cleanRel);
+                sharedSandboxGuard?.retrievedFiles.add(cleanRel);
+
+                return {
+                  status: 'fast_applied',
+                  filePath: cleanRel,
+                  linesBefore: oldLines,
+                  linesAfter: newLines,
+                };
+              });
+            },
+          } satisfies ToolDefinition,
+        ]
+      : []),
     {
       name: 'write_project_file',
       description:
         allowCreatePrefixes.length > 0
-          ? `Create new files under ${allowCreatePrefixes.join(', ')} or update files within your assigned allowedFiles. For modifying large existing files, prefer edit_project_file.`
-          : 'Create or update a file strictly within your assigned allowedFiles.',
+          ? `Create new files under ${allowCreatePrefixes.join(', ')} or write small files (<60 lines) within your assigned allowedFiles. For modifying existing files >=60 lines, use edit_project_file or fast_apply_file.`
+          : 'Create new files or write small files (<60 lines) within your assigned allowedFiles. For larger existing files, prefer edit_project_file.',
       inputSchema: toSchemaJson(WriteInputSchema),
       execute: async (rawArgs) => {
-        const { filePath, content, allowShrink } = WriteInputSchema.parse(rawArgs);
+        const { filePath, content, allowShrink, overwriteExisting } = WriteInputSchema.parse(rawArgs);
         const { cleanRel, fullPath } = resolveSafeWorkspacePath(workspaceRoot, filePath);
+        const overwriteThreshold = options?.overwriteExistingLineThreshold ?? DEFAULT_OVERWRITE_LINE_THRESHOLD;
 
         return withFileWriteLock(fullPath, async () => {
           let existingContent: string | undefined;
@@ -606,10 +836,15 @@ export function createScopedTools(
 
           validateWritePermissions(cleanRel, fileExists);
 
-          if (fileExists && existingContent && !allowShrink) {
+          if (fileExists && existingContent) {
             const oldLines = existingContent.split(/\r?\n/).length;
             const newLines = content.split(/\r?\n/).length;
-            if (oldLines >= 30 && newLines < Math.floor(oldLines * 0.65)) {
+            if (oldLines >= overwriteThreshold && !overwriteExisting && !allowShrink) {
+              throw new Error(
+                `OVERWRITE GUARD: "${cleanRel}" already exists (${oldLines} lines). Use edit_project_file for targeted diffs${options?.fastApplyFn ? ' or fast_apply_file for broader changes' : ''} to save output tokens, or pass overwriteExisting=true if replacing the entire file.`
+              );
+            }
+            if (!allowShrink && oldLines >= 30 && newLines < Math.floor(oldLines * 0.65)) {
               throw new Error(
                 `LINE SHRINKAGE GUARD: Overwriting "${cleanRel}" would shrink it from ${oldLines} to ${newLines} lines (>35% reduction), risking accidental loss of existing code/metadata. Use edit_project_file for targeted changes, or pass allowShrink=true if intentionally deleting large sections.`
               );

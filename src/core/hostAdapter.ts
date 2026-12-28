@@ -65,6 +65,15 @@ export interface ToolActivityUpdate {
   timestamp: string;
 }
 
+export interface ReasoningActivityUpdate {
+  id: string;
+  role: string;
+  packageId?: string;
+  text: string;
+  status: 'running' | 'done';
+  timestamp: string;
+}
+
 export interface StructuredOutputSchemaSpec {
   name: string;
   schema: Record<string, unknown>;
@@ -77,6 +86,7 @@ export interface CompletionMeta {
   sessionKey?: string;
   signal?: AbortSignal;
   onTextDelta?: (delta: string) => void;
+  onReasoningDelta?: (delta: string) => void;
   attemptNumber?: number;
   escalationReason?: string;
   previousAttemptFailed?: boolean;
@@ -114,6 +124,7 @@ export interface IdeHostAdapter {
   onSpecUpdated?(spec: unknown): void;
   onPackageStatus?(update: PackageStatusUpdate): void;
   onToolActivity?(activity: ToolActivityUpdate): void;
+  onReasoningActivity?(activity: ReasoningActivityUpdate): void;
   onModelUsed?(usage: ModelUsageUpdate): void;
   onUsageUpdated?(usage: WorkflowUsageSummary): void;
   onContextWindow?(breakdown: ContextWindowBreakdown): void;

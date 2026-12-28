@@ -139,7 +139,7 @@ export const RunView: React.FC<RunViewProps> = ({
   onNavigate,
   onToast,
 }) => {
-  const [feedKind, setFeedKind] = useState<'all' | 'milestones' | 'tools' | 'errors'>('all');
+  const [feedKind, setFeedKind] = useState<'all' | 'milestones' | 'reasoning' | 'tools' | 'errors'>('all');
   const [feedSearch, setFeedSearch] = useState('');
   const [feedRole, setFeedRole] = useState('all');
   const [autoScroll, setAutoScroll] = useState(true);
@@ -216,6 +216,9 @@ export const RunView: React.FC<RunViewProps> = ({
         return false;
       }
       if (feedKind === 'milestones' && a.kind !== 'status' && a.kind !== 'package') {
+        return false;
+      }
+      if (feedKind === 'reasoning' && a.kind !== 'reasoning') {
         return false;
       }
       if (feedKind === 'tools' && a.kind !== 'tool') {
@@ -493,6 +496,7 @@ export const RunView: React.FC<RunViewProps> = ({
                       <div className="feed-kind-pills" id="feedKindPills" role="group" aria-label="Filter by event kind">
                         <button type="button" className={`kind-pill${feedKind === 'all' ? ' active' : ''}`} onClick={() => setFeedKind('all')}>All</button>
                         <button type="button" className={`kind-pill${feedKind === 'milestones' ? ' active' : ''}`} onClick={() => setFeedKind('milestones')}>Milestones</button>
+                        <button type="button" className={`kind-pill${feedKind === 'reasoning' ? ' active' : ''}`} onClick={() => setFeedKind('reasoning')}>Reasoning</button>
                         <button type="button" className={`kind-pill${feedKind === 'tools' ? ' active' : ''}`} onClick={() => setFeedKind('tools')}>Tools</button>
                         <button type="button" className={`kind-pill${feedKind === 'errors' ? ' active' : ''}`} onClick={() => setFeedKind('errors')}>
                           Errors <span id="feedErrorCount" className={`kind-err-badge${errorCount === 0 ? ' hidden' : ''}`}>{errorCount}</span>
@@ -561,16 +565,49 @@ export const RunView: React.FC<RunViewProps> = ({
                           )}
                         </div>
                       ) : (
-                        filteredActivities.map((a) => (
-                          <div key={a.id} className={`activity-row status-${a.status || 'done'}`}>
-                            <span className={`activity-badge role-${a.role}`}>{a.role}</span>
-                            <span className="activity-title">{a.title}</span>
-                            {a.detail && (expandTools || a.kind !== 'tool') && (
-                              <span className="activity-detail">{a.detail}</span>
-                            )}
-                            {a.durationMs !== undefined && <span className="activity-dur">{a.durationMs}ms</span>}
-                          </div>
-                        ))
+                        filteredActivities.map((a) =>
+                          a.kind === 'reasoning' ? (
+                            <details
+                              key={a.id}
+                              className={`activity-row status-${a.status || 'done'}`}
+                              open={a.status === 'running' || expandTools}
+                              style={{ display: 'block' }}
+                            >
+                              <summary style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6 }}>
+                                <span className={`activity-badge role-${a.role}`}>{a.role}</span>
+                                <span className="activity-title">{a.title}</span>
+                                {a.packageId && (
+                                  <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                                    ({a.packageId})
+                                  </span>
+                                )}
+                              </summary>
+                              {a.detail && (
+                                <pre
+                                  className="activity-detail"
+                                  style={{
+                                    marginTop: 6,
+                                    whiteSpace: 'pre-wrap',
+                                    fontSize: '0.76rem',
+                                    lineHeight: 1.45,
+                                    opacity: 0.9,
+                                  }}
+                                >
+                                  {a.detail}
+                                </pre>
+                              )}
+                            </details>
+                          ) : (
+                            <div key={a.id} className={`activity-row status-${a.status || 'done'}`}>
+                              <span className={`activity-badge role-${a.role}`}>{a.role}</span>
+                              <span className="activity-title">{a.title}</span>
+                              {a.detail && (expandTools || a.kind !== 'tool') && (
+                                <span className="activity-detail">{a.detail}</span>
+                              )}
+                              {a.durationMs !== undefined && <span className="activity-dur">{a.durationMs}ms</span>}
+                            </div>
+                          )
+                        )
                       )}
                     </div>
                     <button

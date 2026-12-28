@@ -16,7 +16,7 @@ import { wrapToolsWithBudget } from '../providers/llmDecorators';
 import { createGitWorktree, isGitRepo, removeGitWorktree } from '../tools/gitTools';
 import { createLwcBrowserVerifyTool } from '../tools/lwcBrowserVerifyTool';
 import { createLwcJestTool } from '../tools/lwcJestTool';
-import { createScopedTools, SharedSandboxWriteGuard } from '../tools/scopedFileTools';
+import { createFastApplyHandler, createScopedTools, SharedSandboxWriteGuard } from '../tools/scopedFileTools';
 import { createSfCliTool } from '../tools/sfCliTool';
 import { createWorkspaceCommandTool } from '../tools/workspaceCommandTool';
 import type { WorkspaceCommandsConfig } from '../config/schemas/qualityConfig';
@@ -149,6 +149,7 @@ async function buildPackageTools(params: {
   workspaceCommands?: WorkspaceCommandsConfig;
   orgStrategy?: OrgEnvironmentMode;
   features?: { salesforce?: boolean; agentforce?: boolean };
+  fastApplyEnabled?: boolean;
 }): Promise<ToolDefinition[]> {
   const {
     adapter,
@@ -202,6 +203,7 @@ async function buildPackageTools(params: {
       forbidTestClasses: role === 'developer',
       forbidDeprecatedTestPatterns: role === 'tester',
       writePrerequisites: flowWritePrerequisites,
+      fastApplyFn: params.fastApplyEnabled !== false ? createFastApplyHandler(adapter) : undefined,
     }),
     createLoadReferenceTool(adapter.workspaceRoot, policy.references, (refName) => loadedReferences.add(refName)),
   ];
@@ -235,7 +237,19 @@ async function buildPackageTools(params: {
   tools.push(...(adapter.getExternalTools?.() ?? []));
 
   const permitted = tools.filter((t) => isToolAllowed(t.name, policy.allowedTools));
-  const budgeted = wrapToolsWithBudget(permitted, { maxToolCalls: maxToolCallsPerAgent });
+  let budgetWarned = false;
+  const budgeted = wrapToolsWithBudget(permitted, {
+    maxToolCalls: maxToolCallsPerAgent,
+    onBudgetExhausted: (count, limit) => {
+      if (!budgetWarned) {
+        budgetWarned = true;
+        const target = packageId ? `${role} (${packageId})` : role;
+        adapter.streamText(
+          `\n> **Tool Budget Exhausted (${target}):** Reached ${limit} tool call limit (call #${count}); stopping tool execution.\n`
+        );
+      }
+    },
+  });
   return wrapToolsWithTelemetry(adapter, role, budgeted, packageId);
 }
 
@@ -610,7 +624,7 @@ async function runSingleDeveloperPackage(params: {
     workspaceCommands: options.workspaceCommands,
   });
   const trackedTools = rawTools.map((t) =>
-    t.name === 'write_project_file' || t.name === 'edit_project_file'
+    t.name === 'write_project_file' || t.name === 'edit_project_file' || t.name === 'fast_apply_file'
       ? {
           ...t,
           execute: async (args: unknown) => {
@@ -674,7 +688,7 @@ async function runSingleDeveloperPackage(params: {
           upstreamSection,
           `ORIGINAL PACKAGE INSTRUCTIONS (preserve all existing requirements while fixing the reported issues):\n${pkg.instructions}`,
           `ALLOWED FILES:\n${pkg.allowedFiles.map((f) => `- ${f}`).join('\n')}`,
-          `TURN EFFICIENCY (TARGET 2-3 TURNS TOTAL): Turn 1: batch ALL read_project_file, search_project_files, and (only if needed) load_skill calls in parallel in ONE turn. Turn 2: batch ALL write_project_file / edit_project_file calls for your ALLOWED FILES in parallel in ONE turn. Turn 3: return your DeveloperHandover JSON immediately (skip redundant re-reads after writing).`,
+          `TURN EFFICIENCY (TARGET 2-3 TURNS TOTAL): Turn 1: batch ALL read_project_file, search_project_files, and (only if needed) load_skill calls in parallel in ONE turn. Turn 2: batch ALL edit_project_file (preferred for existing files), fast_apply_file (for broader edits using "// ... existing code ..."), or write_project_file (new/small files only) calls in parallel in ONE turn. Turn 3: return your DeveloperHandover JSON immediately (skip redundant re-reads after writing).`,
           skillIndexSection,
           `Read the existing files on disk, apply the targeted fix, and respond EXCLUSIVELY with valid JSON matching DeveloperHandover (packageId="${pkg.id}").`,
         ]
@@ -686,7 +700,7 @@ async function runSingleDeveloperPackage(params: {
           `WORK PACKAGE (${pkg.id} / ${pkg.specialty}): ${pkg.title}`,
           `INSTRUCTIONS:\n${pkg.instructions}`,
           `ALLOWED FILES:\n${pkg.allowedFiles.map((f) => `- ${f}`).join('\n')}`,
-          `TURN EFFICIENCY (TARGET 2-3 TURNS TOTAL): Turn 1: batch ALL read_project_file, search_project_files, and (only if needed) load_skill calls in parallel in ONE turn. Turn 2: batch ALL write_project_file / edit_project_file calls for your ALLOWED FILES in parallel in ONE turn. Turn 3: return your DeveloperHandover JSON immediately (skip redundant re-reads after writing).`,
+          `TURN EFFICIENCY (TARGET 2-3 TURNS TOTAL): Turn 1: batch ALL read_project_file, search_project_files, and (only if needed) load_skill calls in parallel in ONE turn. Turn 2: batch ALL edit_project_file (preferred for existing files), fast_apply_file (for broader edits using "// ... existing code ..."), or write_project_file (new/small files only) calls in parallel in ONE turn. Turn 3: return your DeveloperHandover JSON immediately (skip redundant re-reads after writing).`,
           plan.existingFilesToRetrieve.length > 0
             ? `PRE-EXISTING FILES FLAGGED FOR SHARED SANDBOX RETRIEVAL:\n${plan.existingFilesToRetrieve.join(', ')}`
             : '',
@@ -992,9 +1006,20 @@ async function runSingleTesterPackage(params: {
   const handoverSections = testPkg.targetDeveloperPackages.map((devId) => {
     const devPkg = plan.developerPackages.find((p) => p.id === devId);
     const summary = options.developerSummaries.get(devId) ?? '(No summary provided)';
-    const files = devPkg ? devPkg.allowedFiles.join(', ') : 'unknown';
+    const devPkgFiles = Array.from(
+      new Set([
+        ...(devPkg?.allowedFiles ?? []),
+        ...(options.developerWorkedFilesByPackage?.get(devId) ?? []),
+      ])
+    );
+    const files = devPkgFiles.length > 0 ? devPkgFiles.join(', ') : 'unknown';
     return `### Developer Package: ${devId}\nFiles: ${files}\nHandover:\n${summary}`;
   });
+  const uniqueDevSpecFiles = Array.from(new Set(allDevSpecFiles));
+  const modifiedWorkspaceSection =
+    uniqueDevSpecFiles.length > 0
+      ? `MODIFIED / CREATED DEVELOPER FILES (automatically bundled with your test validation):\n${uniqueDevSpecFiles.map((f) => `- ${f}`).join('\n')}`
+      : '';
 
   const feedbackList = options.feedbackByPackage?.get(testPkg.id) ?? [];
   const feedbackSection =
@@ -1003,7 +1028,7 @@ async function runSingleTesterPackage(params: {
       : '';
 
   const orgContext = options.devOrg
-    ? `Connected Sandbox Org: ${options.devOrg} (Always inspect local workspace files first. Local Apex/metadata files not yet on the org are valid test targets — write complete unit tests against them and use sf_cli validate_with_tests / run_apex_tests when applicable. If an allowed test file in ALLOWED FILES does not exist locally yet, it is a NEW test class to CREATE directly with write_project_file + companion -meta.xml — do NOT fail or abort because retrieving it from the org returns "not found").`
+    ? `Connected Sandbox Org: ${options.devOrg} (Always inspect local workspace files first. Local Apex/metadata files not yet on the org are valid test targets — write complete unit tests against them and ALWAYS use sf_cli validate_with_tests — NOT run_apex_tests — so all local Developer-modified classes/fields/metadata are validated together with your tests. If an allowed test file in ALLOWED FILES does not exist locally yet, it is a NEW test class to CREATE directly with write_project_file + companion -meta.xml — do NOT fail or abort because retrieving it from the org returns "not found").`
     : 'Offline Workspace Mode (no org connected; set cliValidationExecuted=false, write complete Apex tests, and set passed=true if all tests are written with no code defects — do NOT set passed=false solely because org compilation/execution is unavailable offline).';
 
   const testerSkills = Array.from(new Set([...policy.requiredSkills, ...policy.allowedOptionalSkills]));
@@ -1018,6 +1043,7 @@ async function runSingleTesterPackage(params: {
           feedbackSection,
           '=== TECHNICAL IMPLEMENTATION HANDOVER (FROM DEVELOPER — ORIENTATION ONLY, NOT REQUIREMENTS) ===',
           handoverSections.join('\n\n'),
+          modifiedWorkspaceSection,
           `TEST CLASSES: ${testPkg.testClassNames.join(', ')}`,
           `ORIGINAL TEST PACKAGE INSTRUCTIONS (preserve full AC coverage while fixing the issues):\n${testPkg.instructions}`,
           `ALLOWED FILES:\n${testPkg.allowedFiles.map((f) => `- ${f}`).join('\n')}`,
@@ -1029,6 +1055,7 @@ async function runSingleTesterPackage(params: {
           orgContext,
           '=== TECHNICAL IMPLEMENTATION HANDOVER (FROM DEVELOPER — ORIENTATION ONLY, NOT REQUIREMENTS) ===',
           handoverSections.join('\n\n'),
+          modifiedWorkspaceSection,
           feedbackSection,
           skillIndexSection,
           `TEST PACKAGE (${testPkg.id}): ${testPkg.title}`,

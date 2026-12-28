@@ -7,6 +7,7 @@ import {
   reportTurnTelemetry,
   resolveDiscreteCompactionThreshold,
 } from './httpRetry';
+import { executeToolBatch } from './llmDecorators';
 
 export const SUBMIT_STRUCTURED_OUTPUT_TOOL = 'submit_structured_output';
 
@@ -220,6 +221,11 @@ export async function runAnthropicLoop(p: LoopParams): Promise<string> {
     });
 
     const blocks = data.content ?? [];
+    for (const block of blocks) {
+      if (block.type === 'thinking' && block.thinking) {
+        p.meta?.onReasoningDelta?.(`${block.thinking}\n`);
+      }
+    }
     const toolUses = blocks.filter((b) => b.type === 'tool_use');
     const structuredCall = toolUses.find((b) => b.name === SUBMIT_STRUCTURED_OUTPUT_TOOL);
     if (structuredCall && toolUses.length === 1) {
@@ -239,8 +245,10 @@ export async function runAnthropicLoop(p: LoopParams): Promise<string> {
     convo.push({ role: 'assistant', content: blocks });
 
     let structuredPayloadFromBatch: string | undefined;
-    const toolResults = await Promise.all(
-      toolUses.map(async (call, idx) => {
+    const toolResults = await executeToolBatch(toolUses, {
+      getToolName: (call) => call.name ?? '',
+      maxParallelToolCalls: p.options.maxParallelToolCalls,
+      worker: async (call, idx) => {
         if (call.name === SUBMIT_STRUCTURED_OUTPUT_TOOL) {
           structuredPayloadFromBatch =
             typeof call.input === 'string' ? call.input : JSON.stringify(call.input ?? {});
@@ -259,8 +267,8 @@ export async function runAnthropicLoop(p: LoopParams): Promise<string> {
           content: executed.text,
           ...(executed.isError ? { is_error: true } : {}),
         };
-      })
-    );
+      },
+    });
 
     if (structuredPayloadFromBatch !== undefined) {
       return structuredPayloadFromBatch;

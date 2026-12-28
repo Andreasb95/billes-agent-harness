@@ -262,6 +262,18 @@ class UiSnapshotState {
         });
         break;
       }
+      case 'reasoning_activity':
+        this.pushAgentActivity({
+          id: ev.id,
+          timestamp: ev.timestamp,
+          role: ev.role,
+          packageId: ev.packageId,
+          kind: 'reasoning',
+          status: ev.status,
+          title: ev.status === 'running' ? 'Thinking...' : 'Reasoning',
+          detail: ev.text,
+        });
+        break;
       case 'model_used':
         this.modelUsages.set(`${ev.role}:${ev.packageId ?? ''}`, ev);
         this.pushAgentActivity({

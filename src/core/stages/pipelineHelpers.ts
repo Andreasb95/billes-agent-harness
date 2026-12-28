@@ -358,13 +358,42 @@ export function createRoutedAdapter(
           session.routingDecisions = [...(session.routingDecisions ?? []), decision];
           const threshold = computeDynamicTokenThreshold(decision.selectedModel, compactionRatio);
           const optimizedMessages = await summarizeAndCompactMessages(messages, threshold, summarizeWithFastModel);
-          return baseGenerate(optimizedMessages, tools, tier, {
-            workspaceRoot: baseAdapter.workspaceRoot,
-            reasoningEffort: meta?.reasoningEffort ?? decision.reasoningEffort,
-            thinkingBudgetTokens: meta?.thinkingBudgetTokens ?? decision.thinkingBudgetTokens,
-            ...meta,
-            routingDecision: decision,
-          });
+          const reasoningId = `reasoning-${meta?.role ?? 'agent'}-${meta?.packageId ?? 'main'}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+          let reasoningBuffer = '';
+          const emitReasoning = (status: 'running' | 'done') => {
+            if (!baseAdapter.onReasoningActivity || !reasoningBuffer) return;
+            baseAdapter.onReasoningActivity({
+              id: reasoningId,
+              role: meta?.role ?? 'orchestrator',
+              packageId: meta?.packageId,
+              text: reasoningBuffer,
+              status,
+              timestamp: new Date().toISOString(),
+            });
+          };
+          const forwardedReasoningDelta =
+            baseAdapter.onReasoningActivity && meta?.role !== 'compactor'
+              ? (delta: string) => {
+                  meta?.onReasoningDelta?.(delta);
+                  if (!delta) return;
+                  if (reasoningBuffer.length < 6000) {
+                    reasoningBuffer = (reasoningBuffer + delta).slice(0, 6000);
+                  }
+                  emitReasoning('running');
+                }
+              : meta?.onReasoningDelta;
+          try {
+            return await baseGenerate(optimizedMessages, tools, tier, {
+              workspaceRoot: baseAdapter.workspaceRoot,
+              reasoningEffort: meta?.reasoningEffort ?? decision.reasoningEffort,
+              thinkingBudgetTokens: meta?.thinkingBudgetTokens ?? decision.thinkingBudgetTokens,
+              ...meta,
+              ...(forwardedReasoningDelta ? { onReasoningDelta: forwardedReasoningDelta } : {}),
+              routingDecision: decision,
+            });
+          } finally {
+            emitReasoning('done');
+          }
         }
       );
       return result;

@@ -19,6 +19,7 @@ export interface DirectApiProviderOptions {
   };
   timeoutMs?: number;
   maxAgentTurns?: number;
+  maxParallelToolCalls?: number;
   maxHttpRetries?: number;
   retryBaseDelayMs?: number;
   enablePromptCaching?: boolean;

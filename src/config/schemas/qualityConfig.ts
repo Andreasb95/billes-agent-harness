@@ -92,15 +92,31 @@ export const DEFAULT_RETRY_LIMITS = {
 
 export const BudgetsConfigSchema = z.object({
   maxToolCallsPerAgent: z.number().int().min(1).max(1000).default(100),
+  maxParallelToolCalls: z.number().int().min(1).max(32).default(8),
   maxCreditsPerRun: z.number().min(0).optional(),
   maxTokensPerRun: z.number().int().min(0).optional(),
   maxAgentTurns: z.number().int().min(1).max(200).default(25),
+  fastApplyEnabled: z.boolean().default(true),
 });
 
 export const DEFAULT_BUDGETS = {
   maxToolCallsPerAgent: 100,
+  maxParallelToolCalls: 8,
   maxAgentTurns: 25,
+  fastApplyEnabled: true,
 } as const;
+
+export const FormattingConfigSchema = z.object({
+  autoFormat: z.boolean().default(true),
+  maxLineLength: z.number().int().min(60).max(200).default(120),
+});
+
+export const DEFAULT_FORMATTING_CONFIG = {
+  autoFormat: true,
+  maxLineLength: 120,
+} as const;
+
+export type FormattingConfig = z.infer<typeof FormattingConfigSchema>;
 
 export const LlmProviderNameSchema = z.enum(['copilot', 'anthropic', 'openai', 'gemini']);
 
@@ -171,7 +187,7 @@ export const ValidationConfigSchema = z.object({
   enforceLocalMetadataPreflight: z.boolean().default(true),
   requireTriggerCoverage: z.boolean().default(true),
   runLocalTestsOnMetadataChanges: z.boolean().default(false),
-  ignoreUnrelatedValidationErrors: z.boolean().default(true),
+  ignoreUnrelatedValidationErrors: z.boolean().default(false),
   scopeToChangedAndBlastRadius: z.boolean().default(true),
   quarantine: ValidationQuarantineConfigSchema.default({
     ...DEFAULT_VALIDATION_QUARANTINE_CONFIG,
@@ -186,7 +202,7 @@ export const DEFAULT_VALIDATION_CONFIG = {
   enforceLocalMetadataPreflight: true,
   requireTriggerCoverage: true,
   runLocalTestsOnMetadataChanges: false,
-  ignoreUnrelatedValidationErrors: true,
+  ignoreUnrelatedValidationErrors: false,
   scopeToChangedAndBlastRadius: true,
   quarantine: {
     ...DEFAULT_VALIDATION_QUARANTINE_CONFIG,
@@ -440,6 +456,7 @@ export const HarnessConfigSchema = z
     scratchOrg: ScratchOrgConfigSchema.default({ ...DEFAULT_SCRATCH_ORG_CONFIG }),
     retries: RetryLimitsSchema.default({ ...DEFAULT_RETRY_LIMITS }),
     budgets: BudgetsConfigSchema.default({ ...DEFAULT_BUDGETS }),
+    formatting: FormattingConfigSchema.default({ ...DEFAULT_FORMATTING_CONFIG }),
     models: TierModelsConfigSchema.optional(),
     routingProfile: z.string().min(1).optional(),
     modelRoutingConfigPath: z.string().min(1).optional(),
@@ -574,6 +591,7 @@ export async function loadHarnessConfig(workspaceRoot: string): Promise<HarnessC
       scratchOrg: { ...DEFAULT_SCRATCH_ORG_CONFIG },
       retries: { ...DEFAULT_RETRY_LIMITS },
       budgets: { ...DEFAULT_BUDGETS },
+      formatting: { ...DEFAULT_FORMATTING_CONFIG },
       context: { ...DEFAULT_CONTEXT_ENGINEERING_CONFIG },
       git: { ...DEFAULT_GIT_WORKTREE_CONFIG },
       swarm: { ...DEFAULT_SWARM_EXECUTION_CONFIG },
@@ -655,6 +673,7 @@ export function getDefaultHarnessConfig(): HarnessConfig {
     scratchOrg: { ...DEFAULT_SCRATCH_ORG_CONFIG },
     retries: { ...DEFAULT_RETRY_LIMITS },
     budgets: { ...DEFAULT_BUDGETS },
+    formatting: { ...DEFAULT_FORMATTING_CONFIG },
     context: { ...DEFAULT_CONTEXT_ENGINEERING_CONFIG },
     git: { ...DEFAULT_GIT_WORKTREE_CONFIG },
     swarm: { ...DEFAULT_SWARM_EXECUTION_CONFIG },

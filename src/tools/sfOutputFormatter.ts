@@ -44,9 +44,6 @@ export interface ValidationScopeFilterOptions {
   scopedTestClasses?: Iterable<string>;
 }
 
-const SCOPED_SUCCESS_GUIDANCE =
-  'SCOPED VALIDATION PASSED FOR YOUR SPEC FILES: All validation failures belong to unrelated org components/tests outside your worked-on spec scope. DO NOT set status="blocked", DO NOT ask the Architect to drop or defer classes, and DO NOT set passed=false or report defectsForDeveloper for unrelated org errors — proceed with all assigned spec deliverables.';
-
 function buildScopeMatchers(options?: ValidationScopeFilterOptions): {
   hasScope: boolean;
   normFiles: Set<string>;
@@ -204,18 +201,11 @@ export function compressDeployValidationResult(
     const unrelatedComp = compList.filter((c) => !isComponentFailureInScope(c, matchers));
     const scopedTests = testFailList.filter((t) => isTestFailureInScope(t, matchers));
     const unrelatedTests = testFailList.filter((t) => !isTestFailureInScope(t, matchers));
-    const scopedSuccess =
-      scopedComp.length === 0 &&
-      scopedTests.length === 0 &&
-      (unrelatedComp.length > 0 || unrelatedTests.length > 0);
-    scopeMetadata.scopedSuccess = scopedSuccess;
+    scopeMetadata.scopedSuccess = false;
     scopeMetadata.scopedComponentErrorCount = scopedComp.length;
     scopeMetadata.unrelatedComponentErrorCount = unrelatedComp.length;
     scopeMetadata.scopedTestErrorCount = scopedTests.length;
     scopeMetadata.unrelatedTestErrorCount = unrelatedTests.length;
-    if (scopedSuccess) {
-      scopeMetadata.guidance = SCOPED_SUCCESS_GUIDANCE;
-    }
   }
 
   return {
@@ -262,13 +252,9 @@ export function compressApexTestResult(
   if (matchers.hasScope && failures.length > 0) {
     const scopedFailures = failures.filter((t) => isTestFailureInScope(t, matchers));
     const unrelatedFailures = failures.filter((t) => !isTestFailureInScope(t, matchers));
-    const scopedSuccess = scopedFailures.length === 0 && unrelatedFailures.length > 0;
-    scopeMetadata.scopedSuccess = scopedSuccess;
+    scopeMetadata.scopedSuccess = false;
     scopeMetadata.scopedTestErrorCount = scopedFailures.length;
     scopeMetadata.unrelatedTestErrorCount = unrelatedFailures.length;
-    if (scopedSuccess) {
-      scopeMetadata.guidance = SCOPED_SUCCESS_GUIDANCE;
-    }
   }
   return {
     status: obj.status,

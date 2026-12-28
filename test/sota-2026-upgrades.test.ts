@@ -1317,7 +1317,8 @@ test('8. Unrelated org validation errors do not trigger Architect scope reductio
       ],
     };
 
-    // 8b. sf_cli compressDeployValidationResult marks scopedSuccess=true when only an unrelated org class fails
+    // 8b. sf_cli compressDeployValidationResult does NOT mark failed validation as scopedSuccess=true
+    // even when failures appear outside scope, and omits the old bypass guidance.
     const compressed = compressDeployValidationResult(
       {
         status: 1,
@@ -1345,10 +1346,10 @@ test('8. Unrelated org validation errors do not trigger Architect scope reductio
         scopedTestClasses: ['QuotePricingEngineTest'],
       }
     ) as Record<string, unknown>;
-    assert.equal(compressed.scopedSuccess, true);
+    assert.equal(compressed.scopedSuccess, false);
     assert.equal(compressed.scopedComponentErrorCount, 0);
     assert.equal(compressed.unrelatedComponentErrorCount, 1);
-    assert.match(String(compressed.guidance), /DO NOT set status="blocked"/);
+    assert.equal(compressed.guidance, undefined);
 
     // 8c. Developer blocker on an unrelated org validation failure is intercepted/ignored WITHOUT calling Architect!
     const unrelatedBlockerHandover = {

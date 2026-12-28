@@ -105,6 +105,34 @@ export function routeFailuresToPackages(
     );
     if (testOwner) {
       appendError(brokenTestPackages, testOwner.id, msg);
+
+      // If a test class fails to compile due to a missing variable/method/type/field,
+      // also route to the owning or target Developer package(s) so missing production members can self-heal.
+      const isSymbolContractError =
+        /\b(Variable does not exist|Method does not exist|Field does not exist|Invalid type|Invalid field|Type is not visible|Constructor not defined|Dependent class is invalid)\b/i.test(
+          failure.problem
+        );
+      if (isSymbolContractError) {
+        const problemLower = failure.problem.toLowerCase();
+        const matchingDevOwners = developerPackages.filter((devPkg) => {
+          const candFiles = getPackageCandidateFiles(devPkg.id, devPkg.allowedFiles);
+          return candFiles.some((f) => {
+            const stem = extractComponentStem(f);
+            return stem.length > 0 && problemLower.includes(stem);
+          });
+        });
+        const targetDevs =
+          matchingDevOwners.length > 0
+            ? matchingDevOwners
+            : developerPackages.filter((p) => testOwner.targetDeveloperPackages.includes(p.id));
+        for (const devPkg of targetDevs) {
+          appendError(
+            brokenDeveloperPackages,
+            devPkg.id,
+            `Tester compile error in ${label}${lineInfo}: ${failure.problem} — verify whether a required variable, field, method, or class in your package is missing or has a mismatched signature.`
+          );
+        }
+      }
       continue;
     }
 
@@ -120,17 +148,17 @@ export function routeFailuresToPackages(
     let mappedToDev = false;
 
     if (testFailure.stackTrace) {
+      const lowerStack = testFailure.stackTrace.toLowerCase();
       for (const devPkg of developerPackages) {
         const candidateFiles = new Set<string>([
           ...devPkg.allowedFiles,
           ...(workedFilesByPackage?.get(devPkg.id) ?? []),
         ]);
         const hit = Array.from(candidateFiles).some((file) => {
-          const match = file.match(/\/([A-Za-z0-9_]+)\.(cls|trigger)$/);
-          return match
-            ? testFailure.stackTrace!.includes(`Class.${match[1]}.`) ||
-                testFailure.stackTrace!.includes(`Trigger.${match[1]}`)
-            : false;
+          const match = file.match(/\/([A-Za-z0-9_]+)\.(cls|trigger)$/i);
+          if (!match) return false;
+          const stemLower = match[1].toLowerCase();
+          return lowerStack.includes(`class.${stemLower}.`) || lowerStack.includes(`trigger.${stemLower}`);
         });
         if (hit) {
           appendError(brokenDeveloperPackages, devPkg.id, msg);

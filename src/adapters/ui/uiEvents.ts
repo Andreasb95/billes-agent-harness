@@ -51,7 +51,7 @@ export interface AgentActivityItem {
   timestamp: string;
   role: string;
   packageId?: string;
-  kind: 'status' | 'model' | 'tool' | 'package' | 'turn';
+  kind: 'status' | 'model' | 'tool' | 'package' | 'turn' | 'reasoning';
   status?: 'running' | 'done' | 'error';
   title: string;
   detail?: string;
@@ -113,6 +113,15 @@ export type UiEvent =
   | { type: 'cycle_update'; cycle: number; maxCycles: number }
   | ({ type: 'package_status' } & PackageStatusInfo)
   | ({ type: 'tool_activity' } & ToolActivityInfo)
+  | {
+      type: 'reasoning_activity';
+      id: string;
+      role: string;
+      packageId?: string;
+      text: string;
+      status: 'running' | 'done';
+      timestamp: string;
+    }
   | ({ type: 'model_used' } & ModelUsageInfo)
   | { type: 'agent_activity'; item: AgentActivityItem }
   | { type: 'workflow_usage'; usage: WorkflowUsageSummary }

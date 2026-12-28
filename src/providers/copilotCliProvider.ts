@@ -10,6 +10,7 @@ import {
 } from '@github/copilot-sdk';
 import { z } from 'zod';
 import { CopilotSandboxConfig, DEFAULT_COPILOT_SANDBOX_CONFIG } from '../config/schemas/qualityConfig';
+import { ToolConcurrencyGateOptions, wrapToolsWithConcurrencyGate } from './llmDecorators';
 import { ContextWindowBreakdown, computeContextWindowBreakdown, estimateTokens } from '../core/contextWindow';
 import { ChatMessage, CompletionMeta, ToolDefinition } from '../core/hostAdapter';
 import { PipelineAbortedError } from '../core/telemetry';
@@ -42,6 +43,7 @@ export interface CopilotCliProviderOptions {
   };
   timeoutMs?: number;
   maxAgentTurns?: number;
+  maxParallelToolCalls?: number;
   sandbox?: CopilotSandboxConfig;
   workingDirectory?: string;
   signal?: AbortSignal;
@@ -49,6 +51,7 @@ export interface CopilotCliProviderOptions {
   onUsage?: (event: UsageReportedEvent) => void;
   onContextWindow?: (breakdown: ContextWindowBreakdown) => void;
   onTextDelta?: (delta: string, meta?: CompletionMeta) => void;
+  onReasoningDelta?: (delta: string, meta?: CompletionMeta) => void;
   /** Optional factory for injecting a mock/custom CopilotClient (useful for testing). */
   clientFactory?: () => Pick<CopilotClient, 'start' | 'listModels' | 'createSession' | 'stop' | 'forceStop'>;
 }
@@ -127,9 +130,11 @@ export function buildCopilotSdkSandboxConfig(
 
 export function buildSdkTools(
   tools: ToolDefinition[],
-  onToolTokens: (tokens: number, toolName?: string) => void
+  onToolTokens: (tokens: number, toolName?: string) => void,
+  gateOptions?: ToolConcurrencyGateOptions
 ): Tool<unknown>[] {
-  return tools.map((t) => {
+  const gatedTools = wrapToolsWithConcurrencyGate(tools, gateOptions);
+  return gatedTools.map((t) => {
     const runtimeSchema: z.ZodType<unknown> =
       t.zodSchema ??
       (t.inputSchema?.type === 'object' ? z.record(z.string(), z.unknown()) : z.unknown());
@@ -431,10 +436,15 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
         ...(params.systemContent ? { systemMessage: { mode: 'append' as const, content: params.systemContent } } : {}),
         streaming: true,
         sandboxConfig,
+        enableConfigDiscovery: false,
+        enableOnDemandInstructionDiscovery: false,
+        instructionDirectories: [],
         availableTools: params.tools.map((t) => t.name),
         infiniteSessions: { enabled: false },
         onPermissionRequest: approveAll,
-        tools: buildSdkTools(params.tools, params.onToolTokens),
+        tools: buildSdkTools(params.tools, params.onToolTokens, {
+          maxParallelToolCalls: options?.maxParallelToolCalls,
+        }),
       };
     };
 
@@ -493,6 +503,7 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
     let turnCount = 0;
     let abortReasonError: Error | undefined;
     let streamedContent = '';
+    let sawReasoningDelta = false;
     let finalContent: string | undefined;
     const idleWait = createSettledPromise();
 
@@ -535,6 +546,23 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
             streamedContent += event.data.deltaContent;
             meta?.onTextDelta?.(event.data.deltaContent);
             options?.onTextDelta?.(event.data.deltaContent, meta);
+          }
+          break;
+        }
+        case 'assistant.reasoning_delta': {
+          const data = event.data as { deltaContent?: string; parentToolCallId?: string } | undefined;
+          if (!event.agentId && !data?.parentToolCallId && data?.deltaContent) {
+            sawReasoningDelta = true;
+            meta?.onReasoningDelta?.(data.deltaContent);
+            options?.onReasoningDelta?.(data.deltaContent, meta);
+          }
+          break;
+        }
+        case 'assistant.reasoning': {
+          const data = event.data as { content?: string } | undefined;
+          if (!event.agentId && data?.content && !sawReasoningDelta) {
+            meta?.onReasoningDelta?.(data.content);
+            options?.onReasoningDelta?.(data.content, meta);
           }
           break;
         }

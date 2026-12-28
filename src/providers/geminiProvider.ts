@@ -7,6 +7,7 @@ import {
   reportTurnTelemetry,
   resolveDiscreteCompactionThreshold,
 } from './httpRetry';
+import { executeToolBatch } from './llmDecorators';
 
 export function stripUnsupportedGeminiSchemaKeys(schema: unknown): unknown {
   if (Array.isArray(schema)) {
@@ -154,6 +155,11 @@ export async function runGeminiLoop(p: LoopParams): Promise<string> {
     });
 
     const parts = data.candidates?.[0]?.content?.parts ?? [];
+    for (const part of parts) {
+      if (part.thought && typeof part.text === 'string' && part.text) {
+        p.meta?.onReasoningDelta?.(`${part.text}\n`);
+      }
+    }
     const fnCalls = parts.filter((part) => Boolean(part.functionCall));
     if (fnCalls.length === 0) {
       return parts
@@ -165,8 +171,10 @@ export async function runGeminiLoop(p: LoopParams): Promise<string> {
     // Preserve all model parts verbatim (including `thought` and `thoughtSignature`) across tool turns
     contents.push({ role: 'model', parts: parts.map((part) => ({ ...part })) });
 
-    const responseParts = await Promise.all(
-      fnCalls.map(async (callPart, idx) => {
+    const responseParts = await executeToolBatch(fnCalls, {
+      getToolName: (callPart) => callPart.functionCall!.name,
+      maxParallelToolCalls: p.options.maxParallelToolCalls,
+      worker: async (callPart, idx) => {
         const fc = callPart.functionCall!;
         const callId = `gem-t${turn}-${idx}-${fc.name}`;
         const executed = await executeAndPrepareToolResult(p, callId, fc.name, fc.args ?? {});
@@ -185,8 +193,8 @@ export async function runGeminiLoop(p: LoopParams): Promise<string> {
             response: responseObj,
           },
         };
-      })
-    );
+      },
+    });
 
     // Append-only between turns; ONLY reset once if estimated tokens exceed 65% of maxPromptTokens
     contents.push({ role: 'user', parts: responseParts });

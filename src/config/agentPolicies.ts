@@ -97,6 +97,7 @@ export const ROLE_POLICIES: Record<SddRole, RolePolicy> = {
       'read_project_file',
       'write_project_file',
       'edit_project_file',
+      'fast_apply_file',
       'sf_cli',
       'run_workspace_command',
       'mcp_salesforce-ai-atlas_*',
@@ -122,6 +123,7 @@ export const ROLE_POLICIES: Record<SddRole, RolePolicy> = {
       'read_project_file',
       'write_project_file',
       'edit_project_file',
+      'fast_apply_file',
       'sf_cli',
       'run_lwc_jest',
       'verify_lwc_browser',
@@ -174,6 +176,66 @@ export const ROLE_POLICIES: Record<SddRole, RolePolicy> = {
     allowedSfOperations: [],
     tier: 'fast',
   },
+};
+
+/**
+ * Broad, capability-rich policy for the Build on the Go (interactive prototyping) agent:
+ * grants full workspace read/write, all SF CLI validation/test/query operations, LWC Jest
+ * & browser verification, git inspection/diff, quality tools, and MCP access.
+ */
+export const BUILD_ON_THE_GO_POLICY: RolePolicy = {
+  requiredSkills: [],
+  allowedOptionalSkills: [
+    'platform-apex-generate',
+    'platform-apex-test-generate',
+    'platform-apex-test-run',
+    'triggers',
+    'flows',
+    'automation-flow-generate',
+    'experience-lwc-generate',
+    'platform-permission-set-generate',
+    'platform-custom-object-generate',
+    'platform-custom-field-generate',
+    'platform-custom-metadata-type-generate',
+    'platform-validation-rule-generate',
+    'platform-soql-query',
+    'platform-metadata-retrieve',
+    'platform-metadata-deploy',
+    'dx-code-analyzer-run',
+    'agentforce-dx',
+  ],
+  references: ['shared-sandbox'],
+  inlineReferences: ['shared-sandbox'],
+  allowedTools: [
+    'load_skill',
+    'load_reference',
+    'list_project_files',
+    'search_project_files',
+    'read_project_file',
+    'write_project_file',
+    'edit_project_file',
+    'fast_apply_file',
+    'sf_cli',
+    'sf_org_list',
+    'run_lwc_jest',
+    'verify_lwc_browser',
+    'git_inspect',
+    'git_diff',
+    'run_quality_tool',
+    'run_workspace_command',
+    'mcp_salesforce_*',
+    'mcp_salesforce-ai-atlas_*',
+  ],
+  allowedSfOperations: [
+    'retrieve',
+    'soql_query',
+    'describe_sobject',
+    'validate',
+    'validate_with_tests',
+    'run_apex_tests',
+    'run_agent_tests',
+  ],
+  tier: 'standard',
 };
 
 export function isToolAllowed(toolName: string, patterns: string[]): boolean {

@@ -8,6 +8,7 @@ import {
   getCurrentBranch,
   isGitRepo,
   listGitBranches,
+  resolveUniqueBranchName,
 } from '../../tools/gitTools';
 import {
   createEphemeralScratchOrg,
@@ -83,7 +84,7 @@ export async function runBranchAndSandboxSyncStage(
       }
     }
 
-    featureBranch = autonomousMode
+    const requestedBranch = autonomousMode
       ? plan.suggestedBranchName
       : await adapter.promptInput(
           'Confirm Feature Branch Name',
@@ -93,6 +94,17 @@ export async function runBranchAndSandboxSyncStage(
             requireHuman: true,
           }
         );
+
+    const isExistingSessionBranch = Boolean(session.featureBranch && session.featureBranch === requestedBranch);
+    featureBranch = isExistingSessionBranch
+      ? requestedBranch
+      : await resolveUniqueBranchName(adapter.workspaceRoot, requestedBranch, session.id);
+
+    if (featureBranch !== requestedBranch) {
+      adapter.streamText(
+        `\nBranch \`${requestedBranch}\` already exists — using unique branch \`${featureBranch}\` for this spec to prevent collisions.\n`
+      );
+    }
 
     const useWorktrees = Boolean(adapter.useWorktrees || ctx.harnessConfig.git?.useWorktrees);
     if (useWorktrees) {

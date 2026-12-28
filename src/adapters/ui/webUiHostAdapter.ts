@@ -7,6 +7,7 @@ import {
   ModelUsageUpdate,
   PackageStatusUpdate,
   PromptInputOptions,
+  ReasoningActivityUpdate,
   ReviewGateResult,
   ToolActivityUpdate,
   ToolDefinition,
@@ -89,6 +90,10 @@ export class WebUiHostAdapter implements IdeHostAdapter {
 
   onToolActivity(activity: ToolActivityUpdate): void {
     this.emitEvent({ type: 'tool_activity', ...activity });
+  }
+
+  onReasoningActivity(activity: ReasoningActivityUpdate): void {
+    this.emitEvent({ type: 'reasoning_activity', ...activity });
   }
 
   onModelUsed(usage: ModelUsageUpdate): void {

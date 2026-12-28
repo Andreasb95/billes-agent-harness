@@ -8,6 +8,8 @@ import { TesterDefect, TesterReport } from '../../config/schemas/testerReport';
 import { commitBranchChanges, getChangedFilesBetweenBranches } from '../../tools/gitTools';
 import { runLwcBrowserQaGate } from '../../tools/lwcBrowserVerifyTool';
 import { createLwcJestTool } from '../../tools/lwcJestTool';
+import { detectLocalDependencyHints } from '../../tools/validationScope';
+import { formatChangedFiles } from '../../utils/codeFormatter';
 import { loadSfdxProjectInfo } from '../../utils/sfdxProject';
 import { CheckpointFailureEntry, recordCheckpointFailures, saveStepCheckpoint } from '../checkpointStore';
 import { CircuitBreakerError, isSpecToPrMode } from '../autonomy';
@@ -87,11 +89,16 @@ function syncCycleStateToSession(state: DevTestCycleState, session: SpecSession)
 /**
  * Returns the deduplicated list of files worked on by developer and tester packages.
  */
-export function collectWorkedOnFiles(plan: SwarmPlan, createdFiles: Set<string>): string[] {
+export function collectWorkedOnFiles(
+  plan: SwarmPlan,
+  createdFiles: Set<string>,
+  workedFilesByPackage?: Map<string, Set<string>>
+): string[] {
   return Array.from(
     new Set([
       ...plan.developerPackages.flatMap((p) => p.allowedFiles),
       ...plan.testPackages.flatMap((p) => p.allowedFiles),
+      ...Array.from(workedFilesByPackage?.values() ?? []).flatMap((set) => Array.from(set)),
       ...createdFiles,
     ])
   );
@@ -546,11 +553,32 @@ export async function runDevTestValidationCycle(
           state.devFeedbackByPackage = blockerOutcome.guidanceByPackage;
           continue;
         }
+        if (
+          cycle >= maxCycles &&
+          roundHandovers.every((h) => h.status === 'blocked') &&
+          blockerOutcome.action !== 'continue'
+        ) {
+          const blockedIds = roundHandovers.map((h) => h.packageId).join(', ');
+          adapter.streamText(
+            `\n> **Pipeline Stopped Before Tester:** All developer package(s) (${blockedIds}) remained blocked after final cycle ${cycle}/${maxCycles}.\n`
+          );
+          throw new Error(
+            `All developer packages (${blockedIds}) remained blocked after final cycle ${cycle}/${maxCycles}; stopping before Tester.`
+          );
+        }
       }
 
       const devFiles = Array.from(
-        new Set([...plan.developerPackages.flatMap((p) => p.allowedFiles), ...state.createdFiles])
+        new Set([
+          ...plan.developerPackages.flatMap((p) => p.allowedFiles),
+          ...Array.from(state.developerWorkedFilesByPackage.values()).flatMap((set) => Array.from(set)),
+          ...state.createdFiles,
+        ])
       );
+      await formatChangedFiles(adapter.workspaceRoot, devFiles, {
+        autoFormat: harnessConfig.formatting?.autoFormat ?? true,
+        maxLineLength: harnessConfig.formatting?.maxLineLength ?? 120,
+      });
       const checkpoint = await commitBranchChanges(
         adapter.workspaceRoot,
         `chore(billes-harness): developer checkpoint cycle ${cycle}`,
@@ -605,7 +633,11 @@ export async function runDevTestValidationCycle(
     // Quick compile gate for developer files before Tester handover
     if ((harnessConfig.features?.salesforce ?? true) && state.devOrg && state.activeDevPackages.length > 0) {
       const candidateDevDirs = Array.from(
-        new Set([...plan.developerPackages.flatMap((p) => p.allowedFiles), ...state.createdFiles])
+        new Set([
+          ...plan.developerPackages.flatMap((p) => p.allowedFiles),
+          ...Array.from(state.developerWorkedFilesByPackage.values()).flatMap((set) => Array.from(set)),
+          ...state.createdFiles,
+        ])
       );
       const devSourceDirs = await filterExistingSourcePaths(adapter.workspaceRoot, candidateDevDirs);
       if (devSourceDirs.length === 0) {
@@ -634,13 +666,13 @@ export async function runDevTestValidationCycle(
           }
           const bypassed = await resolveUnmappedValidationBypass(
             adapter,
-            harnessConfig.validation.ignoreUnrelatedValidationErrors ?? true,
+            harnessConfig.validation.ignoreUnrelatedValidationErrors ?? false,
             'Developer Compile Gate',
             compileGate,
             compileRepair.unmappedErrors
           );
           if (bypassed) {
-            if (!(harnessConfig.validation.ignoreUnrelatedValidationErrors ?? true)) {
+            if (!(harnessConfig.validation.ignoreUnrelatedValidationErrors ?? false)) {
               adapter.streamText(
                 '\n> **Compile Gate Bypass Approved:** Continuing past unrelated org validation error(s).\n'
               );
@@ -727,6 +759,16 @@ export async function runDevTestValidationCycle(
         }
       );
       session.testerReports = state.latestTesterReports;
+      const testerFiles = Array.from(
+        new Set([
+          ...state.activeTestPackages.flatMap((p) => p.allowedFiles),
+          ...state.latestTesterReports.flatMap((r) => r.testClassesCreatedOrUpdated),
+        ])
+      );
+      await formatChangedFiles(adapter.workspaceRoot, testerFiles, {
+        autoFormat: harnessConfig.formatting?.autoFormat ?? true,
+        maxLineLength: harnessConfig.formatting?.maxLineLength ?? 120,
+      });
       syncCycleStateToSession(state, session);
       await persistSession(adapter, session);
       for (const tp of state.activeTestPackages) {
@@ -769,7 +811,7 @@ export async function runDevTestValidationCycle(
       return [];
     });
 
-    const allWorkedFiles = collectWorkedOnFiles(plan, state.createdFiles);
+    const allWorkedFiles = collectWorkedOnFiles(plan, state.createdFiles, state.developerWorkedFilesByPackage);
 
     const sfEnabled = harnessConfig.features?.salesforce ?? true;
 
@@ -1047,7 +1089,7 @@ export async function runDevTestValidationCycle(
           !state.latestValidationResult.success &&
           extraImpacted.length > 0 &&
           resolvedTestClasses.length > 0 &&
-          (harnessConfig.validation.ignoreUnrelatedValidationErrors ?? true)
+          (harnessConfig.validation.ignoreUnrelatedValidationErrors ?? false)
         ) {
           const extraLower = new Set(extraImpacted.map((c) => c.toLowerCase()));
           const prodStemsLower = new Set(
@@ -1176,6 +1218,23 @@ export async function runDevTestValidationCycle(
       state.developerWorkedFilesByPackage
     );
 
+    if (state.latestValidationResult && !state.latestValidationResult.success && state.latestValidationResult.componentFailures.length > 0) {
+      const depHints = await detectLocalDependencyHints({
+        workspaceRoot: adapter.workspaceRoot,
+        failures: state.latestValidationResult.componentFailures,
+        allowedFiles: allWorkedFiles,
+      }).catch(() => []);
+      if (depHints.length > 0) {
+        adapter.streamText(`\n> **Local Dependency Hint(s):**\n${depHints.map((h) => `> - ${h}`).join('\n')}\n`);
+        for (const list of repair.brokenDeveloperPackages.values()) {
+          list.push(...depHints);
+        }
+        for (const list of repair.brokenTestPackages.values()) {
+          list.push(...depHints);
+        }
+      }
+    }
+
     const currentFingerprint = buildFailureFingerprint(
       repair.brokenDeveloperPackages,
       repair.brokenTestPackages,
@@ -1187,6 +1246,23 @@ export async function runDevTestValidationCycle(
       adapter.streamText(
         '\n> **Repeated Failure Detected:** Injecting oscillation-breaker escalation guidance into retry prompt.\n'
       );
+      if (repair.developerPackagesToRerun.length === 0 && repair.testPackagesToRerun.length > 0) {
+        const targetDevIds = new Set<string>(
+          repair.testPackagesToRerun.flatMap((tp) => tp.targetDeveloperPackages)
+        );
+        const repeatedSummary = Array.from(repair.brokenTestPackages.values()).flat().slice(0, 5).join(' | ');
+        for (const devPkg of plan.developerPackages) {
+          if (!targetDevIds.has(devPkg.id)) continue;
+          const existing = repair.brokenDeveloperPackages.get(devPkg.id) ?? [];
+          existing.push(
+            `REPEATED TESTER FAILURE ESCALATION: Tester failed identically across cycles (${repeatedSummary}). Inspect whether your production code or metadata is missing a variable, field, method, or behavior required by the tests.`
+          );
+          repair.brokenDeveloperPackages.set(devPkg.id, existing);
+          if (!repair.developerPackagesToRerun.some((p) => p.id === devPkg.id)) {
+            repair.developerPackagesToRerun.push(devPkg);
+          }
+        }
+      }
       injectOscillationEscalation(repair.brokenDeveloperPackages);
       injectOscillationEscalation(repair.brokenTestPackages);
     }
@@ -1205,13 +1281,13 @@ export async function runDevTestValidationCycle(
       };
       const bypassed = await resolveUnmappedValidationBypass(
         adapter,
-        harnessConfig.validation.ignoreUnrelatedValidationErrors ?? true,
+        harnessConfig.validation.ignoreUnrelatedValidationErrors ?? false,
         'Salesforce Validation Gate',
         syntheticResult,
         repair.unmappedErrors
       );
       if (bypassed) {
-        if (!(harnessConfig.validation.ignoreUnrelatedValidationErrors ?? true)) {
+        if (!(harnessConfig.validation.ignoreUnrelatedValidationErrors ?? false)) {
           adapter.streamText(
             '\n> **Validation Gate Bypass Approved:** Continuing to Review despite unrelated org validation error(s).\n'
           );

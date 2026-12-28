@@ -331,6 +331,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [splitSmallPackages, setSplitSmallPackages] = useState<boolean>(
     qualityConfig?.swarm?.splitSmallPackages ?? false
   );
+  const [autoFormat, setAutoFormat] = useState<boolean>(
+    qualityConfig?.formatting?.autoFormat ?? true
+  );
+  const [fastApplyEnabled, setFastApplyEnabled] = useState<boolean>(
+    qualityConfig?.budgets?.fastApplyEnabled ?? true
+  );
+  const [autonomousMode, setAutonomousMode] = useState<boolean>(
+    (qualityConfig?.autonomy?.mode ?? 'interactive') === 'spec-to-pr'
+  );
+  const [autoApprovePlan, setAutoApprovePlan] = useState<boolean>(
+    qualityConfig?.autonomy?.autoApprovePlan ?? true
+  );
+  const [autoCreatePr, setAutoCreatePr] = useState<boolean>(
+    qualityConfig?.autonomy?.autoCreatePr ?? true
+  );
+  const [skipDeployGate, setSkipDeployGate] = useState<boolean>(
+    qualityConfig?.autonomy?.skipDeployGate ?? true
+  );
+  const [maxRunCostUsd, setMaxRunCostUsd] = useState<string>(
+    qualityConfig?.autonomy?.maxRunCostUsd !== undefined
+      ? String(qualityConfig.autonomy.maxRunCostUsd)
+      : '5'
+  );
   const [provider, setProvider] = useState<string>(qualityConfig?.provider || 'copilot');
   const [model, setModel] = useState<string>(modelOverride || '');
   const [tierFast, setTierFast] = useState<string>(qualityConfig?.models?.fast || '');
@@ -343,6 +366,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     qualityConfig?.budgets?.maxCreditsPerRun !== undefined && qualityConfig.budgets.maxCreditsPerRun > 0
       ? String(qualityConfig.budgets.maxCreditsPerRun)
       : ''
+  );
+  const [devTestCycles, setDevTestCycles] = useState<number>(qualityConfig?.retries?.devTestCycles ?? 3);
+  const [reviewRounds, setReviewRounds] = useState<number>(qualityConfig?.retries?.reviewRounds ?? 2);
+  const [reviewRepairCycles, setReviewRepairCycles] = useState<number>(
+    qualityConfig?.retries?.reviewRepairCycles ?? 2
   );
   const [qualityTools, setQualityTools] = useState(qualityConfig?.reviewer?.qualityTools || []);
   const [opEnabled, setOpEnabled] = useState(Boolean(qualityConfig?.onePassword?.enabled));
@@ -362,6 +390,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         ignoreUnrelatedValidationErrors !== (qualityConfig.validation?.ignoreUnrelatedValidationErrors ?? true) ||
         useWorktrees !== (qualityConfig.git?.useWorktrees ?? false) ||
         splitSmallPackages !== (qualityConfig.swarm?.splitSmallPackages ?? false) ||
+        autoFormat !== (qualityConfig.formatting?.autoFormat ?? true) ||
+        fastApplyEnabled !== (qualityConfig.budgets?.fastApplyEnabled ?? true) ||
+        autonomousMode !== ((qualityConfig.autonomy?.mode ?? 'interactive') === 'spec-to-pr') ||
+        autoApprovePlan !== (qualityConfig.autonomy?.autoApprovePlan ?? true) ||
+        autoCreatePr !== (qualityConfig.autonomy?.autoCreatePr ?? true) ||
+        skipDeployGate !== (qualityConfig.autonomy?.skipDeployGate ?? true) ||
+        (Number(maxRunCostUsd) || 5) !== (qualityConfig.autonomy?.maxRunCostUsd ?? 5) ||
         provider !== (qualityConfig.provider || 'copilot') ||
         model !== (modelOverride || '') ||
         tierFast !== (qualityConfig.models?.fast || '') ||
@@ -374,6 +409,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           (qualityConfig.budgets?.maxCreditsPerRun && qualityConfig.budgets.maxCreditsPerRun > 0
             ? qualityConfig.budgets.maxCreditsPerRun
             : undefined) ||
+        Number(devTestCycles) !== (qualityConfig.retries?.devTestCycles ?? 3) ||
+        Number(reviewRounds) !== (qualityConfig.retries?.reviewRounds ?? 2) ||
+        Number(reviewRepairCycles) !== (qualityConfig.retries?.reviewRepairCycles ?? 2) ||
         JSON.stringify(qualityTools) !== JSON.stringify(qualityConfig.reviewer?.qualityTools || []) ||
         opEnabled !== Boolean(qualityConfig.onePassword?.enabled) ||
         opAccount !== (qualityConfig.onePassword?.account || '') ||
@@ -392,6 +430,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setIgnoreUnrelatedValidationErrors(qualityConfig.validation?.ignoreUnrelatedValidationErrors ?? true);
     setUseWorktrees(qualityConfig.git?.useWorktrees ?? false);
     setSplitSmallPackages(qualityConfig.swarm?.splitSmallPackages ?? false);
+    setAutoFormat(qualityConfig.formatting?.autoFormat ?? true);
+    setFastApplyEnabled(qualityConfig.budgets?.fastApplyEnabled ?? true);
+    setAutonomousMode((qualityConfig.autonomy?.mode ?? 'interactive') === 'spec-to-pr');
+    setAutoApprovePlan(qualityConfig.autonomy?.autoApprovePlan ?? true);
+    setAutoCreatePr(qualityConfig.autonomy?.autoCreatePr ?? true);
+    setSkipDeployGate(qualityConfig.autonomy?.skipDeployGate ?? true);
+    setMaxRunCostUsd(
+      qualityConfig.autonomy?.maxRunCostUsd !== undefined
+        ? String(qualityConfig.autonomy.maxRunCostUsd)
+        : '5'
+    );
     setProvider(qualityConfig.provider || 'copilot');
     setModel(modelOverride || '');
     setTierFast(qualityConfig.models?.fast || '');
@@ -405,6 +454,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         ? String(qualityConfig.budgets.maxCreditsPerRun)
         : ''
     );
+    setDevTestCycles(qualityConfig.retries?.devTestCycles ?? 3);
+    setReviewRounds(qualityConfig.retries?.reviewRounds ?? 2);
+    setReviewRepairCycles(qualityConfig.retries?.reviewRepairCycles ?? 2);
     setQualityTools(qualityConfig.reviewer?.qualityTools || []);
     setOpEnabled(Boolean(qualityConfig.onePassword?.enabled));
     setOpAccount(qualityConfig.onePassword?.account || '');
@@ -470,6 +522,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         budgets: {
           ...(qualityConfig?.budgets || {
             maxToolCallsPerAgent: 30,
+            maxParallelToolCalls: 8,
             maxAgentTurns: 25,
             maxTokensPerRun: 250000,
           }),
@@ -477,6 +530,45 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           maxAgentTurns: Number(maxAgentTurns) || 25,
           maxCreditsPerRun:
             maxCredits.trim() && Number(maxCredits) > 0 ? Number(maxCredits) : undefined,
+          fastApplyEnabled,
+        },
+        formatting: {
+          autoFormat,
+          maxLineLength: qualityConfig?.formatting?.maxLineLength ?? 120,
+        },
+        autonomy: {
+          ...(qualityConfig?.autonomy || {
+            mode: 'interactive' as const,
+            defaultBaseBranch: 'main',
+            autoApprovePlan: true,
+            planGuardrails: {
+              maxPackages: 6,
+              maxFilesChanged: 25,
+              protectedPaths: ['src/self-healing/', '.harness/', '.github/workflows/'],
+              blockDestructiveChanges: true,
+            },
+            maxDevRetries: 3,
+            maxRunCostUsd: 5.0,
+            onFailure: 'open_draft_pr' as const,
+            autoCreatePr: true,
+            skipDeployGate: true,
+          }),
+          mode: autonomousMode ? 'spec-to-pr' : 'interactive',
+          autoApprovePlan,
+          autoCreatePr,
+          skipDeployGate,
+          maxRunCostUsd: Math.min(1000, Math.max(0, Number(maxRunCostUsd) || 5)),
+        },
+        retries: {
+          ...(qualityConfig?.retries || {
+            jsonSchemaAttempts: 3,
+            devTestCycles: 3,
+            reviewRounds: 2,
+            reviewRepairCycles: 2,
+          }),
+          devTestCycles: Math.min(10, Math.max(1, Math.round(Number(devTestCycles) || 3))),
+          reviewRounds: Math.min(5, Math.max(1, Math.round(Number(reviewRounds) || 2))),
+          reviewRepairCycles: Math.min(10, Math.max(1, Math.round(Number(reviewRepairCycles) || 2))),
         },
         reviewer: {
           qualityTools,
@@ -544,7 +636,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     : t === 'provider'
                       ? 'Provider & Models'
                       : t === 'budgets'
-                        ? 'Budgets'
+                        ? 'Budgets & Cycles'
                         : t === 'quality'
                           ? 'Quality Tools'
                           : '1Password'}
@@ -685,6 +777,95 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     id="gitWorktreesToggle"
                     checked={useWorktrees}
                     onCheckedChange={setUseWorktrees}
+                    label=""
+                  />
+                </div>
+                <div className="cap-toggle-row">
+                  <div>
+                    <strong>Auto-Format Developer &amp; Tester Code</strong>
+                    <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                      Automatically format modified files (using local Prettier if installed, or collapsing short multiline Apex parameter lists onto one line).
+                    </div>
+                  </div>
+                  <ToggleSwitch
+                    id="autoFormatToggle"
+                    checked={autoFormat}
+                    onCheckedChange={setAutoFormat}
+                    label=""
+                  />
+                </div>
+                <div className="cap-toggle-row">
+                  <div>
+                    <strong>Fast Apply Tool (<code>fast_apply_file</code>)</strong>
+                    <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                      Let coding agents send compact partial edits (<code>// ... existing code ...</code>) merged by the fast model tier to save output tokens.
+                    </div>
+                  </div>
+                  <ToggleSwitch
+                    id="fastApplyToggle"
+                    checked={fastApplyEnabled}
+                    onCheckedChange={setFastApplyEnabled}
+                    label=""
+                  />
+                </div>
+                <div className="cap-toggle-row">
+                  <div style={{ flex: 1, paddingRight: 12 }}>
+                    <strong>Autonomous Mode (<code>spec-to-pr</code>)</strong>
+                    <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                      Run end-to-end without manual approval gates within plan guardrails and cost limits.
+                    </div>
+                    {autonomousMode && (
+                      <div style={{ marginTop: 8, display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 8, fontSize: '0.78rem' }}>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 6, margin: 0, cursor: 'pointer' }}>
+                          <input
+                            id="autonomyAutoApprovePlan"
+                            type="checkbox"
+                            style={{ width: 'auto' }}
+                            checked={autoApprovePlan}
+                            onChange={(e) => setAutoApprovePlan(e.target.checked)}
+                          />
+                          <span>Auto-approve plan</span>
+                        </label>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 6, margin: 0, cursor: 'pointer' }}>
+                          <input
+                            id="autonomyAutoCreatePr"
+                            type="checkbox"
+                            style={{ width: 'auto' }}
+                            checked={autoCreatePr}
+                            onChange={(e) => setAutoCreatePr(e.target.checked)}
+                          />
+                          <span>Auto-create PR</span>
+                        </label>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 6, margin: 0, cursor: 'pointer' }}>
+                          <input
+                            id="autonomySkipDeployGate"
+                            type="checkbox"
+                            style={{ width: 'auto' }}
+                            checked={skipDeployGate}
+                            onChange={(e) => setSkipDeployGate(e.target.checked)}
+                          />
+                          <span>Skip deploy gate</span>
+                        </label>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 6, margin: 0 }}>
+                          <span>Max cost ($):</span>
+                          <input
+                            id="autonomyMaxCostUsd"
+                            type="number"
+                            min={0}
+                            max={1000}
+                            step={0.5}
+                            value={maxRunCostUsd}
+                            onChange={(e) => setMaxRunCostUsd(e.target.value)}
+                            style={{ width: 64, padding: '2px 6px' }}
+                          />
+                        </label>
+                      </div>
+                    )}
+                  </div>
+                  <ToggleSwitch
+                    id="autonomousModeToggle"
+                    checked={autonomousMode}
+                    onCheckedChange={setAutonomousMode}
                     label=""
                   />
                 </div>
@@ -868,6 +1049,50 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 value={maxCredits}
                 onChange={(e) => setMaxCredits(e.target.value)}
               />
+            </div>
+
+            <div className="subcard" style={{ marginTop: 14 }}>
+              <div style={{ marginBottom: 8 }}>
+                <strong>Pipeline Cycles</strong>
+                <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                  Configure how many self-healing Dev/Test and Review cycles the harness runs before escalating.
+                </div>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 10 }}>
+                <div>
+                  <label htmlFor="devTestCyclesInput">Dev &amp; Test Cycles (1–10)</label>
+                  <input
+                    id="devTestCyclesInput"
+                    type="number"
+                    min={1}
+                    max={10}
+                    value={devTestCycles}
+                    onChange={(e) => setDevTestCycles(Number(e.target.value))}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="reviewRoundsInput">Review Rounds (1–5)</label>
+                  <input
+                    id="reviewRoundsInput"
+                    type="number"
+                    min={1}
+                    max={5}
+                    value={reviewRounds}
+                    onChange={(e) => setReviewRounds(Number(e.target.value))}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="reviewRepairCyclesInput">Review Repair Cycles (1–10)</label>
+                  <input
+                    id="reviewRepairCyclesInput"
+                    type="number"
+                    min={1}
+                    max={10}
+                    value={reviewRepairCycles}
+                    onChange={(e) => setReviewRepairCycles(Number(e.target.value))}
+                  />
+                </div>
+              </div>
             </div>
           </div>
         )}

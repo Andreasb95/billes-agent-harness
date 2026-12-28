@@ -394,6 +394,19 @@ export const App: React.FC = () => {
           });
           return { ...prev, toolActivities: nextTools, agentActivities: nextActivities };
         }
+        case 'reasoning_activity': {
+          const nextActivities = upsertAgentActivity(prev.agentActivities, {
+            id: ev.id,
+            timestamp: ev.timestamp,
+            role: ev.role,
+            packageId: ev.packageId,
+            kind: 'reasoning',
+            status: ev.status,
+            title: ev.status === 'running' ? 'Thinking...' : 'Reasoning',
+            detail: ev.text,
+          });
+          return { ...prev, agentActivities: nextActivities };
+        }
         case 'model_used': {
           const key = `${ev.role}:${ev.packageId ?? ''}`;
           const nextModels = prev.modelUsages.filter((m) => `${m.role}:${m.packageId ?? ''}` !== key);

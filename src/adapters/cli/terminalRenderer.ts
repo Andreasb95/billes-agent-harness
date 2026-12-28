@@ -150,6 +150,8 @@ export function describeToolAction(toolName: string, rawArgs: unknown): string {
       return `Read ${String(rec.filePath ?? '')}`;
     case 'edit_project_file':
       return `Edit ${String(rec.filePath ?? '')}`;
+    case 'fast_apply_file':
+      return `FastApply ${String(rec.filePath ?? '')}`;
     case 'write_project_file':
       return `Write ${String(rec.filePath ?? '')}`;
     case 'search_project_files':

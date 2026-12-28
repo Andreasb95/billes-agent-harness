@@ -5,8 +5,9 @@ import { ChatMessage, CompletionMeta, ToolDefinition } from './hostAdapter';
 import {
   ImprovementProposal,
   RunFrictionReport,
-  addImprovementProposals,
+  listImprovementProposals,
   saveFrictionReport,
+  upsertImprovementProposals,
 } from './improvementStore';
 import { discoverSkills } from './skillLoader';
 import { readRoleMd } from './stages/pipelineHelpers';
@@ -22,6 +23,7 @@ export const EvaluationProposalItemSchema = z.object({
   proposedChange: z.string().min(10),
   priority: z.enum(['low', 'medium', 'high']).default('medium'),
   relatedMomentIndices: z.array(z.number().int().nonnegative()).default([]),
+  updateExistingProposalId: z.string().min(1).optional(),
 });
 
 export const EvaluationOutputSchema = z.object({
@@ -38,6 +40,7 @@ export type EvaluationCompletionFn = (
 export interface EvaluateRunResult {
   report: RunFrictionReport;
   createdProposals: ImprovementProposal[];
+  updatedProposals?: ImprovementProposal[];
   skippedReason?: string;
 }
 
@@ -98,6 +101,20 @@ export async function evaluateRunFriction(
 
   const existingSkills = await discoverSkills(workspaceRoot).catch(() => []);
   const existingSkillNames = new Set(existingSkills.map((s) => s.name));
+  const allExistingProposals = await listImprovementProposals(workspaceRoot).catch(() => []);
+  const openProposals = allExistingProposals.filter(
+    (p) => p.status === 'new' || p.status === 'accepted'
+  );
+  const openProposalsSection =
+    openProposals.length > 0
+      ? openProposals
+          .slice(0, 25)
+          .map(
+            (p) =>
+              `- id="${p.id}" | status=${p.status} | targetType=${p.targetType}${p.targetName ? ` | targetName=${p.targetName}` : ''} | priority=${p.priority}\n  title: ${p.title}\n  summary: ${p.summary}`
+          )
+          .join('\n')
+      : '(none)';
   const assetContext = await buildAssetContext(workspaceRoot);
 
   const momentsText = report.moments
@@ -122,7 +139,8 @@ export async function evaluateRunFriction(
     '4. For `targetType: "skill"` with `skillAction: "update"`, or for `targetType: "agent-prompt"`, `proposedChange` MUST be a clean, self-contained Markdown section (e.g. `## Learned Rule: ...`) ready to append to the existing file.',
     '5. GENERALIZE FOR REUSABILITY: Improvements apply to ALL future features and repositories. NEVER include feature-specific domain values (e.g., specific picklist values like "Gold" or "Standard"), specific ticket class/field/object/branch names from this run, or one-off business requirements in `title`, `summary`, or `proposedChange`. Always abstract the lesson into a general, reusable rule.',
     '6. If a friction moment is trivial, one-off, or has no generalizable lesson for future runs, omit it (return `"proposals": []` if none generalize cleanly) — do not create noise.',
-    '7. Respond ONLY with valid JSON matching: { "proposals": [ { "title", "summary", "targetType": "skill" | "agent-prompt", "skillAction"?: "create" | "update", "targetName", "stage", "problemDescription", "proposedChange", "priority", "relatedMomentIndices" } ] }.',
+    '7. DEDUPLICATE AGAINST OPEN PROPOSALS: Check `# Open Existing Proposals`. If an open proposal (`new` or `accepted`) already addresses the same problem, root cause, or target skill/role, DO NOT create a duplicate proposal. Instead, set `updateExistingProposalId` to that open proposal\'s exact `id` and provide the refined/merged `title`, `summary`, `problemDescription`, `proposedChange`, and `priority`.',
+    '8. Respond ONLY with valid JSON matching: { "proposals": [ { "title", "summary", "targetType": "skill" | "agent-prompt", "skillAction"?: "create" | "update", "targetName", "stage", "problemDescription", "proposedChange", "priority", "relatedMomentIndices", "updateExistingProposalId"?: "<open-proposal-id>" } ] }.',
   ].join('\n');
 
   const userPrompt = [
@@ -134,6 +152,9 @@ export async function evaluateRunFriction(
     '',
     `# Collected Friction Moments (${report.moments.length})`,
     momentsText,
+    '',
+    `# Open Existing Proposals (${openProposals.length})`,
+    openProposalsSection,
     '',
     assetContext,
     '',
@@ -164,7 +185,6 @@ export async function evaluateRunFriction(
     };
   }
 
-  const before = Date.now();
   const toSave = parsed.proposals.map((p) => {
     const matchedMoments = p.relatedMomentIndices
       .map((i) => report.moments[i])
@@ -189,13 +209,10 @@ export async function evaluateRunFriction(
       proposedChange: p.proposedChange,
       frictionMoments: matchedMoments.length > 0 ? matchedMoments : report.moments,
       priority: p.priority,
+      ...(p.updateExistingProposalId ? { updateExistingProposalId: p.updateExistingProposalId } : {}),
     };
   });
 
-  const allProposals = await addImprovementProposals(workspaceRoot, toSave);
-  const createdProposals = allProposals.filter(
-    (p) => new Date(p.createdAt).getTime() >= before - 1000
-  );
-
-  return { report, createdProposals };
+  const { created, updated } = await upsertImprovementProposals(workspaceRoot, toSave);
+  return { report, createdProposals: created, updatedProposals: updated };
 }
