@@ -288,6 +288,41 @@ export const DEFAULT_FEATURES_CONFIG = {
   agentforce: true,
 } as const;
 
+export const DEFAULT_MUTABLE_PATH_PREFIXES = ['.agent/skills/', '.agent/rules/'] as const;
+export const DEFAULT_IMMUTABLE_PATH_PREFIXES = [
+  'src/',
+  'test/',
+  '.harness/',
+  'harness.config.json',
+  '.harness/harness.config.json',
+  'model-routing.config.json',
+] as const;
+
+export const SelfHealingConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  minOccurrences: z.number().int().min(1).max(100).default(2),
+  requireHumanApproval: z.boolean().default(true),
+  mutablePathPrefixes: z.array(z.string().min(1)).default([...DEFAULT_MUTABLE_PATH_PREFIXES]),
+  immutablePathPrefixes: z.array(z.string().min(1)).default([...DEFAULT_IMMUTABLE_PATH_PREFIXES]),
+  proposalTtlDays: z.number().int().min(1).max(365).optional(),
+});
+
+export const DEFAULT_SELF_HEALING_CONFIG: {
+  enabled: boolean;
+  minOccurrences: number;
+  requireHumanApproval: boolean;
+  mutablePathPrefixes: string[];
+  immutablePathPrefixes: string[];
+} = {
+  enabled: true,
+  minOccurrences: 2,
+  requireHumanApproval: true,
+  mutablePathPrefixes: [...DEFAULT_MUTABLE_PATH_PREFIXES],
+  immutablePathPrefixes: [...DEFAULT_IMMUTABLE_PATH_PREFIXES],
+};
+
+export type SelfHealingConfig = z.infer<typeof SelfHealingConfigSchema>;
+
 export type FeaturesConfig = z.infer<typeof FeaturesConfigSchema>;
 export type AgentsConfig = z.infer<typeof AgentsConfigSchema>;
 
@@ -311,6 +346,7 @@ export const HarnessConfigSchema = z
     sandbox: CopilotSandboxConfigSchema.default({ ...DEFAULT_COPILOT_SANDBOX_CONFIG }),
     workspaceCommands: WorkspaceCommandsConfigSchema.optional(),
     agents: AgentsConfigSchema.optional(),
+    selfHealing: SelfHealingConfigSchema.default({ ...DEFAULT_SELF_HEALING_CONFIG }),
     reviewer: z
       .object({
         qualityTools: z.array(QualityToolConfigSchema).default([]),
@@ -430,6 +466,11 @@ export async function loadHarnessConfig(workspaceRoot: string): Promise<HarnessC
       swarm: { ...DEFAULT_SWARM_EXECUTION_CONFIG },
       validation: { ...DEFAULT_VALIDATION_CONFIG },
       sandbox: { ...DEFAULT_COPILOT_SANDBOX_CONFIG },
+      selfHealing: {
+        ...DEFAULT_SELF_HEALING_CONFIG,
+        mutablePathPrefixes: [...DEFAULT_SELF_HEALING_CONFIG.mutablePathPrefixes],
+        immutablePathPrefixes: [...DEFAULT_SELF_HEALING_CONFIG.immutablePathPrefixes],
+      },
       reviewer: { qualityTools: [] },
     };
   } else {
@@ -499,6 +540,11 @@ export function getDefaultHarnessConfig(): HarnessConfig {
     swarm: { ...DEFAULT_SWARM_EXECUTION_CONFIG },
     validation: { ...DEFAULT_VALIDATION_CONFIG },
     sandbox: { ...DEFAULT_COPILOT_SANDBOX_CONFIG },
+    selfHealing: {
+      ...DEFAULT_SELF_HEALING_CONFIG,
+      mutablePathPrefixes: [...DEFAULT_SELF_HEALING_CONFIG.mutablePathPrefixes],
+      immutablePathPrefixes: [...DEFAULT_SELF_HEALING_CONFIG.immutablePathPrefixes],
+    },
     reviewer: {
       qualityTools: [
         {

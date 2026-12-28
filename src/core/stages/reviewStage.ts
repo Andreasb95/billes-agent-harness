@@ -10,6 +10,7 @@ import { createLwcBrowserVerifyTool } from '../../tools/lwcBrowserVerifyTool';
 import { createQualityToolsTool, runConfiguredQualityTool } from '../../tools/qualityTools';
 import { createScopedTools } from '../../tools/scopedFileTools';
 import { toCompactPromptSchemaJson } from '../../utils/processRunner';
+import { recordCheckpointFailures } from '../checkpointStore';
 import { SpecSession } from '../specStore';
 import { assertNotAborted, wrapToolsWithTelemetry } from '../telemetry';
 import { BranchAndSyncResult } from './branchAndSyncStage';
@@ -280,6 +281,25 @@ export async function runReviewerRoundLoop(
     if (verdict.approved) {
       return verdict;
     }
+    await recordCheckpointFailures(
+      adapter.workspaceRoot,
+      session.id,
+      verdict.issues.length > 0
+        ? verdict.issues.map((issue) => ({
+            source: 'review_gate' as const,
+            code: `REVIEW_${issue.severity.toUpperCase()}_${issue.ownerRole.toUpperCase()}`,
+            message: `${issue.description} (Fix: ${issue.recommendation})`,
+            files: [issue.filePath],
+          }))
+        : [
+            {
+              source: 'review_gate' as const,
+              code: 'REVIEW_CHANGES_REQUESTED',
+              message: verdict.summary,
+              files: allModifiedFiles,
+            },
+          ]
+    ).catch(() => {});
     previousVerdict = verdict;
 
     if (reviewCycle === retryLimits.reviewRounds) {

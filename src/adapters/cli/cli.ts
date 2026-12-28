@@ -10,6 +10,7 @@ import { AttachedContextFile, listSpecSessions } from '../../core/specStore';
 import { UsageTracker } from '../../core/usageTracker';
 import { EVAL_SCENARIOS } from '../../evals/scenarios';
 import { formatEvalScorecardMarkdown, runEvalSuite, runWhatIfEvalReplay } from '../../evals/evalRunner';
+import { runSelfHealingPass } from '../../self-healing/index';
 import { createUnifiedLlmProvider, resolveProviderName } from '../../providers/providerFactory';
 import { loadLastWorkspaceRoot, saveLastWorkspaceRoot } from '../../core/uiStateStore';
 import { startWebUiServer } from '../ui/webUiServer';
@@ -72,6 +73,7 @@ async function main() {
         "  billes-harness eval [--trials k]  Run the Bille's Agent Harness benchmark evaluation suite (pass@k & pass^k)",
         '  billes-harness eval --replay <p>  Re-run a recorded run against evals with current model/skills',
         '  billes-harness eval --list        List all available Salesforce benchmark scenarios',
+        '  billes-harness heal --recording <path> [--min-occurrences <n>] [--dry-run]  Run evidence-gated self-healing pass',
         '  billes-harness update [--check]   Check for and install the latest GitHub Release',
       ].join('\n')
     );
@@ -290,6 +292,41 @@ async function main() {
     if (strict && report.passedScenarios < report.totalScenarios) {
       process.exitCode = 1;
     }
+    return;
+  }
+
+  if (args[0] === 'heal') {
+    const recordingArg = getFlagValue(args, '--recording');
+    if (!recordingArg) {
+      console.error('Error: --recording <path> is required for `billes-harness heal`.');
+      process.exit(1);
+    }
+    const minOccArg = getFlagValue(args, '--min-occurrences');
+    const minOccurrences = minOccArg ? Math.max(1, Number.parseInt(minOccArg, 10) || 2) : undefined;
+    const dryRun = args.includes('--dry-run');
+    const targetDir = getFlagValue(args, '--project') ?? getFlagValue(args, '--cwd');
+    const repoRoot = targetDir ? path.resolve(process.cwd(), targetDir) : process.cwd();
+    const recordingPath = path.resolve(process.cwd(), recordingArg);
+
+    const summary = await runSelfHealingPass({
+      repoRoot,
+      recordingPath,
+      minOccurrences,
+      dryRun,
+      onProgress: (msg) => console.log(`\x1b[36m${msg}\x1b[0m`),
+    });
+
+    console.log(
+      [
+        `\nSelf-Healing Pass Complete${dryRun ? ' (DRY RUN)' : ''}:`,
+        `  Recurring signatures detected : ${summary.signaturesDetected}`,
+        `  Proposals generated           : ${summary.proposalsGenerated}`,
+        `  Proposals approved            : ${summary.proposalsApproved}`,
+        ...(summary.stagedFiles.length > 0
+          ? ['  Staged for human review       :', ...summary.stagedFiles.map((f) => `    - ${f}`)]
+          : []),
+      ].join('\n')
+    );
     return;
   }
 

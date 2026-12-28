@@ -46,6 +46,23 @@
     "runLocalTestsOnMetadataChanges": false,
     "ignoreUnrelatedValidationErrors": true
   },
+  "selfHealing": {
+    "enabled": true,
+    "minOccurrences": 2,
+    "requireHumanApproval": true,
+    "mutablePathPrefixes": [
+      ".agent/skills/",
+      ".agent/rules/"
+    ],
+    "immutablePathPrefixes": [
+      "src/",
+      "test/",
+      ".harness/",
+      "harness.config.json",
+      ".harness/harness.config.json",
+      "model-routing.config.json"
+    ]
+  },
   "reviewer": {
     "qualityTools": [
       {

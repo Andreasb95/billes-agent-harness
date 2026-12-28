@@ -9,7 +9,7 @@ import { commitBranchChanges } from '../../tools/gitTools';
 import { runLwcBrowserQaGate } from '../../tools/lwcBrowserVerifyTool';
 import { createLwcJestTool } from '../../tools/lwcJestTool';
 import { loadSfdxProjectInfo } from '../../utils/sfdxProject';
-import { saveStepCheckpoint } from '../checkpointStore';
+import { CheckpointFailureEntry, recordCheckpointFailures, saveStepCheckpoint } from '../checkpointStore';
 import { buildLocalDependencyGraph, computeBlastRadius } from '../dependencyGraph';
 import { routeFailuresToPackages } from '../gates/errorRouter';
 import { runLocalMetadataPreflightGate } from '../gates/localMetadataPreflightGate';
@@ -560,6 +560,18 @@ export async function runDevTestValidationCycle(
         const preflight = await runLocalMetadataPreflightGate(adapter.workspaceRoot, devFiles, {
           requireCompanionMeta,
         });
+        if (!preflight.success) {
+          await recordCheckpointFailures(
+            adapter.workspaceRoot,
+            session.id,
+            preflight.failures.map((f) => ({
+              source: 'preflight' as const,
+              code: f.componentType || 'PREFLIGHT_FAILURE',
+              message: f.problem,
+              files: [f.filePath || f.fullName || 'unknown'],
+            }))
+          ).catch(() => {});
+        }
         if (!preflight.success && cycle < maxCycles) {
           const preflightRepair = routeFailuresToPackages(
             plan.developerPackages,
@@ -763,6 +775,18 @@ export async function runDevTestValidationCycle(
         requireCompanionMeta,
       });
       preflightFailures = preflight.failures;
+      if (!preflight.success && preflightFailures.length > 0) {
+        await recordCheckpointFailures(
+          adapter.workspaceRoot,
+          session.id,
+          preflightFailures.map((f) => ({
+            source: 'preflight' as const,
+            code: f.componentType || 'PREFLIGHT_FAILURE',
+            message: f.problem,
+            files: [f.filePath || f.fullName || 'unknown'],
+          }))
+        ).catch(() => {});
+      }
     }
 
     // Deterministic LWC Jest Gate when LWC bundles and sfdx-lwc-jest are present
@@ -966,6 +990,54 @@ export async function runDevTestValidationCycle(
     if (!validationFailed && testerDefects.length === 0) {
       adapter.streamText('\n**Validation & Apex Tests Passed!**\n');
       return;
+    }
+
+    // Emit structured TestGate failure telemetry to .harness/checkpoints/<specId>/failures.json
+    const testGateEntries: CheckpointFailureEntry[] = [];
+    if (state.latestValidationResult && !state.latestValidationResult.success) {
+      for (const cf of state.latestValidationResult.componentFailures) {
+        testGateEntries.push({
+          source: 'test_gate',
+          code: cf.componentType || 'SF_COMPONENT_FAILURE',
+          message: cf.problem,
+          files: [cf.filePath || cf.fullName || 'unknown'],
+        });
+      }
+      for (const tf of state.latestValidationResult.testFailures) {
+        testGateEntries.push({
+          source: 'test_gate',
+          code: 'APEX_TEST_FAILURE',
+          message: `${tf.className}.${tf.methodName}: ${tf.message}`,
+          files: [tf.className],
+        });
+      }
+      for (const cw of state.latestValidationResult.coverageWarnings) {
+        testGateEntries.push({
+          source: 'test_gate',
+          code: 'APEX_COVERAGE_WARNING',
+          message: cw,
+          files: allWorkedFiles,
+        });
+      }
+      if (testGateEntries.length === 0 && state.latestValidationResult.rawErrorSummary) {
+        testGateEntries.push({
+          source: 'test_gate',
+          code: 'SF_VALIDATION_FAILED',
+          message: state.latestValidationResult.rawErrorSummary,
+          files: allWorkedFiles,
+        });
+      }
+    }
+    for (const d of testerDefects) {
+      testGateEntries.push({
+        source: 'test_gate',
+        code: d.testName === 'sfdx-lwc-jest' ? 'LWC_JEST_FAILED' : d.testName === 'lwc-browser-qa' ? 'LWC_BROWSER_QA_FAILED' : 'TESTER_DEFECT',
+        message: d.reason,
+        files: [d.filePath],
+      });
+    }
+    if (testGateEntries.length > 0) {
+      await recordCheckpointFailures(adapter.workspaceRoot, session.id, testGateEntries).catch(() => {});
     }
 
     const repair = routeFailuresToPackages(

@@ -19,9 +19,53 @@ export interface StepCheckpoint {
   usageSummary?: WorkflowUsageSummary;
 }
 
+export interface CheckpointFailureEntry {
+  source: 'preflight' | 'test_gate' | 'review_gate';
+  code: string;
+  message: string;
+  files: string[];
+  recordedAt?: string;
+}
+
 export function getCheckpointsDir(workspaceRoot: string, specId: string): string {
   const safeSpecId = specId.replace(/[^a-zA-Z0-9._-]/g, '_');
   return path.join(workspaceRoot, '.harness', 'checkpoints', safeSpecId);
+}
+
+/**
+ * Appends structured gate/preflight rejection entries to `.harness/checkpoints/<specId>/failures.json`.
+ */
+export async function recordCheckpointFailures(
+  workspaceRoot: string,
+  specId: string,
+  entries: CheckpointFailureEntry[]
+): Promise<void> {
+  if (entries.length === 0) return;
+  const dir = getCheckpointsDir(workspaceRoot, specId);
+  await fs.mkdir(dir, { recursive: true });
+  const failuresPath = path.join(dir, 'failures.json');
+
+  let existing: CheckpointFailureEntry[] = [];
+  try {
+    const raw = await fs.readFile(failuresPath, 'utf-8');
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      existing = parsed as CheckpointFailureEntry[];
+    }
+  } catch {
+    // No existing failures.json or unreadable; start fresh
+  }
+
+  const now = new Date().toISOString();
+  const normalized = entries.map((e) => ({
+    source: e.source,
+    code: e.code,
+    message: e.message,
+    files: Array.from(new Set(e.files.map((f) => f.replace(/\\/g, '/')))),
+    recordedAt: e.recordedAt ?? now,
+  }));
+
+  await fs.writeFile(failuresPath, JSON.stringify([...existing, ...normalized], null, 2), 'utf-8');
 }
 
 function collectCandidateFiles(session: SpecSession, extraFiles: string[] = []): string[] {
@@ -76,7 +120,7 @@ export async function saveStepCheckpoint(
   await fs.mkdir(dir, { recursive: true });
 
   const existingEntries = await fs.readdir(dir).catch(() => [] as string[]);
-  const existingCount = existingEntries.filter((e) => e.endsWith('.json')).length;
+  const existingCount = existingEntries.filter((e) => e.endsWith('.json') && e !== 'failures.json').length;
   const seq = String(existingCount + 1).padStart(3, '0');
   const tag = opts.packageId ?? opts.role ?? opts.stage;
   const safeTag = tag.replace(/[^a-zA-Z0-9._-]/g, '_');
@@ -117,7 +161,7 @@ export async function listStepCheckpoints(
   } catch {
     return [];
   }
-  const jsonFiles = entries.filter((e) => e.endsWith('.json')).sort();
+  const jsonFiles = entries.filter((e) => e.endsWith('.json') && e !== 'failures.json').sort();
   const parsed = await Promise.all(
     jsonFiles.map(async (file): Promise<StepCheckpoint | undefined> => {
       try {
