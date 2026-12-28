@@ -852,15 +852,13 @@ export async function runDeveloperSwarm(
             cycle,
             extraSeedFiles
           );
-          const wtAdapter: IdeHostAdapter = {
-            ...adapter,
-            workspaceRoot: wtHandle.workspaceRoot,
-            streamText: (md) => adapter.streamText(md),
-            reportProgress: (s) => adapter.reportProgress(s),
-            requestApproval: (t, d, o) => adapter.requestApproval(t, d, o),
-            promptInput: (t, p, o) => adapter.promptInput(t, p, o),
-            generateCompletion: (m, t, tier, meta) => adapter.generateCompletion(m, t, tier, meta),
-          };
+          const wtAdapter: IdeHostAdapter = Object.assign(
+            Object.create(Object.getPrototypeOf(adapter)),
+            adapter,
+            {
+              workspaceRoot: wtHandle.workspaceRoot,
+            }
+          );
           let writtenFiles: string[] = [];
           try {
             await runSingleDeveloperPackage({

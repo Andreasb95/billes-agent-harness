@@ -3,6 +3,7 @@ import { ArchitectBrief } from '../../config/schemas/architectBrief';
 import { DeveloperBlocker, DeveloperHandover } from '../../config/schemas/developerHandover';
 import { SwarmPlan, createSwarmPlanSchema } from '../../config/schemas/swarmPlan';
 import { createScopedTools } from '../../tools/scopedFileTools';
+import { createSfCliTool } from '../../tools/sfCliTool';
 import { toCompactPromptSchemaJson } from '../../utils/processRunner';
 import { loadSfdxProjectInfo } from '../../utils/sfdxProject';
 import { assertNotAborted, wrapToolsWithTelemetry } from '../telemetry';
@@ -149,6 +150,23 @@ export function formatArchitectBlockerResponse(raw: string): string {
   }
 }
 
+function buildArchitectBlockerTools(ctx: PipelineContext) {
+  const { adapter, session, harnessConfig } = ctx;
+  const archPolicy = ROLE_POLICIES.architect;
+  const sfEnabled = harnessConfig?.features?.salesforce ?? true;
+  const rawTools = [
+    ...createScopedTools(adapter.workspaceRoot, []),
+    ...(session?.devOrg && sfEnabled
+      ? [
+          createSfCliTool(adapter.workspaceRoot, archPolicy.allowedSfOperations, {
+            defaultOrg: session.devOrg,
+          }),
+        ]
+      : []),
+  ].filter((t) => isToolAllowed(t.name, archPolicy.allowedTools));
+  return wrapToolsWithTelemetry(adapter, 'architect', rawTools);
+}
+
 /**
  * Invokes the Solution Architect to produce an updated, conflict-free `SwarmPlan`
  * resolving structural architecture / file-scope / dependency blockers for affected WorkPackages
@@ -168,12 +186,7 @@ export async function replanAffectedWorkPackages(
   const planSchema = createSwarmPlanSchema(sfdxInfo.packagePrefixes);
   const planSchemaJson = toCompactPromptSchemaJson(planSchema);
 
-  const archPolicy = ROLE_POLICIES.architect;
-  const archTools = wrapToolsWithTelemetry(
-    adapter,
-    'architect',
-    createScopedTools(adapter.workspaceRoot, []).filter((t) => isToolAllowed(t.name, archPolicy.allowedTools))
-  );
+  const archTools = buildArchitectBlockerTools(ctx);
 
   const blockedIds = new Set(blocked.map((b) => b.packageId));
   const blockerSummary = blocked
@@ -259,12 +272,7 @@ export async function resolveDeveloperBlockers(
     })
     .join('\n\n');
 
-  const archPolicy = ROLE_POLICIES.architect;
-  const archTools = wrapToolsWithTelemetry(
-    adapter,
-    'architect',
-    createScopedTools(adapter.workspaceRoot, []).filter((t) => isToolAllowed(t.name, archPolicy.allowedTools))
-  );
+  const archTools = buildArchitectBlockerTools(ctx);
 
   const rawArchitectResponse = await adapter.generateCompletion(
     [
@@ -306,8 +314,8 @@ export async function resolveDeveloperBlockers(
 
   const architectResponse = formatArchitectBlockerResponse(rawArchitectResponse);
   const structuralBlocker = isStructuralArchitectureBlocker(blocked, plan);
-  // Autonomous resolution: Developer <-> Architect must resolve blockers within the approved spec without interrupting the human.
-  const canAutoResolve = true;
+  // Auto-resolve only once per package for non-business-rule structured blockers; escalate to human if it repeats.
+  const canAutoResolve = shouldAutoResolveBlockers(blocked, previousGuidance);
 
   if (canAutoResolve) {
     let updatedPlan: SwarmPlan | undefined;
@@ -336,7 +344,8 @@ export async function resolveDeveloperBlockers(
       : blocked.map((b) => b.packageId);
 
     for (const pkgId of targetPackageIds) {
-      guidanceByPackage.set(pkgId, [effectiveGuidance]);
+      const prior = previousGuidance?.get(pkgId) ?? [];
+      guidanceByPackage.set(pkgId, [...prior, effectiveGuidance]);
     }
     return {
       action: updatedPlan ? 'replan' : 'apply-architect',

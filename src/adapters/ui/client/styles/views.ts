@@ -3657,6 +3657,10 @@ export function getViewStyles(): string {
     border-color: var(--accent);
     box-shadow: 0 0 0 2px var(--accent-border), var(--shadow-sm);
   }
+  button.hive-node.is-running {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px var(--accent-border), var(--shadow-sm);
+  }
   button.hive-node.is-passed { border-color: var(--status-success-border); }
   button.hive-node.is-failed { border-color: var(--status-danger-border); }
   button.hive-node.dimmed { opacity: 0.3; }

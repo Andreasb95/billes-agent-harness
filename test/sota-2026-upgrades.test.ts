@@ -590,11 +590,28 @@ test('3. Git worktree lifecycle isolation, Best-of-N speculative candidate selec
 
     const outcome = await resolveDeveloperBlockers(replanCtx, brief, highPlan, blockedHandovers);
     assert.equal(outcome.action, 'replan');
+    assert.equal(outcome.autoResolved, true);
     assert.ok(
       outcome.updatedPlan?.developerPackages[0].allowedFiles.includes(
         'force-app/main/default/classes/CoreCalcSelector.cls'
       )
     );
+
+    // Repeating the same blocker after prior guidance must escalate to human instead of looping
+    let promptedHuman = false;
+    replanCtx.adapter.promptInput = async () => {
+      promptedHuman = true;
+      return 'stop';
+    };
+    const repeatOutcome = await resolveDeveloperBlockers(
+      replanCtx,
+      brief,
+      highPlan,
+      blockedHandovers,
+      outcome.guidanceByPackage
+    );
+    assert.equal(promptedHuman, true);
+    assert.equal(repeatOutcome.action, 'stop');
   });
 });
 

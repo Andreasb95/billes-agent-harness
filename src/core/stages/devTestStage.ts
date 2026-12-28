@@ -234,6 +234,7 @@ export async function runDevTestValidationCycle(
       }
       if (coordResult.synthesizedTestPackages) {
         session.plan = plan;
+        await persistSession(adapter, session);
         adapter.streamText(
           `- **Coordinator** synthesized ${coordResult.testPackages.length} test package(s) from merged developer deliverables.\n`
         );

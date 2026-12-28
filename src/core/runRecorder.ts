@@ -45,9 +45,11 @@ export function createRunRecorder(
   const completions: RecordedCompletion[] = [];
   const startedAt = new Date().toISOString();
 
-  const wrappedAdapter: IdeHostAdapter = {
-    ...adapter,
-    generateCompletion: async (
+  const wrappedAdapter: IdeHostAdapter = Object.assign(
+    Object.create(Object.getPrototypeOf(adapter)),
+    adapter,
+    {
+      generateCompletion: async (
       messages: ChatMessage[],
       tools: ToolDefinition[],
       tier: 'fast' | 'standard' | 'reasoning',
@@ -98,7 +100,7 @@ export function createRunRecorder(
       });
       return response;
     },
-  };
+  });
 
   const getRecording = (): RunRecording => ({
     version: 1,
