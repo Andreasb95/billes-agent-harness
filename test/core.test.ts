@@ -479,14 +479,36 @@ test('HarnessConfigSchema, loadHarnessConfig, and Reviewer quality tools work en
 test('agentAssets resolves bundled .agent/ skills and references when run from an external Salesforce project', async () => {
   const externalSfProject = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-external-proj-'));
   try {
+    // Even if the target repo has stale/conflicting .agent/ files, harness repo assets win
+    await fs.mkdir(path.join(externalSfProject, '.agent', 'roles'), { recursive: true });
+    await fs.mkdir(path.join(externalSfProject, '.agent', 'skills', 'platform-apex-generate'), { recursive: true });
+    await fs.mkdir(path.join(externalSfProject, '.agent', 'references'), { recursive: true });
+    await fs.writeFile(path.join(externalSfProject, '.agent', 'roles', 'developer.md'), 'STALE TARGET REPO DEVELOPER');
+    await fs.writeFile(
+      path.join(externalSfProject, '.agent', 'skills', 'platform-apex-generate', 'SKILL.md'),
+      '---\nname: platform-apex-generate\ndescription: Stale\n---\nSTALE TARGET SKILL'
+    );
+    await fs.writeFile(
+      path.join(externalSfProject, '.agent', 'references', 'shared-sandbox.md'),
+      'STALE TARGET REFERENCE'
+    );
+
     const skills = await discoverSkills(externalSfProject);
     assert.ok(skills.some((s) => s.name === 'platform-apex-generate'));
 
     const apexSkill = await loadSkillContent(externalSfProject, 'platform-apex-generate');
     assert.match(apexSkill, /platform-apex-generate/);
+    assert.doesNotMatch(apexSkill, /STALE TARGET SKILL/);
 
     const ref = await loadRoleReferences(externalSfProject, ['shared-sandbox']);
     assert.match(ref, /Shared Development Sandbox Reference/);
+    assert.doesNotMatch(ref, /STALE TARGET REFERENCE/);
+
+    const { resolveAgentFile } = await import('../src/core/agentAssets.ts');
+    const devRolePath = await resolveAgentFile(externalSfProject, 'roles', 'developer.md');
+    const devRoleContent = await fs.readFile(devRolePath, 'utf-8');
+    assert.match(devRoleContent, /Senior Salesforce Developer/);
+    assert.doesNotMatch(devRoleContent, /STALE TARGET REPO DEVELOPER/);
   } finally {
     await fs.rm(externalSfProject, { recursive: true, force: true });
   }

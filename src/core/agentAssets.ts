@@ -14,25 +14,31 @@ export function getHarnessRoot(): string {
 }
 
 /**
- * Resolves an .agent/ file path, preferring a workspace-local override if present,
- * and falling back to the harness's bundled .agent/ directory.
+ * Resolves an .agent/ file path, preferring the harness's bundled .agent/ directory
+ * and falling back to a workspace-local .agent/ file only if not present in the harness.
  */
 export async function resolveAgentFile(workspaceRoot: string, ...subPaths: string[]): Promise<string> {
-  const workspaceCandidate = path.join(workspaceRoot, '.agent', ...subPaths);
+  const harnessCandidate = path.join(getHarnessRoot(), '.agent', ...subPaths);
   try {
-    await fs.access(workspaceCandidate);
-    return workspaceCandidate;
+    await fs.access(harnessCandidate);
+    return harnessCandidate;
   } catch {
-    return path.join(getHarnessRoot(), '.agent', ...subPaths);
+    const workspaceCandidate = path.join(workspaceRoot, '.agent', ...subPaths);
+    try {
+      await fs.access(workspaceCandidate);
+      return workspaceCandidate;
+    } catch {
+      return harnessCandidate;
+    }
   }
 }
 
 /**
- * Returns ordered .agent/<subDir> directories (workspace override first, then bundled harness root),
+ * Returns ordered .agent/<subDir> directories (bundled harness root first, then workspace fallback),
  * deduplicated when running inside the harness repository itself.
  */
 export function getAgentSearchDirs(workspaceRoot: string, subDir: string): string[] {
-  const workspaceDir = path.resolve(workspaceRoot, '.agent', subDir);
   const harnessDir = path.resolve(getHarnessRoot(), '.agent', subDir);
-  return workspaceDir === harnessDir ? [workspaceDir] : [workspaceDir, harnessDir];
+  const workspaceDir = path.resolve(workspaceRoot, '.agent', subDir);
+  return harnessDir === workspaceDir ? [harnessDir] : [harnessDir, workspaceDir];
 }

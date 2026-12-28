@@ -62,7 +62,7 @@ export async function applySkillProposal(
 ): Promise<ApplySkillResult> {
   const skillName = normalizeSkillName(proposal.targetName || proposal.title);
   const searchDirs = getAgentSearchDirs(workspaceRoot, 'skills');
-  const workspaceSkillsDir = searchDirs[0];
+  const workspaceSkillsDir = path.resolve(workspaceRoot, '.agent', 'skills');
   const targetSkillDir = path.join(workspaceSkillsDir, skillName);
   const targetSkillFile = path.join(targetSkillDir, 'SKILL.md');
 
@@ -122,7 +122,7 @@ export async function applyAgentPromptProposal(
 ): Promise<ApplySkillResult> {
   const rawRole = normalizeSkillName(proposal.targetName || proposal.source.stage || 'developer');
   const roleName = VALID_ROLES.has(rawRole) ? rawRole : 'developer';
-  const rolesDir = getAgentSearchDirs(workspaceRoot, 'roles')[0];
+  const rolesDir = path.resolve(workspaceRoot, '.agent', 'roles');
   const targetRoleFile = path.join(rolesDir, `${roleName}.md`);
 
   let existingContent = await readIfExists(targetRoleFile);
