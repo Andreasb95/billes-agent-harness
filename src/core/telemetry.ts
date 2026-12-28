@@ -279,10 +279,26 @@ function summarizeToolArgs(toolName: string, args: unknown): string {
   }
   const obj = args as Record<string, unknown>;
   if (typeof obj.path === 'string') {
+    if (toolName === 'read_project_file' && (typeof obj.startLine === 'number' || typeof obj.endLine === 'number')) {
+      return `${obj.path} (L${obj.startLine ?? 1}-${obj.endLine ?? 'end'})`;
+    }
+    if (toolName === 'edit_project_file' && Array.isArray(obj.hunks)) {
+      return `${obj.path} (${obj.hunks.length} edit${obj.hunks.length === 1 ? '' : 's'})`;
+    }
+    if (toolName === 'fast_apply_file' && typeof obj.instruction === 'string' && obj.instruction.trim()) {
+      return `${obj.path} — ${obj.instruction.trim().slice(0, 60)}`;
+    }
     return obj.path;
   }
   if (typeof obj.filePath === 'string') {
     return obj.filePath;
+  }
+  if (typeof obj.pattern === 'string') {
+    const dir = typeof obj.directory === 'string' && obj.directory ? ` in ${obj.directory}` : '';
+    return `"${obj.pattern.slice(0, 50)}"${dir}`;
+  }
+  if (typeof obj.directory === 'string') {
+    return obj.directory || '.';
   }
   if (typeof obj.skillName === 'string') {
     return typeof obj.subPath === 'string' && obj.subPath ? `${obj.skillName}/${obj.subPath}` : obj.skillName;

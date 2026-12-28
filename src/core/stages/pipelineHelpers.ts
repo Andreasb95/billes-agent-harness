@@ -376,8 +376,8 @@ export function createRoutedAdapter(
               ? (delta: string) => {
                   meta?.onReasoningDelta?.(delta);
                   if (!delta) return;
-                  if (reasoningBuffer.length < 6000) {
-                    reasoningBuffer = (reasoningBuffer + delta).slice(0, 6000);
+                  if (reasoningBuffer.length < 32_000) {
+                    reasoningBuffer = (reasoningBuffer + delta).slice(0, 32_000);
                   }
                   emitReasoning('running');
                 }

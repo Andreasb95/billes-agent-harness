@@ -45,7 +45,7 @@ function upsertAgentActivity(list: AgentActivityItem[], item: AgentActivityItem)
     next[idx] = item;
     return next;
   }
-  return [...list.slice(-199), item];
+  return [...list.slice(-999), item];
 }
 
 function createInitialState(): AppState {

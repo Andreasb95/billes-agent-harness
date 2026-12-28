@@ -601,9 +601,7 @@ export const RunView: React.FC<RunViewProps> = ({
                             <div key={a.id} className={`activity-row status-${a.status || 'done'}`}>
                               <span className={`activity-badge role-${a.role}`}>{a.role}</span>
                               <span className="activity-title">{a.title}</span>
-                              {a.detail && (expandTools || a.kind !== 'tool') && (
-                                <span className="activity-detail">{a.detail}</span>
-                              )}
+                              {a.detail && <span className="activity-detail">{a.detail}</span>}
                               {a.durationMs !== undefined && <span className="activity-dur">{a.durationMs}ms</span>}
                             </div>
                           )
@@ -707,21 +705,55 @@ export const RunView: React.FC<RunViewProps> = ({
                         );
                       })}
 
+                      {agentActivities.some((a) => a.kind === 'reasoning' && a.detail) && (
+                        <div className="chat-reasoning-list" style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 8 }}>
+                          {agentActivities
+                            .filter((a) => a.kind === 'reasoning' && a.detail)
+                            .map((r) => (
+                              <details
+                                key={r.id}
+                                className="chat-tools-accordion"
+                                open={r.status === 'running' || expandTools}
+                              >
+                                <summary className="chat-tools-summary">
+                                  <span className="chat-tools-summary-left">
+                                    <span className={`activity-badge role-${r.role}`}>{r.role}</span>
+                                    <span>{r.status === 'running' ? 'Thinking...' : 'Reasoning'}</span>
+                                  </span>
+                                  <ChevronDown size={14} className="chat-tools-chevron" aria-hidden="true" />
+                                </summary>
+                                <pre
+                                  className="activity-detail"
+                                  style={{
+                                    margin: '6px 10px 8px',
+                                    whiteSpace: 'pre-wrap',
+                                    fontSize: '0.76rem',
+                                    lineHeight: 1.45,
+                                    opacity: 0.9,
+                                  }}
+                                >
+                                  {r.detail}
+                                </pre>
+                              </details>
+                            ))}
+                        </div>
+                      )}
+
                       {toolActivities.length > 0 && (
-                        <details className="chat-tools-accordion">
+                        <details className="chat-tools-accordion" open={toolActivities.some((t) => t.status === 'running') || expandTools}>
                           <summary className="chat-tools-summary">
                             <span className="chat-tools-summary-left">
                               <Wrench size={13} strokeWidth={2} aria-hidden="true" />
                               <span>
                                 {toolActivities.some((t) => t.status === 'running')
-                                  ? `Running ${toolActivities[toolActivities.length - 1].toolName}...`
+                                  ? `Running ${toolActivities[toolActivities.length - 1].toolName}${toolActivities[toolActivities.length - 1].summary ? `: ${toolActivities[toolActivities.length - 1].summary}` : '...'}`
                                   : `Used ${toolActivities.length} tool${toolActivities.length === 1 ? '' : 's'}`}
                               </span>
                             </span>
                             <ChevronDown size={14} className="chat-tools-chevron" aria-hidden="true" />
                           </summary>
-                          <div className="chat-tools-list">
-                            {toolActivities.slice(-15).map((t) => (
+                          <div className="chat-tools-list" style={{ maxHeight: 280, overflowY: 'auto' }}>
+                            {toolActivities.map((t) => (
                               <div key={t.id} className="chat-tool-item">
                                 {t.status === 'running' ? (
                                   <Loader2 size={13} className="spin-icon text-accent" aria-hidden="true" />
