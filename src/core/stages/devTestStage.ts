@@ -567,25 +567,30 @@ export async function runDevTestValidationCycle(
             .filter((n): n is string => Boolean(n))
         : [];
       const existingWorkedFiles = await filterExistingSourcePaths(adapter.workspaceRoot, allWorkedFiles);
-      adapter.reportProgress(
-        `Running deterministic Salesforce validation & Apex tests (${allTestClasses.join(', ')}) on "${state.devOrg}"...`
-      );
-      state.latestValidationResult = await runSalesforceValidationGate(adapter.workspaceRoot, state.devOrg, {
-        sourceDirs: existingWorkedFiles.length > 0 ? existingWorkedFiles : allWorkedFiles,
-        testClasses: allTestClasses,
-        minCoveragePct: harnessConfig.validation.minApexCoveragePct,
-        requiredApexClasses,
-        requiredTriggerNames,
-      });
+      if (existingWorkedFiles.length === 0) {
+        adapter.streamText('No existing worked-on files found on disk — skipping Salesforce validation gate.\n');
+        state.latestValidationResult = undefined;
+      } else {
+        adapter.reportProgress(
+          `Running deterministic Salesforce validation & Apex tests (${allTestClasses.join(', ')}) on "${state.devOrg}"...`
+        );
+        state.latestValidationResult = await runSalesforceValidationGate(adapter.workspaceRoot, state.devOrg, {
+          sourceDirs: existingWorkedFiles,
+          testClasses: allTestClasses,
+          minCoveragePct: harnessConfig.validation.minApexCoveragePct,
+          requiredApexClasses,
+          requiredTriggerNames,
+        });
 
-      if (state.latestValidationResult.success && state.latestValidationResult.jobId) {
-        session.validatedDeployJob = {
-          jobId: state.latestValidationResult.jobId,
-          targetOrg: state.devOrg,
-          filesHash: await computeFilesContentHash(adapter.workspaceRoot, allWorkedFiles),
-          validatedAt: new Date().toISOString(),
-        };
-        await persistSession(adapter, session);
+        if (state.latestValidationResult.success && state.latestValidationResult.jobId) {
+          session.validatedDeployJob = {
+            jobId: state.latestValidationResult.jobId,
+            targetOrg: state.devOrg,
+            filesHash: await computeFilesContentHash(adapter.workspaceRoot, existingWorkedFiles),
+            validatedAt: new Date().toISOString(),
+          };
+          await persistSession(adapter, session);
+        }
       }
     } else if (preflightFailures.length > 0) {
       state.latestValidationResult = {

@@ -628,3 +628,15 @@ test('isProductionOrg blocks production/devhub orgs and HarnessConfigSchema vali
   assert.equal(parsed.validation.runLocalTestsOnMetadataChanges, true);
   assert.equal(parsed.validation.requireTriggerCoverage, true);
 });
+
+test('runSalesforceValidationGate refuses to fall back to force-app when sourceDirs is omitted or empty', async () => {
+  const { runSalesforceValidationGate } = await import('../src/core/gates/salesforceValidationGate.ts');
+  await assert.rejects(
+    () => runSalesforceValidationGate(process.cwd(), 'dev-sandbox'),
+    /VALIDATION BLOCKED.*sourceDirs is required/
+  );
+  await assert.rejects(
+    () => runSalesforceValidationGate(process.cwd(), 'dev-sandbox', { sourceDirs: [] }),
+    /VALIDATION BLOCKED.*sourceDirs is required/
+  );
+});

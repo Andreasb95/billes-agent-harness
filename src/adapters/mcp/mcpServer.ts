@@ -192,12 +192,17 @@ const MCP_TOOLS: McpToolDef[] = [
     name: 'billes_validate',
     title: 'Run Dry-Run Salesforce Validation Gate',
     description:
-      'Run scoped Salesforce CLI dry-run validation (sf project deploy validate) against a non-production org.',
+      'Run scoped Salesforce CLI dry-run validation (sf project deploy validate) against a non-production org. Requires explicit worked-on sourceDirs (never falls back to force-app).',
     inputSchema: {
       type: 'object',
       properties: {
         targetOrg: { type: 'string', description: 'Non-production Salesforce org alias or username' },
-        sourceDirs: { type: 'array', items: { type: 'string' } },
+        sourceDirs: {
+          type: 'array',
+          items: { type: 'string' },
+          minItems: 1,
+          description: 'Required list of worked-on file or component paths to validate (never bare force-app).',
+        },
         testClasses: { type: 'array', items: { type: 'string' } },
         testLevel: { type: 'string', enum: ['RunSpecifiedTests', 'RunLocalTests'] },
         minCoveragePct: { type: 'number' },
@@ -205,7 +210,7 @@ const MCP_TOOLS: McpToolDef[] = [
         requiredTriggerNames: { type: 'array', items: { type: 'string' } },
         workspaceRoot: { type: 'string' },
       },
-      required: ['targetOrg'],
+      required: ['targetOrg', 'sourceDirs'],
     },
     annotations: {
       title: 'Run Dry-Run Salesforce Validation Gate',
@@ -218,8 +223,22 @@ const MCP_TOOLS: McpToolDef[] = [
       const root = typeof args.workspaceRoot === 'string' && args.workspaceRoot ? args.workspaceRoot : defaultWorkspace;
       const targetOrg = String(args.targetOrg ?? '');
       await assertNotProductionOrg(root, targetOrg);
+      const sourceDirs = Array.isArray(args.sourceDirs)
+        ? args.sourceDirs.map((s) => String(s).trim()).filter(Boolean)
+        : [];
+      if (sourceDirs.length === 0) {
+        throw new Error(
+          'VALIDATION BLOCKED: sourceDirs is required and must contain at least one worked-on file (refusing to fall back to "force-app").'
+        );
+      }
+      const hasBareRoot = sourceDirs.some((s) => s.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '') === 'force-app');
+      if (hasBareRoot) {
+        throw new Error(
+          'VALIDATION BLOCKED: Refusing to validate the entire "force-app" folder. Pass only the specific worked-on files in sourceDirs.'
+        );
+      }
       return runSalesforceValidationGate(root, targetOrg, {
-        sourceDirs: Array.isArray(args.sourceDirs) ? args.sourceDirs.map(String) : undefined,
+        sourceDirs,
         testClasses: Array.isArray(args.testClasses) ? args.testClasses.map(String) : undefined,
         testLevel: args.testLevel === 'RunLocalTests' ? 'RunLocalTests' : 'RunSpecifiedTests',
         minCoveragePct: typeof args.minCoveragePct === 'number' ? args.minCoveragePct : 75,

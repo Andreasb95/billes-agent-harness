@@ -41,6 +41,7 @@ export async function runReviewAndDeployStages(
       harnessConfig.validation.runLocalTestsOnMetadataChanges &&
       branchInfo.devOrg &&
       hasHighRiskMetadata &&
+      allModifiedFiles.length > 0 &&
       !(adapter.skipTests || session.skipTests)
     ) {
       adapter.reportProgress(`Running risk-based RunLocalTests regression check on "${branchInfo.devOrg}"...`);

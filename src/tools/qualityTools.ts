@@ -271,8 +271,17 @@ async function runSfCodeAnalyzer(
   tool: SfCodeAnalyzerToolConfig,
   targetFiles: string[]
 ): Promise<QualityToolRunResult> {
+  if (targetFiles.length === 0) {
+    return buildResult(tool, {
+      status: 'passed',
+      exitCode: 0,
+      findingsCount: 0,
+      summary: 'No worked-on target files to scan — skipped Salesforce Code Analyzer.',
+      details: 'No target files in scope.',
+    });
+  }
   const tmpFile = path.join(os.tmpdir(), `sf-ca-${Date.now()}-${Math.random().toString(36).slice(2)}.json`);
-  const targets = targetFiles.length > 0 ? targetFiles : ['force-app'];
+  const targets = targetFiles;
 
   try {
     const cliArgs = ['code-analyzer', 'run', '--rule-selector', tool.ruleSelector, '--output-file', tmpFile];
@@ -332,7 +341,16 @@ async function runPmdTool(
   sandbox?: CopilotSandboxConfig
 ): Promise<QualityToolRunResult> {
   const apexFiles = targetFiles.filter((f) => /\.(cls|trigger)$/i.test(f));
-  const scanTarget = apexFiles.length > 0 ? apexFiles.join(',') : 'force-app';
+  if (apexFiles.length === 0) {
+    return buildResult(tool, {
+      status: 'passed',
+      exitCode: 0,
+      findingsCount: 0,
+      summary: 'No worked-on Apex (.cls/.trigger) files to scan — skipped PMD.',
+      details: 'No Apex files in scope.',
+    });
+  }
+  const scanTarget = apexFiles.join(',');
 
   const res = await execCommandWithSandbox(
     sandbox,

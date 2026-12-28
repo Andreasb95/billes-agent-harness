@@ -47,7 +47,12 @@ export async function runSalesforceValidationGate(
   targetOrg: string,
   options?: ValidationGateOptions
 ): Promise<ValidationGateResult> {
-  const sourceDirs = options?.sourceDirs?.length ? options.sourceDirs : ['force-app'];
+  const sourceDirs = (options?.sourceDirs ?? []).map((s) => s.trim()).filter(Boolean);
+  if (sourceDirs.length === 0) {
+    throw new Error(
+      'VALIDATION BLOCKED: sourceDirs is required and must contain at least one worked-on file or directory (refusing to fall back to "force-app").'
+    );
+  }
   const cliArgs = ['project', 'deploy', 'validate'];
 
   for (const dir of sourceDirs) {
