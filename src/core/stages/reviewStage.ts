@@ -1,3 +1,6 @@
+import * as crypto from 'node:crypto';
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
 import { ROLE_POLICIES, isToolAllowed, resolveEffectiveTier } from '../../config/agentPolicies';
 import { ArchitectBrief } from '../../config/schemas/architectBrief';
 import { formatDesignDecisionsSection } from '../../config/schemas/designDecisions';
@@ -20,7 +23,7 @@ import {
 import { SpecSession } from '../specStore';
 import { assertNotAborted, wrapToolsWithTelemetry } from '../telemetry';
 import { BranchAndSyncResult } from './branchAndSyncStage';
-import { DevTestCycleState, runDevTestValidationCycle } from './devTestStage';
+import { DevTestCycleState, collectWorkedOnFiles, computeFilesContentHash, runDevTestValidationCycle } from './devTestStage';
 import { PipelineContext, generateValidatedJson, persistSession } from './pipelineHelpers';
 
 export interface OwningPackagesResult {
@@ -216,6 +219,87 @@ async function runAutoQualityTools(
   return `AUTOMATED CODE QUALITY TOOL REPORTS:\n${reports.join('\n\n')}`;
 }
 
+function normalizeReviewPath(filePath: string): string {
+  return filePath.replace(/\\/g, '/').replace(/^\/+/, '');
+}
+
+export async function computePerFileHashes(
+  workspaceRoot: string,
+  relFiles: string[]
+): Promise<Map<string, string>> {
+  const result = new Map<string, string>();
+  for (const rel of relFiles) {
+    const norm = normalizeReviewPath(rel);
+    try {
+      const buf = await fs.readFile(path.resolve(workspaceRoot, norm));
+      result.set(norm, crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16));
+    } catch {
+      result.set(norm, '<missing>');
+    }
+  }
+  return result;
+}
+
+/**
+ * Anti-goalpost-moving guard for Reviewer Round 2+:
+ * Prevents the Reviewer from blocking on brand-new critical/major issues in files
+ * that were already reviewed in the prior round and have not been modified since.
+ */
+export function enforceNoGoalpostMoving(
+  verdict: ReviewVerdict,
+  options: {
+    reviewCycle: number;
+    previousVerdict?: ReviewVerdict;
+    changedSinceLastRound: Set<string>;
+    qualityFindingFiles?: Set<string>;
+  }
+): { verdict: ReviewVerdict; downgradedCount: number } {
+  if (options.reviewCycle <= 1 || !options.previousVerdict) {
+    return { verdict, downgradedCount: 0 };
+  }
+
+  const priorBlockingFiles = new Set(
+    options.previousVerdict.issues
+      .filter((i) => i.severity !== 'minor')
+      .map((i) => normalizeReviewPath(i.filePath))
+  );
+  const changedNorm = new Set(Array.from(options.changedSinceLastRound).map(normalizeReviewPath));
+  const qualityNorm = new Set(Array.from(options.qualityFindingFiles ?? []).map(normalizeReviewPath));
+
+  let downgradedCount = 0;
+  const updatedIssues = verdict.issues.map((issue) => {
+    if (issue.severity === 'minor') {
+      return issue;
+    }
+    const normPath = normalizeReviewPath(issue.filePath);
+    const isModifiedOrPriorOrQuality =
+      changedNorm.has(normPath) || priorBlockingFiles.has(normPath) || qualityNorm.has(normPath);
+    if (isModifiedOrPriorOrQuality) {
+      return issue;
+    }
+    downgradedCount++;
+    return {
+      ...issue,
+      severity: 'minor' as const,
+      description: `${issue.description} [Downgraded: file unchanged since prior review round]`,
+    };
+  });
+
+  if (downgradedCount === 0) {
+    return { verdict, downgradedCount: 0 };
+  }
+
+  const hasRemainingBlocking = updatedIssues.some((i) => i.severity === 'critical' || i.severity === 'major');
+  return {
+    downgradedCount,
+    verdict: {
+      ...verdict,
+      issues: updatedIssues,
+      approved: hasRemainingBlocking ? false : true,
+    },
+  };
+}
+
 /**
  * Executes the Critical Code Review round loop, including automated quality tools,
  * repair routing back to Developer/Tester, and the human override gate.
@@ -263,14 +347,27 @@ export async function runReviewerRoundLoop(
   let cachedQualityKey: string | undefined;
   let cachedQualitySection: string | undefined;
   let previousVerdict: ReviewVerdict | undefined;
+  let previousFileHashes: Map<string, string> | undefined;
+  let currentModifiedFiles = allModifiedFiles;
 
   for (let reviewCycle = 1; reviewCycle <= retryLimits.reviewRounds; reviewCycle++) {
     assertNotAborted(adapter);
-    const qualityKey = `${branchInfo.featureBranch ?? ''}::${allModifiedFiles.slice().sort().join('|')}`;
+    const currentFileHashes = await computePerFileHashes(adapter.workspaceRoot, currentModifiedFiles);
+    const filesChangedSinceLastRound = new Set<string>();
+    if (previousFileHashes) {
+      for (const [file, hash] of currentFileHashes.entries()) {
+        if (previousFileHashes.get(file) !== hash) {
+          filesChangedSinceLastRound.add(file);
+        }
+      }
+    }
+
+    const contentHash = await computeFilesContentHash(adapter.workspaceRoot, currentModifiedFiles);
+    const qualityKey = `${branchInfo.featureBranch ?? ''}::${contentHash}::${currentModifiedFiles.slice().sort().join('|')}`;
     const qualitySection =
       cachedQualityKey === qualityKey && cachedQualitySection !== undefined
         ? cachedQualitySection
-        : await runAutoQualityTools(ctx, enabledQualityTools, allModifiedFiles, branchInfo.featureBranch);
+        : await runAutoQualityTools(ctx, enabledQualityTools, currentModifiedFiles, branchInfo.featureBranch);
     cachedQualityKey = qualityKey;
     cachedQualitySection = qualitySection;
 
@@ -285,14 +382,20 @@ export async function runReviewerRoundLoop(
         : '';
     const priorIssuesSection =
       previousVerdict && previousVerdict.issues.length > 0
-        ? `PRIOR REVIEW ROUND FINDINGS (focus on verifying these fixes and their changed files first):\n${previousVerdict.issues
-            .filter((i) => i.severity !== 'minor')
-            .map((i) => `- [${i.severity.toUpperCase()}] ${i.filePath}: ${i.description}`)
-            .join('\n')}`
+        ? [
+            `PRIOR REVIEW ROUND (${reviewCycle - 1}) FINDINGS — VERIFICATION ONLY (ANTI-GOALPOST-MOVING RULE):`,
+            ...previousVerdict.issues
+              .filter((i) => i.severity !== 'minor')
+              .map((i) => `- [${i.severity.toUpperCase()}] ${i.filePath}: ${i.description}`),
+            filesChangedSinceLastRound.size > 0
+              ? `FILES MODIFIED SINCE ROUND ${reviewCycle - 1}: ${Array.from(filesChangedSinceLastRound).join(', ')}`
+              : `FILES MODIFIED SINCE ROUND ${reviewCycle - 1}: (none)`,
+            'STRICT RULE: In Round 2+, ONLY verify that the findings above are resolved and check for regressions in the files modified since the last round. Do NOT raise new critical/major issues on unchanged code that you already reviewed in Round 1.',
+          ].join('\n')
         : '';
 
     const reviewerSystemPrompt = [rolePrompts.reviewer, ctx.projectFingerprint].filter(Boolean).join('\n\n');
-    const verdict = await generateValidatedJson(
+    const rawVerdict = await generateValidatedJson(
       adapter,
       [
         { role: 'system', content: reviewerSystemPrompt },
@@ -305,7 +408,7 @@ export async function runReviewerRoundLoop(
             handoverWarningSection,
             priorIssuesSection,
             `DETECTED CODEBASE MOCKING PATTERN: ${plan.detectedMockingPattern}`,
-            `MODIFIED / CREATED FILES:\n${allModifiedFiles.map((f) => `- ${f}`).join('\n')}`,
+            `MODIFIED / CREATED FILES:\n${currentModifiedFiles.map((f) => `- ${f}`).join('\n')}`,
             qualitySection,
             'Use git_diff (or read_project_file with startLine/endLine for specific sections) and run_quality_tool (if configured) to inspect changes without duplicating full-file reads.',
             `Respond EXCLUSIVELY with valid JSON matching ReviewVerdict:\n${reviewJsonSchema}`,
@@ -323,13 +426,24 @@ export async function runReviewerRoundLoop(
         role: 'reviewer',
         attemptNumber: reviewCycle,
         complexity: plan.complexity,
-        fileCount: allModifiedFiles.length,
+        fileCount: currentModifiedFiles.length,
         flowMode: 'sdd',
         ...(reviewCycle > 1
           ? { escalationReason: 'review_round_retry', previousAttemptFailed: true }
           : {}),
       }
     );
+
+    const { verdict, downgradedCount } = enforceNoGoalpostMoving(rawVerdict, {
+      reviewCycle,
+      previousVerdict,
+      changedSinceLastRound: filesChangedSinceLastRound,
+    });
+    if (downgradedCount > 0) {
+      adapter.streamText(
+        `\n> **Anti-Goalpost Guard:** Downgraded ${downgradedCount} new blocking issue(s) on unchanged files from Round ${reviewCycle - 1} to \`minor\` to prevent a review loop.\n`
+      );
+    }
 
     session.reviewVerdict = verdict;
     await persistSession(adapter, session);
@@ -378,6 +492,7 @@ export async function runReviewerRoundLoop(
           ]
     ).catch(() => {});
     previousVerdict = verdict;
+    previousFileHashes = currentFileHashes;
 
     if (reviewCycle === retryLimits.reviewRounds) {
       const gateChoice = await adapter.promptInput(
@@ -413,6 +528,7 @@ export async function runReviewerRoundLoop(
 
     routeReviewIssuesToState(verdict, plan, state);
     await runDevTestValidationCycle(ctx, brief, plan, state, retryLimits.reviewRepairCycles);
+    currentModifiedFiles = collectWorkedOnFiles(plan, state.createdFiles);
   }
 
   throw new Error('Critical Code Reviewer loop exited without a verdict.');
