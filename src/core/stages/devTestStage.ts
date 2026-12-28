@@ -856,13 +856,23 @@ export async function runDevTestValidationCycle(
       const jestRes = (await jestTool.execute({
         testPathPattern: lwcNames.join('|'),
         coverage: false,
-      })) as { passed: boolean; output: string };
+      })) as {
+        passed: boolean;
+        output: string;
+        failedTests?: Array<{ testFilePath: string; fullName: string; failureMessages: string[] }>;
+      };
 
       if (!jestRes.passed) {
-        const ownerFile = touchedLwcFiles[0];
+        const failedPath = jestRes.failedTests?.[0]?.testFilePath?.replace(/\\/g, '/');
+        const matchedLwc = failedPath
+          ? touchedLwcFiles.find((f) => {
+              const comp = f.match(/\/lwc\/([A-Za-z0-9_]+)\//)?.[1];
+              return Boolean(comp && failedPath.includes(`/lwc/${comp}/`));
+            })
+          : undefined;
         testerDefects.push({
-          filePath: ownerFile,
-          testName: 'sfdx-lwc-jest',
+          filePath: matchedLwc ?? touchedLwcFiles[0],
+          testName: jestRes.failedTests?.[0]?.fullName ?? 'sfdx-lwc-jest',
           reason: `LWC Jest suite failed:\n${jestRes.output.slice(0, 1500)}`,
         });
       } else {
@@ -886,11 +896,16 @@ export async function runDevTestValidationCycle(
           sandbox: harnessConfig.sandbox,
         });
         if (!browserQa.passed) {
-          const firstError = browserQa.issues.find((i) => i.severity === 'error');
+          const errorIssues = browserQa.issues.filter((i) => i.severity === 'error');
+          const firstError = errorIssues[0];
+          const detailLines = errorIssues
+            .slice(0, 5)
+            .map((i) => `- [${i.category}] ${i.filePath}${i.line ? `:${i.line}` : ''}: ${i.message}`)
+            .join('\n');
           testerDefects.push({
             filePath: firstError?.filePath ?? touchedLwcFiles[0],
             testName: 'lwc-browser-qa',
-            reason: browserQa.summary,
+            reason: detailLines ? `${browserQa.summary}\n${detailLines}` : browserQa.summary,
           });
         } else {
           adapter.streamText(`LWC Browser-QA gate passed (${browserQa.mode}).\n`);
