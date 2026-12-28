@@ -1562,6 +1562,30 @@ test('resolveExistingApexTestClasses drops non-existent planned test classes and
   }
 });
 
+test('requestMaxCyclesTestOverride prompts human approval and returns decision', async () => {
+  const { requestMaxCyclesTestOverride } = await import('../src/core/stages/devTestStage.ts');
+  let capturedTitle = '';
+  let capturedDesc = '';
+  const approveAdapter = {
+    requestApproval: async (title: string, desc: string) => {
+      capturedTitle = title;
+      capturedDesc = desc;
+      return true;
+    },
+  } as unknown as import('../src/core/hostAdapter.ts').IdeHostAdapter;
+
+  const approved = await requestMaxCyclesTestOverride(approveAdapter, 3, ['Assertion failed on line 42']);
+  assert.equal(approved, true);
+  assert.match(capturedTitle, /Override Test Failure.*3 Cycles/);
+  assert.match(capturedDesc, /Assertion failed on line 42/);
+
+  const rejectAdapter = {
+    requestApproval: async () => false,
+  } as unknown as import('../src/core/hostAdapter.ts').IdeHostAdapter;
+  const rejected = await requestMaxCyclesTestOverride(rejectAdapter, 3, ['Still failing']);
+  assert.equal(rejected, false);
+});
+
 test('reconcileTestPackagesWithExistingClasses & Coordinator resolve _Test naming convention (e.g. ConsentService_Test)', async () => {
   const { reconcileTestPackagesWithExistingClasses } = await import('../src/core/stages/devTestStage.ts');
   const { synthesizeTestPackagesFromDeveloperOutput } = await import('../src/core/stages/coordinatorStage.ts');
@@ -1642,4 +1666,28 @@ test('reconcileTestPackagesWithExistingClasses & Coordinator resolve _Test namin
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
   }
+});
+
+test('requestMaxCyclesTestOverride prompts human approval and returns decision', async () => {
+  const { requestMaxCyclesTestOverride } = await import('../src/core/stages/devTestStage.ts');
+  let capturedTitle = '';
+  let capturedDesc = '';
+  const approveAdapter = {
+    requestApproval: async (title: string, desc: string) => {
+      capturedTitle = title;
+      capturedDesc = desc;
+      return true;
+    },
+  } as unknown as import('../src/core/hostAdapter.ts').IdeHostAdapter;
+
+  const approved = await requestMaxCyclesTestOverride(approveAdapter, 3, ['Assertion failed on line 42']);
+  assert.equal(approved, true);
+  assert.match(capturedTitle, /Override Test Failure.*3 Cycles/);
+  assert.match(capturedDesc, /Assertion failed on line 42/);
+
+  const rejectAdapter = {
+    requestApproval: async () => false,
+  } as unknown as import('../src/core/hostAdapter.ts').IdeHostAdapter;
+  const rejected = await requestMaxCyclesTestOverride(rejectAdapter, 3, ['Still failing']);
+  assert.equal(rejected, false);
 });

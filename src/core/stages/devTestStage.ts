@@ -272,6 +272,30 @@ async function apexClassExistsInWorkspace(workspaceRoot: string, className: stri
   return Boolean(await findExistingApexClassPath(workspaceRoot, className));
 }
 
+export async function requestMaxCyclesTestOverride(
+  adapter: PipelineContext['adapter'],
+  maxCycles: number,
+  summaryMsgs: string[]
+): Promise<boolean> {
+  const details = summaryMsgs
+    .slice(0, 12)
+    .map((e) => `- ${e}`)
+    .join('\n');
+
+  const description = [
+    `Development & Test validation did not pass after ${maxCycles} cycle(s):`,
+    '',
+    details || '- (No structured error details returned)',
+    '',
+    'Do you want to OVERRIDE these test/validation failures and continue to Code Review?',
+  ].join('\n');
+
+  return adapter.requestApproval(
+    `Override Test Failure (Max ${maxCycles} Cycles)?`,
+    description
+  );
+}
+
 /**
  * Resolves planned Apex test class names against files actually present on disk.
  * Drops non-existent planned class names and includes any `@IsTest` classes
@@ -892,15 +916,24 @@ export async function runDevTestValidationCycle(
     }
 
     if (cycle === maxCycles) {
-      const summaryMsgs = [
+      const summaryItems = [
         ...Array.from(repair.brokenDeveloperPackages.values()).flat(),
         ...Array.from(repair.brokenTestPackages.values()).flat(),
         ...repair.unmappedErrors,
         state.latestValidationResult?.rawErrorSummary ?? '',
-      ]
-        .filter(Boolean)
-        .join('\n- ');
-      throw new Error(`Development & Test validation did not pass after ${maxCycles} cycles:\n- ${summaryMsgs}`);
+      ].filter(Boolean);
+
+      const overridden = await requestMaxCyclesTestOverride(adapter, maxCycles, summaryItems);
+      if (overridden) {
+        adapter.streamText(
+          `\n> **Human Override Approved:** Continuing to Review despite test/validation failure(s) after ${maxCycles} cycle(s).\n`
+        );
+        return;
+      }
+
+      throw new Error(
+        `Development & Test validation did not pass after ${maxCycles} cycles:\n- ${summaryItems.join('\n- ')}`
+      );
     }
 
     if (repair.developerPackagesToRerun.length > 0) {
