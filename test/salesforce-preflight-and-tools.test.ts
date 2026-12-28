@@ -16,6 +16,7 @@ import { buildCodebaseFingerprint } from '../src/core/codebaseFingerprint';
 import { detectPostDeployFlags } from '../src/core/prHandoffPack';
 import { auditLwcBundleStaticQa } from '../src/tools/lwcBrowserVerifyTool';
 import { buildLocalDependencyGraph } from '../src/core/dependencyGraph';
+import { analyzeApexAst } from '../src/utils/apexAst';
 
 test('localMetadataPreflightGate catches Apex class filename mismatch and trigger syntax issues', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-preflight-test-'));
@@ -323,4 +324,17 @@ test('buildLocalDependencyGraph distinguishes Apex actionCalls from standard act
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('analyzeApexAst detects hardcoded Salesforce 15/18-char IDs outside comments', () => {
+  const apex = [
+    'public with sharing class IdCheck {',
+    "  // '0015g00000ABCDEFGH' in a comment should be ignored",
+    "  private static final Id RT_ID = '0125g0000012345AAA';",
+    "  private static final String ACCT_15 = '0015g00000AbCdE';",
+    '}',
+  ].join('\n');
+
+  const ast = analyzeApexAst(apex);
+  assert.deepEqual(ast.hardcodedIdLines, [3, 4]);
 });

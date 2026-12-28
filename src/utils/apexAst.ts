@@ -27,6 +27,7 @@ export interface ApexAstAnalysis {
   hasModernAssert: boolean;
   soqlInLoopLines: number[];
   dmlInLoopLines: number[];
+  hardcodedIdLines: number[];
   invocableMethods: InvocableMethodAnnotationInfo[];
 }
 
@@ -372,6 +373,23 @@ export function analyzeApexAst(source: string): ApexAstAnalysis {
     hasModernAssert,
     soqlInLoopLines: Array.from(soqlInLoopLines).sort((a, b) => a - b),
     dmlInLoopLines: Array.from(dmlInLoopLines).sort((a, b) => a - b),
+    hardcodedIdLines: detectHardcodedSalesforceIds(source),
     invocableMethods: extractInvocableMethods(source, stripped),
   };
+}
+
+const HARDCODED_SF_ID_LITERAL_REGEX =
+  /'(?:001|003|005|006|00D|00Q|00T|00U|00e|00N|012|01I|01t|500|701)[A-Za-z0-9]{12}(?:[A-Za-z0-9]{3})?'/g;
+
+function detectHardcodedSalesforceIds(rawSource: string): number[] {
+  // Replace comments with spaces (preserving newlines) so IDs in comments don't trigger
+  const noComments = rawSource
+    .replace(/\/\/[^\n\r]*/g, (m) => ' '.repeat(m.length))
+    .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\r\n]/g, ' '));
+  const lines = new Set<number>();
+  let match: RegExpExecArray | null;
+  while ((match = HARDCODED_SF_ID_LITERAL_REGEX.exec(noComments)) !== null) {
+    lines.add(lineNumberAt(noComments, match.index));
+  }
+  return Array.from(lines).sort((a, b) => a - b);
 }

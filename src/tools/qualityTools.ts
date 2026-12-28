@@ -576,6 +576,7 @@ export function createQualityToolsTool(
       return runConfiguredQualityTool(workspaceRoot, tool, {
         targetFiles,
         branch: defaultContext.branch,
+        sandbox: defaultContext.sandbox,
       });
     },
   };
