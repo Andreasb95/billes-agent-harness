@@ -609,7 +609,10 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
     }
 
     try {
-      await session.send({ prompt: turnPrompt });
+      await Promise.race([
+        session.send({ prompt: turnPrompt }),
+        idleWait.promise,
+      ]);
       await idleWait.promise;
       if (abortReasonError) {
         throw abortReasonError;
@@ -625,7 +628,10 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
         if (sessionKey) {
           activeSessions.delete(sessionKey);
         }
-        await session.disconnect().catch(() => {});
+        await Promise.race([
+          session.disconnect().catch(() => {}),
+          new Promise<void>((resolve) => setTimeout(resolve, 2_000)),
+        ]);
       }
     }
   }

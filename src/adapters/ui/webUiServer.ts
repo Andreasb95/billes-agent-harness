@@ -676,8 +676,14 @@ export async function startWebUiServer(
 
         try {
           const harnessConfig = await loadHarnessConfig(currentWorkspaceRoot).catch(() => undefined);
-          if (harnessConfig?.onePassword?.enabled) {
+          if (harnessConfig?.onePassword?.enabled && !activeAbortController.signal.aborted) {
             await hydrateOnePasswordSecrets(harnessConfig.onePassword, currentWorkspaceRoot).catch(() => {});
+          }
+          if (activeAbortController.signal.aborted) {
+            isRunning = false;
+            activeAbortController = undefined;
+            broadcast({ type: 'run_finished', success: false, aborted: true });
+            return;
           }
           const { usageTracker, providerCallbacks } = createRunTelemetryWiring(harnessConfig, broadcast);
 
@@ -722,11 +728,15 @@ export async function startWebUiServer(
               emitEvent: broadcast,
               completionDriver: provider,
               onFinished: async ({ activeRunSpecId, liveMoments }) => {
+                const wasAborted = activeAbortController?.signal.aborted ?? false;
                 isRunning = false;
                 activeAdapter = undefined;
                 activeAbortController = undefined;
-                await provider.dispose();
-                if (activeRunSpecId) {
+                await Promise.race([
+                  provider.dispose().catch(() => {}),
+                  new Promise<void>((resolve) => setTimeout(resolve, wasAborted ? 2_500 : 10_000)),
+                ]);
+                if (activeRunSpecId && !wasAborted) {
                   void runAsyncPostEvaluation(
                     currentWorkspaceRoot,
                     activeRunSpecId,
@@ -799,6 +809,20 @@ export async function startWebUiServer(
 
       if (method === 'POST' && urlPath === '/api/cancel') {
         if (isRunning && activeAbortController) {
+          if (activeAbortController.signal.aborted) {
+            // Second click while winding down: force-unlock UI state immediately
+            activeAdapter?.cancelAllGates();
+            isRunning = false;
+            activeAdapter = undefined;
+            activeAbortController = undefined;
+            broadcast({
+              type: 'run_finished',
+              success: false,
+              aborted: true,
+              error: 'Workflow force-stopped by user.',
+            });
+            return sendJson(res, 200, { cancelling: true, forced: true });
+          }
           activeAbortController.abort();
           activeAdapter?.cancelAllGates();
           broadcast({ type: 'status', message: 'Stopping workflow...', stageIndex: -1 });

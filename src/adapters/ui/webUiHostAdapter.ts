@@ -14,8 +14,11 @@ import {
 } from '../../core/hostAdapter';
 import { ContextWindowBreakdown } from '../../core/contextWindow';
 import { SpecSession } from '../../core/specStore';
+import { PipelineAbortedError } from '../../core/telemetry';
 import { WorkflowUsageSummary } from '../../core/usageTracker';
 import { GateRequestEvent, UiEvent } from './uiEvents';
+
+const ABORT_GATE_SENTINEL = Symbol('ABORT_GATE_SENTINEL');
 
 export type { UiEvent } from './uiEvents';
 
@@ -113,9 +116,17 @@ export class WebUiHostAdapter implements IdeHostAdapter {
   }
 
   requestApproval(title: string, description: string, options?: ApprovalOptions): Promise<boolean> {
+    if (this.signal?.aborted) {
+      return Promise.reject(new PipelineAbortedError('Workflow aborted by user.'));
+    }
     const gateId = `gate-${++this.gateCounter}`;
-    return new Promise<boolean>((resolve) => {
-      this.pendingGates.set(gateId, (val) => resolve(Boolean(val)));
+    return new Promise<boolean>((resolve, reject) => {
+      this.pendingGates.set(gateId, (val) => {
+        if (val === ABORT_GATE_SENTINEL || this.signal?.aborted) {
+          return reject(new PipelineAbortedError('Workflow aborted by user.'));
+        }
+        resolve(Boolean(val));
+      });
       const ev: GateRequestEvent = {
         type: 'gate_request',
         gateId,
@@ -129,10 +140,16 @@ export class WebUiHostAdapter implements IdeHostAdapter {
   }
 
   requestReviewGate(title: string, description: string, options?: ApprovalOptions): Promise<ReviewGateResult> {
+    if (this.signal?.aborted) {
+      return Promise.reject(new PipelineAbortedError('Workflow aborted by user.'));
+    }
     const gateId = `gate-${++this.gateCounter}`;
     const isDeployGate = options?.gateMeta?.isDeployGate;
-    return new Promise<ReviewGateResult>((resolve) => {
+    return new Promise<ReviewGateResult>((resolve, reject) => {
       this.pendingGates.set(gateId, (val) => {
+        if (val === ABORT_GATE_SENTINEL || this.signal?.aborted) {
+          return reject(new PipelineAbortedError('Workflow aborted by user.'));
+        }
         if (val && typeof val === 'object' && 'action' in val) {
           const obj = val as { action?: string; feedback?: string };
           if (obj.action === 'approve') {
@@ -161,9 +178,15 @@ export class WebUiHostAdapter implements IdeHostAdapter {
   }
 
   promptInput(title: string, prompt: string, options?: PromptInputOptions): Promise<string> {
+    if (this.signal?.aborted) {
+      return Promise.reject(new PipelineAbortedError('Workflow aborted by user.'));
+    }
     const gateId = `gate-${++this.gateCounter}`;
     return new Promise<string>((resolve, reject) => {
       this.pendingGates.set(gateId, (val) => {
+        if (val === ABORT_GATE_SENTINEL || this.signal?.aborted) {
+          return reject(new PipelineAbortedError('Workflow aborted by user.'));
+        }
         const str = typeof val === 'string' ? val.trim() : '';
         if (!str) {
           if (options?.defaultValue) {
@@ -201,9 +224,10 @@ export class WebUiHostAdapter implements IdeHostAdapter {
   }
 
   cancelAllGates(): void {
+    const sentinel = this.signal?.aborted ? ABORT_GATE_SENTINEL : false;
     for (const [gateId, resolver] of this.pendingGates) {
       this.emitEvent({ type: 'gate_resolved', gateId });
-      resolver(false);
+      resolver(sentinel);
     }
     this.pendingGates.clear();
   }

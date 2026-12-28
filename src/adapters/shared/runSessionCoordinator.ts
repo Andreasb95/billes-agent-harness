@@ -8,6 +8,7 @@ import { runFlowPipeline } from '../../core/harnessOrchestrator';
 import { AttachedContextFile, FlowMode, listSpecSessions } from '../../core/specStore';
 import { PipelineAbortedError } from '../../core/telemetry';
 import { UsageEventInput, UsageTracker } from '../../core/usageTracker';
+import { runWithProcessAbortSignal } from '../../utils/processRunner';
 import { createUnifiedLlmProvider } from '../../providers/providerFactory';
 import { McpClientManager } from '../mcp/mcpClient';
 import { UiEvent } from '../ui/uiEvents';
@@ -113,6 +114,17 @@ export function launchCoordinatedRun(
   const mcpStartPromise = Promise.race([
     mcpManager.start().catch(() => [] as ToolDefinition[]),
     new Promise<ToolDefinition[]>((resolve) => setTimeout(() => resolve([]), 10_000)),
+    new Promise<ToolDefinition[]>((_, reject) => {
+      if (opts.abortSignal.aborted) {
+        reject(new PipelineAbortedError('Workflow aborted by user.'));
+        return;
+      }
+      opts.abortSignal.addEventListener(
+        'abort',
+        () => reject(new PipelineAbortedError('Workflow aborted by user.')),
+        { once: true }
+      );
+    }),
   ]);
 
   const combinedExternalToolsProvider = (role?: SddRole): ToolDefinition[] => {
@@ -160,13 +172,15 @@ export function launchCoordinatedRun(
 
   const done = mcpStartPromise
     .then(() =>
-      runFlowPipeline(opts.featureRequest, wrappedAdapter, {
-        attachedFiles: opts.attachedFiles.length > 0 ? opts.attachedFiles : undefined,
-        resumeSpecId: opts.resumeSpecId,
-        resumeFrom: opts.resumeFrom,
-        flowMode: opts.flowMode,
-        agentRole: opts.agentRole,
-      })
+      runWithProcessAbortSignal(opts.abortSignal, () =>
+        runFlowPipeline(opts.featureRequest, wrappedAdapter, {
+          attachedFiles: opts.attachedFiles.length > 0 ? opts.attachedFiles : undefined,
+          resumeSpecId: opts.resumeSpecId,
+          resumeFrom: opts.resumeFrom,
+          flowMode: opts.flowMode,
+          agentRole: opts.agentRole,
+        })
+      )
     )
     .then(() => opts.emitEvent({ type: 'run_finished', success: true }))
     .catch((err: unknown) => {
@@ -179,7 +193,10 @@ export function launchCoordinatedRun(
       });
     })
     .finally(async () => {
-      await mcpManager.close().catch(() => {});
+      await Promise.race([
+        mcpManager.close().catch(() => {}),
+        new Promise<void>((resolve) => setTimeout(resolve, opts.abortSignal.aborted ? 2_000 : 10_000)),
+      ]);
       const specs = await listSpecSessions(opts.workspaceRoot).catch(() => []);
       opts.emitEvent({ type: 'specs_updated', specs });
       await opts.onFinished?.({

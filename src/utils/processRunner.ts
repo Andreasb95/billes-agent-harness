@@ -1,10 +1,49 @@
-import { execFile } from 'node:child_process';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { ChildProcess, execFile } from 'node:child_process';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { promisify } from 'node:util';
 import { z } from 'zod';
 
-const execFileAsync = promisify(execFile);
+const processAbortStorage = new AsyncLocalStorage<AbortSignal>();
+
+/**
+ * Runs an async operation with an active AbortSignal that automatically terminates
+ * any child processes spawned via `execLocalCommand` / `execSf` / `execGit`.
+ */
+export function runWithProcessAbortSignal<T>(signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T> {
+  if (!signal) {
+    return fn();
+  }
+  return processAbortStorage.run(signal, fn);
+}
+
+export function getActiveProcessAbortSignal(): AbortSignal | undefined {
+  return processAbortStorage.getStore();
+}
+
+function createAbortError(message = 'Workflow aborted by user.'): Error {
+  const err = new Error(message);
+  err.name = 'PipelineAbortedError';
+  return err;
+}
+
+function killProcessTree(child: ChildProcess): void {
+  const pid = child.pid;
+  if (!pid) {
+    try {
+      child.kill('SIGKILL');
+    } catch {}
+    return;
+  }
+  if (process.platform === 'win32') {
+    try {
+      execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true }, () => {});
+    } catch {}
+  }
+  try {
+    child.kill('SIGKILL');
+  } catch {}
+}
 
 export interface CommandResult {
   stdout: string;
@@ -109,14 +148,78 @@ async function resolveWindowsCommand(command: string): Promise<{ kind: 'direct' 
   return { kind: 'direct', path: command };
 }
 
+export interface ExecLocalOptions {
+  signal?: AbortSignal;
+  ignoreActiveAbortSignal?: boolean;
+}
+
+function execFileWithAbort(
+  file: string,
+  args: string[],
+  options: {
+    cwd: string;
+    env: NodeJS.ProcessEnv;
+    timeout: number;
+    maxBuffer: number;
+    windowsVerbatimArguments?: boolean;
+  },
+  signal?: AbortSignal
+): Promise<{ stdout: string; stderr: string }> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError());
+  }
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const child = execFile(file, args, options, (err, stdout, stderr) => {
+      if (settled) return;
+      settled = true;
+      if (signal && onAbort) {
+        signal.removeEventListener('abort', onAbort);
+      }
+      if (signal?.aborted) {
+        reject(createAbortError());
+        return;
+      }
+      if (err) {
+        const execErr = err as Error & { stdout?: string; stderr?: string };
+        execErr.stdout = stdout ?? execErr.stdout ?? '';
+        execErr.stderr = stderr ?? execErr.stderr ?? '';
+        reject(execErr);
+        return;
+      }
+      resolve({ stdout: stdout ?? '', stderr: stderr ?? '' });
+    });
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      killProcessTree(child);
+      reject(createAbortError());
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+}
+
 export async function execLocalCommand(
   command: string,
   args: string[],
   cwd: string,
   timeoutMs = 120_000,
-  extraEnv?: Record<string, string | undefined>
+  extraEnv?: Record<string, string | undefined>,
+  execOptions?: ExecLocalOptions
 ): Promise<CommandResult> {
   const env = extraEnv ? { ...process.env, ...extraEnv } : process.env;
+  const signal = execOptions?.ignoreActiveAbortSignal
+    ? execOptions.signal
+    : execOptions?.signal ?? getActiveProcessAbortSignal();
+
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
 
   try {
     if (process.platform === 'win32') {
@@ -124,33 +227,51 @@ export async function execLocalCommand(
       if (resolved.kind === 'cmd') {
         const comSpec = process.env.ComSpec || 'cmd.exe';
         const cmdLine = [escapeWindowsCmdArg(resolved.path), ...args.map(escapeWindowsCmdArg)].join(' ');
-        const { stdout, stderr } = await execFileAsync(comSpec, ['/d', '/s', '/c', `"${cmdLine}"`], {
+        const { stdout, stderr } = await execFileWithAbort(
+          comSpec,
+          ['/d', '/s', '/c', `"${cmdLine}"`],
+          {
+            cwd,
+            env,
+            timeout: timeoutMs,
+            maxBuffer: 10 * 1024 * 1024,
+            windowsVerbatimArguments: true,
+          },
+          signal
+        );
+        return { stdout, stderr, exitCode: 0 };
+      }
+
+      const { stdout, stderr } = await execFileWithAbort(
+        resolved.path,
+        args,
+        {
           cwd,
           env,
           timeout: timeoutMs,
           maxBuffer: 10 * 1024 * 1024,
-          windowsVerbatimArguments: true,
-        });
-        return { stdout, stderr, exitCode: 0 };
-      }
+        },
+        signal
+      );
+      return { stdout, stderr, exitCode: 0 };
+    }
 
-      const { stdout, stderr } = await execFileAsync(resolved.path, args, {
+    const { stdout, stderr } = await execFileWithAbort(
+      command,
+      args,
+      {
         cwd,
         env,
         timeout: timeoutMs,
         maxBuffer: 10 * 1024 * 1024,
-      });
-      return { stdout, stderr, exitCode: 0 };
-    }
-
-    const { stdout, stderr } = await execFileAsync(command, args, {
-      cwd,
-      env,
-      timeout: timeoutMs,
-      maxBuffer: 10 * 1024 * 1024,
-    });
+      },
+      signal
+    );
     return { stdout, stderr, exitCode: 0 };
   } catch (err: unknown) {
+    if (signal?.aborted || (err instanceof Error && err.name === 'PipelineAbortedError')) {
+      throw err instanceof Error && err.name === 'PipelineAbortedError' ? err : createAbortError();
+    }
     const execErr = err as {
       stdout?: string;
       stderr?: string;
@@ -201,7 +322,22 @@ export async function execSfDeploy(
   const timeoutMs = options?.timeoutMs ?? waitMinutes * 60_000 + 60_000;
   const fullArgs = args.includes('--wait') ? [...args] : [...args, '--wait', String(waitMinutes)];
 
-  const res = await execSf(fullArgs, cwd, timeoutMs);
+  let res: CommandResult;
+  try {
+    res = await execSf(fullArgs, cwd, timeoutMs);
+  } catch (err: unknown) {
+    if (err instanceof Error && err.name === 'PipelineAbortedError' && options?.targetOrg) {
+      void execLocalCommand(
+        'sf',
+        ['project', 'deploy', 'cancel', '--use-most-recent', '--target-org', options.targetOrg, '--json'],
+        cwd,
+        10_000,
+        SF_FAST_ENV,
+        { ignoreActiveAbortSignal: true }
+      ).catch(() => {});
+    }
+    throw err;
+  }
   const combined = `${res.stdout}\n${res.stderr}`;
   const timedOut =
     res.exitCode !== 0 &&

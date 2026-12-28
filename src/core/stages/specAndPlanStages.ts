@@ -12,7 +12,7 @@ import { loadSfdxProjectInfo } from '../../utils/sfdxProject';
 import { analyzeFeatureBlastRadius, formatBlastRadiusForPrompt } from '../dependencyGraph';
 import { ChatMessage } from '../hostAdapter';
 import { loadRoleReferences } from '../referenceLoader';
-import { wrapToolsWithTelemetry } from '../telemetry';
+import { PipelineAbortedError, wrapToolsWithTelemetry } from '../telemetry';
 import { PipelineContext, persistSession, runInteractiveJsonStage } from './pipelineHelpers';
 
 export async function resolveUnansweredOpenQuestions(
@@ -40,7 +40,10 @@ export async function resolveUnansweredOpenQuestions(
         }
       );
       q.selectedAnswer = answer?.trim() || q.recommendedAnswer;
-    } catch {
+    } catch (err: unknown) {
+      if (err instanceof PipelineAbortedError || ctx.adapter.signal?.aborted) {
+        throw err;
+      }
       q.selectedAnswer = q.recommendedAnswer;
     }
     changed = true;
