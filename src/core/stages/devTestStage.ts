@@ -10,6 +10,7 @@ import { runLwcBrowserQaGate } from '../../tools/lwcBrowserVerifyTool';
 import { createLwcJestTool } from '../../tools/lwcJestTool';
 import { loadSfdxProjectInfo } from '../../utils/sfdxProject';
 import { saveStepCheckpoint } from '../checkpointStore';
+import { buildLocalDependencyGraph, computeBlastRadius } from '../dependencyGraph';
 import { routeFailuresToPackages } from '../gates/errorRouter';
 import { runLocalMetadataPreflightGate } from '../gates/localMetadataPreflightGate';
 import { runSalesforceValidationGate, ValidationGateResult } from '../gates/salesforceValidationGate';
@@ -831,13 +832,33 @@ export async function runDevTestValidationCycle(
             `Skipped non-existent planned test class(es) not found in workspace: ${skippedNonExistent.join(', ')}\n`
           );
         }
-        const testSummary = resolvedTestClasses.length > 0 ? resolvedTestClasses.join(', ') : 'metadata only';
+
+        // Include any existing @IsTest classes in the repo that cover the worked-on classes/triggers
+        const combinedTestSet = new Set<string>(resolvedTestClasses);
+        try {
+          const depGraph = await buildLocalDependencyGraph(adapter.workspaceRoot);
+          const blast = computeBlastRadius(depGraph, existingWorkedFiles);
+          const extraImpacted = blast.impactedTestClasses.filter((cls) => !combinedTestSet.has(cls));
+          if (extraImpacted.length > 0) {
+            for (const cls of extraImpacted) {
+              combinedTestSet.add(cls);
+            }
+            adapter.streamText(
+              `Including impacted repository test class(es) for coverage verification: ${extraImpacted.join(', ')}\n`
+            );
+          }
+        } catch {
+          // Non-fatal: continue with resolvedTestClasses if dependency scan fails
+        }
+        const effectiveTestClasses = Array.from(combinedTestSet);
+
+        const testSummary = effectiveTestClasses.length > 0 ? effectiveTestClasses.join(', ') : 'metadata only';
         adapter.reportProgress(
           `Running deterministic Salesforce validation & Apex tests (${testSummary}) on "${state.devOrg}"...`
         );
         state.latestValidationResult = await runSalesforceValidationGate(adapter.workspaceRoot, state.devOrg, {
           sourceDirs: existingWorkedFiles,
-          testClasses: resolvedTestClasses.length > 0 ? resolvedTestClasses : undefined,
+          testClasses: effectiveTestClasses.length > 0 ? effectiveTestClasses : undefined,
           minCoveragePct: harnessConfig.validation.minApexCoveragePct,
           requiredApexClasses,
           requiredTriggerNames,

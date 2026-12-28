@@ -12,7 +12,7 @@
     "reviewRepairCycles": 2
   },
   "budgets": {
-    "maxToolCallsPerAgent": 40,
+    "maxToolCallsPerAgent": 100,
     "maxAgentTurns": 25
   },
   "context": {

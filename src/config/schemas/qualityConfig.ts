@@ -91,15 +91,15 @@ export const DEFAULT_RETRY_LIMITS = {
 } as const;
 
 export const BudgetsConfigSchema = z.object({
-  maxToolCallsPerAgent: z.number().int().min(1).max(1000).default(25),
+  maxToolCallsPerAgent: z.number().int().min(1).max(1000).default(100),
   maxCreditsPerRun: z.number().min(0).optional(),
   maxTokensPerRun: z.number().int().min(0).optional(),
-  maxAgentTurns: z.number().int().min(1).max(200).default(12),
+  maxAgentTurns: z.number().int().min(1).max(200).default(25),
 });
 
 export const DEFAULT_BUDGETS = {
-  maxToolCallsPerAgent: 25,
-  maxAgentTurns: 12,
+  maxToolCallsPerAgent: 100,
+  maxAgentTurns: 25,
 } as const;
 
 export const LlmProviderNameSchema = z.enum(['copilot', 'anthropic', 'openai', 'gemini']);
