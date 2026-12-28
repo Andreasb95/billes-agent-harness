@@ -1,5 +1,6 @@
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { SwarmPlan } from '../../config/schemas/swarmPlan';
 import {
@@ -108,16 +109,38 @@ export async function runBranchAndSandboxSyncStage(
 
     const useWorktrees = Boolean(adapter.useWorktrees || ctx.harnessConfig.git?.useWorktrees);
     if (useWorktrees) {
-      const worktreesBaseDir = ctx.harnessConfig.git?.worktreesDir ?? '.harness/worktrees';
-      const targetWtRel = path.join(worktreesBaseDir, session.id);
+      const configuredWorktreesDir = ctx.harnessConfig.git?.worktreesDir;
+      const isOneDrivePath = /[\\/]OneDrive/i.test(adapter.workspaceRoot);
+      const repoHash = crypto.createHash('sha256').update(adapter.workspaceRoot).digest('hex').slice(0, 10);
+      const tempWorktreePath = path.join(os.tmpdir(), 'billes-worktrees', repoHash, session.id);
+      const primaryWorktreePath =
+        isOneDrivePath && !configuredWorktreesDir
+          ? tempWorktreePath
+          : path.join(configuredWorktreesDir ?? '.harness/worktrees', session.id);
+
       adapter.reportProgress(
-        `Creating isolated Git worktree "${targetWtRel}" on branch "${featureBranch}" from "${baseBranch}"...`
+        `Creating isolated Git worktree "${primaryWorktreePath}" on branch "${featureBranch}" from "${baseBranch}"...`
       );
-      const wt = await createGitWorktree(adapter.workspaceRoot, {
-        worktreePath: targetWtRel,
-        baseBranch,
-        featureBranch,
-      });
+      let wt: { worktreePath: string; branch?: string };
+      try {
+        wt = await createGitWorktree(adapter.workspaceRoot, {
+          worktreePath: primaryWorktreePath,
+          baseBranch,
+          featureBranch,
+        });
+      } catch (firstErr) {
+        if (primaryWorktreePath === tempWorktreePath) {
+          throw firstErr;
+        }
+        adapter.streamText(
+          `\nRetrying Git worktree creation in temp directory due to workspace lock/error...\n`
+        );
+        wt = await createGitWorktree(adapter.workspaceRoot, {
+          worktreePath: tempWorktreePath,
+          baseBranch,
+          featureBranch,
+        });
+      }
       // Ensure untracked .agent/ skills or sfdx-project.json are mirrored into the worktree if needed
       for (const untrackedItem of ['sfdx-project.json', '.agent']) {
         const srcPath = path.join(adapter.workspaceRoot, untrackedItem);

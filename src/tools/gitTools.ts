@@ -218,9 +218,10 @@ export async function listGitWorktrees(workspaceRoot: string): Promise<GitWorktr
 
 export async function removeGitWorktree(workspaceRoot: string, worktreePath: string): Promise<void> {
   const absTarget = path.isAbsolute(worktreePath) ? worktreePath : path.resolve(workspaceRoot, worktreePath);
-  await execGit(['worktree', 'remove', '--force', absTarget], workspaceRoot).catch(() => {});
-  await fs.rm(absTarget, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => {});
-  await execGit(['worktree', 'prune'], workspaceRoot).catch(() => {});
+  await execGit(['worktree', 'prune'], workspaceRoot, 120_000).catch(() => {});
+  await execGit(['worktree', 'remove', '--force', absTarget], workspaceRoot, 120_000).catch(() => {});
+  await fs.rm(absTarget, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 }).catch(() => {});
+  await execGit(['worktree', 'prune'], workspaceRoot, 120_000).catch(() => {});
 }
 
 export interface WorktreeFileMergeResult {
@@ -317,31 +318,47 @@ export async function createGitWorktree(
     throw new Error(`Invalid feature branch name: "${featureBranch}".`);
   }
 
-  const absWorktree = path.isAbsolute(options.worktreePath)
+  let absWorktree = path.isAbsolute(options.worktreePath)
     ? options.worktreePath
     : path.resolve(workspaceRoot, options.worktreePath);
 
   await removeGitWorktree(workspaceRoot, absWorktree);
+  // If Windows/OneDrive kept a file lock in absWorktree so fs.rm couldn't remove it, pick a fresh sibling path
+  const stillExists = await fs
+    .access(absWorktree)
+    .then(() => true)
+    .catch(() => false);
+  if (stillExists) {
+    absWorktree = `${absWorktree}-${Date.now().toString(36)}`;
+  }
   await fs.mkdir(path.dirname(absWorktree), { recursive: true });
 
   let baseRef = baseBranch;
-  const localBase = await execGit(['rev-parse', '--verify', `refs/heads/${baseBranch}`], workspaceRoot);
+  const normalizedBase = baseBranch.replace(/^remotes\//, '');
+  const localBase = await execGit(['rev-parse', '--verify', `refs/heads/${normalizedBase}`], workspaceRoot);
   if (localBase.exitCode !== 0) {
-    const remoteBase = await execGit(['rev-parse', '--verify', `refs/remotes/origin/${baseBranch}`], workspaceRoot);
-    if (remoteBase.exitCode === 0) {
-      baseRef = `origin/${baseBranch}`;
+    const directRef = await execGit(['rev-parse', '--verify', normalizedBase], workspaceRoot);
+    if (directRef.exitCode === 0) {
+      baseRef = normalizedBase;
     } else {
-      const headVerify = await execGit(['rev-parse', '--verify', 'HEAD'], workspaceRoot);
-      if (headVerify.exitCode === 0) {
-        baseRef = 'HEAD';
+      const remoteBase = await execGit(['rev-parse', '--verify', `refs/remotes/origin/${normalizedBase}`], workspaceRoot);
+      if (remoteBase.exitCode === 0) {
+        baseRef = `origin/${normalizedBase}`;
       } else {
-        throw new Error(`Cannot create git worktree: repository at "${workspaceRoot}" has no commits on "${baseBranch}".`);
+        const headVerify = await execGit(['rev-parse', '--verify', 'HEAD'], workspaceRoot);
+        if (headVerify.exitCode === 0) {
+          baseRef = 'HEAD';
+        } else {
+          throw new Error(`Cannot create git worktree: repository at "${workspaceRoot}" has no commits on "${baseBranch}".`);
+        }
       }
     }
   }
 
+  const WORKTREE_ADD_TIMEOUT_MS = 300_000;
+
   if (detach || !featureBranch) {
-    const res = await execGit(['worktree', 'add', '--detach', absWorktree, baseRef], workspaceRoot);
+    const res = await execGit(['worktree', 'add', '--detach', absWorktree, baseRef], workspaceRoot, WORKTREE_ADD_TIMEOUT_MS);
     if (res.exitCode !== 0) {
       throw new Error(`Failed to create detached git worktree at "${absWorktree}": ${res.stderr || res.stdout}`);
     }
@@ -350,19 +367,19 @@ export async function createGitWorktree(
 
   const existingFeature = await execGit(['rev-parse', '--verify', `refs/heads/${featureBranch}`], workspaceRoot);
   if (existingFeature.exitCode === 0) {
-    const addExisting = await execGit(['worktree', 'add', absWorktree, featureBranch], workspaceRoot);
+    const addExisting = await execGit(['worktree', 'add', absWorktree, featureBranch], workspaceRoot, WORKTREE_ADD_TIMEOUT_MS);
     if (addExisting.exitCode === 0) {
       return { worktreePath: absWorktree, branch: featureBranch };
     }
     // If featureBranch is already checked out in the primary workspace, fall back to detached HEAD at featureBranch
-    const addDetached = await execGit(['worktree', 'add', '--detach', absWorktree, featureBranch], workspaceRoot);
+    const addDetached = await execGit(['worktree', 'add', '--detach', absWorktree, featureBranch], workspaceRoot, WORKTREE_ADD_TIMEOUT_MS);
     if (addDetached.exitCode !== 0) {
       throw new Error(`Failed to create git worktree for "${featureBranch}": ${addDetached.stderr || addDetached.stdout}`);
     }
     return { worktreePath: absWorktree, branch: featureBranch };
   }
 
-  const createRes = await execGit(['worktree', 'add', '-b', featureBranch, absWorktree, baseRef], workspaceRoot);
+  const createRes = await execGit(['worktree', 'add', '-b', featureBranch, absWorktree, baseRef], workspaceRoot, WORKTREE_ADD_TIMEOUT_MS);
   if (createRes.exitCode !== 0) {
     throw new Error(`Failed to create git worktree "${featureBranch}" at "${absWorktree}": ${createRes.stderr || createRes.stdout}`);
   }
