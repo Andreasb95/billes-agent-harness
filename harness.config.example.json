@@ -44,12 +44,41 @@
     "enforceLocalMetadataPreflight": true,
     "requireTriggerCoverage": true,
     "runLocalTestsOnMetadataChanges": false,
-    "ignoreUnrelatedValidationErrors": true
+    "ignoreUnrelatedValidationErrors": true,
+    "scopeToChangedAndBlastRadius": true,
+    "quarantine": {
+      "enabled": true,
+      "appliesTo": ["unit_test", "class_validation", "quality_gate"],
+      "verifyOnBaseBranch": true,
+      "maxQuarantinedFailures": 5,
+      "failClosedOnAmbiguity": true
+    }
+  },
+  "autonomy": {
+    "mode": "spec-to-pr",
+    "defaultBaseBranch": "main",
+    "autoApprovePlan": true,
+    "planGuardrails": {
+      "maxPackages": 6,
+      "maxFilesChanged": 25,
+      "protectedPaths": [
+        "src/self-healing/",
+        ".harness/",
+        ".github/workflows/"
+      ],
+      "blockDestructiveChanges": true
+    },
+    "maxDevRetries": 3,
+    "maxRunCostUsd": 5.0,
+    "onFailure": "open_draft_pr",
+    "autoCreatePr": true,
+    "skipDeployGate": true
   },
   "selfHealing": {
     "enabled": true,
     "minOccurrences": 2,
     "requireHumanApproval": true,
+    "delivery": "pull_request",
     "mutablePathPrefixes": [
       ".agent/skills/",
       ".agent/rules/"

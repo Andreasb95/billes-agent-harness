@@ -1,6 +1,7 @@
 import { ArchitectBrief } from '../../config/schemas/architectBrief';
 import { SwarmPlan } from '../../config/schemas/swarmPlan';
 import { runSalesforceValidationGate } from '../gates/salesforceValidationGate';
+import { isSpecToPrMode } from '../autonomy';
 import { BranchAndSyncResult } from './branchAndSyncStage';
 import { executeDeployManagerStage, pushAndOpenPullRequest, waitForDeployGateOrRevision } from './deployStage';
 import { DevTestCycleState, collectWorkedOnFiles, runDevTestValidationCycle } from './devTestStage';
@@ -58,7 +59,23 @@ export async function runReviewAndDeployStages(
       }
     }
 
-    const { prUrl, prCompareUrl } = await pushAndOpenPullRequest(ctx, brief, branchInfo, allModifiedFiles);
+    const autonomousMode = isSpecToPrMode(harnessConfig);
+    const shouldCreatePr = !autonomousMode || harnessConfig.autonomy.autoCreatePr;
+    const { prUrl, prCompareUrl } = shouldCreatePr
+      ? await pushAndOpenPullRequest(ctx, brief, branchInfo, allModifiedFiles)
+      : {};
+
+    if (autonomousMode && harnessConfig.autonomy.skipDeployGate) {
+      session.status = 'completed';
+      session.currentStage = 'completed';
+      await persistSession(adapter, session);
+      const prLink = prUrl ?? prCompareUrl ?? session.prUrl;
+      emitText(
+        `\n> **Autonomous \`spec-to-pr\` Run Complete:** ${prLink ? `Pull Request ready for human review: ${prLink}` : 'Branch pushed (deploy gate skipped).'}\n`
+      );
+      return;
+    }
+
     const gateOutcome = await waitForDeployGateOrRevision(ctx, plan, state, branchInfo, prUrl, prCompareUrl);
 
     if (gateOutcome === 'approve') {

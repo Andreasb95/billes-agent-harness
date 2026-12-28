@@ -102,6 +102,11 @@ export function buildPrHandoffPack(
     (r) => `- **${r.packageId}** (${r.passed ? 'PASSED' : 'FAILED'}): ${r.testsSummary}`
   );
 
+  const quarantinedLines = (session.quarantinedFailures ?? []).map(
+    (q) =>
+      `- **[${q.category ?? 'unit_test'}]** **\`${q.identifier ?? q.testName}\`** (\`${q.reason}\`): ${q.message} — *Evidence: ${q.evidence}*`
+  );
+
   const driftLines =
     session.driftedFiles && session.driftedFiles.length > 0
       ? session.driftedFiles.map((f) => `- \`${f}\` *(SHA-256 differed in shared sandbox vs Git base; synced before coding)*`)
@@ -137,6 +142,9 @@ export function buildPrHandoffPack(
     '### Salesforce Validation & Test Coverage',
     ...validationSection,
     ...(testerSummaryLines.length > 0 ? ['', '**Tester Package Reports:**', ...testerSummaryLines] : []),
+    ...(quarantinedLines.length > 0
+      ? ['', '### Quarantined Pre-Existing / Unrelated Validation Failures', ...quarantinedLines]
+      : []),
     '',
     '### Org Drift Report (Pre-Dev SHA-256 Check)',
     ...driftLines,

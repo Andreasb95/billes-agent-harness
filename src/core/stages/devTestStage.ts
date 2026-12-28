@@ -5,15 +5,20 @@ import { ArchitectBrief } from '../../config/schemas/architectBrief';
 import { DeveloperHandover } from '../../config/schemas/developerHandover';
 import { SwarmPlan, TestPackage, WorkPackage } from '../../config/schemas/swarmPlan';
 import { TesterDefect, TesterReport } from '../../config/schemas/testerReport';
-import { commitBranchChanges } from '../../tools/gitTools';
+import { commitBranchChanges, getChangedFilesBetweenBranches } from '../../tools/gitTools';
 import { runLwcBrowserQaGate } from '../../tools/lwcBrowserVerifyTool';
 import { createLwcJestTool } from '../../tools/lwcJestTool';
 import { loadSfdxProjectInfo } from '../../utils/sfdxProject';
 import { CheckpointFailureEntry, recordCheckpointFailures, saveStepCheckpoint } from '../checkpointStore';
+import { CircuitBreakerError, isSpecToPrMode } from '../autonomy';
 import { buildLocalDependencyGraph, computeBlastRadius } from '../dependencyGraph';
 import { routeFailuresToPackages } from '../gates/errorRouter';
 import { runLocalMetadataPreflightGate } from '../gates/localMetadataPreflightGate';
 import { runSalesforceValidationGate, ValidationGateResult } from '../gates/salesforceValidationGate';
+import {
+  evaluateValidationQuarantine,
+  verifyFailuresOnBaseBranch,
+} from '../gates/testImpactQuarantine';
 import { runDeveloperSwarm, runTesterSwarm, DeveloperWorktreeResult } from '../swarmScheduler';
 import { assertNotAborted } from '../telemetry';
 import { resolveDeveloperBlockers } from './blockerResolutionStage';
@@ -882,18 +887,21 @@ export async function runDevTestValidationCycle(
 
         // Include any existing @IsTest classes in the repo that directly cover the worked-on classes/triggers
         const combinedTestSet = new Set<string>(resolvedTestClasses);
+        let depGraph: Awaited<ReturnType<typeof buildLocalDependencyGraph>> | undefined;
         let extraImpacted: string[] = [];
         try {
-          const depGraph = await buildLocalDependencyGraph(adapter.workspaceRoot);
-          const blast = computeBlastRadius(depGraph, existingWorkedFiles);
-          extraImpacted = blast.impactedTestClasses.filter((cls) => !combinedTestSet.has(cls));
-          if (extraImpacted.length > 0) {
-            for (const cls of extraImpacted) {
-              combinedTestSet.add(cls);
+          depGraph = await buildLocalDependencyGraph(adapter.workspaceRoot);
+          if (harnessConfig.validation.scopeToChangedAndBlastRadius ?? true) {
+            const blast = computeBlastRadius(depGraph, existingWorkedFiles);
+            extraImpacted = blast.impactedTestClasses.filter((cls) => !combinedTestSet.has(cls));
+            if (extraImpacted.length > 0) {
+              for (const cls of extraImpacted) {
+                combinedTestSet.add(cls);
+              }
+              adapter.streamText(
+                `Including impacted repository test class(es) for coverage verification: ${extraImpacted.join(', ')}\n`
+              );
             }
-            adapter.streamText(
-              `Including impacted repository test class(es) for coverage verification: ${extraImpacted.join(', ')}\n`
-            );
           }
         } catch {
           // Non-fatal: continue with resolvedTestClasses if dependency scan fails
@@ -911,6 +919,126 @@ export async function runDevTestValidationCycle(
           requiredApexClasses,
           requiredTriggerNames,
         });
+
+        // Unified Diff-Aware Validation Impact Analysis & Pre-Existing Failure Quarantine
+        const quarantineCfg = harnessConfig.validation.quarantine;
+        if (
+          quarantineCfg?.enabled &&
+          !state.latestValidationResult.success &&
+          (state.latestValidationResult.testFailures.length > 0 ||
+            state.latestValidationResult.componentFailures.length > 0)
+        ) {
+          const gitChanged = session.baseBranch
+            ? await getChangedFilesBetweenBranches(adapter.workspaceRoot, session.baseBranch).catch(() => [])
+            : [];
+          const diffFiles = gitChanged.length > 0 ? gitChanged : existingWorkedFiles;
+          const newlyQuarantined: NonNullable<typeof session.quarantinedFailures> = [];
+
+          if (
+            quarantineCfg.appliesTo.includes('unit_test') &&
+            state.latestValidationResult.testFailures.length > 0
+          ) {
+            const testQ = await evaluateValidationQuarantine({
+              failures: state.latestValidationResult.testFailures.map((tf) => ({
+                ...tf,
+                category: 'unit_test' as const,
+              })),
+              changedFiles: diffFiles,
+              depGraph,
+              config: quarantineCfg,
+              defaultCategory: 'unit_test',
+              verifyBaseBranch:
+                quarantineCfg.verifyOnBaseBranch && session.baseBranch && state.devOrg
+                  ? (candidateTestNames) =>
+                      verifyFailuresOnBaseBranch({
+                        repoRoot: adapter.workspaceRoot,
+                        baseBranch: session.baseBranch!,
+                        testClasses: candidateTestNames,
+                        runBaseTests: async (wtPath, classes) => {
+                          const baseGate = await runSalesforceValidationGate(wtPath, state.devOrg!, {
+                            testClasses: classes,
+                          });
+                          return baseGate.testFailures.flatMap((tf) => [
+                            tf.className,
+                            `${tf.className}.${tf.methodName}`,
+                          ]);
+                        },
+                      })
+                  : undefined,
+            });
+            if (testQ.quarantined.length > 0) {
+              newlyQuarantined.push(...testQ.quarantined);
+              state.latestValidationResult.testFailures = testQ.blocking;
+            }
+          }
+
+          if (
+            quarantineCfg.appliesTo.includes('class_validation') &&
+            state.latestValidationResult.componentFailures.length > 0
+          ) {
+            const compCandidates = state.latestValidationResult.componentFailures.map((cf) => ({
+              raw: cf,
+              category: 'class_validation' as const,
+              filePath: cf.filePath,
+              className: cf.fullName,
+              ruleOrCode: cf.componentType,
+              message: cf.problem,
+            }));
+            const compQ = await evaluateValidationQuarantine({
+              failures: compCandidates,
+              changedFiles: diffFiles,
+              depGraph,
+              config: quarantineCfg,
+              defaultCategory: 'class_validation',
+              verifyBaseBranch:
+                quarantineCfg.verifyOnBaseBranch && session.baseBranch && state.devOrg
+                  ? (candidatePaths) =>
+                      verifyFailuresOnBaseBranch({
+                        repoRoot: adapter.workspaceRoot,
+                        baseBranch: session.baseBranch!,
+                        testClasses: candidatePaths,
+                        runBaseTests: async (wtPath, paths) => {
+                          const baseGate = await runSalesforceValidationGate(wtPath, state.devOrg!, {
+                            sourceDirs: paths,
+                          });
+                          return baseGate.componentFailures.flatMap((cf) =>
+                            [cf.filePath, cf.fullName].filter(Boolean)
+                          );
+                        },
+                      })
+                  : undefined,
+            });
+            if (compQ.quarantined.length > 0) {
+              newlyQuarantined.push(...compQ.quarantined);
+              state.latestValidationResult.componentFailures = compQ.blocking.map((b) => b.raw);
+            }
+          }
+
+          if (newlyQuarantined.length > 0) {
+            const existingMap = new Map(
+              (session.quarantinedFailures ?? []).map((q) => [q.identifier ?? q.testName, q])
+            );
+            for (const q of newlyQuarantined) {
+              existingMap.set(q.identifier, q);
+            }
+            session.quarantinedFailures = Array.from(existingMap.values());
+            await persistSession(adapter, session);
+
+            adapter.streamText(
+              `\n> **Quarantined ${newlyQuarantined.length} Pre-Existing / Unrelated Validation Failure(s):**\n${newlyQuarantined
+                .map((q) => `> - [${q.category}] \`${q.identifier}\` (${q.reason}): ${q.evidence}`)
+                .join('\n')}\n`
+            );
+
+            if (
+              state.latestValidationResult.componentFailures.length === 0 &&
+              state.latestValidationResult.testFailures.length === 0 &&
+              state.latestValidationResult.coverageWarnings.length === 0
+            ) {
+              state.latestValidationResult.success = true;
+            }
+          }
+        }
 
         // If validation failed because an extraImpacted pre-existing repo test class (not part of plan.testPackages)
         // failed compilation or assertions without any spec production class/trigger in its stacktrace,
@@ -1100,6 +1228,14 @@ export async function runDevTestValidationCycle(
         ...repair.unmappedErrors,
         state.latestValidationResult?.rawErrorSummary ?? '',
       ].filter(Boolean);
+
+      if (isSpecToPrMode(harnessConfig)) {
+        throw new CircuitBreakerError(
+          'MAX_DEV_RETRIES',
+          `Development & Test validation did not pass after ${maxCycles} cycles.`,
+          summaryItems
+        );
+      }
 
       const overridden = await requestMaxCyclesTestOverride(adapter, maxCycles, summaryItems);
       if (overridden) {

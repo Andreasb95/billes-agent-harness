@@ -130,6 +130,40 @@ export const OnePasswordConfigSchema = z.object({
   secrets: z.array(OnePasswordSecretRefSchema).default([]),
 });
 
+export const ValidationQuarantineCategorySchema = z.enum([
+  'unit_test',
+  'class_validation',
+  'quality_gate',
+]);
+export type ValidationQuarantineCategory = z.infer<typeof ValidationQuarantineCategorySchema>;
+
+export const ValidationQuarantineConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  appliesTo: z
+    .array(ValidationQuarantineCategorySchema)
+    .default(['unit_test', 'class_validation', 'quality_gate']),
+  verifyOnBaseBranch: z.boolean().default(true),
+  maxQuarantinedFailures: z.number().int().min(0).max(50).default(5),
+  failClosedOnAmbiguity: z.boolean().default(true),
+});
+
+export type ValidationQuarantineConfig = z.infer<typeof ValidationQuarantineConfigSchema>;
+export type TestQuarantineConfig = ValidationQuarantineConfig;
+
+export const DEFAULT_VALIDATION_QUARANTINE_CONFIG: {
+  enabled: boolean;
+  appliesTo: ValidationQuarantineCategory[];
+  verifyOnBaseBranch: boolean;
+  maxQuarantinedFailures: number;
+  failClosedOnAmbiguity: boolean;
+} = {
+  enabled: true,
+  appliesTo: ['unit_test', 'class_validation', 'quality_gate'],
+  verifyOnBaseBranch: true,
+  maxQuarantinedFailures: 5,
+  failClosedOnAmbiguity: true,
+};
+
 export const ValidationConfigSchema = z.object({
   minApexCoveragePct: z.number().int().min(0).max(100).default(75),
   enforceLwcJest: z.boolean().default(true),
@@ -138,6 +172,11 @@ export const ValidationConfigSchema = z.object({
   requireTriggerCoverage: z.boolean().default(true),
   runLocalTestsOnMetadataChanges: z.boolean().default(false),
   ignoreUnrelatedValidationErrors: z.boolean().default(true),
+  scopeToChangedAndBlastRadius: z.boolean().default(true),
+  quarantine: ValidationQuarantineConfigSchema.default({
+    ...DEFAULT_VALIDATION_QUARANTINE_CONFIG,
+    appliesTo: [...DEFAULT_VALIDATION_QUARANTINE_CONFIG.appliesTo],
+  }),
 });
 
 export const DEFAULT_VALIDATION_CONFIG = {
@@ -148,7 +187,12 @@ export const DEFAULT_VALIDATION_CONFIG = {
   requireTriggerCoverage: true,
   runLocalTestsOnMetadataChanges: false,
   ignoreUnrelatedValidationErrors: true,
-} as const;
+  scopeToChangedAndBlastRadius: true,
+  quarantine: {
+    ...DEFAULT_VALIDATION_QUARANTINE_CONFIG,
+    appliesTo: [...DEFAULT_VALIDATION_QUARANTINE_CONFIG.appliesTo],
+  },
+};
 
 export const ContextEngineeringConfigSchema = z.object({
   maxInlineToolResultChars: z.number().int().min(1000).max(200_000).default(12_000),
@@ -298,10 +342,14 @@ export const DEFAULT_IMMUTABLE_PATH_PREFIXES = [
   'model-routing.config.json',
 ] as const;
 
+export const SelfHealingDeliverySchema = z.enum(['proposal_file', 'pull_request']);
+export type SelfHealingDelivery = z.infer<typeof SelfHealingDeliverySchema>;
+
 export const SelfHealingConfigSchema = z.object({
   enabled: z.boolean().default(true),
   minOccurrences: z.number().int().min(1).max(100).default(2),
   requireHumanApproval: z.boolean().default(true),
+  delivery: SelfHealingDeliverySchema.default('proposal_file'),
   mutablePathPrefixes: z.array(z.string().min(1)).default([...DEFAULT_MUTABLE_PATH_PREFIXES]),
   immutablePathPrefixes: z.array(z.string().min(1)).default([...DEFAULT_IMMUTABLE_PATH_PREFIXES]),
   proposalTtlDays: z.number().int().min(1).max(365).optional(),
@@ -311,17 +359,75 @@ export const DEFAULT_SELF_HEALING_CONFIG: {
   enabled: boolean;
   minOccurrences: number;
   requireHumanApproval: boolean;
+  delivery: SelfHealingDelivery;
   mutablePathPrefixes: string[];
   immutablePathPrefixes: string[];
 } = {
   enabled: true,
   minOccurrences: 2,
   requireHumanApproval: true,
+  delivery: 'proposal_file',
   mutablePathPrefixes: [...DEFAULT_MUTABLE_PATH_PREFIXES],
   immutablePathPrefixes: [...DEFAULT_IMMUTABLE_PATH_PREFIXES],
 };
 
 export type SelfHealingConfig = z.infer<typeof SelfHealingConfigSchema>;
+
+export const AutonomyModeSchema = z.enum(['interactive', 'spec-to-pr']);
+export const AutonomyFailureActionSchema = z.enum(['open_draft_pr', 'abort']);
+
+export const DEFAULT_AUTONOMY_PROTECTED_PATHS = [
+  'src/self-healing/',
+  '.harness/',
+  '.github/workflows/',
+] as const;
+
+export const AutonomyPlanGuardrailsSchema = z.object({
+  maxPackages: z.number().int().min(1).max(50).default(6),
+  maxFilesChanged: z.number().int().min(1).max(500).default(25),
+  protectedPaths: z.array(z.string().min(1)).default([...DEFAULT_AUTONOMY_PROTECTED_PATHS]),
+  blockDestructiveChanges: z.boolean().default(true),
+});
+
+export const DEFAULT_AUTONOMY_PLAN_GUARDRAILS = {
+  maxPackages: 6,
+  maxFilesChanged: 25,
+  protectedPaths: [...DEFAULT_AUTONOMY_PROTECTED_PATHS],
+  blockDestructiveChanges: true,
+};
+
+export const AutonomyConfigSchema = z.object({
+  mode: AutonomyModeSchema.default('interactive'),
+  defaultBaseBranch: z.string().min(1).default('main'),
+  autoApprovePlan: z.boolean().default(true),
+  planGuardrails: AutonomyPlanGuardrailsSchema.default({
+    ...DEFAULT_AUTONOMY_PLAN_GUARDRAILS,
+    protectedPaths: [...DEFAULT_AUTONOMY_PROTECTED_PATHS],
+  }),
+  maxDevRetries: z.number().int().min(1).max(20).default(3),
+  maxRunCostUsd: z.number().min(0).max(1000).default(5.0),
+  onFailure: AutonomyFailureActionSchema.default('open_draft_pr'),
+  autoCreatePr: z.boolean().default(true),
+  skipDeployGate: z.boolean().default(true),
+});
+
+export const DEFAULT_AUTONOMY_CONFIG = {
+  mode: 'interactive' as const,
+  defaultBaseBranch: 'main',
+  autoApprovePlan: true,
+  planGuardrails: {
+    ...DEFAULT_AUTONOMY_PLAN_GUARDRAILS,
+    protectedPaths: [...DEFAULT_AUTONOMY_PROTECTED_PATHS],
+  },
+  maxDevRetries: 3,
+  maxRunCostUsd: 5.0,
+  onFailure: 'open_draft_pr' as const,
+  autoCreatePr: true,
+  skipDeployGate: true,
+};
+
+export type AutonomyPlanGuardrails = z.infer<typeof AutonomyPlanGuardrailsSchema>;
+export type AutonomyConfig = z.infer<typeof AutonomyConfigSchema>;
 
 export type FeaturesConfig = z.infer<typeof FeaturesConfigSchema>;
 export type AgentsConfig = z.infer<typeof AgentsConfigSchema>;
@@ -346,6 +452,13 @@ export const HarnessConfigSchema = z
     sandbox: CopilotSandboxConfigSchema.default({ ...DEFAULT_COPILOT_SANDBOX_CONFIG }),
     workspaceCommands: WorkspaceCommandsConfigSchema.optional(),
     agents: AgentsConfigSchema.optional(),
+    autonomy: AutonomyConfigSchema.default({
+      ...DEFAULT_AUTONOMY_CONFIG,
+      planGuardrails: {
+        ...DEFAULT_AUTONOMY_PLAN_GUARDRAILS,
+        protectedPaths: [...DEFAULT_AUTONOMY_PROTECTED_PATHS],
+      },
+    }),
     selfHealing: SelfHealingConfigSchema.default({ ...DEFAULT_SELF_HEALING_CONFIG }),
     reviewer: z
       .object({
@@ -466,6 +579,13 @@ export async function loadHarnessConfig(workspaceRoot: string): Promise<HarnessC
       swarm: { ...DEFAULT_SWARM_EXECUTION_CONFIG },
       validation: { ...DEFAULT_VALIDATION_CONFIG },
       sandbox: { ...DEFAULT_COPILOT_SANDBOX_CONFIG },
+      autonomy: {
+        ...DEFAULT_AUTONOMY_CONFIG,
+        planGuardrails: {
+          ...DEFAULT_AUTONOMY_PLAN_GUARDRAILS,
+          protectedPaths: [...DEFAULT_AUTONOMY_PROTECTED_PATHS],
+        },
+      },
       selfHealing: {
         ...DEFAULT_SELF_HEALING_CONFIG,
         mutablePathPrefixes: [...DEFAULT_SELF_HEALING_CONFIG.mutablePathPrefixes],
@@ -540,6 +660,13 @@ export function getDefaultHarnessConfig(): HarnessConfig {
     swarm: { ...DEFAULT_SWARM_EXECUTION_CONFIG },
     validation: { ...DEFAULT_VALIDATION_CONFIG },
     sandbox: { ...DEFAULT_COPILOT_SANDBOX_CONFIG },
+    autonomy: {
+      ...DEFAULT_AUTONOMY_CONFIG,
+      planGuardrails: {
+        ...DEFAULT_AUTONOMY_PLAN_GUARDRAILS,
+        protectedPaths: [...DEFAULT_AUTONOMY_PROTECTED_PATHS],
+      },
+    },
     selfHealing: {
       ...DEFAULT_SELF_HEALING_CONFIG,
       mutablePathPrefixes: [...DEFAULT_SELF_HEALING_CONFIG.mutablePathPrefixes],

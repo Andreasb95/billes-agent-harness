@@ -55,6 +55,8 @@ export interface StagedProposalRecord {
   verdict: ValidationVerdict;
   status: 'pending_review';
   stagedAt: string;
+  branchName?: string;
+  prUrl?: string;
 }
 
 export interface SelfHealingPassOptions {
@@ -75,5 +77,7 @@ export interface SelfHealingPassResult {
     proposal: HealingProposal | null;
     verdict?: ValidationVerdict;
     stagedPath?: string;
+    branchName?: string;
+    prUrl?: string;
   }>;
 }

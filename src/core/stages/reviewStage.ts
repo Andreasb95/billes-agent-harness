@@ -5,12 +5,18 @@ import { QualityToolConfig } from '../../config/schemas/qualityConfig';
 import { ReviewVerdict, ReviewVerdictSchema } from '../../config/schemas/reviewVerdict';
 import { SwarmPlan, TestPackage, WorkPackage } from '../../config/schemas/swarmPlan';
 import { wrapToolsWithBudget } from '../../providers/llmDecorators';
-import { createGitDiffTool } from '../../tools/gitTools';
+import { createGitDiffTool, getChangedFilesBetweenBranches } from '../../tools/gitTools';
 import { createLwcBrowserVerifyTool } from '../../tools/lwcBrowserVerifyTool';
 import { createQualityToolsTool, runConfiguredQualityTool } from '../../tools/qualityTools';
 import { createScopedTools } from '../../tools/scopedFileTools';
 import { toCompactPromptSchemaJson } from '../../utils/processRunner';
 import { recordCheckpointFailures } from '../checkpointStore';
+import { buildLocalDependencyGraph } from '../dependencyGraph';
+import {
+  evaluateValidationQuarantine,
+  parseQualityToolFindings,
+  verifyFailuresOnBaseBranch,
+} from '../gates/testImpactQuarantine';
 import { SpecSession } from '../specStore';
 import { assertNotAborted, wrapToolsWithTelemetry } from '../telemetry';
 import { BranchAndSyncResult } from './branchAndSyncStage';
@@ -112,7 +118,78 @@ async function runAutoQualityTools(
     )
   );
 
-  for (const result of results) {
+  const quarantineCfg = ctx.harnessConfig.validation.quarantine;
+  const canQuarantineQuality =
+    quarantineCfg?.enabled && quarantineCfg.appliesTo.includes('quality_gate');
+  let depGraph: Awaited<ReturnType<typeof buildLocalDependencyGraph>> | undefined;
+  let diffFiles = allModifiedFiles;
+  if (canQuarantineQuality && results.some((r) => r.status === 'findings')) {
+    depGraph = await buildLocalDependencyGraph(adapter.workspaceRoot).catch(() => undefined);
+    const gitChanged = session.baseBranch
+      ? await getChangedFilesBetweenBranches(adapter.workspaceRoot, session.baseBranch).catch(() => [])
+      : [];
+    if (gitChanged.length > 0) {
+      diffFiles = gitChanged;
+    }
+  }
+
+  for (let i = 0; i < results.length; i++) {
+    let result = results[i];
+    const qTool = autoTools[i];
+
+    if (canQuarantineQuality && result.status === 'findings') {
+      const candidates = parseQualityToolFindings(result);
+      const qRes = await evaluateValidationQuarantine({
+        failures: candidates,
+        changedFiles: diffFiles,
+        depGraph,
+        config: quarantineCfg,
+        defaultCategory: 'quality_gate',
+        verifyBaseBranch:
+          quarantineCfg.verifyOnBaseBranch && session.baseBranch
+            ? (candidatePaths) =>
+                verifyFailuresOnBaseBranch({
+                  repoRoot: adapter.workspaceRoot,
+                  baseBranch: session.baseBranch!,
+                  testClasses: candidatePaths,
+                  runBaseTests: async (wtPath, paths) => {
+                    const baseRun = await runConfiguredQualityTool(wtPath, qTool, {
+                      targetFiles: paths,
+                      branch: session.baseBranch,
+                      sandbox: ctx.harnessConfig.sandbox,
+                    });
+                    return parseQualityToolFindings(baseRun)
+                      .flatMap((f) => [
+                        f.filePath,
+                        f.ruleOrCode && f.filePath ? `${f.ruleOrCode}@${f.filePath}` : undefined,
+                      ])
+                      .filter((s): s is string => Boolean(s));
+                  },
+                })
+            : undefined,
+      });
+
+      if (qRes.quarantined.length > 0) {
+        const existingMap = new Map(
+          (session.quarantinedFailures ?? []).map((q) => [q.identifier ?? q.testName, q])
+        );
+        for (const q of qRes.quarantined) {
+          existingMap.set(q.identifier, q);
+        }
+        session.quarantinedFailures = Array.from(existingMap.values());
+        adapter.streamText(
+          `  - Quarantined ${qRes.quarantined.length} pre-existing \`${result.toolId}\` finding(s).\n`
+        );
+        if (qRes.blocking.length === 0) {
+          result = {
+            ...result,
+            status: 'passed',
+            summary: `${result.summary} (${qRes.quarantined.length} pre-existing finding(s) quarantined)`,
+          };
+        }
+      }
+    }
+
     summaries.push({
       id: result.toolId,
       name: result.name,

@@ -546,6 +546,7 @@ export async function createOrGetPullRequest(
     baseBranch?: string;
     title: string;
     body: string;
+    draft?: boolean;
   }
 ): Promise<PullRequestResult> {
   const remoteRes = await execGit(['remote', 'get-url', 'origin'], workspaceRoot);
@@ -571,6 +572,9 @@ export async function createOrGetPullRequest(
   }
 
   const args = ['pr', 'create', '--head', options.headBranch, '--title', options.title, '--body', options.body];
+  if (options.draft) {
+    args.push('--draft');
+  }
   if (options.baseBranch && options.baseBranch !== options.headBranch) {
     args.push('--base', options.baseBranch);
   }

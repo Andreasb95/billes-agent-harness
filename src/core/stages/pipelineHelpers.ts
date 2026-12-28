@@ -653,6 +653,8 @@ export interface InteractiveJsonStageOptions<T> {
   gateMeta?: GateMeta;
   existingValue?: T;
   isAlreadyApproved?: boolean;
+  autoApprove?: boolean;
+  beforeAutoApprove?: (value: T) => Promise<void> | void;
   onGenerated: (value: T) => Promise<void>;
   onApproved: () => Promise<void>;
   onCancelledMessage: string;
@@ -690,6 +692,14 @@ export async function runInteractiveJsonStage<T>(opts: InteractiveJsonStageOptio
         { role: opts.role }
       );
       await opts.onGenerated(current);
+    }
+
+    if (opts.autoApprove) {
+      if (opts.beforeAutoApprove) {
+        await opts.beforeAutoApprove(current);
+      }
+      await opts.onApproved();
+      return current;
     }
 
     const decision = await askReviewGate(adapter, opts.gateTitle, opts.gateDescription, opts.gateMeta);

@@ -15,6 +15,7 @@ import {
   listAuthenticatedOrgs,
 } from '../../tools/sfCliTool';
 import { retrieveExistingFilesFromSharedSandbox } from '../gates/sharedSandboxRetrieveGate';
+import { isSpecToPrMode } from '../autonomy';
 import { PipelineContext, STAGE_ORDER, persistSession } from './pipelineHelpers';
 
 const SKIP_ORG_CHOICE = 'Skip org validation (offline workspace mode)';
@@ -55,8 +56,18 @@ export async function runBranchAndSandboxSyncStage(
     if (baseBranch && branches.length > 0 && !branches.includes(baseBranch)) {
       baseBranch = undefined;
     }
+    const autonomousMode = isSpecToPrMode(ctx.harnessConfig);
     if (!baseBranch) {
-      if (branches.length === 0) {
+      if (autonomousMode) {
+        const preferredBase = ctx.harnessConfig.autonomy.defaultBaseBranch;
+        if (branches.length === 0) {
+          baseBranch = current ?? preferredBase ?? 'main';
+        } else if (branches.includes(preferredBase)) {
+          baseBranch = preferredBase;
+        } else {
+          baseBranch = current && branches.includes(current) ? current : branches[0];
+        }
+      } else if (branches.length === 0) {
         baseBranch = current ?? 'main';
       } else {
         baseBranch = await adapter.promptInput(
@@ -72,14 +83,16 @@ export async function runBranchAndSandboxSyncStage(
       }
     }
 
-    featureBranch = await adapter.promptInput(
-      'Confirm Feature Branch Name',
-      'Enter the name for the new feature branch:',
-      {
-        defaultValue: plan.suggestedBranchName,
-        requireHuman: true,
-      }
-    );
+    featureBranch = autonomousMode
+      ? plan.suggestedBranchName
+      : await adapter.promptInput(
+          'Confirm Feature Branch Name',
+          'Enter the name for the new feature branch:',
+          {
+            defaultValue: plan.suggestedBranchName,
+            requireHuman: true,
+          }
+        );
 
     const useWorktrees = Boolean(adapter.useWorktrees || ctx.harnessConfig.git?.useWorktrees);
     if (useWorktrees) {
@@ -142,22 +155,33 @@ export async function runBranchAndSandboxSyncStage(
       SKIP_ORG_CHOICE,
     ];
     if (orgStrategy === 'scratch-org' || nonProdOrgs.length > 0) {
-      const strategyLabel =
-        orgStrategy === 'scratch-org'
-          ? 'scratch org'
-          : orgStrategy === 'individual-sandbox'
-            ? 'individual sandbox'
-            : 'shared development sandbox';
-      const selection = await adapter.promptInput(
-        'Select Development Org',
-        `Select the ${strategyLabel} for retrieve/query/validate, or skip for offline mode:`,
-        {
-          choices,
-          defaultValue: orgStrategy === 'scratch-org' ? CREATE_SCRATCH_ORG_CHOICE : orgLabels[0] ?? SKIP_ORG_CHOICE,
-          allowCustom: true,
-          requireHuman: true,
-        }
-      );
+      const autonomousMode = isSpecToPrMode(ctx.harnessConfig);
+      let selection: string;
+      if (autonomousMode) {
+        selection =
+          orgStrategy === 'scratch-org'
+            ? CREATE_SCRATCH_ORG_CHOICE
+            : nonProdOrgs[0]
+              ? orgLabels[0]
+              : SKIP_ORG_CHOICE;
+      } else {
+        const strategyLabel =
+          orgStrategy === 'scratch-org'
+            ? 'scratch org'
+            : orgStrategy === 'individual-sandbox'
+              ? 'individual sandbox'
+              : 'shared development sandbox';
+        selection = await adapter.promptInput(
+          'Select Development Org',
+          `Select the ${strategyLabel} for retrieve/query/validate, or skip for offline mode:`,
+          {
+            choices,
+            defaultValue: orgStrategy === 'scratch-org' ? CREATE_SCRATCH_ORG_CHOICE : orgLabels[0] ?? SKIP_ORG_CHOICE,
+            allowCustom: true,
+            requireHuman: true,
+          }
+        );
+      }
       if (selection === CREATE_SCRATCH_ORG_CHOICE) {
         const alias = `billes-harness-${session.id.slice(0, 12)}`;
         adapter.reportProgress(`Creating ephemeral Scratch Org "${alias}"...`);

@@ -11,6 +11,7 @@ import { SwarmPlan } from '../config/schemas/swarmPlan';
 import { SystemDesignProposal } from '../config/schemas/systemDesignProposal';
 import { TesterReport } from '../config/schemas/testerReport';
 import type { FlowType } from './improvementStore';
+import type { QuarantinedTestFailure } from './gates/testImpactQuarantine';
 import type { RoutingDecision } from './modelRouter';
 import { WorkflowUsageSummary } from './usageTracker';
 
@@ -124,6 +125,7 @@ export interface SpecSession {
   validatedDeployJob?: ValidatedDeployJobRecord;
   developerHandovers?: DeveloperHandover[];
   testerReports?: TesterReport[];
+  quarantinedFailures?: QuarantinedTestFailure[];
   qualityResults?: QualityToolResultSummary[];
   reviewVerdict?: ReviewVerdict;
   reviewOverride?: ReviewOverrideRecord;

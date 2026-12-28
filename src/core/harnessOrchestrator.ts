@@ -3,6 +3,7 @@ import { loadHarnessConfig } from '../config/schemas/qualityConfig';
 import { removeGitWorktree } from '../tools/gitTools';
 import { deleteEphemeralScratchOrg } from '../tools/sfCliTool';
 import { saveStepCheckpoint } from './checkpointStore';
+import { assertRunCostWithinBudget, isSpecToPrMode, openDraftPrOnFailure } from './autonomy';
 import { runBuildOnTheGoFlow, runCompletedSpecContinuationChat } from './flows/buildOnTheGoFlow';
 import { runSystemDesignFlow } from './flows/systemDesignFlow';
 import { IdeHostAdapter } from './hostAdapter';
@@ -82,6 +83,17 @@ export async function runHarnessPipeline(
     routingProfile: options?.routingProfile,
   });
   const { session, harnessConfig } = ctx;
+  const autonomousMode = isSpecToPrMode(harnessConfig);
+  const maxRunCostUsd = harnessConfig.autonomy?.maxRunCostUsd ?? 0;
+  let latestUsage = undefined as Parameters<typeof assertRunCostWithinBudget>[0];
+  const origOnUsageUpdated = adapter.onUsageUpdated?.bind(adapter);
+  if (autonomousMode && maxRunCostUsd > 0) {
+    adapter.onUsageUpdated = (summary) => {
+      latestUsage = summary;
+      origOnUsageUpdated?.(summary);
+      assertRunCostWithinBudget(summary, maxRunCostUsd);
+    };
+  }
   const persistPrimarySession = async () => {
     const prevRoot = adapter.workspaceRoot;
     adapter.workspaceRoot = primaryWorkspaceRoot;
@@ -150,7 +162,13 @@ export async function runHarnessPipeline(
       }
     }
     if (STAGE_ORDER[session.currentStage] < STAGE_ORDER['review']) {
-      await runDevTestValidationCycle(ctx, brief, plan, devTestState, harnessConfig.retries.devTestCycles);
+      const devRetryLimit = autonomousMode
+        ? harnessConfig.autonomy.maxDevRetries
+        : harnessConfig.retries.devTestCycles;
+      await runDevTestValidationCycle(ctx, brief, plan, devTestState, devRetryLimit);
+      if (autonomousMode) {
+        assertRunCostWithinBudget(latestUsage, maxRunCostUsd);
+      }
       // Sync dynamically re-planned SwarmPlan if blocker resolution updated session.plan
       if (session.plan) {
         plan = session.plan;
@@ -175,9 +193,33 @@ export async function runHarnessPipeline(
     const isAborted = adapter.signal?.aborted || err instanceof PipelineAbortedError;
     session.status = isAborted ? 'aborted' : 'failed';
     session.lastError = err instanceof Error ? err.message : String(err);
+    if (
+      !isAborted &&
+      autonomousMode &&
+      harnessConfig.autonomy.onFailure === 'open_draft_pr' &&
+      session.briefApproved
+    ) {
+      const baseBranch =
+        session.baseBranch ?? adapter.baseBranch ?? harnessConfig.autonomy.defaultBaseBranch ?? 'main';
+      const draftRes = await openDraftPrOnFailure({
+        workspaceRoot: adapter.workspaceRoot,
+        session,
+        baseBranch,
+        error: err,
+      }).catch(() => undefined);
+      if (draftRes?.opened && (draftRes.prUrl || draftRes.compareUrl)) {
+        session.prUrl = draftRes.prUrl ?? draftRes.compareUrl;
+        adapter.streamText(
+          `\n> **Draft PR Opened on Failure:** ${draftRes.prUrl ?? draftRes.compareUrl}\n`
+        );
+      }
+    }
     await persistPrimarySession();
     throw err;
   } finally {
+    if (origOnUsageUpdated) {
+      adapter.onUsageUpdated = origOnUsageUpdated;
+    }
     if (session.worktreePath && harnessConfig.git?.cleanupWorktreeOnComplete !== false) {
       if (session.status === 'completed' || session.status === 'aborted') {
         await removeGitWorktree(primaryWorkspaceRoot, session.worktreePath).catch(() => {});

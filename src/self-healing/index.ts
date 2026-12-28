@@ -1,6 +1,7 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { DEFAULT_SELF_HEALING_CONFIG, loadHarnessConfig } from '../config/schemas/qualityConfig';
+import { deliverHealingProposalPr } from './delivery';
 import { detectRecurringFailures } from './detector';
 import { generateProposal } from './proposer';
 import type {
@@ -11,6 +12,7 @@ import type {
 import { assertDiffPathsAllowed, assertPathAllowed, validateProposalInWorktree } from './validator';
 
 export * from './types';
+export { deliverHealingProposalPr } from './delivery';
 export { detectRecurringFailures, hashFailureSignature, normalizeSignatureKey } from './detector';
 export { generateProposal } from './proposer';
 export {
@@ -71,9 +73,32 @@ export async function runSelfHealingPass(
     );
 
     let stagedPath: string | undefined;
+    let branchName: string | undefined;
+    let prUrl: string | undefined;
     if (verdict.approved) {
       proposalsApproved += 1;
       if (!options.dryRun) {
+        if (config.delivery === 'pull_request') {
+          const baseBranch = harnessCfg?.autonomy?.defaultBaseBranch ?? 'main';
+          options.onProgress?.(`Opening self-healing PR for ${proposal.proposalId} against "${baseBranch}"...`);
+          const deliveryRes = await deliverHealingProposalPr({
+            repoRoot: options.repoRoot,
+            proposal,
+            verdict,
+            signature,
+            baseBranch,
+            config,
+          }).catch((err: unknown) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            options.onProgress?.(`Self-healing PR delivery skipped: ${msg}`);
+            return undefined;
+          });
+          if (deliveryRes?.delivered) {
+            branchName = deliveryRes.branchName;
+            prUrl = deliveryRes.prUrl ?? deliveryRes.compareUrl;
+          }
+        }
+
         await fs.mkdir(proposalsDir, { recursive: true });
         stagedPath = path.join(proposalsDir, `${proposal.proposalId}.json`);
         const record: StagedProposalRecord = {
@@ -81,6 +106,8 @@ export async function runSelfHealingPass(
           verdict,
           status: 'pending_review',
           stagedAt: new Date().toISOString(),
+          ...(branchName ? { branchName } : {}),
+          ...(prUrl ? { prUrl } : {}),
         };
         await fs.writeFile(stagedPath, JSON.stringify(record, null, 2), 'utf-8');
         stagedFiles.push(stagedPath);
@@ -92,6 +119,8 @@ export async function runSelfHealingPass(
       proposal,
       verdict,
       ...(stagedPath ? { stagedPath } : {}),
+      ...(branchName ? { branchName } : {}),
+      ...(prUrl ? { prUrl } : {}),
     });
   }
 

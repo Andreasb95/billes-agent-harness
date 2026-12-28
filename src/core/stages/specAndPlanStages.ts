@@ -1,4 +1,5 @@
 import { ROLE_POLICIES, isToolAllowed, resolveEffectiveTier } from '../../config/agentPolicies';
+import { CircuitBreakerError, evaluatePlanGuardrails, isSpecToPrMode } from '../autonomy';
 import { ArchitectBrief, ArchitectBriefSchema } from '../../config/schemas/architectBrief';
 import { OpenQuestion } from '../../config/schemas/designDecisions';
 import { SwarmPlan, createSwarmPlanSchema } from '../../config/schemas/swarmPlan';
@@ -262,6 +263,20 @@ export async function runArchitectStage(
     gateDescription: 'Approve this architecture plan to proceed, or provide feedback for the Architect to revise it:',
     existingValue: session.plan,
     isAlreadyApproved: session.planApproved,
+    autoApprove: isSpecToPrMode(harnessConfig) && harnessConfig.autonomy.autoApprovePlan,
+    beforeAutoApprove: (generatedPlan) => {
+      const guardrailRes = evaluatePlanGuardrails(generatedPlan, harnessConfig.autonomy.planGuardrails);
+      if (!guardrailRes.passed) {
+        throw new CircuitBreakerError(
+          'PLAN_GUARDRAIL',
+          `Solution Architect plan violated autonomous plan guardrails (${guardrailRes.violations.length} violation(s)).`,
+          guardrailRes.violations
+        );
+      }
+      emitText(
+        `\n> **Autonomous Mode (\`spec-to-pr\`):** Plan passed guardrails (${guardrailRes.packageCount} package(s), ${guardrailRes.uniqueFilesCount} file(s)) and was auto-approved.\n`
+      );
+    },
     onGenerated: async (plan) => {
       session.plan = plan;
       await persistSession(adapter, session);
@@ -290,7 +305,16 @@ export async function runArchitectStage(
     },
     onApproved: async () => {
       if (session.plan?.openQuestions?.length) {
-        await resolveUnansweredOpenQuestions(ctx, 'Solution Architecture', session.plan.openQuestions);
+        if (isSpecToPrMode(harnessConfig)) {
+          for (const q of session.plan.openQuestions) {
+            if (!q.selectedAnswer) {
+              q.selectedAnswer = q.recommendedAnswer;
+              emitText(`- **Auto-Resolved Question (\`${q.id}\`):** ${q.question} -> **${q.selectedAnswer}**\n`);
+            }
+          }
+        } else {
+          await resolveUnansweredOpenQuestions(ctx, 'Solution Architecture', session.plan.openQuestions);
+        }
       }
       session.planApproved = true;
       session.currentStage = 'branch-and-sync';
