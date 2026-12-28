@@ -32,10 +32,21 @@ import {
   HarnessConfig,
   NavKey,
   RunTabKey,
+  AgentActivityItem,
   SpecSession,
   ToastItem,
   UiEvent,
 } from './types';
+
+function upsertAgentActivity(list: AgentActivityItem[], item: AgentActivityItem): AgentActivityItem[] {
+  const idx = list.findIndex((a) => a.id === item.id);
+  if (idx !== -1) {
+    const next = [...list];
+    next[idx] = item;
+    return next;
+  }
+  return [...list.slice(-199), item];
+}
 
 function createInitialState(): AppState {
   const attrTheme = typeof document !== 'undefined' ? document.documentElement.getAttribute('data-theme') : null;
@@ -353,20 +364,50 @@ export const App: React.FC = () => {
         case 'package_status': {
           const next = prev.packageStatuses.filter((p) => p.packageId !== ev.packageId);
           next.push(ev);
-          return { ...prev, packageStatuses: next };
+          const nextActivities = upsertAgentActivity(prev.agentActivities, {
+            id: `pkg-${ev.packageId}-${ev.cycle}`,
+            timestamp: new Date().toISOString(),
+            role: ev.kind,
+            packageId: ev.packageId,
+            kind: 'package',
+            status: ev.status === 'running' ? 'running' : ev.status === 'failed' ? 'error' : 'done',
+            title: `${ev.title} (${ev.status})`,
+            detail: ev.errorSummary,
+          });
+          return { ...prev, packageStatuses: next, agentActivities: nextActivities };
         }
         case 'tool_activity': {
           const idx = prev.toolActivities.findIndex((t) => t.id === ev.id);
           const nextTools = [...prev.toolActivities];
           if (idx !== -1) nextTools[idx] = ev;
           else nextTools.push(ev);
-          return { ...prev, toolActivities: nextTools };
+          const nextActivities = upsertAgentActivity(prev.agentActivities, {
+            id: `tool-${ev.id}`,
+            timestamp: ev.timestamp,
+            role: ev.role,
+            packageId: ev.packageId,
+            kind: 'tool',
+            status: ev.status,
+            title: ev.toolName,
+            detail: ev.summary,
+            durationMs: ev.durationMs,
+          });
+          return { ...prev, toolActivities: nextTools, agentActivities: nextActivities };
         }
         case 'model_used': {
           const key = `${ev.role}:${ev.packageId ?? ''}`;
           const nextModels = prev.modelUsages.filter((m) => `${m.role}:${m.packageId ?? ''}` !== key);
           nextModels.push(ev);
-          return { ...prev, modelUsages: nextModels };
+          const nextActivities = upsertAgentActivity(prev.agentActivities, {
+            id: `model-${ev.role}-${ev.packageId ?? ''}-${ev.timestamp}`,
+            timestamp: ev.timestamp,
+            role: ev.role,
+            packageId: ev.packageId,
+            kind: 'model',
+            status: 'done',
+            title: `Model: ${ev.model} (${ev.tier})`,
+          });
+          return { ...prev, modelUsages: nextModels, agentActivities: nextActivities };
         }
         case 'agent_activity':
           return {
