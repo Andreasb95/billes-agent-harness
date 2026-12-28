@@ -145,6 +145,183 @@ function injectOscillationEscalation(feedbackMap: Map<string, string[]>): void {
     feedbackMap.set(pkgId, [notice, ...list]);
   }
 }
+
+async function findExistingApexClassPath(
+  workspaceRoot: string,
+  className: string
+): Promise<{ className: string; relPath: string } | undefined> {
+  const targetFile = `${className}.cls`.toLowerCase();
+  const skipDirs = new Set(['node_modules', '.git', '.harness', 'dist', '.sfdx', '.sf']);
+
+  async function walk(dir: string): Promise<{ className: string; relPath: string } | undefined> {
+    let entries;
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true });
+    } catch {
+      return undefined;
+    }
+    for (const entry of entries) {
+      if (skipDirs.has(entry.name)) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        const hit = await walk(full);
+        if (hit) return hit;
+      } else if (entry.isFile() && entry.name.toLowerCase() === targetFile) {
+        return {
+          className: entry.name.slice(0, -4),
+          relPath: path.relative(workspaceRoot, full).replace(/\\/g, '/'),
+        };
+      }
+    }
+    return undefined;
+  }
+
+  return walk(workspaceRoot);
+}
+
+async function findEquivalentExistingTestClass(
+  workspaceRoot: string,
+  plannedName: string
+): Promise<{ className: string; relPath: string } | undefined> {
+  const exact = await findExistingApexClassPath(workspaceRoot, plannedName);
+  if (exact) return exact;
+
+  const base = plannedName
+    .replace(/_?Tests?$/i, '')
+    .replace(/^Test_?(?=[A-Za-z])/i, '');
+  if (!base || base === plannedName) return undefined;
+
+  for (const variant of [`${base}_Test`, `${base}Test`, `${base}Tests`, `${base}_Tests`, `Test${base}`, `Test_${base}`]) {
+    if (variant.toLowerCase() === plannedName.toLowerCase()) continue;
+    const hit = await findExistingApexClassPath(workspaceRoot, variant);
+    if (hit) return hit;
+  }
+
+  // General scan for arbitrary prefixes/suffixes (e.g. API_ConsentService_Test.cls, API_ConsentServiceTest.cls)
+  const compactBase = base.toLowerCase().replace(/_/g, '');
+  const skipDirs = new Set(['node_modules', '.git', '.harness', 'dist', '.sfdx', '.sf']);
+
+  async function walkFuzzy(dir: string): Promise<{ className: string; relPath: string } | undefined> {
+    let entries;
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true });
+    } catch {
+      return undefined;
+    }
+    for (const entry of entries) {
+      if (skipDirs.has(entry.name)) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        const hit = await walkFuzzy(full);
+        if (hit) return hit;
+      } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.cls')) {
+        const clsName = entry.name.slice(0, -4);
+        const compact = clsName.toLowerCase().replace(/_/g, '');
+        if (compact !== compactBase && compact.includes('test') && compact.includes(compactBase)) {
+          return {
+            className: clsName,
+            relPath: path.relative(workspaceRoot, full).replace(/\\/g, '/'),
+          };
+        }
+      }
+    }
+    return undefined;
+  }
+
+  return walkFuzzy(workspaceRoot);
+}
+
+/**
+ * Reconciles planned TestPackage testClassNames & allowedFiles with existing test classes on disk
+ * (e.g. resolving `ConsentServiceTest` -> `ConsentService_Test` when `_Test` is used in the repo).
+ */
+export async function reconcileTestPackagesWithExistingClasses(
+  workspaceRoot: string,
+  testPackages: TestPackage[]
+): Promise<boolean> {
+  let changed = false;
+  for (const tp of testPackages) {
+    const updatedNames: string[] = [];
+    for (const rawName of tp.testClassNames) {
+      const hit = await findEquivalentExistingTestClass(workspaceRoot, rawName);
+      if (hit && hit.className !== rawName) {
+        changed = true;
+        updatedNames.push(hit.className);
+        const oldClsSuffix = `/${rawName}.cls`;
+        const oldMetaSuffix = `/${rawName}.cls-meta.xml`;
+        tp.allowedFiles = tp.allowedFiles.filter(
+          (f) => !f.replace(/\\/g, '/').endsWith(oldClsSuffix) && !f.replace(/\\/g, '/').endsWith(oldMetaSuffix)
+        );
+        if (!tp.allowedFiles.includes(hit.relPath)) {
+          tp.allowedFiles.push(hit.relPath);
+        }
+        const metaRel = `${hit.relPath}-meta.xml`;
+        if (!tp.allowedFiles.includes(metaRel)) {
+          tp.allowedFiles.push(metaRel);
+        }
+      } else {
+        updatedNames.push(rawName);
+      }
+    }
+    tp.testClassNames = Array.from(new Set(updatedNames));
+  }
+  return changed;
+}
+
+async function apexClassExistsInWorkspace(workspaceRoot: string, className: string): Promise<boolean> {
+  return Boolean(await findExistingApexClassPath(workspaceRoot, className));
+}
+
+/**
+ * Resolves planned Apex test class names against files actually present on disk.
+ * Drops non-existent planned class names and includes any `@IsTest` classes
+ * discovered in `workedFiles`.
+ */
+export async function resolveExistingApexTestClasses(
+  workspaceRoot: string,
+  plannedTestClasses: string[],
+  workedFiles: string[]
+): Promise<{ testClasses: string[]; skippedNonExistent: string[] }> {
+  const discoveredTestClasses = new Set<string>();
+  const workedClsByLower = new Map<string, string>();
+
+  for (const rel of workedFiles) {
+    const match = rel.replace(/\\/g, '/').match(/\/classes\/([A-Za-z0-9_]+)\.cls$/i);
+    if (!match) continue;
+    const className = match[1];
+    workedClsByLower.set(className.toLowerCase(), className);
+    try {
+      const content = await fs.readFile(path.resolve(workspaceRoot, rel), 'utf-8');
+      if (/@isTest\b|\btestMethod\b/i.test(content)) {
+        discoveredTestClasses.add(className);
+      }
+    } catch {
+      // Ignore unreadable files
+    }
+  }
+
+  const resolved = new Set<string>(discoveredTestClasses);
+  const skippedNonExistent: string[] = [];
+
+  for (const rawName of plannedTestClasses) {
+    const name = rawName.trim();
+    if (!name) continue;
+    if (workedClsByLower.has(name.toLowerCase())) {
+      resolved.add(workedClsByLower.get(name.toLowerCase())!);
+      continue;
+    }
+    if (await apexClassExistsInWorkspace(workspaceRoot, name)) {
+      resolved.add(name);
+    } else {
+      skippedNonExistent.push(name);
+    }
+  }
+
+  return {
+    testClasses: Array.from(resolved),
+    skippedNonExistent,
+  };
+}
 async function requestUnmappedValidationBypass(
   adapter: PipelineContext['adapter'],
   gateLabel: string,
@@ -446,11 +623,22 @@ export async function runDevTestValidationCycle(
         handovers: state.developerHandovers,
         workedFilesByPackage: state.developerWorkedFilesByPackage,
         packagePrefixes: sfdxInfo.packagePrefixes,
+        workspaceRoot: adapter.workspaceRoot,
       });
       if (synthesized.length > 0) {
         plan.testPackages = synthesized;
         session.plan = plan;
         state.activeTestPackages = synthesized;
+        await persistSession(adapter, session);
+      }
+    }
+
+    if (state.activeTestPackages.length > 0) {
+      const reconciled = await reconcileTestPackagesWithExistingClasses(
+        adapter.workspaceRoot,
+        state.activeTestPackages
+      );
+      if (reconciled) {
         await persistSession(adapter, session);
       }
     }
@@ -609,12 +797,23 @@ export async function runDevTestValidationCycle(
         adapter.streamText('No existing worked-on files found on disk — skipping Salesforce validation gate.\n');
         state.latestValidationResult = undefined;
       } else {
+        const { testClasses: resolvedTestClasses, skippedNonExistent } = await resolveExistingApexTestClasses(
+          adapter.workspaceRoot,
+          allTestClasses,
+          existingWorkedFiles
+        );
+        if (skippedNonExistent.length > 0) {
+          adapter.streamText(
+            `Skipped non-existent planned test class(es) not found in workspace: ${skippedNonExistent.join(', ')}\n`
+          );
+        }
+        const testSummary = resolvedTestClasses.length > 0 ? resolvedTestClasses.join(', ') : 'metadata only';
         adapter.reportProgress(
-          `Running deterministic Salesforce validation & Apex tests (${allTestClasses.join(', ')}) on "${state.devOrg}"...`
+          `Running deterministic Salesforce validation & Apex tests (${testSummary}) on "${state.devOrg}"...`
         );
         state.latestValidationResult = await runSalesforceValidationGate(adapter.workspaceRoot, state.devOrg, {
           sourceDirs: existingWorkedFiles,
-          testClasses: allTestClasses,
+          testClasses: resolvedTestClasses.length > 0 ? resolvedTestClasses : undefined,
           minCoveragePct: harnessConfig.validation.minApexCoveragePct,
           requiredApexClasses,
           requiredTriggerNames,

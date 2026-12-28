@@ -1529,3 +1529,117 @@ test('SwarmPlanSchema allows empty testPackages and Coordinator merges worktrees
     await fs.rm(wt2, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+test('resolveExistingApexTestClasses drops non-existent planned test classes and discovers @IsTest files', async () => {
+  const { resolveExistingApexTestClasses } = await import('../src/core/stages/devTestStage.ts');
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-resolve-tests-'));
+  try {
+    const classesDir = path.join(tmpRoot, 'force-app', 'main', 'default', 'classes');
+    await fs.mkdir(classesDir, { recursive: true });
+    await fs.writeFile(
+      path.join(classesDir, 'ActualServiceTest.cls'),
+      '@IsTest\nprivate class ActualServiceTest {\n  @IsTest static void testIt() {}\n}\n',
+      'utf-8'
+    );
+    await fs.writeFile(
+      path.join(classesDir, 'ActualService.cls'),
+      'public class ActualService {}\n',
+      'utf-8'
+    );
+
+    const res = await resolveExistingApexTestClasses(
+      tmpRoot,
+      ['MissingGhostTest', 'ActualServiceTest'],
+      [
+        'force-app/main/default/classes/ActualService.cls',
+        'force-app/main/default/classes/ActualServiceTest.cls',
+      ]
+    );
+    assert.deepEqual(res.testClasses, ['ActualServiceTest']);
+    assert.deepEqual(res.skippedNonExistent, ['MissingGhostTest']);
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test('reconcileTestPackagesWithExistingClasses & Coordinator resolve _Test naming convention (e.g. ConsentService_Test)', async () => {
+  const { reconcileTestPackagesWithExistingClasses } = await import('../src/core/stages/devTestStage.ts');
+  const { synthesizeTestPackagesFromDeveloperOutput } = await import('../src/core/stages/coordinatorStage.ts');
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-underscore-test-'));
+  try {
+    const classesDir = path.join(tmpRoot, 'force-app', 'main', 'default', 'classes');
+    await fs.mkdir(classesDir, { recursive: true });
+    await fs.writeFile(path.join(classesDir, 'ConsentService.cls'), 'public class ConsentService {}\n', 'utf-8');
+    await fs.writeFile(
+      path.join(classesDir, 'ConsentService_Test.cls'),
+      '@IsTest private class ConsentService_Test {}\n',
+      'utf-8'
+    );
+
+    const synthesized = synthesizeTestPackagesFromDeveloperOutput({
+      plan: {
+        complexity: 'low',
+        reasoning: 'test',
+        developerPackages: [
+          {
+            id: 'wp-consent',
+            title: 'Consent',
+            specialty: 'apex',
+            instructions: 'Update ConsentService',
+            allowedFiles: ['force-app/main/default/classes/ConsentService.cls'],
+            dependsOn: [],
+          },
+        ],
+        testPackages: [],
+      },
+      handovers: [],
+      workedFilesByPackage: new Map(),
+      workspaceRoot: tmpRoot,
+    });
+    assert.deepEqual(synthesized[0].testClassNames, ['ConsentService_Test']);
+    assert.ok(synthesized[0].allowedFiles.includes('force-app/main/default/classes/ConsentService_Test.cls'));
+
+    const planned = [
+      {
+        id: 'tp-consent',
+        title: 'Verify Consent',
+        instructions: 'Test ConsentService',
+        targetDeveloperPackages: ['wp-consent'],
+        testClassNames: ['ConsentServiceTest'],
+        allowedFiles: [
+          'force-app/main/default/classes/ConsentServiceTest.cls',
+          'force-app/main/default/classes/ConsentServiceTest.cls-meta.xml',
+        ],
+      },
+    ];
+    const changed = await reconcileTestPackagesWithExistingClasses(tmpRoot, planned);
+    assert.equal(changed, true);
+    assert.deepEqual(planned[0].testClassNames, ['ConsentService_Test']);
+    assert.ok(planned[0].allowedFiles.includes('force-app/main/default/classes/ConsentService_Test.cls'));
+    assert.ok(!planned[0].allowedFiles.includes('force-app/main/default/classes/ConsentServiceTest.cls'));
+
+    // Also verify arbitrary prefix like API_ConsentService_Test
+    await fs.rm(path.join(classesDir, 'ConsentService_Test.cls'));
+    await fs.writeFile(
+      path.join(classesDir, 'API_ConsentService_Test.cls'),
+      '@IsTest private class API_ConsentService_Test {}\n',
+      'utf-8'
+    );
+    const apiPlanned = [
+      {
+        id: 'tp-api',
+        title: 'Verify API Consent',
+        instructions: 'Test ConsentService',
+        targetDeveloperPackages: ['wp-consent'],
+        testClassNames: ['ConsentServiceTest'],
+        allowedFiles: ['force-app/main/default/classes/ConsentServiceTest.cls'],
+      },
+    ];
+    const apiChanged = await reconcileTestPackagesWithExistingClasses(tmpRoot, apiPlanned);
+    assert.equal(apiChanged, true);
+    assert.deepEqual(apiPlanned[0].testClassNames, ['API_ConsentService_Test']);
+    assert.ok(apiPlanned[0].allowedFiles.includes('force-app/main/default/classes/API_ConsentService_Test.cls'));
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});

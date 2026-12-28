@@ -1002,7 +1002,7 @@ async function runSingleTesterPackage(params: {
       : '';
 
   const orgContext = options.devOrg
-    ? `Connected Sandbox Org: ${options.devOrg} (Always inspect local workspace files first. Local Apex/metadata files not yet on the org are valid test targets — write complete unit tests against them and use sf_cli validate_with_tests / run_apex_tests when applicable).`
+    ? `Connected Sandbox Org: ${options.devOrg} (Always inspect local workspace files first. Local Apex/metadata files not yet on the org are valid test targets — write complete unit tests against them and use sf_cli validate_with_tests / run_apex_tests when applicable. If an allowed test file in ALLOWED FILES does not exist locally yet, it is a NEW test class to CREATE directly with write_project_file + companion -meta.xml — do NOT fail or abort because retrieving it from the org returns "not found").`
     : 'Offline Workspace Mode (no org connected; set cliValidationExecuted=false, write complete Apex tests, and set passed=true if all tests are written with no code defects — do NOT set passed=false solely because org compilation/execution is unavailable offline).';
 
   const testerSkills = Array.from(new Set([...policy.requiredSkills, ...policy.allowedOptionalSkills]));

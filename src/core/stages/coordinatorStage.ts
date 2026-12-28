@@ -1,3 +1,4 @@
+import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { DeveloperHandover } from '../../config/schemas/developerHandover';
 import { SwarmPlan, TestPackage, WorkPackage } from '../../config/schemas/swarmPlan';
@@ -70,11 +71,79 @@ function extractLwcTestFiles(files: string[]): string[] {
  * actual delivered files, and DeveloperHandover metadata when the Architect
  * deferred test planning (`plan.testPackages.length === 0`).
  */
+function resolvePreferredTestClassName(
+  workspaceRoot: string | undefined,
+  classesDir: string,
+  baseTargetName: string,
+  fallbackBaseName: string
+): string {
+  if (workspaceRoot) {
+    const absClassesDir = path.resolve(workspaceRoot, classesDir);
+    try {
+      const entries = fs.readdirSync(absClassesDir);
+      const clsFiles = entries.filter((e) => e.toLowerCase().endsWith('.cls'));
+      if (baseTargetName) {
+        const lowerBase = baseTargetName.toLowerCase();
+        const candidates = [
+          `${lowerBase}test.cls`,
+          `${lowerBase}_test.cls`,
+          `${lowerBase}tests.cls`,
+          `test${lowerBase}.cls`,
+          `test_${lowerBase}.cls`,
+        ];
+        for (const cand of candidates) {
+          const hit = clsFiles.find((f) => f.toLowerCase() === cand);
+          if (hit) {
+            return hit.slice(0, -4);
+          }
+        }
+
+        // General match for arbitrary prefixes/suffixes (e.g. API_ConsentService_Test.cls, Test_ConsentService.cls)
+        const compactBase = lowerBase.replace(/_/g, '');
+        const fuzzyFilenameHit = clsFiles.find((f) => {
+          const lower = f.toLowerCase();
+          if (lower === `${lowerBase}.cls`) return false;
+          const compact = lower.slice(0, -4).replace(/_/g, '');
+          return compact.includes('test') && compact.includes(compactBase);
+        });
+        if (fuzzyFilenameHit) {
+          return fuzzyFilenameHit.slice(0, -4);
+        }
+
+        // Content fallback: any @IsTest class in classesDir referencing the target class name
+        const targetRefRegex = new RegExp(`\\b${baseTargetName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
+        for (const f of clsFiles) {
+          if (f.toLowerCase() === `${lowerBase}.cls`) continue;
+          try {
+            const content = fs.readFileSync(path.join(absClassesDir, f), 'utf-8');
+            if (/@isTest\b|\btestMethod\b/i.test(content) && targetRefRegex.test(content)) {
+              return f.slice(0, -4);
+            }
+          } catch {
+            // Ignore unreadable files
+          }
+        }
+      }
+
+      // If no existing test file matches this target, respect the directory's dominant suffix convention (_Test vs Test)
+      const underscoreCount = clsFiles.filter((f) => /_tests?\.cls$/i.test(f)).length;
+      const camelCount = clsFiles.filter((f) => /[A-Za-z0-9]tests?\.cls$/i.test(f) && !/_tests?\.cls$/i.test(f)).length;
+      if (underscoreCount > camelCount && baseTargetName) {
+        return `${baseTargetName}_Test`;
+      }
+    } catch {
+      // Directory may not exist yet; fall back to default naming
+    }
+  }
+  return fallbackBaseName;
+}
+
 export function synthesizeTestPackagesFromDeveloperOutput(params: {
   plan: SwarmPlan;
   handovers: DeveloperHandover[];
   workedFilesByPackage: Map<string, Set<string>>;
   packagePrefixes?: string[];
+  workspaceRoot?: string;
 }): TestPackage[] {
   const { plan, handovers, workedFilesByPackage, packagePrefixes = ['force-app/'] } = params;
   const defaultPrefix = packagePrefixes[0] ?? 'force-app/';
@@ -101,9 +170,15 @@ export function synthesizeTestPackagesFromDeveloperOutput(params: {
     const lwcTests = extractLwcTestFiles(allPkgFiles);
     const classesDir = inferClassesDir(allPkgFiles, defaultPrefix);
 
-    const baseName = apexNames[0]
+    const fallbackBaseName = apexNames[0]
       ? `${apexNames[0]}Test`
       : `${toPascalIdentifier(pkg.id.replace(/^wp-/, ''))}Test`;
+    const baseName = resolvePreferredTestClassName(
+      params.workspaceRoot,
+      classesDir,
+      apexNames[0] ?? '',
+      fallbackBaseName
+    );
 
     let testClassName = baseName.slice(0, 40);
     let suffix = 2;
@@ -203,6 +278,7 @@ export async function coordinateDeveloperWorktrees(params: {
       handovers,
       workedFilesByPackage: state.developerWorkedFilesByPackage,
       packagePrefixes,
+      workspaceRoot: primaryWorkspaceRoot,
     });
     plan.testPackages = testPackages;
     state.activeTestPackages = testPackages;
