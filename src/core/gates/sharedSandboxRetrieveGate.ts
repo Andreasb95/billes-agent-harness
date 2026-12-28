@@ -65,6 +65,38 @@ export function inferMetadataComponentSpec(relFile: string): string | undefined 
   if (promptTpl) {
     return `GenAiPromptTemplate:${promptTpl[1]}`;
   }
+  const field = norm.match(/\/objects\/([A-Za-z0-9_]+)\/fields\/([A-Za-z0-9_]+)\.field-meta\.xml$/);
+  if (field) {
+    return `CustomField:${field[1]}.${field[2]}`;
+  }
+  const valRule = norm.match(/\/objects\/([A-Za-z0-9_]+)\/validationRules\/([A-Za-z0-9_]+)\.validationRule-meta\.xml$/);
+  if (valRule) {
+    return `ValidationRule:${valRule[1]}.${valRule[2]}`;
+  }
+  const customObj = norm.match(/\/objects\/([A-Za-z0-9_]+)\/([A-Za-z0-9_]+)\.object-meta\.xml$/);
+  if (customObj) {
+    return `CustomObject:${customObj[1]}`;
+  }
+  const cmdt = norm.match(/\/customMetadata\/([A-Za-z0-9_.]+)\.md-meta\.xml$/);
+  if (cmdt) {
+    return `CustomMetadata:${cmdt[1]}`;
+  }
+  const aura = norm.match(/\/aura\/([A-Za-z0-9_]+)\//);
+  if (aura) {
+    return `AuraDefinitionBundle:${aura[1]}`;
+  }
+  const staticRes = norm.match(/\/staticresources\/([A-Za-z0-9_]+)\.(?:resource|resource-meta\.xml)$/);
+  if (staticRes) {
+    return `StaticResource:${staticRes[1]}`;
+  }
+  const layout = norm.match(/\/layouts\/([^/]+)\.layout-meta\.xml$/);
+  if (layout) {
+    return `Layout:${layout[1]}`;
+  }
+  const flexiPage = norm.match(/\/flexipages\/([A-Za-z0-9_]+)\.flexipage-meta\.xml$/);
+  if (flexiPage) {
+    return `FlexiPage:${flexiPage[1]}`;
+  }
   return undefined;
 }
 

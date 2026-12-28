@@ -231,6 +231,179 @@ export function validateAgentforceXmlSemantics(
   return undefined;
 }
 
+const VALID_TRIGGER_EVENTS = new Set([
+  'before insert',
+  'after insert',
+  'before update',
+  'after update',
+  'before delete',
+  'after delete',
+  'after undelete',
+]);
+
+/**
+ * Semantic validator for core Salesforce XML metadata:
+ * LWC `.js-meta.xml`, Flows, CustomFields, ValidationRules, and PermissionSets.
+ */
+export function validateCoreSalesforceXmlSemantics(
+  relFile: string,
+  xml: string
+): { componentType: string; problem: string } | undefined {
+  const norm = relFile.replace(/\\/g, '/');
+
+  // LWC bundle metadata: .../lwc/<name>/<name>.js-meta.xml
+  if (/\/lwc\/[A-Za-z0-9_]+\/[A-Za-z0-9_]+\.js-meta\.xml$/i.test(norm)) {
+    if (!/<LightningComponentBundle[\s>]/i.test(xml)) {
+      return {
+        componentType: 'LightningComponentBundle',
+        problem: `Root <LightningComponentBundle> tag is missing in "${relFile}".`,
+      };
+    }
+    const hasTargets = /<targets>[\s\S]*?<target>[\s\S]*?<\/target>[\s\S]*?<\/targets>/i.test(xml);
+    if (hasTargets) {
+      const isExposed = extractXmlTagText(xml, 'isExposed');
+      if (isExposed?.toLowerCase() !== 'true') {
+        return {
+          componentType: 'LightningComponentBundle',
+          problem: `LWC "${relFile}" defines <targets> without <isExposed>true</isExposed>.`,
+        };
+      }
+    }
+    return undefined;
+  }
+
+  // Flow metadata
+  if (norm.endsWith('.flow-meta.xml')) {
+    if (!/<Flow[\s>]/i.test(xml)) {
+      return { componentType: 'Flow', problem: `Root <Flow> tag is missing in "${relFile}".` };
+    }
+    const status = extractXmlTagText(xml, 'status');
+    if (!status) {
+      return {
+        componentType: 'Flow',
+        problem: `Flow "${relFile}" is missing <status> (e.g. Active, Draft, Obsolete, InvalidDraft).`,
+      };
+    }
+    return undefined;
+  }
+
+  // CustomField metadata
+  if (norm.endsWith('.field-meta.xml')) {
+    if (!/<CustomField[\s>]/i.test(xml)) {
+      return { componentType: 'CustomField', problem: `Root <CustomField> tag is missing in "${relFile}".` };
+    }
+    const fieldType = extractXmlTagText(xml, 'type');
+    if (fieldType) {
+      const lowerType = fieldType.toLowerCase();
+      if (lowerType === 'lookup' || lowerType === 'masterdetail') {
+        if (!extractXmlTagText(xml, 'referenceTo') || !extractXmlTagText(xml, 'relationshipName')) {
+          return {
+            componentType: 'CustomField',
+            problem: `${fieldType} field "${relFile}" must define both <referenceTo> and <relationshipName>.`,
+          };
+        }
+      } else if (lowerType === 'picklist' || lowerType === 'multiselectpicklist') {
+        if (!/<valueSet[\s>]/i.test(xml) && !extractXmlTagText(xml, 'valueSetName')) {
+          return {
+            componentType: 'CustomField',
+            problem: `${fieldType} field "${relFile}" must define <valueSet> (or <valueSetName>).`,
+          };
+        }
+      } else if (lowerType === 'summary') {
+        if (
+          !extractXmlTagText(xml, 'summarizedField') ||
+          !extractXmlTagText(xml, 'summaryOperation') ||
+          !extractXmlTagText(xml, 'summaryForeignKey')
+        ) {
+          return {
+            componentType: 'CustomField',
+            problem: `Roll-Up Summary field "${relFile}" must define <summarizedField>, <summaryOperation>, and <summaryForeignKey>.`,
+          };
+        }
+      }
+    }
+    return undefined;
+  }
+
+  // ValidationRule metadata
+  if (norm.endsWith('.validationRule-meta.xml')) {
+    if (!/<ValidationRule[\s>]/i.test(xml)) {
+      return { componentType: 'ValidationRule', problem: `Root <ValidationRule> tag is missing in "${relFile}".` };
+    }
+    if (!extractXmlTagText(xml, 'errorConditionFormula')) {
+      return {
+        componentType: 'ValidationRule',
+        problem: `ValidationRule "${relFile}" is missing <errorConditionFormula>.`,
+      };
+    }
+    if (!extractXmlTagText(xml, 'errorMessage')) {
+      return {
+        componentType: 'ValidationRule',
+        problem: `ValidationRule "${relFile}" is missing <errorMessage>.`,
+      };
+    }
+    return undefined;
+  }
+
+  // PermissionSet metadata
+  if (norm.endsWith('.permissionset-meta.xml')) {
+    if (!/<PermissionSet[\s>]/i.test(xml)) {
+      return { componentType: 'PermissionSet', problem: `Root <PermissionSet> tag is missing in "${relFile}".` };
+    }
+    if (!extractXmlTagText(xml, 'label')) {
+      return { componentType: 'PermissionSet', problem: `PermissionSet "${relFile}" is missing a non-empty <label>.` };
+    }
+    return undefined;
+  }
+
+  return undefined;
+}
+
+/**
+ * Validates Apex trigger header syntax, filename match, and trigger event names.
+ */
+export function validateApexTriggerSyntax(
+  relFile: string,
+  source: string
+): { lineNumber?: number; problem: string } | undefined {
+  const expectedName = path.basename(relFile, '.trigger');
+  const ast = analyzeApexAst(source);
+  const stripped = ast.strippedSource;
+  const headerMatch = stripped.match(/\btrigger\s+([A-Za-z_][A-Za-z0-9_]*)\s+on\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)/i);
+  if (!headerMatch) {
+    return {
+      lineNumber: 1,
+      problem: `ApexTrigger "${relFile}" must declare \`trigger ${expectedName} on <SObject> (<events>)\`.`,
+    };
+  }
+  const actualName = headerMatch[1];
+  const lineNumber = 1 + countNewlines(stripped, 0, headerMatch.index ?? 0);
+  if (actualName.toLowerCase() !== expectedName.toLowerCase()) {
+    return {
+      lineNumber,
+      problem: `ApexTrigger name "${actualName}" does not match filename "${expectedName}.trigger".`,
+    };
+  }
+  const events = headerMatch[3]
+    .split(',')
+    .map((e) => e.trim().replace(/\s+/g, ' ').toLowerCase())
+    .filter(Boolean);
+  if (events.length === 0) {
+    return {
+      lineNumber,
+      problem: `ApexTrigger "${expectedName}" must specify at least one trigger event (e.g. before insert, after update).`,
+    };
+  }
+  const invalidEvent = events.find((e) => !VALID_TRIGGER_EVENTS.has(e));
+  if (invalidEvent) {
+    return {
+      lineNumber,
+      problem: `Invalid trigger event "${invalidEvent}" in "${expectedName}.trigger".`,
+    };
+  }
+  return undefined;
+}
+
 async function fileExistsOnDisk(fullPath: string): Promise<boolean> {
   try {
     const st = await fs.stat(fullPath);
@@ -284,24 +457,64 @@ export async function runLocalMetadataPreflightGate(
           fullName: path.basename(relFile),
           problem: agentforceIssue.problem,
         });
+        continue;
+      }
+
+      const coreXmlIssue = validateCoreSalesforceXmlSemantics(relFile, xml);
+      if (coreXmlIssue) {
+        failures.push({
+          filePath: relFile,
+          componentType: coreXmlIssue.componentType,
+          fullName: path.basename(relFile),
+          problem: coreXmlIssue.problem,
+        });
       }
       continue;
     }
 
-    // Validate @InvocableMethod(label='...' description='...') in Apex classes for Agentforce routing quality
+    // Validate Apex class filename match and @InvocableMethod(label='...' description='...')
     if (relFile.endsWith('.cls')) {
       const apexSource = await fs.readFile(fullPath, 'utf-8');
       const ast = analyzeApexAst(apexSource);
+      const expectedClassName = path.basename(relFile, '.cls');
+      const topLevelDecls = ast.classes.filter((c) => c.isTopLevel);
+      if (
+        topLevelDecls.length > 0 &&
+        !topLevelDecls.some((c) => c.name.toLowerCase() === expectedClassName.toLowerCase())
+      ) {
+        failures.push({
+          filePath: relFile,
+          componentType: 'ApexClass',
+          fullName: expectedClassName,
+          lineNumber: topLevelDecls[0].line,
+          problem: `Top-level Apex declaration "${topLevelDecls[0].name}" does not match filename "${expectedClassName}.cls".`,
+        });
+      }
       for (const inv of ast.invocableMethods) {
         if (!inv.label || !inv.description || inv.description.length < 10) {
           failures.push({
             filePath: relFile,
             componentType: 'ApexClass',
-            fullName: path.basename(relFile, '.cls'),
+            fullName: expectedClassName,
             lineNumber: inv.line,
             problem: `@InvocableMethod on line ${inv.line} must include both non-empty label='...' and rich description='...' (>= 10 chars) for deterministic Agentforce / Flow LLM action routing.`,
           });
         }
+      }
+    }
+
+    // Validate Apex trigger declaration, filename match, and trigger events
+    if (relFile.endsWith('.trigger')) {
+      const triggerSource = await fs.readFile(fullPath, 'utf-8');
+      const triggerIssue = validateApexTriggerSyntax(relFile, triggerSource);
+      if (triggerIssue) {
+        failures.push({
+          filePath: relFile,
+          componentType: 'ApexTrigger',
+          fullName: path.basename(relFile, '.trigger'),
+          lineNumber: triggerIssue.lineNumber,
+          problem: triggerIssue.problem,
+        });
       }
     }
 

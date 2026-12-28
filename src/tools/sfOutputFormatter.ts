@@ -164,6 +164,7 @@ export function compressDeployValidationResult(
     status?: number;
     message?: string;
     result?: {
+      id?: string;
       success?: boolean;
       status?: string;
       numberComponentErrors?: number;
@@ -211,6 +212,7 @@ export function compressDeployValidationResult(
   return {
     status: obj.status,
     message: obj.message,
+    ...(typeof r.id === 'string' && r.id ? { jobId: r.id } : {}),
     success: r.success,
     deployStatus: r.status,
     numberComponentErrors: r.numberComponentErrors ?? 0,

@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { SfCliOperation } from '../config/agentPolicies';
 import { ToolDefinition } from '../core/hostAdapter';
 import { execSf, execSfDeploy, toSchemaJson } from '../utils/processRunner';
+import { loadSfdxProjectInfo } from '../utils/sfdxProject';
 import { wrapUntrustedExternalContent } from '../utils/untrustedContent';
 import {
   ORG_ALIAS_REGEX,
@@ -334,14 +335,17 @@ export function createSfCliTool(
           const requestedPaths = [...(args.sourceDirs ?? []), ...(args.sourceDir ? [args.sourceDir] : [])];
           let retrieveDirs: string[];
           if (requestedPaths.length > 0) {
+            const sfdxInfo = await loadSfdxProjectInfo(workspaceRoot);
+            const blockedRoots = new Set<string>(['.']);
+            for (const pkgDir of sfdxInfo.packageDirs) {
+              const cleanPkg = pkgDir.replace(/\/+$/, '');
+              blockedRoots.add(cleanPkg);
+              blockedRoots.add(`${cleanPkg}/main`);
+              blockedRoots.add(`${cleanPkg}/main/default`);
+            }
             retrieveDirs = requestedPaths.map((p) => {
               const clean = sanitizeRelativeSourceDir(workspaceRoot, p).replace(/\/+$/, '');
-              if (
-                clean === '.' ||
-                clean === 'force-app' ||
-                clean === 'force-app/main' ||
-                clean === 'force-app/main/default'
-              ) {
+              if (blockedRoots.has(clean)) {
                 throw new Error(
                   `RETRIEVE BLOCKED: "${clean}" is too broad and causes 120s+ timeouts. Pass specific file or component paths via sourceDir/sourceDirs.`
                 );
@@ -395,12 +399,19 @@ export function createSfCliTool(
         }
 
         case 'soql_query': {
-          const query = args.query?.trim() ?? '';
-          if (!/^SELECT\s+/i.test(query)) {
+          const rawQuery = args.query?.trim() ?? '';
+          if (!/^SELECT\s+/i.test(rawQuery)) {
             throw new Error('soql_query requires a read-only SOQL query starting with SELECT.');
           }
+          const withoutStrings = rawQuery.replace(/'(?:\\.|[^'\\])*'/g, "''");
+          if (withoutStrings.includes(';')) {
+            throw new Error('soql_query rejects semicolons (only a single read-only SELECT statement is allowed).');
+          }
+          const hasLimit = /\bLIMIT\s+\d+\b/i.test(withoutStrings);
+          const hasAggregate = /\b(?:COUNT|SUM|AVG|MIN|MAX)\s*\(|\bGROUP\s+BY\b/i.test(withoutStrings);
+          const guardedQuery = !hasLimit && !hasAggregate ? `${rawQuery} LIMIT 200` : rawQuery;
           const res = await execSf(
-            ['data', 'query', '--query', query, '--target-org', targetOrg, '--json'],
+            ['data', 'query', '--query', guardedQuery, '--target-org', targetOrg, '--json'],
             workspaceRoot,
             90_000
           );
