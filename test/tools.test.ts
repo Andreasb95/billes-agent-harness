@@ -640,3 +640,21 @@ test('runSalesforceValidationGate refuses to fall back to force-app when sourceD
     /VALIDATION BLOCKED.*sourceDirs is required/
   );
 });
+
+test('sf_cli retrieve blocks broad force-app root retrieves and omitted sourceDir without scoped files', async () => {
+  const { createSfCliTool } = await import('../src/tools/sfCliTool.ts');
+  const tool = createSfCliTool(process.cwd(), ['retrieve'], { defaultOrg: 'dev-sandbox' });
+
+  await assert.rejects(
+    () => tool.execute({ operation: 'retrieve', sourceDir: 'force-app' }),
+    /RETRIEVE BLOCKED.*too broad/
+  );
+  await assert.rejects(
+    () => tool.execute({ operation: 'retrieve', sourceDir: 'force-app/main/default' }),
+    /RETRIEVE BLOCKED.*too broad/
+  );
+  await assert.rejects(
+    () => tool.execute({ operation: 'retrieve' }),
+    /RETRIEVE BLOCKED.*Provide specific file or component path/
+  );
+});

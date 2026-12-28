@@ -251,7 +251,7 @@ export function createSfCliTool(
 
   return {
     name: 'sf_cli',
-    description: `Execute permitted Salesforce CLI operations (${allowedOperations.join(', ')}) without performing actual deployments. Validation operations are strictly scoped to worked-on files (omit sourceDir/sourceDirs to validate all worked-on files).`,
+    description: `Execute permitted Salesforce CLI operations (${allowedOperations.join(', ')}) without performing actual deployments. Retrieve and validation operations are strictly scoped to specific files/components (broad "force-app" root retrieves are blocked; omit sourceDir/sourceDirs to target scoped worked-on files).`,
     inputSchema: toSchemaJson(SfCliInputSchema),
     execute: async (rawArgs) => {
       const args = SfCliInputSchema.parse(rawArgs);
@@ -268,14 +268,45 @@ export function createSfCliTool(
 
       switch (args.operation) {
         case 'retrieve': {
-          const sourceDir = sanitizeRelativeSourceDir(workspaceRoot, args.sourceDir ?? 'force-app');
-          const res = await execSf(
-            ['project', 'retrieve', 'start', '--source-dir', sourceDir, '--target-org', targetOrg, '--json'],
-            workspaceRoot,
-            120_000
-          );
+          const requestedPaths = [...(args.sourceDirs ?? []), ...(args.sourceDir ? [args.sourceDir] : [])];
+          let retrieveDirs: string[];
+          if (requestedPaths.length > 0) {
+            retrieveDirs = requestedPaths.map((p) => {
+              const clean = sanitizeRelativeSourceDir(workspaceRoot, p).replace(/\/+$/, '');
+              if (
+                clean === '.' ||
+                clean === 'force-app' ||
+                clean === 'force-app/main' ||
+                clean === 'force-app/main/default'
+              ) {
+                throw new Error(
+                  `RETRIEVE BLOCKED: "${clean}" is too broad and causes 120s+ timeouts. Pass specific file or component paths via sourceDir/sourceDirs.`
+                );
+              }
+              return clean;
+            });
+          } else if (options?.allowedValidateFiles && options.allowedValidateFiles.size > 0) {
+            retrieveDirs = Array.from(options.allowedValidateFiles).map((p) =>
+              sanitizeRelativeSourceDir(workspaceRoot, p)
+            );
+          } else {
+            throw new Error(
+              'RETRIEVE BLOCKED: Provide specific file or component path(s) via sourceDir or sourceDirs (omitting them is only allowed when package files are pre-scoped).'
+            );
+          }
+
+          const uniqueRetrieveDirs = Array.from(new Set(retrieveDirs));
+          const retrieveArgs = ['project', 'retrieve', 'start'];
+          for (const dir of uniqueRetrieveDirs) {
+            retrieveArgs.push('--source-dir', dir);
+          }
+          retrieveArgs.push('--target-org', targetOrg, '--json');
+
+          const res = await execSf(retrieveArgs, workspaceRoot, 120_000);
           if (res.exitCode === 0) {
-            await markPathAsRetrieved(workspaceRoot, sourceDir, options?.retrievedFiles);
+            for (const dir of uniqueRetrieveDirs) {
+              await markPathAsRetrieved(workspaceRoot, dir, options?.retrievedFiles);
+            }
           }
           const parsed = parseJsonOrText(res.stdout, res.stderr, res.exitCode) as {
             status?: number;

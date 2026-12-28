@@ -169,8 +169,17 @@ export async function execGit(args: string[], cwd: string, timeoutMs = 60_000): 
   return execLocalCommand('git', args, cwd, timeoutMs);
 }
 
+const SF_FAST_ENV: Record<string, string> = {
+  SF_DISABLE_AUTOUPDATE: 'true',
+  SFDX_DISABLE_AUTOUPDATE: 'true',
+  SF_SKIP_NEW_VERSION_CHECK: 'true',
+  SF_DISABLE_TELEMETRY: 'true',
+  SFDX_DISABLE_TELEMETRY: 'true',
+  SF_NO_COLOR: 'true',
+};
+
 export async function execSf(args: string[], cwd: string, timeoutMs = 180_000): Promise<CommandResult> {
-  return execLocalCommand('sf', args, cwd, timeoutMs);
+  return execLocalCommand('sf', args, cwd, timeoutMs, SF_FAST_ENV);
 }
 
 export interface ExecSfDeployOptions {
