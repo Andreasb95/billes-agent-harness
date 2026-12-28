@@ -18,7 +18,7 @@ import { UiEvent, WebUiHostAdapter } from '../src/adapters/ui/webUiHostAdapter.t
 import { runHarnessPipeline } from '../src/core/harnessOrchestrator.ts';
 import { saveSpecSession } from '../src/core/specStore.ts';
 import { loadLastWorkspaceRoot, startWebUiServer } from '../src/adapters/ui/webUiServer.ts';
-import { buildComparePrUrl, createFeatureBranch, getCurrentBranch } from '../src/tools/gitTools.ts';
+import { buildComparePrUrl, commitAndPushBranch, createFeatureBranch, getChangedFilesBetweenBranches, getCurrentBranch } from '../src/tools/gitTools.ts';
 import { execGit } from '../src/utils/processRunner.ts';
 import { ArchitectBriefSchema } from '../src/config/schemas/architectBrief.ts';
 import {
@@ -43,6 +43,7 @@ import { discoverSkills, indexRoleSkills, loadSkillContent, preloadRoleSkills } 
 import { createSpecId, listSpecSessions, loadSpecSession } from '../src/core/specStore.ts';
 import { createQualityToolsTool, runConfiguredQualityTool } from '../src/tools/qualityTools.ts';
 import { createScopedTools } from '../src/tools/scopedFileTools.ts';
+import { waitForDeployGateOrRevision } from '../src/core/stages/deployStage.ts';
 import {
   compressApexTestResult,
   compressDeployValidationResult,
@@ -871,4 +872,129 @@ test('getUiHtml renders interactive chat bar and WebUiHostAdapter forwards isInt
   assert.equal(adapter.resolveGate(gateEv.gateId, { action: 'revise', feedback: 'Follow up question' }), true);
   const res = await p;
   assert.deepEqual(res, { action: 'revise', feedback: 'Follow up question' });
+});
+
+test('waitForDeployGateOrRevision surfaces retry notice in modal description when no PR comments are found', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-deploy-gate-'));
+  try {
+    const descriptions: string[] = [];
+    let callCount = 0;
+
+    const session: any = {
+      id: 'spec-test-deploy-gate',
+      featureRequest: 'Test',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      status: 'running',
+      currentStage: 'deploy',
+      cycles: 0,
+      architectChatTurns: [],
+      developerReports: [],
+      testerReports: [],
+      attachedFiles: [],
+    };
+
+    const ctx: any = {
+      adapter: {
+        workspaceRoot: tmpDir,
+        streamText: () => {},
+        reportProgress: () => {},
+        requestApproval: async () => false,
+        promptInput: async () => '',
+        generateCompletion: async () => '',
+        requestReviewGate: async (_title: string, description: string) => {
+          descriptions.push(description);
+          callCount++;
+          if (callCount === 1) {
+            return { action: 'revise', feedback: '' };
+          }
+          return { action: 'revise', feedback: 'Please rename the field' };
+        },
+      },
+      session,
+      harnessConfig: HarnessConfigSchema.parse({}),
+      rolePrompts: {},
+      emitText: () => {},
+    };
+
+    const plan: any = {
+      architectureSummary: 'Summary',
+      suggestedBranchName: 'feat/test',
+      developerPackages: [
+        { id: 'dev-1', title: 'Dev 1', instructions: 'Do it', allowedFiles: ['force-app/main/default/classes/Foo.cls'], dependencies: [] },
+      ],
+      testPackages: [],
+    };
+
+    const state: any = {
+      activeDevPackages: plan.developerPackages,
+      activeTestPackages: [],
+      devFeedbackByPackage: new Map(),
+      testFeedbackByPackage: new Map(),
+      createdFiles: new Set(),
+      latestDeveloperReports: new Map(),
+      latestTesterReports: new Map(),
+    };
+
+    const outcome = await waitForDeployGateOrRevision(
+      ctx,
+      plan,
+      state,
+      { inGitRepo: false, retrievedFiles: new Set(), allPlannedFiles: [] }
+    );
+
+    assert.equal(outcome, 'revise');
+    assert.equal(descriptions.length, 2);
+    assert.ok(!descriptions[0].includes('No Git Pull Request is linked'));
+    assert.ok(descriptions[1].includes('No Git Pull Request is linked'));
+    assert.deepEqual(state.devFeedbackByPackage.get('dev-1'), ['[Human Reviewer Feedback]: Please rename the field']);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('commitAndPushBranch pushes detached HEAD commits to target branch and getChangedFilesBetweenBranches lists actual diff', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-git-push-'));
+  const bareOrigin = path.join(tmpDir, 'origin.git');
+  const workDir = path.join(tmpDir, 'work');
+  try {
+    await fs.mkdir(bareOrigin, { recursive: true });
+    await fs.mkdir(workDir, { recursive: true });
+    await execGit(['init', '--bare', bareOrigin], tmpDir);
+    await execGit(['init', '-b', 'main'], workDir);
+    await execGit(['config', 'user.email', 'test@example.com'], workDir);
+    await execGit(['config', 'user.name', 'Test User'], workDir);
+    await execGit(['remote', 'add', 'origin', bareOrigin], workDir);
+
+    await fs.writeFile(path.join(workDir, 'README.md'), 'init\n', 'utf-8');
+    await execGit(['add', 'README.md'], workDir);
+    await execGit(['commit', '-m', 'init'], workDir);
+    await execGit(['push', '-u', 'origin', 'main'], workDir);
+
+    // Create feature branch, then detach HEAD at main to simulate worktree detached fallback
+    await execGit(['branch', 'feat/detached-test'], workDir);
+    await execGit(['checkout', '--detach', 'main'], workDir);
+
+    await fs.mkdir(path.join(workDir, 'force-app', 'classes'), { recursive: true });
+    await fs.writeFile(path.join(workDir, 'force-app', 'classes', 'MyClass.cls'), 'public class MyClass {}', 'utf-8');
+
+    const pushRes = await commitAndPushBranch(
+      workDir,
+      'feat/detached-test',
+      'feat: add MyClass',
+      ['force-app/classes/MyClass.cls', 'force-app/classes/NonExistent.cls']
+    );
+
+    assert.equal(pushRes.committed, true);
+    assert.equal(pushRes.pushed, true);
+
+    const changed = await getChangedFilesBetweenBranches(workDir, 'main');
+    assert.deepEqual(changed, ['force-app/classes/MyClass.cls']);
+
+    // Verify origin/feat/detached-test actually received the commit
+    const lsRemote = await execGit(['ls-tree', '-r', '--name-only', 'origin/feat/detached-test'], workDir);
+    assert.ok(lsRemote.stdout.includes('force-app/classes/MyClass.cls'));
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });

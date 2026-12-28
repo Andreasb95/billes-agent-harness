@@ -395,10 +395,32 @@ export async function commitAndPushBranch(
   commitMessage: string,
   filesToStage: string[]
 ): Promise<GitPushResult> {
-  const stageTargets = filesToStage.length > 0 ? filesToStage : ['force-app'];
-  const addRes = await execGit(['add', '--', ...stageTargets], workspaceRoot);
-  if (addRes.exitCode !== 0) {
-    throw new Error(`git add failed: ${addRes.stderr || addRes.stdout}`);
+  const rawTargets = filesToStage.length > 0 ? filesToStage : ['force-app'];
+  const stageTargets: string[] = [];
+  for (const raw of rawTargets) {
+    const norm = raw.replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!norm) continue;
+    const abs = path.resolve(workspaceRoot, norm);
+    const existsOnDisk = await fs
+      .access(abs)
+      .then(() => true)
+      .catch(() => false);
+    if (existsOnDisk) {
+      stageTargets.push(norm);
+    } else {
+      // Include if tracked in Git (e.g. a deleted file)
+      const tracked = await execGit(['ls-files', '--error-unmatch', '--', norm], workspaceRoot);
+      if (tracked.exitCode === 0) {
+        stageTargets.push(norm);
+      }
+    }
+  }
+
+  if (stageTargets.length > 0) {
+    const addRes = await execGit(['add', '--', ...stageTargets], workspaceRoot);
+    if (addRes.exitCode !== 0) {
+      throw new Error(`git add failed: ${addRes.stderr || addRes.stdout}`);
+    }
   }
 
   const diffCheck = await execGit(['diff', '--cached', '--quiet'], workspaceRoot);
@@ -426,7 +448,13 @@ export async function commitAndPushBranch(
     };
   }
 
-  const pushRes = await execGit(['push', '-u', 'origin', branchName], workspaceRoot, 120_000);
+  const currentBranch = await getCurrentBranch(workspaceRoot);
+  const pushRefspec =
+    !currentBranch || currentBranch === 'HEAD' || currentBranch !== branchName
+      ? `HEAD:refs/heads/${branchName}`
+      : branchName;
+
+  const pushRes = await execGit(['push', '-u', 'origin', pushRefspec], workspaceRoot, 120_000);
   if (pushRes.exitCode !== 0) {
     return {
       committed,
@@ -442,6 +470,38 @@ export async function commitAndPushBranch(
     branch: branchName,
     message: `Committed and pushed branch "${branchName}" to origin.`,
   };
+}
+
+export async function getChangedFilesBetweenBranches(
+  workspaceRoot: string,
+  baseBranch?: string
+): Promise<string[]> {
+  let baseRef = baseBranch;
+  if (baseBranch) {
+    const localBase = await execGit(['rev-parse', '--verify', `refs/heads/${baseBranch}`], workspaceRoot);
+    if (localBase.exitCode !== 0) {
+      const remoteBase = await execGit(['rev-parse', '--verify', `refs/remotes/origin/${baseBranch}`], workspaceRoot);
+      if (remoteBase.exitCode === 0) {
+        baseRef = `origin/${baseBranch}`;
+      } else {
+        baseRef = undefined;
+      }
+    }
+  }
+
+  if (!baseRef) {
+    return [];
+  }
+
+  const diffRes = await execGit(['diff', '--name-only', `${baseRef}...HEAD`], workspaceRoot);
+  if (diffRes.exitCode !== 0) {
+    return [];
+  }
+
+  return diffRes.stdout
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
 }
 
 export function buildComparePrUrl(
@@ -542,10 +602,10 @@ export async function createOrGetPullRequest(
 
 export async function fetchPullRequestFeedback(
   workspaceRoot: string,
-  headBranch: string
+  prTarget: string
 ): Promise<{ prNumber?: number; comments: PullRequestComment[]; error?: string }> {
   const viewRes = await execGh(
-    ['pr', 'view', headBranch, '--json', 'number,comments,reviews'],
+    ['pr', 'view', prTarget, '--json', 'number,comments,reviews'],
     workspaceRoot
   );
   if (viewRes.exitCode !== 0) {
@@ -605,8 +665,10 @@ export async function fetchPullRequestFeedback(
   }
 
   if (prNumber) {
+    const repoMatch = /^https?:\/\/[^/]+\/([^/]+\/[^/]+)\/pull\/\d+/i.exec(prTarget.trim());
+    const repoSlug = repoMatch ? repoMatch[1] : '{owner}/{repo}';
     const inlineRes = await execGh(
-      ['api', `repos/{owner}/{repo}/pulls/${prNumber}/comments`],
+      ['api', '--paginate', `repos/${repoSlug}/pulls/${prNumber}/comments`],
       workspaceRoot
     );
     if (inlineRes.exitCode === 0 && inlineRes.stdout.trim()) {

@@ -5,6 +5,7 @@ import {
   commitAndPushBranch,
   createOrGetPullRequest,
   fetchPullRequestFeedback,
+  getChangedFilesBetweenBranches,
 } from '../../tools/gitTools';
 import { createScopedTools } from '../../tools/scopedFileTools';
 import { createSfDeployTool, isProductionOrg, listAuthenticatedOrgs } from '../../tools/sfCliTool';
@@ -41,7 +42,9 @@ export async function pushAndOpenPullRequest(
   }
 
   adapter.reportProgress(`Creating Pull Request for branch "${branchInfo.featureBranch}"...`);
-  const handoffPack = buildPrHandoffPack(ctx.session, brief, allModifiedFiles);
+  const gitChangedFiles = await getChangedFilesBetweenBranches(adapter.workspaceRoot, branchInfo.baseBranch);
+  const prFiles = gitChangedFiles.length > 0 ? gitChangedFiles : allModifiedFiles;
+  const handoffPack = buildPrHandoffPack(ctx.session, brief, prFiles);
   const handoffPath = await savePrHandoffPack(adapter.workspaceRoot, ctx.session.id, handoffPack).catch(() => undefined);
   if (handoffPath) {
     emitText(`- **PR / Copado Handoff Pack:** Saved to \`${handoffPath}\`\n`);
@@ -75,25 +78,45 @@ export async function pushAndOpenPullRequest(
   return { prUrl: prRes.url, prCompareUrl: prRes.compareUrl };
 }
 
+function isActualPullRequestUrl(url?: string): url is string {
+  return Boolean(url && /\/pull\/\d+(?:[/?#]|$)/i.test(url));
+}
+
 async function collectPrFeedback(
   ctx: PipelineContext,
   plan: SwarmPlan,
   branchInfo: BranchAndSyncResult,
-  modalFeedback?: string
-): Promise<{ items: string[]; byPackage: Map<string, string[]> }> {
+  modalFeedback?: string,
+  resolvedPrUrl?: string
+): Promise<{
+  items: string[];
+  byPackage: Map<string, string[]>;
+  error?: string;
+  skippedOldCount: number;
+}> {
   const { adapter, session, emitText } = ctx;
   const items: string[] = [];
   const byPackage = new Map<string, string[]>();
+  let error: string | undefined;
+  let skippedOldCount = 0;
 
-  if (branchInfo.inGitRepo && branchInfo.featureBranch) {
-    adapter.reportProgress(`Fetching Pull Request comments for branch "${branchInfo.featureBranch}"...`);
-    const prCommentsRes = await fetchPullRequestFeedback(adapter.workspaceRoot, branchInfo.featureBranch);
+  const prTarget = isActualPullRequestUrl(resolvedPrUrl)
+    ? resolvedPrUrl
+    : branchInfo.inGitRepo && branchInfo.featureBranch
+      ? branchInfo.featureBranch
+      : undefined;
+
+  if (prTarget) {
+    adapter.reportProgress(`Fetching Pull Request comments for "${prTarget}"...`);
+    const prCommentsRes = await fetchPullRequestFeedback(adapter.workspaceRoot, prTarget);
     if (prCommentsRes.error) {
+      error = prCommentsRes.error;
       emitText(`\nWarning fetching PR comments: ${prCommentsRes.error}\n`);
     }
 
     for (const comment of prCommentsRes.comments) {
       if (comment.createdAt && session.lastPrFeedbackAt && comment.createdAt <= session.lastPrFeedbackAt) {
+        skippedOldCount++;
         continue;
       }
       const loc = comment.path ? `${comment.path}${comment.line ? `:${comment.line}` : ''}` : 'PR';
@@ -123,7 +146,7 @@ async function collectPrFeedback(
     }
   }
 
-  return { items, byPackage };
+  return { items, byPackage, error, skippedOldCount };
 }
 
 export async function waitForDeployGateOrRevision(
@@ -136,13 +159,17 @@ export async function waitForDeployGateOrRevision(
 ): Promise<'approve' | 'cancel' | 'revise'> {
   const { adapter, session, emitText } = ctx;
   const prSummary = prUrl ? `\n\nPull Request: ${prUrl}` : prCompareUrl ? `\n\nCreate PR: ${prCompareUrl}` : '';
+  let retryNotice: string | undefined;
 
   while (true) {
     const resolvedPrUrl = prUrl ?? prCompareUrl ?? session.prUrl;
+    const baseDescription = `Reviewer approved the implementation${branchInfo.featureBranch ? ` on branch "${branchInfo.featureBranch}"` : ''}.${prSummary}\n\nReview the PR on GitHub, then **Approve** to deploy or **Request Changes** to pull your PR comments and revise the code.`;
+    const description = retryNotice ? `${retryNotice}\n\n${baseDescription}` : baseDescription;
+
     const decision = await askReviewGate(
       adapter,
       'Human Review & Deployment Authorization',
-      `Reviewer approved the implementation${branchInfo.featureBranch ? ` on branch "${branchInfo.featureBranch}"` : ''}.${prSummary}\n\nReview the PR on GitHub, then **Approve** to deploy or **Request Changes** to pull your PR comments and revise the code.`,
+      description,
       { isDeployGate: true, prUrl: resolvedPrUrl }
     );
 
@@ -150,9 +177,21 @@ export async function waitForDeployGateOrRevision(
       return decision.action;
     }
 
-    const feedback = await collectPrFeedback(ctx, plan, branchInfo, decision.feedback);
+    const feedback = await collectPrFeedback(ctx, plan, branchInfo, decision.feedback, resolvedPrUrl);
     if (feedback.items.length === 0) {
-      emitText('\nNo PR comments or feedback found. Add comments on the GitHub PR or type feedback in the modal.\n');
+      if (feedback.error) {
+        retryNotice = `> **Warning:** Could not read PR comments (${feedback.error}). Type your feedback in the box below or resolve the GitHub CLI/PR issue and try again.`;
+        emitText(`\nCould not read PR comments (${feedback.error}).\n`);
+      } else if (feedback.skippedOldCount > 0) {
+        retryNotice = `> **Note:** No new PR comments found (${feedback.skippedOldCount} earlier comment(s) were already processed). Add a new comment on the GitHub PR or type feedback in the box below.`;
+        emitText(`\nNo new PR comments found (${feedback.skippedOldCount} earlier comment(s) already processed). Add a new comment on the GitHub PR or type feedback in the modal.\n`);
+      } else if (!branchInfo.inGitRepo && !isActualPullRequestUrl(resolvedPrUrl)) {
+        retryNotice = `> **Note:** No Git Pull Request is linked to this session. Type your requested changes in the box below.`;
+        emitText('\nNo Git Pull Request linked. Type feedback in the modal.\n');
+      } else {
+        retryNotice = `> **Note:** No PR comments or feedback found yet. Add comments on the GitHub PR or type feedback in the box below.`;
+        emitText('\nNo PR comments or feedback found. Add comments on the GitHub PR or type feedback in the modal.\n');
+      }
       continue;
     }
 
