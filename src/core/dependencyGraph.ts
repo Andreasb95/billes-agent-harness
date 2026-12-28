@@ -339,15 +339,37 @@ export async function buildLocalDependencyGraph(workspaceRoot: string): Promise<
       const name = path.basename(rel, '.flow-meta.xml');
       const content = fileContents.get(rel) ?? '';
       addNode(graph, { id: `Flow:${name}`, name, kind: 'Flow', filePath: rel });
-      for (const m of content.matchAll(/<actionName>([^<]+)<\/actionName>/g)) {
+      const contentWithoutActionCalls = content.replace(/<actionCalls>[\s\S]*?<\/actionCalls>/g, (block) => {
+        const actionType = block.match(/<actionType>\s*([^<]+?)\s*<\/actionType>/)?.[1]?.trim().toLowerCase();
+        const actionName = block.match(/<actionName>\s*([^<]+?)\s*<\/actionName>/)?.[1]?.trim();
+        if (actionName && (actionType === 'apex' || (!actionType && apexClassNames.has(actionName)))) {
+          addNode(graph, { id: `ApexClass:${actionName}`, name: actionName, kind: 'ApexClass' });
+          addEdge(graph, { from: `Flow:${name}`, to: `ApexClass:${actionName}`, kind: 'invokes-apex' });
+        }
+        return '';
+      });
+      for (const m of contentWithoutActionCalls.matchAll(/<actionName>([^<]+)<\/actionName>/g)) {
         const clsName = m[1].trim();
         addNode(graph, { id: `ApexClass:${clsName}`, name: clsName, kind: 'ApexClass' });
         addEdge(graph, { from: `Flow:${name}`, to: `ApexClass:${clsName}`, kind: 'invokes-apex' });
+      }
+      for (const sub of content.matchAll(/<subflows>[\s\S]*?<flowName>\s*([^<]+?)\s*<\/flowName>[\s\S]*?<\/subflows>/g)) {
+        const subFlow = sub[1].trim();
+        if (subFlow) {
+          addNode(graph, { id: `Flow:${subFlow}`, name: subFlow, kind: 'Flow' });
+          addEdge(graph, { from: `Flow:${name}`, to: `Flow:${subFlow}`, kind: 'calls' });
+        }
       }
       for (const m of content.matchAll(/<object>([^<]+)<\/object>/g)) {
         const obj = m[1].trim();
         addNode(graph, { id: `SObject:${obj}`, name: obj, kind: 'SObject' });
         addEdge(graph, { from: `Flow:${name}`, to: `SObject:${obj}`, kind: 'references-object' });
+      }
+    } else if (rel.endsWith('.field-meta.xml')) {
+      const objMatch = rel.match(/\/objects\/([^/]+)\/fields\//);
+      const sobject = objMatch?.[1];
+      if (sobject) {
+        addNode(graph, { id: `SObject:${sobject}`, name: sobject, kind: 'SObject' });
       }
     } else if (rel.endsWith('.validationRule-meta.xml')) {
       const name = path.basename(rel, '.validationRule-meta.xml');

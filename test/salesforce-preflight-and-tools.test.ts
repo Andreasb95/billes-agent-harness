@@ -15,6 +15,7 @@ import { formatLwcJestResult } from '../src/tools/lwcJestTool';
 import { buildCodebaseFingerprint } from '../src/core/codebaseFingerprint';
 import { detectPostDeployFlags } from '../src/core/prHandoffPack';
 import { auditLwcBundleStaticQa } from '../src/tools/lwcBrowserVerifyTool';
+import { buildLocalDependencyGraph } from '../src/core/dependencyGraph';
 
 test('localMetadataPreflightGate catches Apex class filename mismatch and trigger syntax issues', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-preflight-test-'));
@@ -287,4 +288,39 @@ test('auditLwcBundleStaticQa catches iterator:* missing key, this.querySelector 
   assert.ok(messages.some((m) => m.includes('iterator:*')));
   assert.ok(messages.some((m) => m.includes('this.querySelector()')));
   assert.ok(messages.some((m) => m.includes('export a default class')));
+});
+
+test('buildLocalDependencyGraph distinguishes Apex actionCalls from standard actions and links subflows', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-depgraph-test-'));
+  try {
+    const flowDir = path.join(tmpDir, 'force-app', 'main', 'default', 'flows');
+    await fs.mkdir(flowDir, { recursive: true });
+    await fs.writeFile(
+      path.join(flowDir, 'Main_Flow.flow-meta.xml'),
+      `<Flow>
+        <status>Active</status>
+        <actionCalls><actionName>emailSimple</actionName><actionType>emailSimple</actionType></actionCalls>
+        <actionCalls><actionName>OrderNotifier</actionName><actionType>apex</actionType></actionCalls>
+        <subflows><flowName>Sub_Helper_Flow</flowName></subflows>
+      </Flow>`,
+      'utf-8'
+    );
+
+    const graph = await buildLocalDependencyGraph(tmpDir);
+    assert.equal(graph.nodes.has('ApexClass:emailSimple'), false);
+    assert.equal(graph.nodes.has('ApexClass:OrderNotifier'), true);
+    assert.equal(graph.nodes.has('Flow:Sub_Helper_Flow'), true);
+    assert.ok(
+      graph.edges.some(
+        (e) => e.from === 'Flow:Main_Flow' && e.to === 'ApexClass:OrderNotifier' && e.kind === 'invokes-apex'
+      )
+    );
+    assert.ok(
+      graph.edges.some(
+        (e) => e.from === 'Flow:Main_Flow' && e.to === 'Flow:Sub_Helper_Flow' && e.kind === 'calls'
+      )
+    );
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });
