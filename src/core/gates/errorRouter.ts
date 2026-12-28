@@ -209,7 +209,7 @@ export function routeFailuresToPackages(
 
   // 3. Route Tester-reported defects directly to Developer packages (ignoring external files outside the spec)
   const isSpecificMetadataFile = (p: string): boolean =>
-    /\.(cls|trigger|flow-meta\.xml|validationRule-meta\.xml|permissionset-meta\.xml|field-meta\.xml|object-meta\.xml|layout-meta\.xml|js|html|css)(-meta\.xml)?$/i.test(
+    /\.(cls|trigger|flow-meta\.xml|validationRule-meta\.xml|permissionset-meta\.xml|field-meta\.xml|object-meta\.xml|layout-meta\.xml|flexipage-meta\.xml|md-meta\.xml|namedCredential-meta\.xml|externalCredential-meta\.xml|genAiPlanner-meta\.xml|genAiPlannerBundle|genAiPlugin-meta\.xml|genAiFunction-meta\.xml|genAiPromptTemplate-meta\.xml|js-meta\.xml|js|html|css)(-meta\.xml)?$/i.test(
       p.trim()
     );
 

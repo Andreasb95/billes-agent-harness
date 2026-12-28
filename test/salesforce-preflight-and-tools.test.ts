@@ -12,6 +12,8 @@ import { inferMetadataComponentSpec } from '../src/core/gates/sharedSandboxRetri
 import { createSfCliTool } from '../src/tools/sfCliTool';
 import { compressDeployValidationResult } from '../src/tools/sfOutputFormatter';
 import { formatLwcJestResult } from '../src/tools/lwcJestTool';
+import { buildCodebaseFingerprint } from '../src/core/codebaseFingerprint';
+import { detectPostDeployFlags } from '../src/core/prHandoffPack';
 
 test('localMetadataPreflightGate catches Apex class filename mismatch and trigger syntax issues', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-preflight-test-'));
@@ -227,4 +229,46 @@ test('formatLwcJestResult parses Jest JSON into compact summary and failed asser
   assert.equal(formatted.failedTests?.[0].fullName, 'c-my-card handles click event');
   assert.match(formatted.output, /2\/3 passed \(1 failed\)/);
   assert.match(formatted.output, /Expected: "Clicked"/);
+});
+
+test('buildCodebaseFingerprint detects logging frameworks, architecture layers, and Agentforce assets', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-fingerprint-test-'));
+  try {
+    const clsDir = path.join(tmpDir, 'force-app', 'main', 'default', 'classes');
+    const fnDir = path.join(tmpDir, 'force-app', 'main', 'default', 'genAiFunctions', 'CheckOrder');
+    await fs.mkdir(clsDir, { recursive: true });
+    await fs.mkdir(fnDir, { recursive: true });
+
+    await fs.writeFile(path.join(clsDir, 'Logger.cls'), 'public class Logger {}', 'utf-8');
+    await fs.writeFile(path.join(clsDir, 'AccountSelector.cls'), 'public with sharing class AccountSelector {}', 'utf-8');
+    await fs.writeFile(path.join(clsDir, 'AccountService.cls'), 'public with sharing class AccountService {}', 'utf-8');
+    await fs.writeFile(path.join(fnDir, 'CheckOrder.genAiFunction-meta.xml'), '<GenAiFunction/>', 'utf-8');
+
+    const fp = await buildCodebaseFingerprint(tmpDir);
+    assert.ok(fp.detectedLoggingFrameworks.some((l) => l.includes('Logger')));
+    assert.ok(fp.detectedArchitectureLayers.includes('Selector layer (*Selector)'));
+    assert.ok(fp.detectedArchitectureLayers.includes('Service layer (*Service)'));
+    assert.equal(fp.agentforceAssets.functions, 1);
+    assert.match(fp.promptSection, /Detected Logging Framework/);
+    assert.match(fp.promptSection, /Agentforce DX Assets/);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('detectPostDeployFlags flags NamedCredential, CustomField, Agentforce, and ConnectedApp changes', () => {
+  const flags = detectPostDeployFlags([
+    'force-app/main/default/namedCredentials/ERP_Api.namedCredential-meta.xml',
+    'force-app/main/default/objects/Account/fields/Tier__c.field-meta.xml',
+    'force-app/main/default/genAiPlugins/OrderSupport.genAiPlugin-meta.xml',
+    'force-app/main/default/connectedApps/PortalApp.connectedApp-meta.xml',
+  ]);
+
+  const categories = flags.map((f) => f.category);
+  assert.deepEqual(categories, [
+    'NamedOrExternalCredential',
+    'CustomField',
+    'Agentforce',
+    'ConnectedOrExternalClientApp',
+  ]);
 });

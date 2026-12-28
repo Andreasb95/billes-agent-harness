@@ -8,6 +8,14 @@ export interface CodebaseFingerprint {
   sourceApiVersion: string;
   detectedMockingPatterns: string[];
   detectedTriggerFrameworks: string[];
+  detectedLoggingFrameworks: string[];
+  detectedArchitectureLayers: string[];
+  agentforceAssets: {
+    planners: number;
+    plugins: number;
+    functions: number;
+    promptTemplates: number;
+  };
   triggersBySObject: Record<string, string[]>;
   testUtilityClasses: string[];
   atlasIndexed: boolean;
@@ -132,6 +140,14 @@ export async function buildCodebaseFingerprint(workspaceRoot: string): Promise<C
 
   const mockingSet = new Set<string>(atlasSummary.mockingPatterns);
   const triggerFwSet = new Set<string>();
+  const loggingFwSet = new Set<string>();
+  const archLayerSet = new Set<string>();
+  const agentforceAssets = {
+    planners: 0,
+    plugins: 0,
+    functions: 0,
+    promptTemplates: 0,
+  };
   const triggersBySObject: Record<string, string[]> = {};
   for (const [obj, list] of Object.entries(atlasSummary.triggersBySObject)) {
     triggersBySObject[obj] = [...list];
@@ -141,6 +157,19 @@ export async function buildCodebaseFingerprint(workspaceRoot: string): Promise<C
   const triggerFiles = files.filter((f) => f.endsWith('.trigger'));
   const classFiles = files.filter((f) => f.endsWith('.cls'));
 
+  for (const f of files) {
+    const norm = f.replace(/\\/g, '/');
+    if (norm.includes('/genAiPlanners/') || norm.endsWith('.genAiPlanner-meta.xml') || norm.endsWith('.genAiPlannerBundle')) {
+      agentforceAssets.planners++;
+    } else if (norm.includes('/genAiPlugins/') || norm.endsWith('.genAiPlugin-meta.xml')) {
+      agentforceAssets.plugins++;
+    } else if (norm.includes('/genAiFunctions/') || norm.endsWith('.genAiFunction-meta.xml')) {
+      agentforceAssets.functions++;
+    } else if (norm.includes('/genAiPromptTemplates/') || norm.endsWith('.genAiPromptTemplate-meta.xml')) {
+      agentforceAssets.promptTemplates++;
+    }
+  }
+
   for (const clsFile of classFiles) {
     const base = path.basename(clsFile, '.cls');
     if (/TestDataFactory|TestFactory|DataFactory|Mock|Stub/i.test(base)) {
@@ -148,9 +177,18 @@ export async function buildCodebaseFingerprint(workspaceRoot: string): Promise<C
     }
     if (/^fflib_ApexMocks$/i.test(base)) mockingSet.add('fflib_ApexMocks');
     if (/^UniversalMocker$/i.test(base)) mockingSet.add('UniversalMocker');
-    if (/^fflib_SObjectDomain$/i.test(base)) triggerFwSet.add('fflib_SObjectDomain');
+    if (/^fflib_SObjectDomain$/i.test(base)) {
+      triggerFwSet.add('fflib_SObjectDomain');
+      archLayerSet.add('fflib Domain');
+    }
+    if (/^fflib_SObjectSelector$/i.test(base)) archLayerSet.add('fflib Selector');
+    if (/^fflib_SObjectUnitOfWork$/i.test(base)) archLayerSet.add('fflib UnitOfWork');
     if (/^MetadataTriggerHandler$/i.test(base)) triggerFwSet.add('MetadataTriggerHandler (NPSPSP/Trigger Actions)');
     if (/^TriggerHandler$/i.test(base)) triggerFwSet.add('TriggerHandler base class');
+    if (/^NebulaLogger$|^Logger$/i.test(base)) loggingFwSet.add(`${base} (structured Apex logging)`);
+    if (/^rflib_Logger/i.test(base)) loggingFwSet.add('rflib_Logger');
+    if (/Selector$/i.test(base) && !/Test$/i.test(base)) archLayerSet.add('Selector layer (*Selector)');
+    if (/Service$/i.test(base) && !/Test$/i.test(base)) archLayerSet.add('Service layer (*Service)');
   }
 
   // Sample up to 25 test classes to confirm actual mocking usage in code (comment/string-stripped)
@@ -196,6 +234,8 @@ export async function buildCodebaseFingerprint(workspaceRoot: string): Promise<C
 
   const detectedMockingPatterns = Array.from(mockingSet);
   const detectedTriggerFrameworks = Array.from(triggerFwSet);
+  const detectedLoggingFrameworks = Array.from(loggingFwSet);
+  const detectedArchitectureLayers = Array.from(archLayerSet);
 
   const lines: string[] = [];
   if (
@@ -211,6 +251,22 @@ export async function buildCodebaseFingerprint(workspaceRoot: string): Promise<C
     }
     if (detectedTriggerFrameworks.length > 0) {
       lines.push(`- **Detected Trigger Framework**: ${detectedTriggerFrameworks.join(', ')}`);
+    }
+    if (detectedArchitectureLayers.length > 0) {
+      lines.push(`- **Detected Architecture Layers**: ${detectedArchitectureLayers.join(', ')}`);
+    }
+    if (detectedLoggingFrameworks.length > 0) {
+      lines.push(`- **Detected Logging Framework**: ${detectedLoggingFrameworks.join(', ')}`);
+    }
+    const totalAgentforce =
+      agentforceAssets.planners +
+      agentforceAssets.plugins +
+      agentforceAssets.functions +
+      agentforceAssets.promptTemplates;
+    if (totalAgentforce > 0) {
+      lines.push(
+        `- **Agentforce DX Assets**: ${agentforceAssets.planners} planner(s), ${agentforceAssets.plugins} topic(s), ${agentforceAssets.functions} action(s), ${agentforceAssets.promptTemplates} prompt template(s)`
+      );
     }
     const triggerEntries = Object.entries(triggersBySObject);
     if (triggerEntries.length > 0) {
@@ -237,6 +293,9 @@ export async function buildCodebaseFingerprint(workspaceRoot: string): Promise<C
     sourceApiVersion: sfdx.sourceApiVersion,
     detectedMockingPatterns,
     detectedTriggerFrameworks,
+    detectedLoggingFrameworks,
+    detectedArchitectureLayers,
+    agentforceAssets,
     triggersBySObject,
     testUtilityClasses,
     atlasIndexed,

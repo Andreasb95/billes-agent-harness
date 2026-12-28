@@ -4,7 +4,16 @@ import type { ArchitectBrief } from '../config/schemas/architectBrief';
 import type { SpecSession } from './specStore';
 
 export interface PostDeployChecklistItem {
-  category: 'PermissionSet' | 'CustomMetadata' | 'Flow' | 'Destructive' | 'ValidationOrTrigger';
+  category:
+    | 'PermissionSet'
+    | 'CustomMetadata'
+    | 'Flow'
+    | 'Destructive'
+    | 'ValidationOrTrigger'
+    | 'NamedOrExternalCredential'
+    | 'CustomField'
+    | 'Agentforce'
+    | 'ConnectedOrExternalClientApp';
   filePath: string;
   actionRequired: string;
 }
@@ -46,6 +55,36 @@ export function detectPostDeployFlags(modifiedFiles: string[], deletedFiles: str
         category: 'ValidationOrTrigger',
         filePath: f,
         actionRequired: 'Pre/Post-deploy: Confirm trigger/validation rule active status and regression tests.',
+      });
+    } else if (f.endsWith('.namedCredential-meta.xml') || f.endsWith('.externalCredential-meta.xml')) {
+      flags.push({
+        category: 'NamedOrExternalCredential',
+        filePath: f,
+        actionRequired: 'Post-deploy: Configure Named/External Credential secrets, auth provider, or OAuth consent in target org.',
+      });
+    } else if (f.endsWith('.field-meta.xml')) {
+      flags.push({
+        category: 'CustomField',
+        filePath: f,
+        actionRequired: 'Post-deploy: Verify Field-Level Security (FLS) / Permission Sets and Page Layouts for field.',
+      });
+    } else if (
+      f.endsWith('.genAiPlanner-meta.xml') ||
+      f.endsWith('.genAiPlannerBundle') ||
+      f.endsWith('.genAiPlugin-meta.xml') ||
+      f.endsWith('.genAiFunction-meta.xml') ||
+      f.endsWith('.genAiPromptTemplate-meta.xml')
+    ) {
+      flags.push({
+        category: 'Agentforce',
+        filePath: f,
+        actionRequired: 'Post-deploy: Activate Agentforce Planner/Topic/Action and publish Prompt Templates in target org.',
+      });
+    } else if (f.endsWith('.connectedApp-meta.xml') || f.endsWith('.eca-meta.xml')) {
+      flags.push({
+        category: 'ConnectedOrExternalClientApp',
+        filePath: f,
+        actionRequired: 'Post-deploy: Verify Connected App / External Client App OAuth policies and permitted users.',
       });
     }
   }
