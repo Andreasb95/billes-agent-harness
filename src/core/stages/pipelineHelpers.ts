@@ -446,9 +446,12 @@ export async function initPipelineContext(
   };
 
   if (existingSession?.transcript) {
+    adapter.reportProgress(`Resuming "${session.featureTitle}" at stage "${session.currentStage}"...`);
     adapter.streamText(
       `${existingSession.transcript}\n---\n**Resuming \`${session.id}\` from stage \`${session.currentStage}\`...**\n\n`
     );
+  } else {
+    adapter.reportProgress(`Initializing "${session.featureTitle}"...`);
   }
 
   await persistSession(adapter, session);

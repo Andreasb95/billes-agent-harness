@@ -662,71 +662,82 @@ export async function startWebUiServer(
         activeAbortController = new AbortController();
         sendJson(res, 202, { started: true });
 
-        const harnessConfig = await loadHarnessConfig(currentWorkspaceRoot).catch(() => undefined);
-        if (harnessConfig?.onePassword?.enabled) {
-          await hydrateOnePasswordSecrets(harnessConfig.onePassword, currentWorkspaceRoot).catch(() => {});
-        }
-        const { usageTracker, providerCallbacks } = createRunTelemetryWiring(harnessConfig, broadcast);
+        try {
+          const harnessConfig = await loadHarnessConfig(currentWorkspaceRoot).catch(() => undefined);
+          if (harnessConfig?.onePassword?.enabled) {
+            await hydrateOnePasswordSecrets(harnessConfig.onePassword, currentWorkspaceRoot).catch(() => {});
+          }
+          const { usageTracker, providerCallbacks } = createRunTelemetryWiring(harnessConfig, broadcast);
 
-        const resolvedProvider = resolveProviderName(options?.providerOverride, harnessConfig?.provider);
-        const reqModel =
-          typeof body.modelOverride === 'string' && body.modelOverride.trim()
-            ? body.modelOverride.trim()
-            : activeModelOverride;
-        const provider = createUnifiedLlmProvider({
-          provider: resolvedProvider,
-          modelOverride: reqModel,
-          tierModels: harnessConfig?.models,
-          maxAgentTurns: harnessConfig?.budgets?.maxAgentTurns,
-          sandbox: harnessConfig?.sandbox,
-          workingDirectory: currentWorkspaceRoot,
-          signal: activeAbortController.signal,
-          ...providerCallbacks,
-        });
+          const resolvedProvider = resolveProviderName(options?.providerOverride, harnessConfig?.provider);
+          const reqModel =
+            typeof body.modelOverride === 'string' && body.modelOverride.trim()
+              ? body.modelOverride.trim()
+              : activeModelOverride;
+          const provider = createUnifiedLlmProvider({
+            provider: resolvedProvider,
+            modelOverride: reqModel,
+            tierModels: harnessConfig?.models,
+            maxAgentTurns: harnessConfig?.budgets?.maxAgentTurns,
+            sandbox: harnessConfig?.sandbox,
+            workingDirectory: currentWorkspaceRoot,
+            signal: activeAbortController.signal,
+            ...providerCallbacks,
+          });
 
-        if (activeAbortController.signal.aborted) {
-          isRunning = false;
-          activeAbortController = undefined;
-          await provider.dispose().catch(() => {});
-          broadcast({ type: 'run_finished', success: false, aborted: true });
-          return;
-        }
+          if (activeAbortController.signal.aborted) {
+            isRunning = false;
+            activeAbortController = undefined;
+            await provider.dispose().catch(() => {});
+            broadcast({ type: 'run_finished', success: false, aborted: true });
+            return;
+          }
 
-        const coordinated = launchCoordinatedRun(
-          {
-            workspaceRoot: currentWorkspaceRoot,
-            featureRequest,
-            flowMode,
-            agentRole,
-            resumeSpecId,
-            resumeFrom,
-            attachedFiles,
-            devOrg,
-            baseBranch,
-            skipTests,
-            harnessConfig,
-            abortSignal: activeAbortController.signal,
-            emitEvent: broadcast,
-            completionDriver: provider,
-            onFinished: async ({ activeRunSpecId, liveMoments }) => {
-              isRunning = false;
-              activeAdapter = undefined;
-              activeAbortController = undefined;
-              await provider.dispose();
-              if (activeRunSpecId) {
-                void runAsyncPostEvaluation(
-                  currentWorkspaceRoot,
-                  activeRunSpecId,
-                  liveMoments,
-                  resolvedProvider,
-                  harnessConfig
-                );
-              }
+          const coordinated = launchCoordinatedRun(
+            {
+              workspaceRoot: currentWorkspaceRoot,
+              featureRequest,
+              flowMode,
+              agentRole,
+              resumeSpecId,
+              resumeFrom,
+              attachedFiles,
+              devOrg,
+              baseBranch,
+              skipTests,
+              harnessConfig,
+              abortSignal: activeAbortController.signal,
+              emitEvent: broadcast,
+              completionDriver: provider,
+              onFinished: async ({ activeRunSpecId, liveMoments }) => {
+                isRunning = false;
+                activeAdapter = undefined;
+                activeAbortController = undefined;
+                await provider.dispose();
+                if (activeRunSpecId) {
+                  void runAsyncPostEvaluation(
+                    currentWorkspaceRoot,
+                    activeRunSpecId,
+                    liveMoments,
+                    resolvedProvider,
+                    harnessConfig
+                  );
+                }
+              },
             },
-          },
-          usageTracker
-        );
-        activeAdapter = coordinated.adapter;
+            usageTracker
+          );
+          activeAdapter = coordinated.adapter;
+        } catch (err: unknown) {
+          isRunning = false;
+          activeAdapter = undefined;
+          activeAbortController = undefined;
+          broadcast({
+            type: 'run_finished',
+            success: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
         return;
       }
 

@@ -110,7 +110,10 @@ export function launchCoordinatedRun(
   const mcpManager = new McpClientManager(opts.workspaceRoot, {
     sandbox: opts.harnessConfig?.sandbox,
   });
-  const mcpStartPromise = mcpManager.start().catch(() => [] as ToolDefinition[]);
+  const mcpStartPromise = Promise.race([
+    mcpManager.start().catch(() => [] as ToolDefinition[]),
+    new Promise<ToolDefinition[]>((resolve) => setTimeout(() => resolve([]), 10_000)),
+  ]);
 
   const combinedExternalToolsProvider = (role?: SddRole): ToolDefinition[] => {
     const hostTools = opts.externalToolsProvider ? opts.externalToolsProvider() : [];
