@@ -14,6 +14,7 @@ import { compressDeployValidationResult } from '../src/tools/sfOutputFormatter';
 import { formatLwcJestResult } from '../src/tools/lwcJestTool';
 import { buildCodebaseFingerprint } from '../src/core/codebaseFingerprint';
 import { detectPostDeployFlags } from '../src/core/prHandoffPack';
+import { auditLwcBundleStaticQa } from '../src/tools/lwcBrowserVerifyTool';
 
 test('localMetadataPreflightGate catches Apex class filename mismatch and trigger syntax issues', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-preflight-test-'));
@@ -271,4 +272,19 @@ test('detectPostDeployFlags flags NamedCredential, CustomField, Agentforce, and 
     'Agentforce',
     'ConnectedOrExternalClientApp',
   ]);
+});
+
+test('auditLwcBundleStaticQa catches iterator:* missing key, this.querySelector in shadow DOM, and missing default export', () => {
+  const issues = auditLwcBundleStaticQa(
+    'orderList',
+    'force-app/main/default/lwc/orderList/orderList.html',
+    '<template><template iterator:it={items}><div>{it.value.Name}</div></template></template>',
+    'force-app/main/default/lwc/orderList/orderList.js',
+    'import { LightningElement } from "lwc";\nclass OrderList extends LightningElement {\n  renderedCallback() { this.querySelector("div"); }\n}\n'
+  );
+
+  const messages = issues.map((i) => i.message);
+  assert.ok(messages.some((m) => m.includes('iterator:*')));
+  assert.ok(messages.some((m) => m.includes('this.querySelector()')));
+  assert.ok(messages.some((m) => m.includes('export a default class')));
 });

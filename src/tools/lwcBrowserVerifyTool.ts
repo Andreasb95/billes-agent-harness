@@ -88,8 +88,10 @@ export function auditLwcBundleStaticQa(
       });
     }
 
-    // for:each loops require a child element with key={...}
-    for (const m of htmlContent.matchAll(/<([a-zA-Z0-9-]+)\b[^>]*\bfor:each\s*=\s*\{[^}]+\}[^>]*>([\s\S]*?)<\/\1>/g)) {
+    // for:each and iterator:* loops require a child element with key={...}
+    for (const m of htmlContent.matchAll(
+      /<([a-zA-Z0-9-]+)\b[^>]*\b(?:for:each|iterator:[a-zA-Z0-9_]+)\s*=\s*\{[^}]+\}[^>]*>([\s\S]*?)<\/\1>/g
+    )) {
       const inner = m[2];
       if (!/\bkey\s*=\s*\{[^}]+\}/.test(inner)) {
         issues.push({
@@ -98,7 +100,7 @@ export function auditLwcBundleStaticQa(
           category: 'dom-runtime',
           severity: 'error',
           line: lineOfOffset(htmlContent, m.index ?? 0),
-          message: 'LWC for:each block is missing a required key={...} attribute on its direct child element (throws LWC runtime error).',
+          message: 'LWC for:each / iterator:* block is missing a required key={...} attribute on its direct child element (throws LWC runtime error).',
         });
       }
     }
@@ -221,6 +223,31 @@ export function auditLwcBundleStaticQa(
         severity: 'error',
         line: lineOfOffset(jsContent, m.index ?? 0),
         message: 'Dynamic eval() / new Function() is blocked under Lightning Web Security (LWS).',
+      });
+    }
+
+    const isLightDom = /\bstatic\s+renderMode\s*=\s*['"]light['"]/i.test(jsContent);
+    if (!isLightDom) {
+      for (const m of jsContent.matchAll(/\bthis\.(?:querySelector|querySelectorAll)\s*\(/g)) {
+        issues.push({
+          component: componentName,
+          filePath: jsRelPath,
+          category: 'dom-runtime',
+          severity: 'error',
+          line: lineOfOffset(jsContent, m.index ?? 0),
+          message: 'this.querySelector() returns null in Shadow DOM LWC; use this.template.querySelector() (or set static renderMode = "light").',
+        });
+      }
+    }
+
+    if (!/\bexport\s+default\s+class\b/.test(jsContent)) {
+      issues.push({
+        component: componentName,
+        filePath: jsRelPath,
+        category: 'dom-runtime',
+        severity: 'error',
+        line: 1,
+        message: 'LWC JavaScript controller must export a default class (export default class ... extends LightningElement).',
       });
     }
   }
