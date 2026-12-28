@@ -96,14 +96,14 @@ export const BudgetsConfigSchema = z.object({
   maxCreditsPerRun: z.number().min(0).optional(),
   maxTokensPerRun: z.number().int().min(0).optional(),
   maxAgentTurns: z.number().int().min(1).max(200).default(25),
-  fastApplyEnabled: z.boolean().default(true),
+  fastApplyEnabled: z.boolean().default(false),
 });
 
 export const DEFAULT_BUDGETS = {
   maxToolCallsPerAgent: 100,
   maxParallelToolCalls: 8,
   maxAgentTurns: 25,
-  fastApplyEnabled: true,
+  fastApplyEnabled: false,
 } as const;
 
 export const FormattingConfigSchema = z.object({

@@ -33,7 +33,8 @@ export interface FastApplyRequest {
  * Builds a Fast Apply callback backed by the adapter's `fast` model tier.
  */
 export function createFastApplyHandler(
-  adapter: IdeHostAdapter
+  adapter: IdeHostAdapter,
+  timeoutMs = 45_000
 ): (req: FastApplyRequest) => Promise<string> {
   return async ({ filePath, existingContent, instructions, codeEdit }) => {
     const systemPrompt = [
@@ -50,6 +51,9 @@ export function createFastApplyHandler(
       `<code_edit>\n${codeEdit}\n</code_edit>`,
     ].join('\n\n');
 
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const signal = adapter.signal ? AbortSignal.any([adapter.signal, timeoutSignal]) : timeoutSignal;
+
     return adapter.generateCompletion(
       [
         { role: 'system', content: systemPrompt },
@@ -57,7 +61,7 @@ export function createFastApplyHandler(
       ],
       [],
       'fast',
-      { role: 'fast-apply', complexity: 'low' }
+      { role: 'fast-apply', complexity: 'low', signal }
     );
   };
 }

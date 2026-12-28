@@ -335,7 +335,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     qualityConfig?.formatting?.autoFormat ?? true
   );
   const [fastApplyEnabled, setFastApplyEnabled] = useState<boolean>(
-    qualityConfig?.budgets?.fastApplyEnabled ?? true
+    qualityConfig?.budgets?.fastApplyEnabled ?? false
   );
   const [autonomousMode, setAutonomousMode] = useState<boolean>(
     (qualityConfig?.autonomy?.mode ?? 'interactive') === 'spec-to-pr'
@@ -391,7 +391,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         useWorktrees !== (qualityConfig.git?.useWorktrees ?? false) ||
         splitSmallPackages !== (qualityConfig.swarm?.splitSmallPackages ?? false) ||
         autoFormat !== (qualityConfig.formatting?.autoFormat ?? true) ||
-        fastApplyEnabled !== (qualityConfig.budgets?.fastApplyEnabled ?? true) ||
+        fastApplyEnabled !== (qualityConfig.budgets?.fastApplyEnabled ?? false) ||
         autonomousMode !== ((qualityConfig.autonomy?.mode ?? 'interactive') === 'spec-to-pr') ||
         autoApprovePlan !== (qualityConfig.autonomy?.autoApprovePlan ?? true) ||
         autoCreatePr !== (qualityConfig.autonomy?.autoCreatePr ?? true) ||
@@ -431,7 +431,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setUseWorktrees(qualityConfig.git?.useWorktrees ?? false);
     setSplitSmallPackages(qualityConfig.swarm?.splitSmallPackages ?? false);
     setAutoFormat(qualityConfig.formatting?.autoFormat ?? true);
-    setFastApplyEnabled(qualityConfig.budgets?.fastApplyEnabled ?? true);
+    setFastApplyEnabled(qualityConfig.budgets?.fastApplyEnabled ?? false);
     setAutonomousMode((qualityConfig.autonomy?.mode ?? 'interactive') === 'spec-to-pr');
     setAutoApprovePlan(qualityConfig.autonomy?.autoApprovePlan ?? true);
     setAutoCreatePr(qualityConfig.autonomy?.autoCreatePr ?? true);
