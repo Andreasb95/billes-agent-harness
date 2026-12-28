@@ -145,6 +145,33 @@ function injectOscillationEscalation(feedbackMap: Map<string, string[]>): void {
     feedbackMap.set(pkgId, [notice, ...list]);
   }
 }
+async function requestUnmappedValidationBypass(
+  adapter: PipelineContext['adapter'],
+  gateLabel: string,
+  result: ValidationGateResult,
+  unmappedErrors: string[]
+): Promise<boolean> {
+  const details = [
+    ...unmappedErrors,
+    ...(unmappedErrors.length === 0 && result.rawErrorSummary ? [result.rawErrorSummary] : []),
+  ]
+    .slice(0, 12)
+    .map((e) => `- ${e}`)
+    .join('\n');
+
+  const description = [
+    `${gateLabel} failed with org validation error(s) outside your worked-on files (for example, pre-existing broken or dependent classes in the sandbox org):`,
+    '',
+    details || '- (No structured error details returned)',
+    '',
+    'Approve to **bypass** this org validation check and continue to the next stage, or Reject to stop.',
+  ].join('\n');
+
+  return adapter.requestApproval(`Bypass Unrelated Org Validation Errors? (${gateLabel})`, description, {
+    requireHuman: true,
+  });
+}
+
 async function filterExistingSourcePaths(workspaceRoot: string, paths: Iterable<string>): Promise<string[]> {
   const existing: string[] = [];
   for (const rel of paths) {
@@ -373,7 +400,17 @@ export async function runDevTestValidationCycle(
             state.devFeedbackByPackage = compileRepair.brokenDeveloperPackages;
             continue;
           }
-          if (
+          const bypassed = await requestUnmappedValidationBypass(
+            adapter,
+            'Developer Compile Gate',
+            compileGate,
+            compileRepair.unmappedErrors
+          );
+          if (bypassed) {
+            adapter.streamText(
+              '\n> **Compile Gate Bypass Approved:** Continuing past unrelated org validation error(s).\n'
+            );
+          } else if (
             !(adapter.skipTests || session.skipTests) &&
             plan.testPackages.length > 0 &&
             cycle < maxCycles
@@ -632,6 +669,27 @@ export async function runDevTestValidationCycle(
       );
       injectOscillationEscalation(repair.brokenDeveloperPackages);
       injectOscillationEscalation(repair.brokenTestPackages);
+    }
+
+    if (
+      validationFailed &&
+      state.latestValidationResult &&
+      repair.developerPackagesToRerun.length === 0 &&
+      repair.testPackagesToRerun.length === 0
+    ) {
+      const bypassed = await requestUnmappedValidationBypass(
+        adapter,
+        'Salesforce Validation Gate',
+        state.latestValidationResult,
+        repair.unmappedErrors
+      );
+      if (bypassed) {
+        adapter.streamText(
+          '\n> **Validation Gate Bypass Approved:** Continuing to Review despite unrelated org validation error(s).\n'
+        );
+        state.latestValidationResult = undefined;
+        return;
+      }
     }
 
     if (cycle === maxCycles) {
