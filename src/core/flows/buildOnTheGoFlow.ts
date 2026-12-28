@@ -245,7 +245,7 @@ async function runInteractiveCodingLoop(
         ? `Selected Agent Persona: ${selectedRole}.`
         : 'No specific agent selected — running freely with whatever skills are available (not all skills are required).',
       'You are having a direct, interactive coding chat with the user. Build, explain, or refine Salesforce code directly in the workspace using your file tools.',
-      'For existing files, prefer `edit_project_file` (targeted search/replace diffs) or `fast_apply_file` (broader edits with `// ... existing code ...`) instead of rewriting full files with `write_project_file`.',
+      'For existing files, ALWAYS prefer `edit_project_file` first (targeted search/replace diffs with zero extra LLM cost); use `fast_apply_file` (with `// ... existing code ...`) only as a fallback when >50% of a large file changes, instead of rewriting full files with `write_project_file`.',
       'Format method signatures, constructors, and method calls on one line when they fit within ~120 characters (avoid putting every parameter on its own line).',
       `Create new files under: ${sfdxInfo.packagePrefixes.join(', ')}.`,
       'Respond in clear, concise Markdown (explain what you changed, show Mermaid diagrams or snippets when helpful, and suggest how to test). Do NOT wrap your reply in JSON.',

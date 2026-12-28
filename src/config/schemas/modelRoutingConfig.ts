@@ -17,10 +17,10 @@ export const DEFAULT_MODEL_ROUTING_CONFIG: ModelRoutingConfig = {
   profiles: {
     'fusion-efficient': {
       description:
-        'Maximizes effectiveness per token: uses Copilot Fusion for core reasoning/coding and fast models for trivial boilerplate & deploy.',
+        'Maximizes effectiveness per token: uses Copilot Fusion for core reasoning/coding and 0-credit fast models (gpt-4.1-mini) for fast-apply, compaction, boilerplate & deploy.',
       globalDefault: 'fusion',
       tierModels: {
-        fast: 'claude-haiku-4.5',
+        fast: 'gpt-4.1-mini',
         standard: 'fusion',
         reasoning: 'fusion',
       },
@@ -36,12 +36,16 @@ export const DEFAULT_MODEL_ROUTING_CONFIG: ModelRoutingConfig = {
         developer: 'fusion',
         tester: 'fusion',
         reviewer: 'fusion',
-        'deploy-manager': 'claude-haiku-4.5',
+        'deploy-manager': 'gpt-4.1-mini',
+        'fast-apply': 'gpt-4.1-mini',
+        compactor: 'gpt-4.1-mini',
       },
       roleReasoning: {
-        architect: { reasoningEffort: 'high', thinkingBudgetTokens: 8192 },
-        reviewer: { reasoningEffort: 'high', thinkingBudgetTokens: 8192 },
+        architect: { reasoningEffort: 'medium', thinkingBudgetTokens: 4096 },
+        reviewer: { reasoningEffort: 'medium', thinkingBudgetTokens: 4096 },
         'deploy-manager': { reasoningEffort: 'low' },
+        'fast-apply': { reasoningEffort: 'low' },
+        compactor: { reasoningEffort: 'low' },
       },
       escalationChain: ['fusion'],
       escalationReasoning: { reasoningEffort: 'high', thinkingBudgetTokens: 16384 },
