@@ -12,6 +12,7 @@ import { createGitDiffTool, getChangedFilesBetweenBranches } from '../../tools/g
 import { createLwcBrowserVerifyTool } from '../../tools/lwcBrowserVerifyTool';
 import { createQualityToolsTool, runConfiguredQualityTool } from '../../tools/qualityTools';
 import { createScopedTools } from '../../tools/scopedFileTools';
+import { analyzeApexAst } from '../../utils/apexAst';
 import { toCompactPromptSchemaJson } from '../../utils/processRunner';
 import { recordCheckpointFailures } from '../checkpointStore';
 import { buildLocalDependencyGraph } from '../dependencyGraph';
@@ -223,6 +224,44 @@ function normalizeReviewPath(filePath: string): string {
   return filePath.replace(/\\/g, '/').replace(/^\/+/, '');
 }
 
+/**
+ * Fast (<5ms) built-in Apex AST static scan for Reviewer:
+ * surfaces SOQL/DML in loops, hardcoded 15/18-char Salesforce IDs, and missing sharing declarations
+ * even when external PMD/SonarQube/Code Analyzer tools are not configured.
+ */
+export async function runBuiltInSalesforceStaticScan(
+  workspaceRoot: string,
+  modifiedFiles: string[]
+): Promise<string[]> {
+  const findings: string[] = [];
+  for (const rel of modifiedFiles) {
+    const norm = normalizeReviewPath(rel);
+    if (!/\.(cls|trigger)$/i.test(norm)) continue;
+    let source: string;
+    try {
+      source = await fs.readFile(path.resolve(workspaceRoot, norm), 'utf-8');
+    } catch {
+      continue;
+    }
+    const ast = analyzeApexAst(source);
+    if (ast.soqlInLoopLines.length > 0) {
+      findings.push(`- [GOVERNOR RISK] ${norm}: SOQL query inside loop on line(s) ${ast.soqlInLoopLines.join(', ')}.`);
+    }
+    if (ast.dmlInLoopLines.length > 0) {
+      findings.push(`- [GOVERNOR RISK] ${norm}: DML statement inside loop on line(s) ${ast.dmlInLoopLines.join(', ')}.`);
+    }
+    if (!ast.isTestClass && ast.hardcodedIdLines.length > 0) {
+      findings.push(`- [PORTABILITY] ${norm}: Hardcoded Salesforce ID literal on line(s) ${ast.hardcodedIdLines.join(', ')} (use Custom Metadata, Custom Labels, or DeveloperName queries).`);
+    }
+    if (norm.endsWith('.cls') && !ast.isTestClass) {
+      for (const cls of ast.classes.filter((c) => c.isTopLevel && c.kind === 'class' && c.sharing === 'none')) {
+        findings.push(`- [SECURITY] ${norm}:${cls.line}: Top-level class "${cls.name}" omits sharing declaration (add with sharing, without sharing, or inherited sharing).`);
+      }
+    }
+  }
+  return findings;
+}
+
 export async function computePerFileHashes(
   workspaceRoot: string,
   relFiles: string[]
@@ -371,6 +410,15 @@ export async function runReviewerRoundLoop(
     cachedQualityKey = qualityKey;
     cachedQualitySection = qualitySection;
 
+    const builtInScanFindings =
+      (ctx.harnessConfig.features?.salesforce ?? true)
+        ? await runBuiltInSalesforceStaticScan(adapter.workspaceRoot, currentModifiedFiles)
+        : [];
+    const builtInScanSection =
+      builtInScanFindings.length > 0
+        ? `BUILT-IN APEX AST STATIC FINDINGS:\n${builtInScanFindings.slice(0, 30).join('\n')}`
+        : '';
+
     const designSection = formatDesignDecisionsSection(
       brief.designDecisions,
       plan.designDecisions,
@@ -406,6 +454,7 @@ export async function runReviewerRoundLoop(
             `ACCEPTANCE CRITERIA:\n${brief.acceptanceCriteria.map((c) => `- ${c}`).join('\n')}`,
             designSection,
             handoverWarningSection,
+            builtInScanSection,
             priorIssuesSection,
             `DETECTED CODEBASE MOCKING PATTERN: ${plan.detectedMockingPattern}`,
             `MODIFIED / CREATED FILES:\n${currentModifiedFiles.map((f) => `- ${f}`).join('\n')}`,

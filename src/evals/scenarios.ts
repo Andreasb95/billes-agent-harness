@@ -283,4 +283,41 @@ export const EVAL_SCENARIOS: EvalScenario[] = [
       ];
     },
   },
+  {
+    id: 'callout-http-mock-service',
+    title: 'Named Credential Callout Service + HttpCalloutMock Tests',
+    domain: 'apex',
+    featureRequest:
+      'Create an OrderSyncCalloutService Apex class that sends order payloads via a Named Credential (callout:ERP_Orders) without hardcoded URLs or Salesforce IDs, plus a companion HttpCalloutMock unit test class verifying success and error HTTP status codes.',
+    seedFiles: {
+      'sfdx-project.json': BASE_SFDX_PROJECT_JSON,
+    },
+    verifyWorkspace: async (root) => {
+      const files = await listAllFiles(path.join(root, 'force-app'));
+      const clsFiles = files.filter((f) => f.endsWith('.cls') && !/Test\.cls$/i.test(f));
+      const testFiles = files.filter((f) => /Test\.cls$/i.test(f));
+      let usesNamedCred = false;
+      for (const cf of clsFiles) {
+        const src = await fs.readFile(path.join(root, cf), 'utf-8').catch(() => '');
+        if (/callout:/i.test(src)) usesNamedCred = true;
+      }
+      let usesMock = false;
+      for (const tf of testFiles) {
+        const src = await fs.readFile(path.join(root, tf), 'utf-8').catch(() => '');
+        if (/HttpCalloutMock|Test\.setMock/i.test(src)) usesMock = true;
+      }
+      return [
+        {
+          name: 'Uses Named Credential (callout:) in production Apex service',
+          passed: usesNamedCred,
+          details: usesNamedCred ? 'Named Credential callout: endpoint detected' : 'No callout: Named Credential found',
+        },
+        {
+          name: 'Tests callout using HttpCalloutMock / Test.setMock',
+          passed: usesMock,
+          details: usesMock ? 'HttpCalloutMock / Test.setMock verified in test' : 'No HttpCalloutMock found in test',
+        },
+      ];
+    },
+  },
 ];

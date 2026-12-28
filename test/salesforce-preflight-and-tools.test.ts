@@ -17,6 +17,8 @@ import { detectPostDeployFlags } from '../src/core/prHandoffPack';
 import { auditLwcBundleStaticQa } from '../src/tools/lwcBrowserVerifyTool';
 import { buildLocalDependencyGraph } from '../src/core/dependencyGraph';
 import { analyzeApexAst } from '../src/utils/apexAst';
+import { runBuiltInSalesforceStaticScan } from '../src/core/stages/reviewStage';
+import { EVAL_SCENARIOS } from '../src/evals/scenarios';
 
 test('localMetadataPreflightGate catches Apex class filename mismatch and trigger syntax issues', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-preflight-test-'));
@@ -337,4 +339,43 @@ test('analyzeApexAst detects hardcoded Salesforce 15/18-char IDs outside comment
 
   const ast = analyzeApexAst(apex);
   assert.deepEqual(ast.hardcodedIdLines, [3, 4]);
+});
+
+test('runBuiltInSalesforceStaticScan flags SOQL-in-loop, hardcoded IDs, and missing sharing', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-review-scan-test-'));
+  try {
+    const clsDir = path.join(tmpDir, 'force-app', 'main', 'default', 'classes');
+    await fs.mkdir(clsDir, { recursive: true });
+    await fs.writeFile(
+      path.join(clsDir, 'BadService.cls'),
+      [
+        'public class BadService {',
+        "  private static final Id RT_ID = '0125g0000012345AAA';",
+        '  public static void run(List<Account> accs) {',
+        '    for (Account a : accs) {',
+        '      List<Contact> cs = [SELECT Id FROM Contact WHERE AccountId = :a.Id];',
+        '      update cs;',
+        '    }',
+        '  }',
+        '}',
+      ].join('\n'),
+      'utf-8'
+    );
+
+    const findings = await runBuiltInSalesforceStaticScan(tmpDir, [
+      'force-app/main/default/classes/BadService.cls',
+    ]);
+    assert.ok(findings.some((f) => f.includes('SOQL query inside loop')));
+    assert.ok(findings.some((f) => f.includes('DML statement inside loop')));
+    assert.ok(findings.some((f) => f.includes('Hardcoded Salesforce ID')));
+    assert.ok(findings.some((f) => f.includes('omits sharing declaration')));
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('EVAL_SCENARIOS includes callout-http-mock-service scenario', () => {
+  const scenario = EVAL_SCENARIOS.find((s) => s.id === 'callout-http-mock-service');
+  assert.ok(scenario);
+  assert.equal(scenario.domain, 'apex');
 });
