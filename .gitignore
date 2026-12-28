@@ -17,3 +17,4 @@ bootstrap.mjs.txt
 .harness/chat-sessions/
 specs/
 .sf/
+crates/*/target/

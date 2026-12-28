@@ -20,6 +20,7 @@ import {
   testMcpServerConnection,
 } from '../mcp/mcpClient';
 import { startMcpHttpServer, startMcpServer } from '../mcp/mcpServer';
+import { startRustBridge } from '../rust/rustBridge';
 import { applyGitHubReleaseUpdate, checkForGitHubReleaseUpdate } from '../../core/selfUpdater';
 import { setGlobalOtelExporter } from '../../core/telemetry';
 import { CliHostAdapter } from './cliHostAdapter';
@@ -98,6 +99,23 @@ async function main() {
     if (result.dependenciesUpdated) {
       console.log('Updated production dependencies via npm install --omit=dev.');
     }
+    return;
+  }
+
+  if (args[0] === 'bridge') {
+    const targetDir = getFlagValue(args, '--project') ?? getFlagValue(args, '--cwd');
+    const workspaceRoot = targetDir ? path.resolve(process.cwd(), targetDir) : process.cwd();
+    const providerFlag = getFlagValue(args, '--provider');
+    const modelOverride = getFlagValue(args, '--model');
+    const bridge = startRustBridge({
+      workspaceRoot,
+      providerOverride: providerFlag,
+      modelOverride,
+    });
+    const shutdown = () => bridge.close();
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
+    await bridge.done;
     return;
   }
 
