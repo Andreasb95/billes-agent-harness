@@ -52,6 +52,7 @@ export interface DeveloperSwarmOptions {
   cycle?: number;
   maxJsonAttempts?: number;
   projectFingerprint?: string;
+  attachedSection?: string;
   sandbox?: CopilotSandboxConfig;
   workspaceCommands?: WorkspaceCommandsConfig;
   orgStrategy?: OrgEnvironmentMode;
@@ -86,6 +87,7 @@ export interface TesterSwarmOptions {
   cycle?: number;
   maxJsonAttempts?: number;
   projectFingerprint?: string;
+  attachedSection?: string;
   sandbox?: CopilotSandboxConfig;
   workspaceCommands?: WorkspaceCommandsConfig;
   orgStrategy?: OrgEnvironmentMode;
@@ -1077,7 +1079,8 @@ async function runSingleTesterPackage(params: {
       ])
     );
     const files = devPkgFiles.length > 0 ? devPkgFiles.join(', ') : 'unknown';
-    return `### Developer Package: ${devId}\nFiles: ${files}\nHandover:\n${summary}`;
+    const devSpecInstructions = devPkg?.instructions ? `\nPackage Spec Instructions: ${devPkg.instructions}` : '';
+    return `### Developer Package: ${devId}\nFiles: ${files}${devSpecInstructions}\nHandover:\n${summary}`;
   });
   const uniqueDevSpecFiles = Array.from(new Set(allDevSpecFiles));
   const modifiedWorkspaceSection =
@@ -1221,9 +1224,18 @@ export async function runTesterSwarm(
     options.projectFingerprint,
     '=== AUTHORITATIVE SPECIFICATION (FROM BUSINESS DEVELOPER — SOLE SOURCE OF TRUTH) ===',
     `FEATURE: ${brief.featureTitle}`,
+    `BUSINESS SUMMARY: ${brief.businessSummary}`,
+    `USER STORY: ${brief.userStory}`,
     `ACCEPTANCE CRITERIA:\n${brief.acceptanceCriteria.map((c) => `- ${c}`).join('\n')}`,
     `FUNCTIONAL REQUIREMENTS:\n${brief.functionalRequirements.map((r) => `- ${r}`).join('\n')}`,
+    brief.nonFunctionalRequirements.length > 0
+      ? `NON-FUNCTIONAL REQUIREMENTS:\n${brief.nonFunctionalRequirements.map((r) => `- ${r}`).join('\n')}`
+      : '',
     brief.edgeCases.length > 0 ? `EDGE CASES:\n${brief.edgeCases.map((e) => `- ${e}`).join('\n')}` : '',
+    brief.assumptions.length > 0
+      ? `ASSUMPTIONS:\n${brief.assumptions.map((a) => `- ${a}`).join('\n')}`
+      : '',
+    options.attachedSection ?? '',
     `ARCHITECTURE SUMMARY: ${plan.architectureSummary}`,
     `DETECTED CODEBASE MOCKING PATTERN (MUST FOLLOW): ${plan.detectedMockingPattern}`,
     designSection,

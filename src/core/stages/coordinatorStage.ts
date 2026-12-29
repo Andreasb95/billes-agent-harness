@@ -199,30 +199,81 @@ export function synthesizeTestPackagesFromDeveloperOutput(params: {
     const lwcTests = extractLwcTestFiles(allPkgFiles);
     const classesDir = inferClassesDir(allPkgFiles, defaultPrefix);
 
-    const fallbackBaseName = apexNames[0]
-      ? `${apexNames[0]}Test`
-      : `${toPascalIdentifier(pkg.id.replace(/^wp-/, ''))}Test`;
-    const preferred = resolvePreferredTestClassName(
-      params.workspaceRoot,
-      classesDir,
-      apexNames[0] ?? '',
-      fallbackBaseName
-    );
-    const baseName = preferred.className;
+    const pkgTestClasses: string[] = [];
+    const candidateAllowed: string[] = [];
 
-    let testClassName = baseName.slice(0, 40);
-    let suffix = 2;
-    while (usedTestClasses.has(testClassName)) {
-      testClassName = `${baseName.slice(0, 37)}_${suffix++}`;
+    if (apexNames.length > 0) {
+      for (const apexName of apexNames) {
+        const preferred = resolvePreferredTestClassName(
+          params.workspaceRoot,
+          classesDir,
+          apexName,
+          `${apexName}Test`
+        );
+        // Include all existing matching test classes in the repo, plus a new test class
+        // for the primary target if no existing test class was found for any class in the package.
+        if (!preferred.relPath && pkgTestClasses.length > 0) {
+          continue;
+        }
+        const baseName = preferred.className;
+        let testClassName = baseName.slice(0, 40);
+        let suffix = 2;
+        while (usedTestClasses.has(testClassName)) {
+          testClassName = `${baseName.slice(0, 37)}_${suffix++}`;
+        }
+        usedTestClasses.add(testClassName);
+
+        const clsPath =
+          preferred.relPath && testClassName === baseName
+            ? preferred.relPath
+            : `${classesDir}${testClassName}.cls`;
+        const metaPath = `${clsPath}-meta.xml`;
+        if (!usedAllowedFiles.has(clsPath)) {
+          pkgTestClasses.push(testClassName);
+          candidateAllowed.push(clsPath);
+          usedAllowedFiles.add(clsPath);
+          if (!usedAllowedFiles.has(metaPath)) {
+            candidateAllowed.push(metaPath);
+            usedAllowedFiles.add(metaPath);
+          }
+        }
+      }
+    } else {
+      const fallbackBaseName = `${toPascalIdentifier(pkg.id.replace(/^wp-/, ''))}Test`;
+      const preferred = resolvePreferredTestClassName(
+        params.workspaceRoot,
+        classesDir,
+        '',
+        fallbackBaseName
+      );
+      const baseName = preferred.className;
+      let testClassName = baseName.slice(0, 40);
+      let suffix = 2;
+      while (usedTestClasses.has(testClassName)) {
+        testClassName = `${baseName.slice(0, 37)}_${suffix++}`;
+      }
+      usedTestClasses.add(testClassName);
+      const clsPath =
+        preferred.relPath && testClassName === baseName
+          ? preferred.relPath
+          : `${classesDir}${testClassName}.cls`;
+      const metaPath = `${clsPath}-meta.xml`;
+      if (!usedAllowedFiles.has(clsPath)) {
+        pkgTestClasses.push(testClassName);
+        candidateAllowed.push(clsPath);
+        usedAllowedFiles.add(clsPath);
+        if (!usedAllowedFiles.has(metaPath)) {
+          candidateAllowed.push(metaPath);
+          usedAllowedFiles.add(metaPath);
+        }
+      }
     }
-    usedTestClasses.add(testClassName);
 
-    const clsPath =
-      preferred.relPath && testClassName === baseName ? preferred.relPath : `${classesDir}${testClassName}.cls`;
-    const metaPath = `${clsPath}-meta.xml`;
-    const candidateAllowed = [clsPath, metaPath, ...lwcTests].filter((f) => !usedAllowedFiles.has(f));
-    for (const f of candidateAllowed) {
-      usedAllowedFiles.add(f);
+    for (const lwcTest of lwcTests) {
+      if (!usedAllowedFiles.has(lwcTest)) {
+        candidateAllowed.push(lwcTest);
+        usedAllowedFiles.add(lwcTest);
+      }
     }
 
     if (candidateAllowed.length === 0) {
@@ -247,7 +298,7 @@ export function synthesizeTestPackagesFromDeveloperOutput(params: {
         ...handoverNotes,
       ].join(' '),
       targetDeveloperPackages: [pkg.id],
-      testClassNames: [testClassName],
+      testClassNames: pkgTestClasses,
       allowedFiles: candidateAllowed,
     });
   }

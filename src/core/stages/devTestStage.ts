@@ -753,6 +753,7 @@ export async function runDevTestValidationCycle(
           cycle,
           maxJsonAttempts: harnessConfig.retries.jsonSchemaAttempts,
           projectFingerprint: ctx.projectFingerprint,
+          attachedSection: ctx.attachedSection,
           sandbox: harnessConfig.sandbox,
           workspaceCommands: harnessConfig.workspaceCommands,
           orgStrategy: harnessConfig.orgStrategy,
