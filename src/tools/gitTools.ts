@@ -359,7 +359,7 @@ export async function createGitWorktree(
   const WORKTREE_ADD_TIMEOUT_MS = 300_000;
 
   if (detach || !featureBranch) {
-    const res = await execGit(['worktree', 'add', '--detach', absWorktree, baseRef], workspaceRoot, WORKTREE_ADD_TIMEOUT_MS);
+    const res = await execGit(['-c', 'core.longpaths=true', 'worktree', 'add', '--detach', absWorktree, baseRef], workspaceRoot, WORKTREE_ADD_TIMEOUT_MS);
     if (res.exitCode !== 0) {
       throw new Error(`Failed to create detached git worktree at "${absWorktree}": ${res.stderr || res.stdout}`);
     }
@@ -368,19 +368,19 @@ export async function createGitWorktree(
 
   const existingFeature = await execGit(['rev-parse', '--verify', `refs/heads/${featureBranch}`], workspaceRoot);
   if (existingFeature.exitCode === 0) {
-    const addExisting = await execGit(['worktree', 'add', absWorktree, featureBranch], workspaceRoot, WORKTREE_ADD_TIMEOUT_MS);
+    const addExisting = await execGit(['-c', 'core.longpaths=true', 'worktree', 'add', absWorktree, featureBranch], workspaceRoot, WORKTREE_ADD_TIMEOUT_MS);
     if (addExisting.exitCode === 0) {
       return { worktreePath: absWorktree, branch: featureBranch };
     }
     // If featureBranch is already checked out in the primary workspace, fall back to detached HEAD at featureBranch
-    const addDetached = await execGit(['worktree', 'add', '--detach', absWorktree, featureBranch], workspaceRoot, WORKTREE_ADD_TIMEOUT_MS);
+    const addDetached = await execGit(['-c', 'core.longpaths=true', 'worktree', 'add', '--detach', absWorktree, featureBranch], workspaceRoot, WORKTREE_ADD_TIMEOUT_MS);
     if (addDetached.exitCode !== 0) {
       throw new Error(`Failed to create git worktree for "${featureBranch}": ${addDetached.stderr || addDetached.stdout}`);
     }
     return { worktreePath: absWorktree, branch: featureBranch };
   }
 
-  const createRes = await execGit(['worktree', 'add', '-b', featureBranch, absWorktree, baseRef], workspaceRoot, WORKTREE_ADD_TIMEOUT_MS);
+  const createRes = await execGit(['-c', 'core.longpaths=true', 'worktree', 'add', '-b', featureBranch, absWorktree, baseRef], workspaceRoot, WORKTREE_ADD_TIMEOUT_MS);
   if (createRes.exitCode !== 0) {
     throw new Error(`Failed to create git worktree "${featureBranch}" at "${absWorktree}": ${createRes.stderr || createRes.stdout}`);
   }

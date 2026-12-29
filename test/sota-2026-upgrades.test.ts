@@ -1490,3 +1490,49 @@ test('8. Unrelated org validation errors do not trigger Architect scope reductio
     );
   });
 });
+
+test('prepareIsolatedCandidateWorkspace populates sfdx-project.json and package files outside primaryRoot', async () => {
+  const { prepareIsolatedCandidateWorkspace } = await import('../src/core/swarmScheduler');
+  await withTempDir('billes-wt-populated-', async (ws) => {
+    await execGit(['init', '-b', 'main'], ws);
+    await execGit(['config', 'user.email', 'test@example.com'], ws);
+    await execGit(['config', 'user.name', 'Harness Test'], ws);
+    await fs.writeFile(
+      path.join(ws, 'sfdx-project.json'),
+      JSON.stringify({ packageDirectories: [{ path: 'force-app', default: true }], sourceApiVersion: '62.0' }),
+      'utf-8'
+    );
+    await fs.writeFile(path.join(ws, '.forceignore'), '*.log\n', 'utf-8');
+    await fs.mkdir(path.join(ws, 'force-app', 'main', 'default', 'classes'), { recursive: true });
+    await fs.writeFile(
+      path.join(ws, 'force-app', 'main', 'default', 'classes', 'ConsentService.cls'),
+      'public with sharing class ConsentService {}',
+      'utf-8'
+    );
+    await execGit(['add', '.'], ws);
+    await execGit(['commit', '-m', 'init'], ws);
+
+    const handle = await prepareIsolatedCandidateWorkspace(
+      ws,
+      {
+        id: 'wp-poa-consent-upsert',
+        specialty: 'apex-backend',
+        title: 'Consent upsert service',
+        instructions: 'Update ConsentService class and metadata.',
+        requiredSkills: [],
+        allowedFiles: ['force-app/main/default/classes/ConsentService.cls'],
+        dependsOn: [],
+      },
+      1
+    );
+
+    try {
+      assert.equal(handle.workspaceRoot.startsWith(ws), false, 'Worktree must be outside primaryRoot');
+      await fs.access(path.join(handle.workspaceRoot, 'sfdx-project.json'));
+      await fs.access(path.join(handle.workspaceRoot, '.forceignore'));
+      await fs.access(path.join(handle.workspaceRoot, 'force-app', 'main', 'default', 'classes', 'ConsentService.cls'));
+    } finally {
+      await handle.cleanup();
+    }
+  });
+});

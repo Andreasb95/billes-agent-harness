@@ -253,14 +253,34 @@ async function buildPackageTools(params: {
   return wrapToolsWithTelemetry(adapter, role, budgeted, packageId);
 }
 
-async function prepareIsolatedCandidateWorkspace(
+async function isWorkspacePopulated(primaryRoot: string, targetRoot: string): Promise<boolean> {
+  const primaryEntries = (await fs.readdir(primaryRoot).catch(() => [])).filter(
+    (name) => name !== '.git' && name !== '.harness'
+  );
+  if (primaryEntries.length === 0) {
+    return true;
+  }
+  const targetEntries = (await fs.readdir(targetRoot).catch(() => [])).filter((name) => name !== '.git');
+  if (targetEntries.length === 0) {
+    return false;
+  }
+  if (primaryEntries.includes('sfdx-project.json') && !targetEntries.includes('sfdx-project.json')) {
+    return false;
+  }
+  return true;
+}
+
+export async function prepareIsolatedCandidateWorkspace(
   primaryRoot: string,
   pkg: WorkPackage,
   candidateIdx: number,
   extraSeedFiles: Array<{ sourceRoot: string; relPath: string }> = []
 ): Promise<{ workspaceRoot: string; isGitWorktree: boolean; cleanup: () => Promise<void> }> {
-  const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-  const wtRel = path.join('.harness', 'worktrees', `bestof-${pkg.id}-c${candidateIdx}-${stamp}`);
+  const stamp = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const shortPkg = pkg.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24) || 'wp';
+  // Place worktrees in os.tmpdir() with a short path to avoid polluting the target workspace,
+  // OneDrive sync locks, and Windows MAX_PATH (260-char) checkout failures.
+  const wtAbs = path.join(os.tmpdir(), 'billes-wt', `${shortPkg}-c${candidateIdx}-${stamp}`);
 
   const seedExtraFiles = async (targetRoot: string): Promise<void> => {
     for (const item of extraSeedFiles) {
@@ -277,51 +297,68 @@ async function prepareIsolatedCandidateWorkspace(
     }
   };
 
+  const mirrorItems = async (targetRoot: string, items: string[]): Promise<void> => {
+    for (const item of Array.from(new Set(items))) {
+      const cleanItem = item.replace(/\/+$/, '');
+      if (!cleanItem) continue;
+      const src = path.resolve(primaryRoot, cleanItem);
+      const dst = path.resolve(targetRoot, cleanItem);
+      const exists = await fs
+        .access(src)
+        .then(() => true)
+        .catch(() => false);
+      if (exists) {
+        await fs.mkdir(path.dirname(dst), { recursive: true });
+        await fs.cp(src, dst, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+  };
+
   if (await isGitRepo(primaryRoot)) {
+    let createdWtPath: string | undefined;
     try {
       const wt = await createGitWorktree(primaryRoot, {
-        worktreePath: wtRel,
+        worktreePath: wtAbs,
         baseBranch: 'HEAD',
         detach: true,
       });
-      // Mirror any uncommitted local changes on allowedFiles, sfdx-project.json, and .agent/ into the candidate worktree
-      for (const item of ['sfdx-project.json', '.agent', ...pkg.allowedFiles]) {
-        const src = path.resolve(primaryRoot, item);
-        const dst = path.resolve(wt.worktreePath, item);
-        const exists = await fs
-          .access(src)
-          .then(() => true)
-          .catch(() => false);
-        if (exists) {
-          await fs.mkdir(path.dirname(dst), { recursive: true });
-          await fs.cp(src, dst, { recursive: true, force: true }).catch(() => {});
-        }
-      }
+      createdWtPath = wt.worktreePath;
+      // Mirror any uncommitted local changes on allowedFiles, sfdx-project.json, .forceignore, and .agent/ into the candidate worktree
+      await mirrorItems(wt.worktreePath, ['sfdx-project.json', '.forceignore', '.agent', ...pkg.allowedFiles]);
       await seedExtraFiles(wt.worktreePath);
-      return {
-        workspaceRoot: wt.worktreePath,
-        isGitWorktree: true,
-        cleanup: () => removeGitWorktree(primaryRoot, wt.worktreePath),
-      };
+      if (await isWorkspacePopulated(primaryRoot, wt.worktreePath)) {
+        return {
+          workspaceRoot: wt.worktreePath,
+          isGitWorktree: true,
+          cleanup: () => removeGitWorktree(primaryRoot, wt.worktreePath),
+        };
+      }
+      // Git worktree succeeded but produced an empty/unpopulated root (e.g. sparse-checkout or unborn/empty HEAD); clean up and fall back.
+      await removeGitWorktree(primaryRoot, wt.worktreePath).catch(() => {});
     } catch {
-      // Fall back to isolated temp directory overlay if git repo has no commits yet
+      if (createdWtPath) {
+        await removeGitWorktree(primaryRoot, createdWtPath).catch(() => {});
+      }
+      // Fall back to isolated temp directory copy below
     }
   }
 
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), `billes-bestof-${pkg.id}-c${candidateIdx}-`));
-  for (const item of ['sfdx-project.json', '.agent', 'force-app']) {
-    const src = path.resolve(primaryRoot, item);
-    const dst = path.resolve(tmpDir, item);
-    const exists = await fs
-      .access(src)
-      .then(() => true)
-      .catch(() => false);
-    if (exists) {
-      await fs.mkdir(path.dirname(dst), { recursive: true });
-      await fs.cp(src, dst, { recursive: true, force: true }).catch(() => {});
-    }
-  }
+  const sfdxInfo = await loadSfdxProjectInfo(primaryRoot).catch(() => ({ packagePrefixes: ['force-app'] }));
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), `billes-wt-${shortPkg}-c${candidateIdx}-`));
+  await mirrorItems(tmpDir, [
+    'sfdx-project.json',
+    '.forceignore',
+    '.agent',
+    ...sfdxInfo.packagePrefixes,
+    ...pkg.allowedFiles,
+  ]);
   await seedExtraFiles(tmpDir);
+  if (!(await isWorkspacePopulated(primaryRoot, tmpDir))) {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    throw new Error(
+      `Failed to prepare isolated workspace for ${pkg.id}: neither git worktree nor temp copy populated project files from "${primaryRoot}".`
+    );
+  }
   return {
     workspaceRoot: tmpDir,
     isGitWorktree: false,
