@@ -1,6 +1,8 @@
 import type { z } from 'zod';
 import type { ContextWindowBreakdown } from './contextWindow';
+import type { HarnessLifecycleSink } from './lifecycleEvents';
 import type { RoutingDecision } from './modelRouter';
+import type { QuarantineStore } from './quarantineStore';
 import type { WorkflowUsageSummary } from './usageTracker';
 
 export interface ChatMessage {
@@ -114,11 +116,16 @@ export interface ModelUsageUpdate {
 
 export interface IdeHostAdapter {
   workspaceRoot: string;
+  runId?: string;
   devOrg?: string;
   baseBranch?: string;
   skipTests?: boolean;
   useWorktrees?: boolean;
   signal?: AbortSignal;
+  lifecycle?: HarnessLifecycleSink;
+  quarantineStore?: QuarantineStore;
+  registerAgentAbortSignal?(agentId: string, role: string): AbortSignal;
+  unregisterAgentAbortSignal?(agentId: string): void;
   streamText(markdown: string): void;
   reportProgress(status: string): void;
   onSpecUpdated?(spec: unknown): void;

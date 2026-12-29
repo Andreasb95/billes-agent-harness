@@ -22,6 +22,7 @@ import {
 } from '../mcp/mcpClient';
 import { startMcpHttpServer, startMcpServer } from '../mcp/mcpServer';
 import { startRustBridge } from '../rust/rustBridge';
+import { startRpcServer } from '../rpc/rpcServer';
 import { applyGitHubReleaseUpdate, checkForGitHubReleaseUpdate } from '../../core/selfUpdater';
 import { setGlobalOtelExporter } from '../../core/telemetry';
 import {
@@ -67,6 +68,7 @@ async function main() {
         '  --skip-tests              Skip Tester swarm and Apex test execution',
         '  --record                  Record LLM responses and file writes to .harness/recordings',
         '  --yes, -y                 Auto-approve intermediate spec/plan gates',
+        '  --mode=rpc, --json-stream Start NDJSON RPC sidecar mode on stdin/stdout',
         '  --help, -h                Show this help message',
         '',
         'Commands:',
@@ -89,6 +91,20 @@ async function main() {
         '  billes-harness update [--check]   Check for and install the latest GitHub Release',
       ].join('\n')
     );
+    return;
+  }
+
+  if (args.includes('--mode=rpc') || args.includes('--json-stream') || getFlagValue(args, '--mode') === 'rpc') {
+    const targetDir = getFlagValue(args, '--project') ?? getFlagValue(args, '--cwd');
+    const workspaceRoot = targetDir ? path.resolve(process.cwd(), targetDir) : process.cwd();
+    const providerFlag = getFlagValue(args, '--provider');
+    const modelOverride = getFlagValue(args, '--model');
+    const rpc = startRpcServer({
+      workspaceRoot,
+      providerOverride: providerFlag,
+      modelOverride,
+    });
+    await rpc.done;
     return;
   }
 

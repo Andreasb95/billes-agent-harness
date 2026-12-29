@@ -4,6 +4,8 @@ import { z } from 'zod';
 import { ToolDefinition } from '../core/hostAdapter';
 import type { IdeHostAdapter } from '../core/hostAdapter';
 import { loadSkillContent } from '../core/skillLoader';
+import type { HarnessLifecycleSink } from '../core/lifecycleEvents';
+import type { QuarantineStore } from '../core/quarantineStore';
 import { analyzeApexAst } from '../utils/apexAst';
 import { execGit, execLocalCommand, toSchemaJson } from '../utils/processRunner';
 import { loadSfdxProjectInfo } from '../utils/sfdxProject';
@@ -83,6 +85,12 @@ export interface ScopedFileToolOptions {
   fastApplyFn?: (req: FastApplyRequest) => Promise<string>;
   /** Line threshold above which overwriting an existing file requires overwriteExisting=true (default 60). */
   overwriteExistingLineThreshold?: number;
+  /** Optional QuarantineStore hook to preserve blocked writes and emit `quarantine_triggered`. */
+  quarantine?: {
+    store: QuarantineStore;
+    runId?: string;
+    lifecycle?: HarnessLifecycleSink;
+  };
 }
 
 const fileWriteLockQueues = new Map<string, Promise<void>>();
@@ -479,6 +487,29 @@ export function createScopedTools(
   const forbidTestClasses = options?.forbidTestClasses ?? false;
   const forbidDeprecatedTestPatterns = options?.forbidDeprecatedTestPatterns ?? false;
   const writePrerequisites = options?.writePrerequisites;
+  const quarantineHook = options?.quarantine;
+
+  async function runWithQuarantine(cleanRel: string, proposedContent: string, guardCheck: () => void): Promise<void> {
+    try {
+      guardCheck();
+    } catch (err) {
+      if (quarantineHook) {
+        const reason = err instanceof Error ? err.message : String(err);
+        const ruleMatch = reason.match(/^([A-Z0-9 _-]+):/);
+        const guardRule = ruleMatch ? ruleMatch[1].trim() : 'FILE_WRITE_GUARD';
+        await quarantineHook.store.quarantineWrite({
+          workspaceRoot,
+          filePath: cleanRel,
+          proposedContent,
+          guardRule,
+          reason,
+          runId: quarantineHook.runId,
+          lifecycle: quarantineHook.lifecycle,
+        });
+      }
+      throw err;
+    }
+  }
 
   function validateContentGuards(cleanRel: string, content: string): void {
     const isApex = /\.(cls|trigger)$/i.test(cleanRel);
@@ -828,14 +859,15 @@ export function createScopedTools(
             );
           }
 
-          validateWritePermissions(cleanRel, true);
-
           let updated = existingContent;
           for (const hunk of hunks) {
             updated = applySingleEditHunk(updated, hunk, cleanRel);
           }
 
-          validateContentGuards(cleanRel, updated);
+          await runWithQuarantine(cleanRel, updated, () => {
+            validateWritePermissions(cleanRel, true);
+            validateContentGuards(cleanRel, updated);
+          });
 
           await fs.writeFile(fullPath, updated, 'utf-8');
           writtenFiles?.add(cleanRel);
@@ -878,13 +910,14 @@ export function createScopedTools(
 
                 const oldLines = existingContent.split(/\r?\n/).length;
                 const newLines = mergedContent.split(/\r?\n/).length;
-                if (oldLines >= 30 && newLines < Math.floor(oldLines * 0.65)) {
-                  throw new Error(
-                    `FAST APPLY SHRINKAGE GUARD: Merging "${cleanRel}" would shrink it from ${oldLines} to ${newLines} lines (>35% reduction), risking accidental loss of existing code. Use edit_project_file for targeted changes.`
-                  );
-                }
-
-                validateContentGuards(cleanRel, mergedContent);
+                await runWithQuarantine(cleanRel, mergedContent, () => {
+                  if (oldLines >= 30 && newLines < Math.floor(oldLines * 0.65)) {
+                    throw new Error(
+                      `FAST APPLY SHRINKAGE GUARD: Merging "${cleanRel}" would shrink it from ${oldLines} to ${newLines} lines (>35% reduction), risking accidental loss of existing code. Use edit_project_file for targeted changes.`
+                    );
+                  }
+                  validateContentGuards(cleanRel, mergedContent);
+                });
 
                 await fs.writeFile(fullPath, mergedContent, 'utf-8');
                 writtenFiles?.add(cleanRel);
@@ -922,24 +955,26 @@ export function createScopedTools(
           }
           const fileExists = existingContent !== undefined;
 
-          validateWritePermissions(cleanRel, fileExists);
+          await runWithQuarantine(cleanRel, content, () => {
+            validateWritePermissions(cleanRel, fileExists);
 
-          if (fileExists && existingContent) {
-            const oldLines = existingContent.split(/\r?\n/).length;
-            const newLines = content.split(/\r?\n/).length;
-            if (oldLines >= overwriteThreshold && !overwriteExisting && !allowShrink) {
-              throw new Error(
-                `OVERWRITE GUARD: "${cleanRel}" already exists (${oldLines} lines). Use edit_project_file for targeted diffs${options?.fastApplyFn ? ' or fast_apply_file for broader changes' : ''} to save output tokens, or pass overwriteExisting=true if replacing the entire file.`
-              );
+            if (fileExists && existingContent) {
+              const oldLines = existingContent.split(/\r?\n/).length;
+              const newLines = content.split(/\r?\n/).length;
+              if (oldLines >= overwriteThreshold && !overwriteExisting && !allowShrink) {
+                throw new Error(
+                  `OVERWRITE GUARD: "${cleanRel}" already exists (${oldLines} lines). Use edit_project_file for targeted diffs${options?.fastApplyFn ? ' or fast_apply_file for broader changes' : ''} to save output tokens, or pass overwriteExisting=true if replacing the entire file.`
+                );
+              }
+              if (!allowShrink && oldLines >= 30 && newLines < Math.floor(oldLines * 0.65)) {
+                throw new Error(
+                  `LINE SHRINKAGE GUARD: Overwriting "${cleanRel}" would shrink it from ${oldLines} to ${newLines} lines (>35% reduction), risking accidental loss of existing code/metadata. Use edit_project_file for targeted changes, or pass allowShrink=true if intentionally deleting large sections.`
+                );
+              }
             }
-            if (!allowShrink && oldLines >= 30 && newLines < Math.floor(oldLines * 0.65)) {
-              throw new Error(
-                `LINE SHRINKAGE GUARD: Overwriting "${cleanRel}" would shrink it from ${oldLines} to ${newLines} lines (>35% reduction), risking accidental loss of existing code/metadata. Use edit_project_file for targeted changes, or pass allowShrink=true if intentionally deleting large sections.`
-              );
-            }
-          }
 
-          validateContentGuards(cleanRel, content);
+            validateContentGuards(cleanRel, content);
+          });
 
           await fs.mkdir(path.dirname(fullPath), { recursive: true });
           await fs.writeFile(fullPath, content, 'utf-8');

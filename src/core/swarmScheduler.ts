@@ -134,6 +134,13 @@ function emitInitialPackageStatuses(
       status: 'pending',
       cycle,
     });
+    adapter.lifecycle?.emitAgentUpdate({
+      run_id: adapter.runId,
+      agent_id: pkg.id,
+      role: kind,
+      status: 'spawning',
+      detail: `${pkg.title} (cycle ${cycle})`,
+    });
   }
 }
 
@@ -210,6 +217,13 @@ async function buildPackageTools(params: {
       forbidDeprecatedTestPatterns: role === 'tester',
       writePrerequisites: flowWritePrerequisites,
       fastApplyFn: Boolean(params.fastApplyEnabled) ? createFastApplyHandler(adapter) : undefined,
+      quarantine: adapter.quarantineStore
+        ? {
+            store: adapter.quarantineStore,
+            runId: adapter.runId,
+            lifecycle: adapter.lifecycle,
+          }
+        : undefined,
     }),
     createLoadReferenceTool(adapter.workspaceRoot, policy.references, (refName) => loadedReferences.add(refName)),
   ];
@@ -675,8 +689,13 @@ async function runSingleDeveloperPackage(params: {
   suppressStatusEmit?: boolean;
   onFilesWritten?: (files: string[]) => void;
 }): Promise<void> {
-  const { pkg, plan, systemPrompt, adapter, options, completedSummaries, packagePrefixes, cycle, suppressStatusEmit, onFilesWritten } = params;
+  const { pkg, plan, systemPrompt, adapter: baseAdapter, options, completedSummaries, packagePrefixes, cycle, suppressStatusEmit, onFilesWritten } = params;
   const policy = ROLE_POLICIES.developer;
+  const agentSignal = !suppressStatusEmit ? baseAdapter.registerAgentAbortSignal?.(pkg.id, 'developer') : undefined;
+  const adapter: IdeHostAdapter =
+    agentSignal && agentSignal !== baseAdapter.signal
+      ? Object.assign(Object.create(Object.getPrototypeOf(baseAdapter)), baseAdapter, { signal: agentSignal })
+      : baseAdapter;
 
   assertNotAborted(adapter);
   if (!suppressStatusEmit) {
@@ -688,6 +707,13 @@ async function runSingleDeveloperPackage(params: {
       specialty: pkg.specialty,
       status: 'running',
       cycle,
+    });
+    adapter.lifecycle?.emitAgentUpdate({
+      run_id: adapter.runId,
+      agent_id: pkg.id,
+      role: 'developer',
+      status: 'running',
+      detail: `${pkg.title} (${pkg.specialty})`,
     });
   }
 
@@ -879,10 +905,18 @@ async function runSingleDeveloperPackage(params: {
         status: 'passed',
         cycle,
       });
+      adapter.lifecycle?.emitAgentUpdate({
+        run_id: adapter.runId,
+        agent_id: pkg.id,
+        role: 'developer',
+        status: 'completed',
+        detail: pkg.title,
+      });
       adapter.streamText(`- **Developer** finished **${pkg.title}** (\`${pkg.id}\`)\n`);
     }
   } catch (err: unknown) {
     if (!suppressStatusEmit) {
+      const isAborted = agentSignal?.aborted || err instanceof PipelineAbortedError;
       adapter.onPackageStatus?.({
         packageId: pkg.id,
         kind: 'developer',
@@ -892,8 +926,19 @@ async function runSingleDeveloperPackage(params: {
         cycle,
         errorSummary: err instanceof Error ? err.message : String(err),
       });
+      adapter.lifecycle?.emitAgentUpdate({
+        run_id: adapter.runId,
+        agent_id: pkg.id,
+        role: 'developer',
+        status: isAborted ? 'aborted' : 'failed',
+        detail: err instanceof Error ? err.message : String(err),
+      });
     }
     throw err;
+  } finally {
+    if (!suppressStatusEmit) {
+      baseAdapter.unregisterAgentAbortSignal?.(pkg.id);
+    }
   }
 }
 
@@ -1071,8 +1116,13 @@ async function runSingleTesterPackage(params: {
   packagePrefixes: string[];
   cycle: number;
 }): Promise<TesterReport> {
-  const { testPkg, plan, systemPrompt, adapter, options, packagePrefixes, cycle } = params;
+  const { testPkg, plan, systemPrompt, adapter: baseAdapter, options, packagePrefixes, cycle } = params;
   const policy = ROLE_POLICIES.tester;
+  const agentSignal = baseAdapter.registerAgentAbortSignal?.(testPkg.id, 'tester');
+  const adapter: IdeHostAdapter =
+    agentSignal && agentSignal !== baseAdapter.signal
+      ? Object.assign(Object.create(Object.getPrototypeOf(baseAdapter)), baseAdapter, { signal: agentSignal })
+      : baseAdapter;
 
   assertNotAborted(adapter);
   adapter.reportProgress(`[apex-test] Tester starting: ${testPkg.title} (${testPkg.id})...`);
@@ -1083,6 +1133,13 @@ async function runSingleTesterPackage(params: {
     specialty: 'apex-test',
     status: 'running',
     cycle,
+  });
+  adapter.lifecycle?.emitAgentUpdate({
+    run_id: adapter.runId,
+    agent_id: testPkg.id,
+    role: 'tester',
+    status: 'running',
+    detail: testPkg.title,
   });
 
   const allDevSpecFiles = [
@@ -1196,63 +1253,88 @@ async function runSingleTesterPackage(params: {
 
   let parsedReport: TesterReport;
   try {
-    parsedReport = await generateValidatedJson(
-      adapter,
-      [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt },
-      ],
-      trackedTools,
-      TesterReportSchema,
-      effectiveTier,
-      `Tester verifying ${testPkg.title} (${testPkg.id})`,
-      Math.max(1, options.maxJsonAttempts ?? 3),
-      {
-        role: 'tester',
-        packageId: testPkg.id,
-        attemptNumber: cycle,
-        complexity: plan.complexity,
-        fileCount: testPkg.allowedFiles.length,
-        specialty: 'apex-test',
-        flowMode: 'sdd',
-        ...(feedbackList.length > 0
-          ? { escalationReason: 'test_or_validation_failure', previousAttemptFailed: true }
-          : {}),
+    try {
+      parsedReport = await generateValidatedJson(
+        adapter,
+        [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+        trackedTools,
+        TesterReportSchema,
+        effectiveTier,
+        `Tester verifying ${testPkg.title} (${testPkg.id})`,
+        Math.max(1, options.maxJsonAttempts ?? 3),
+        {
+          role: 'tester',
+          packageId: testPkg.id,
+          attemptNumber: cycle,
+          complexity: plan.complexity,
+          fileCount: testPkg.allowedFiles.length,
+          specialty: 'apex-test',
+          flowMode: 'sdd',
+          ...(feedbackList.length > 0
+            ? { escalationReason: 'test_or_validation_failure', previousAttemptFailed: true }
+            : {}),
+        }
+      );
+    } catch (err: unknown) {
+      if (err instanceof PipelineAbortedError || adapter.signal?.aborted) {
+        adapter.lifecycle?.emitAgentUpdate({
+          run_id: adapter.runId,
+          agent_id: testPkg.id,
+          role: 'tester',
+          status: 'aborted',
+          detail: err instanceof Error ? err.message : String(err),
+        });
+        throw err;
       }
-    );
-  } catch (err: unknown) {
-    if (err instanceof PipelineAbortedError || adapter.signal?.aborted) {
-      throw err;
+      const detail = err instanceof Error ? err.message : String(err);
+      const errorSummary = `Tester failed for "${testPkg.id}": ${detail}`;
+      adapter.onPackageStatus?.({
+        packageId: testPkg.id,
+        kind: 'tester',
+        title: testPkg.title,
+        specialty: 'apex-test',
+        status: 'failed',
+        cycle,
+        errorSummary,
+      });
+      adapter.lifecycle?.emitAgentUpdate({
+        run_id: adapter.runId,
+        agent_id: testPkg.id,
+        role: 'tester',
+        status: 'failed',
+        detail: errorSummary,
+      });
+      throw new Error(errorSummary);
     }
-    const detail = err instanceof Error ? err.message : String(err);
-    const errorSummary = `Tester failed for "${testPkg.id}": ${detail}`;
+
     adapter.onPackageStatus?.({
       packageId: testPkg.id,
       kind: 'tester',
       title: testPkg.title,
       specialty: 'apex-test',
-      status: 'failed',
+      status: parsedReport.passed ? 'passed' : 'failed',
       cycle,
-      errorSummary,
+      errorSummary: parsedReport.passed ? undefined : parsedReport.testsSummary,
     });
-    throw new Error(errorSummary);
+    adapter.lifecycle?.emitAgentUpdate({
+      run_id: adapter.runId,
+      agent_id: testPkg.id,
+      role: 'tester',
+      status: parsedReport.passed ? 'completed' : 'failed',
+      detail: parsedReport.testsSummary,
+    });
+    const icon = parsedReport.passed ? 'PASSED' : 'FAILED';
+    adapter.streamText(
+      `- **Tester** [${icon}] **${testPkg.title}** (\`${testPkg.id}\`) — mocking: ${parsedReport.mockingPatternUsed}\n`
+    );
+
+    return parsedReport;
+  } finally {
+    baseAdapter.unregisterAgentAbortSignal?.(testPkg.id);
   }
-
-  adapter.onPackageStatus?.({
-    packageId: testPkg.id,
-    kind: 'tester',
-    title: testPkg.title,
-    specialty: 'apex-test',
-    status: parsedReport.passed ? 'passed' : 'failed',
-    cycle,
-    errorSummary: parsedReport.passed ? undefined : parsedReport.testsSummary,
-  });
-  const icon = parsedReport.passed ? 'PASSED' : 'FAILED';
-  adapter.streamText(
-    `- **Tester** [${icon}] **${testPkg.title}** (\`${testPkg.id}\`) — mocking: ${parsedReport.mockingPatternUsed}\n`
-  );
-
-  return parsedReport;
 }
 
 export async function runTesterSwarm(

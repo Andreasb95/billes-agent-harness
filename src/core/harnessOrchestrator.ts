@@ -137,6 +137,12 @@ export async function runHarnessPipeline(
     }).catch(() => {});
 
     // Stage 2: Solution Architect -> SwarmPlan
+    const runId = adapter.runId ?? session.id;
+    adapter.lifecycle?.emitPipelinePhase({
+      run_id: runId,
+      phase: 'architect',
+      detail: 'Solution Architect designing SwarmPlan',
+    });
     let plan = await runArchitectStage(ctx, brief);
     if (!plan) {
       return;
@@ -198,6 +204,11 @@ export async function runHarnessPipeline(
       }
     }
     if (STAGE_ORDER[session.currentStage] < STAGE_ORDER['review']) {
+      adapter.lifecycle?.emitPipelinePhase({
+        run_id: adapter.runId ?? session.id,
+        phase: 'swarm',
+        detail: 'Running Developer & Tester Swarm',
+      });
       const devRetryLimit = autonomousMode
         ? harnessConfig.autonomy.maxDevRetries
         : harnessConfig.retries.devTestCycles;
@@ -221,12 +232,27 @@ export async function runHarnessPipeline(
     }
 
     // Stage 6 & 7: Critical Code Review, PR Handover, and Scoped Deploy Manager
+    adapter.lifecycle?.emitPipelinePhase({
+      run_id: adapter.runId ?? session.id,
+      phase: 'validation',
+      detail: 'Critical Code Review & Validation',
+    });
     await runReviewAndDeployStages(ctx, brief, plan, devTestState, branchInfo);
     if (session.worktreePath) {
       await persistPrimarySession();
     }
+    adapter.lifecycle?.emitPipelinePhase({
+      run_id: adapter.runId ?? session.id,
+      phase: 'completed',
+      detail: 'Pipeline completed',
+    });
   } catch (err: unknown) {
     const isAborted = adapter.signal?.aborted || err instanceof PipelineAbortedError;
+    adapter.lifecycle?.emitPipelinePhase({
+      run_id: adapter.runId ?? session.id,
+      phase: isAborted ? 'aborted' : 'failed',
+      detail: err instanceof Error ? err.message : String(err),
+    });
     session.status = isAborted ? 'aborted' : 'failed';
     session.lastError = err instanceof Error ? err.message : String(err);
     if (
