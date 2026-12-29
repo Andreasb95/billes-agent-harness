@@ -91,18 +91,18 @@ export const DEFAULT_RETRY_LIMITS = {
 } as const;
 
 export const BudgetsConfigSchema = z.object({
-  maxToolCallsPerAgent: z.number().int().min(1).max(1000).default(35),
+  maxToolCallsPerAgent: z.number().int().min(1).max(1000).default(45),
   maxParallelToolCalls: z.number().int().min(1).max(32).default(8),
   maxCreditsPerRun: z.number().min(0).optional(),
   maxTokensPerRun: z.number().int().min(0).optional(),
-  maxAgentTurns: z.number().int().min(1).max(200).default(12),
+  maxAgentTurns: z.number().int().min(1).max(200).default(18),
   fastApplyEnabled: z.boolean().default(false),
 });
 
 export const DEFAULT_BUDGETS = {
-  maxToolCallsPerAgent: 35,
+  maxToolCallsPerAgent: 45,
   maxParallelToolCalls: 8,
-  maxAgentTurns: 12,
+  maxAgentTurns: 18,
   fastApplyEnabled: false,
 } as const;
 

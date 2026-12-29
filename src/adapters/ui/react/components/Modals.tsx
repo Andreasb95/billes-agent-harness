@@ -448,8 +448,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [tierStandard, setTierStandard] = useState<string>(qualityConfig?.models?.standard || '');
   const [tierReasoning, setTierReasoning] = useState<string>(qualityConfig?.models?.reasoning || '');
   const [roleModels, setRoleModels] = useState<Record<string, string>>(qualityConfig?.models?.roles || {});
-  const [maxToolCalls, setMaxToolCalls] = useState(qualityConfig?.budgets?.maxToolCallsPerAgent ?? 35);
-  const [maxAgentTurns, setMaxAgentTurns] = useState(qualityConfig?.budgets?.maxAgentTurns ?? 12);
+  const [maxToolCalls, setMaxToolCalls] = useState(qualityConfig?.budgets?.maxToolCallsPerAgent ?? 45);
+  const [maxAgentTurns, setMaxAgentTurns] = useState(qualityConfig?.budgets?.maxAgentTurns ?? 18);
   const [maxCredits, setMaxCredits] = useState<string>(
     qualityConfig?.budgets?.maxCreditsPerRun !== undefined && qualityConfig.budgets.maxCreditsPerRun > 0
       ? String(qualityConfig.budgets.maxCreditsPerRun)
@@ -491,8 +491,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         tierStandard !== (qualityConfig.models?.standard || '') ||
         tierReasoning !== (qualityConfig.models?.reasoning || '') ||
         JSON.stringify(roleModels) !== JSON.stringify(qualityConfig.models?.roles || {}) ||
-        Number(maxToolCalls) !== (qualityConfig.budgets?.maxToolCallsPerAgent ?? 35) ||
-        Number(maxAgentTurns) !== (qualityConfig.budgets?.maxAgentTurns ?? 12) ||
+        Number(maxToolCalls) !== (qualityConfig.budgets?.maxToolCallsPerAgent ?? 45) ||
+        Number(maxAgentTurns) !== (qualityConfig.budgets?.maxAgentTurns ?? 18) ||
         (maxCredits.trim() ? Number(maxCredits) : undefined) !==
           (qualityConfig.budgets?.maxCreditsPerRun && qualityConfig.budgets.maxCreditsPerRun > 0
             ? qualityConfig.budgets.maxCreditsPerRun
@@ -535,8 +535,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setTierStandard(qualityConfig.models?.standard || '');
     setTierReasoning(qualityConfig.models?.reasoning || '');
     setRoleModels(qualityConfig.models?.roles || {});
-    setMaxToolCalls(qualityConfig.budgets?.maxToolCallsPerAgent ?? 35);
-    setMaxAgentTurns(qualityConfig.budgets?.maxAgentTurns ?? 12);
+    setMaxToolCalls(qualityConfig.budgets?.maxToolCallsPerAgent ?? 45);
+    setMaxAgentTurns(qualityConfig.budgets?.maxAgentTurns ?? 18);
     setMaxCredits(
       qualityConfig.budgets?.maxCreditsPerRun !== undefined && qualityConfig.budgets.maxCreditsPerRun > 0
         ? String(qualityConfig.budgets.maxCreditsPerRun)
@@ -609,13 +609,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         models: nextModels,
         budgets: {
           ...(qualityConfig?.budgets || {
-            maxToolCallsPerAgent: 35,
+            maxToolCallsPerAgent: 45,
             maxParallelToolCalls: 8,
-            maxAgentTurns: 12,
+            maxAgentTurns: 18,
             maxTokensPerRun: 250000,
           }),
-          maxToolCallsPerAgent: Number(maxToolCalls) || 35,
-          maxAgentTurns: Number(maxAgentTurns) || 12,
+          maxToolCallsPerAgent: Number(maxToolCalls) || 45,
+          maxAgentTurns: Number(maxAgentTurns) || 18,
           maxCreditsPerRun:
             maxCredits.trim() && Number(maxCredits) > 0 ? Number(maxCredits) : undefined,
           fastApplyEnabled,

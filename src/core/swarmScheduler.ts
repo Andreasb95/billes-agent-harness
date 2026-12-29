@@ -28,7 +28,7 @@ import { IdeHostAdapter, ToolDefinition } from './hostAdapter';
 import { createLoadReferenceTool, loadRoleReferences } from './referenceLoader';
 import { discoverSkills, indexRoleSkills } from './skillLoader';
 import { generateValidatedJson } from './stages/pipelineHelpers';
-import { assertNotAborted, wrapToolsWithTelemetry } from './telemetry';
+import { PipelineAbortedError, assertNotAborted, wrapToolsWithTelemetry } from './telemetry';
 
 export interface DeveloperWorktreeResult {
   packageId: string;
@@ -1168,7 +1168,12 @@ async function runSingleTesterPackage(params: {
           : {}),
       }
     );
-  } catch {
+  } catch (err: unknown) {
+    if (err instanceof PipelineAbortedError || adapter.signal?.aborted) {
+      throw err;
+    }
+    const detail = err instanceof Error ? err.message : String(err);
+    const errorSummary = `Tester failed for "${testPkg.id}": ${detail}`;
     adapter.onPackageStatus?.({
       packageId: testPkg.id,
       kind: 'tester',
@@ -1176,9 +1181,9 @@ async function runSingleTesterPackage(params: {
       specialty: 'apex-test',
       status: 'failed',
       cycle,
-      errorSummary: `Tester failed to produce valid TesterReport for "${testPkg.id}".`,
+      errorSummary,
     });
-    throw new Error(`Tester failed to produce a valid TesterReport for package "${testPkg.id}".`);
+    throw new Error(errorSummary);
   }
 
   adapter.onPackageStatus?.({

@@ -1541,13 +1541,13 @@ test('single-call Architect blocker resolution, non-escalating JSON retry, and c
   const { BudgetsConfigSchema, ContextEngineeringConfigSchema, DEFAULT_BUDGETS, DEFAULT_CONTEXT_ENGINEERING_CONFIG } =
     await import('../src/config/schemas/qualityConfig');
 
-  assert.equal(DEFAULT_BUDGETS.maxToolCallsPerAgent, 35);
-  assert.equal(DEFAULT_BUDGETS.maxAgentTurns, 12);
+  assert.equal(DEFAULT_BUDGETS.maxToolCallsPerAgent, 45);
+  assert.equal(DEFAULT_BUDGETS.maxAgentTurns, 18);
   assert.equal(DEFAULT_BUDGETS.fastApplyEnabled, false);
   assert.equal(DEFAULT_CONTEXT_ENGINEERING_CONFIG.maxInlineToolResultChars, 8_000);
   const parsedBudgets = BudgetsConfigSchema.parse({});
   const parsedContext = ContextEngineeringConfigSchema.parse({});
-  assert.equal(parsedBudgets.maxAgentTurns, 12);
+  assert.equal(parsedBudgets.maxAgentTurns, 18);
   assert.equal(parsedBudgets.fastApplyEnabled, false);
   assert.equal(parsedContext.maxInlineToolResultChars, 8_000);
 
