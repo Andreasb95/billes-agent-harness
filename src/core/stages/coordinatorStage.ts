@@ -47,7 +47,7 @@ function extractApexAndTriggerNames(files: string[]): string[] {
   const seen = new Set<string>();
   for (const f of files) {
     const m = f.match(/\/([A-Za-z][A-Za-z0-9_]*)\.(cls|trigger)$/);
-    if (m && !/Test$/i.test(m[1]) && !seen.has(m[1])) {
+    if (m && !/^(?:Test_|TestDataFactory)/i.test(m[1]) && !/_?Tests?$/i.test(m[1]) && !seen.has(m[1])) {
       seen.add(m[1]);
       names.push(m[1]);
     }
@@ -66,6 +66,34 @@ function extractLwcTestFiles(files: string[]): string[] {
   return Array.from(lwcDirs);
 }
 
+interface ClsFileEntry {
+  /** Filename without `.cls`, e.g. `AccountServiceTest`. */
+  className: string;
+  /** Path relative to `classesDir` without leading slash, e.g. `tests/AccountServiceTest.cls`. */
+  relToClassesDir: string;
+}
+
+function collectClsFilesRecursive(absDir: string, prefix = '', acc: ClsFileEntry[] = [], limit = 500): ClsFileEntry[] {
+  if (acc.length >= limit) return acc;
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(absDir, { withFileTypes: true });
+  } catch {
+    return acc;
+  }
+  for (const entry of entries) {
+    if (acc.length >= limit) break;
+    if (entry.name.startsWith('.')) continue;
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      collectClsFilesRecursive(path.join(absDir, entry.name), rel, acc, limit);
+    } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.cls')) {
+      acc.push({ className: entry.name.slice(0, -4), relToClassesDir: rel });
+    }
+  }
+  return acc;
+}
+
 /**
  * Deterministically builds TestPackages from the merged Developer WorkPackages,
  * actual delivered files, and DeveloperHandover metadata when the Architect
@@ -76,48 +104,47 @@ function resolvePreferredTestClassName(
   classesDir: string,
   baseTargetName: string,
   fallbackBaseName: string
-): string {
+): { className: string; relPath?: string } {
   if (workspaceRoot) {
     const absClassesDir = path.resolve(workspaceRoot, classesDir);
     try {
-      const entries = fs.readdirSync(absClassesDir);
-      const clsFiles = entries.filter((e) => e.toLowerCase().endsWith('.cls'));
+      const clsEntries = collectClsFilesRecursive(absClassesDir);
       if (baseTargetName) {
         const lowerBase = baseTargetName.toLowerCase();
         const candidates = [
-          `${lowerBase}test.cls`,
-          `${lowerBase}_test.cls`,
-          `${lowerBase}tests.cls`,
-          `test${lowerBase}.cls`,
-          `test_${lowerBase}.cls`,
+          `${lowerBase}test`,
+          `${lowerBase}_test`,
+          `${lowerBase}tests`,
+          `test${lowerBase}`,
+          `test_${lowerBase}`,
         ];
         for (const cand of candidates) {
-          const hit = clsFiles.find((f) => f.toLowerCase() === cand);
+          const hit = clsEntries.find((e) => e.className.toLowerCase() === cand);
           if (hit) {
-            return hit.slice(0, -4);
+            return { className: hit.className, relPath: `${classesDir}${hit.relToClassesDir}` };
           }
         }
 
         // General match for arbitrary prefixes/suffixes (e.g. API_ConsentService_Test.cls, Test_ConsentService.cls)
         const compactBase = lowerBase.replace(/_/g, '');
-        const fuzzyFilenameHit = clsFiles.find((f) => {
-          const lower = f.toLowerCase();
-          if (lower === `${lowerBase}.cls`) return false;
-          const compact = lower.slice(0, -4).replace(/_/g, '');
+        const fuzzyHit = clsEntries.find((e) => {
+          const lower = e.className.toLowerCase();
+          if (lower === lowerBase) return false;
+          const compact = lower.replace(/_/g, '');
           return compact.includes('test') && compact.includes(compactBase);
         });
-        if (fuzzyFilenameHit) {
-          return fuzzyFilenameHit.slice(0, -4);
+        if (fuzzyHit) {
+          return { className: fuzzyHit.className, relPath: `${classesDir}${fuzzyHit.relToClassesDir}` };
         }
 
-        // Content fallback: any @IsTest class in classesDir referencing the target class name
+        // Content fallback: any @IsTest class in classesDir (including subfolders) referencing the target class name
         const targetRefRegex = new RegExp(`\\b${baseTargetName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
-        for (const f of clsFiles) {
-          if (f.toLowerCase() === `${lowerBase}.cls`) continue;
+        for (const e of clsEntries) {
+          if (e.className.toLowerCase() === lowerBase) continue;
           try {
-            const content = fs.readFileSync(path.join(absClassesDir, f), 'utf-8');
+            const content = fs.readFileSync(path.join(absClassesDir, e.relToClassesDir), 'utf-8');
             if (/@isTest\b|\btestMethod\b/i.test(content) && targetRefRegex.test(content)) {
-              return f.slice(0, -4);
+              return { className: e.className, relPath: `${classesDir}${e.relToClassesDir}` };
             }
           } catch {
             // Ignore unreadable files
@@ -126,16 +153,18 @@ function resolvePreferredTestClassName(
       }
 
       // If no existing test file matches this target, respect the directory's dominant suffix convention (_Test vs Test)
-      const underscoreCount = clsFiles.filter((f) => /_tests?\.cls$/i.test(f)).length;
-      const camelCount = clsFiles.filter((f) => /[A-Za-z0-9]tests?\.cls$/i.test(f) && !/_tests?\.cls$/i.test(f)).length;
+      const underscoreCount = clsEntries.filter((e) => /_tests?$/i.test(e.className)).length;
+      const camelCount = clsEntries.filter(
+        (e) => /[A-Za-z0-9]tests?$/i.test(e.className) && !/_tests?$/i.test(e.className)
+      ).length;
       if (underscoreCount > camelCount && baseTargetName) {
-        return `${baseTargetName}_Test`;
+        return { className: `${baseTargetName}_Test` };
       }
     } catch {
       // Directory may not exist yet; fall back to default naming
     }
   }
-  return fallbackBaseName;
+  return { className: fallbackBaseName };
 }
 
 export function synthesizeTestPackagesFromDeveloperOutput(params: {
@@ -173,12 +202,13 @@ export function synthesizeTestPackagesFromDeveloperOutput(params: {
     const fallbackBaseName = apexNames[0]
       ? `${apexNames[0]}Test`
       : `${toPascalIdentifier(pkg.id.replace(/^wp-/, ''))}Test`;
-    const baseName = resolvePreferredTestClassName(
+    const preferred = resolvePreferredTestClassName(
       params.workspaceRoot,
       classesDir,
       apexNames[0] ?? '',
       fallbackBaseName
     );
+    const baseName = preferred.className;
 
     let testClassName = baseName.slice(0, 40);
     let suffix = 2;
@@ -187,8 +217,9 @@ export function synthesizeTestPackagesFromDeveloperOutput(params: {
     }
     usedTestClasses.add(testClassName);
 
-    const clsPath = `${classesDir}${testClassName}.cls`;
-    const metaPath = `${classesDir}${testClassName}.cls-meta.xml`;
+    const clsPath =
+      preferred.relPath && testClassName === baseName ? preferred.relPath : `${classesDir}${testClassName}.cls`;
+    const metaPath = `${clsPath}-meta.xml`;
     const candidateAllowed = [clsPath, metaPath, ...lwcTests].filter((f) => !usedAllowedFiles.has(f));
     for (const f of candidateAllowed) {
       usedAllowedFiles.add(f);

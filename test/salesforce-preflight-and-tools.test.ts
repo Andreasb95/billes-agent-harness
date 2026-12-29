@@ -20,6 +20,7 @@ import { analyzeApexAst } from '../src/utils/apexAst';
 import { runBuiltInSalesforceStaticScan } from '../src/core/stages/reviewStage';
 import { EVAL_SCENARIOS } from '../src/evals/scenarios';
 import { createRollbackSnapshot, executeRollbackSnapshot } from '../src/core/rollbackSnapshot';
+import { synthesizeTestPackagesFromDeveloperOutput } from '../src/core/stages/coordinatorStage';
 
 test('localMetadataPreflightGate catches Apex class filename mismatch and trigger syntax issues', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-preflight-test-'));
@@ -404,6 +405,53 @@ test('createRollbackSnapshot includes LWC .js-meta.xml and executeRollbackSnapsh
       () => executeRollbackSnapshot(tmpDir, 'run-1', { targetOrg: 'production' }),
       /PRODUCTION DEPLOYMENT BLOCKED/
     );
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('synthesizeTestPackagesFromDeveloperOutput resolves existing test classes inside classes/ subfolders', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-coord-sub-test-'));
+  try {
+    const testSubDir = path.join(tmpDir, 'force-app', 'main', 'default', 'classes', 'tests');
+    await fs.mkdir(testSubDir, { recursive: true });
+    await fs.writeFile(
+      path.join(testSubDir, 'AccountServiceTest.cls'),
+      '@IsTest private class AccountServiceTest {}',
+      'utf-8'
+    );
+
+    const tps = synthesizeTestPackagesFromDeveloperOutput({
+      workspaceRoot: tmpDir,
+      plan: {
+        architectureSummary: 'Sync account service',
+        complexity: 'low',
+        complexityRationale: 'Single class',
+        suggestedBranchName: 'feat/acc-sync',
+        detectedMockingPattern: 'StubProvider',
+        existingFilesToRetrieve: [],
+        openQuestions: [],
+        designDecisions: [],
+        developerPackages: [
+          {
+            id: 'wp-1',
+            specialty: 'salesforce-apex',
+            title: 'AccountService',
+            instructions: 'Update AccountService',
+            requiredSkills: ['platform-apex-generate'],
+            allowedFiles: ['force-app/main/default/classes/AccountService.cls'],
+            dependsOn: [],
+          },
+        ],
+        testPackages: [],
+      },
+      handovers: [],
+      workedFilesByPackage: new Map([['wp-1', new Set(['force-app/main/default/classes/AccountService.cls'])]]),
+    });
+
+    assert.equal(tps.length, 1);
+    assert.deepEqual(tps[0].testClassNames, ['AccountServiceTest']);
+    assert.ok(tps[0].allowedFiles.includes('force-app/main/default/classes/tests/AccountServiceTest.cls'));
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
