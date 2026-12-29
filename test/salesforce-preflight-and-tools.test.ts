@@ -19,6 +19,7 @@ import { buildLocalDependencyGraph } from '../src/core/dependencyGraph';
 import { analyzeApexAst } from '../src/utils/apexAst';
 import { runBuiltInSalesforceStaticScan } from '../src/core/stages/reviewStage';
 import { EVAL_SCENARIOS } from '../src/evals/scenarios';
+import { createRollbackSnapshot, executeRollbackSnapshot } from '../src/core/rollbackSnapshot';
 
 test('localMetadataPreflightGate catches Apex class filename mismatch and trigger syntax issues', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-preflight-test-'));
@@ -378,4 +379,32 @@ test('EVAL_SCENARIOS includes callout-http-mock-service scenario', () => {
   const scenario = EVAL_SCENARIOS.find((s) => s.id === 'callout-http-mock-service');
   assert.ok(scenario);
   assert.equal(scenario.domain, 'apex');
+});
+
+test('createRollbackSnapshot includes LWC .js-meta.xml and executeRollbackSnapshot blocks production orgs', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-rollback-test-'));
+  try {
+    const lwcDir = path.join(tmpDir, 'force-app', 'main', 'default', 'lwc', 'card');
+    await fs.mkdir(lwcDir, { recursive: true });
+    await fs.writeFile(path.join(lwcDir, 'card.js'), 'export default class Card {}', 'utf-8');
+    await fs.writeFile(
+      path.join(lwcDir, 'card.js-meta.xml'),
+      '<LightningComponentBundle><apiVersion>62.0</apiVersion></LightningComponentBundle>',
+      'utf-8'
+    );
+
+    const manifest = await createRollbackSnapshot(tmpDir, 'run-1', 'dev-sandbox', [
+      'force-app/main/default/lwc/card/card.js',
+    ]);
+    const relPaths = manifest.files.map((f) => f.relPath);
+    assert.ok(relPaths.includes('force-app/main/default/lwc/card/card.js'));
+    assert.ok(relPaths.includes('force-app/main/default/lwc/card/card.js-meta.xml'));
+
+    await assert.rejects(
+      () => executeRollbackSnapshot(tmpDir, 'run-1', { targetOrg: 'production' }),
+      /PRODUCTION DEPLOYMENT BLOCKED/
+    );
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });

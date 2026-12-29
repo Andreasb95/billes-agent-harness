@@ -3,6 +3,7 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { execSf, execSfDeploy } from '../utils/processRunner';
+import { assertNotProductionOrg } from '../tools/sfOrgUtils';
 
 export interface RollbackFileEntry {
   relPath: string;
@@ -45,10 +46,14 @@ async function sha256IfPresent(fullPath: string): Promise<string | null> {
 function expandWithCompanionMeta(files: string[]): string[] {
   const set = new Set<string>();
   for (const raw of files) {
-    const norm = raw.replace(/\\/g, '/');
+    const norm = raw.replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!norm || norm.includes('..') || path.isAbsolute(raw)) {
+      continue;
+    }
     set.add(norm);
     if (
-      /\.(cls|trigger|page|component)$/i.test(norm) &&
+      (/\.(cls|trigger|page|component|resource)$/i.test(norm) ||
+        /\/lwc\/([A-Za-z0-9_]+)\/\1\.js$/i.test(norm)) &&
       !norm.endsWith('-meta.xml')
     ) {
       set.add(`${norm}-meta.xml`);
@@ -205,6 +210,7 @@ export async function executeRollbackSnapshot(
   const raw = await fs.readFile(path.join(rollbackDir, 'manifest.json'), 'utf-8');
   const manifest = JSON.parse(raw) as RollbackManifest;
   const targetOrg = opts?.targetOrg ?? manifest.targetOrg;
+  await assertNotProductionOrg(workspaceRoot, targetOrg);
 
   const restorable = manifest.files.filter((f) => f.existedBefore).map((f) => f.relPath);
   if (restorable.length === 0) {
