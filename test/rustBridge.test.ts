@@ -122,6 +122,8 @@ test('startRustBridge supports command-center factory jobs, worker lifecycle, an
         body: { action: 'start', concurrency: 1 },
       })}\n`
     );
+    const startWorkerUpdate = await collector.nextMessage();
+    assert.equal(startWorkerUpdate.type, 'factory_updated');
     const startWorkerRes = await collector.nextMessage();
     assert.equal(startWorkerRes.status, 200);
     const startWorkerBody = startWorkerRes.body as { worker: { running: boolean; concurrency: number } };
@@ -137,6 +139,8 @@ test('startRustBridge supports command-center factory jobs, worker lifecycle, an
         body: { action: 'stop' },
       })}\n`
     );
+    const stopWorkerUpdate = await collector.nextMessage();
+    assert.equal(stopWorkerUpdate.type, 'factory_updated');
     const stopWorkerRes = await collector.nextMessage();
     assert.equal(stopWorkerRes.status, 200);
     const stopWorkerBody = stopWorkerRes.body as { worker: { running: boolean } };
@@ -158,6 +162,9 @@ test('startRustBridge supports command-center factory jobs, worker lifecycle, an
         },
       })}\n`
     );
+    const enqueueUpdate = await collector.nextMessage();
+    assert.equal(enqueueUpdate.type, 'factory_updated');
+    assert.equal((enqueueUpdate.jobs as Array<unknown>).length, 1);
     const enqueueRes = await collector.nextMessage();
     assert.equal(enqueueRes.type, 'api_response');
     assert.equal(enqueueRes.requestId, 'j1');
@@ -207,6 +214,8 @@ test('startRustBridge supports command-center factory jobs, worker lifecycle, an
         body: { jobId: enqueueBody.job.id, action: 'cancel' },
       })}\n`
     );
+    const cancelUpdate = await collector.nextMessage();
+    assert.equal(cancelUpdate.type, 'factory_updated');
     const cancelRes = await collector.nextMessage();
     assert.equal(cancelRes.status, 200);
     const cancelBody = cancelRes.body as { jobs: Array<{ id: string; status: string }> };

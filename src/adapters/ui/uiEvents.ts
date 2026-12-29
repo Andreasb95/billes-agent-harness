@@ -2,9 +2,11 @@ import type { SddRole } from '../../config/agentPolicies';
 import { HarnessConfig } from '../../config/schemas/qualityConfig';
 import { ContextWindowBreakdown } from '../../core/contextWindow';
 import { ImprovementProposal } from '../../core/improvementStore';
+import type { FactoryJob } from '../../core/jobQueue';
 import type { RoutingDecision } from '../../core/modelRouter';
 import { FlowMode, SpecSession, SpecSummary } from '../../core/specStore';
 import { WorkflowUsageSummary } from '../../core/usageTracker';
+import type { WorkerPoolStatus } from '../../core/workerPool';
 import { EvalSuiteReport } from '../../evals/evalRunner';
 import { ConfiguredProviderOption, ProviderModelOption } from '../../providers/providerFactory';
 import { SfOrgInfo } from '../../tools/sfCliTool';
@@ -102,6 +104,7 @@ export type UiEvent =
       improvements?: ImprovementProposal[];
     }
   | { type: 'specs_updated'; specs: SpecSummary[] }
+  | { type: 'factory_updated'; jobs: FactoryJob[]; worker: WorkerPoolStatus }
   | { type: 'improvements_updated'; proposals: ImprovementProposal[] }
   | { type: 'evaluation_started'; runId: string }
   | { type: 'evaluation_finished'; runId: string; createdCount: number; skippedReason?: string; error?: string }

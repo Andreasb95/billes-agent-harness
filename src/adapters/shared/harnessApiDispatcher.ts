@@ -52,12 +52,13 @@ import {
   cancelJob,
   deleteJob,
   enqueueJob,
+  type FactoryJob,
   ingestInboxSpecs,
   listJobs,
   readJobLog,
   retryJob,
 } from '../../core/jobQueue';
-import { FactoryWorkerPool } from '../../core/workerPool';
+import { FactoryWorkerPool, type WorkerPoolStatus } from '../../core/workerPool';
 import {
   createUnifiedLlmProvider,
   fetchAllAvailableModelsWithMetadata,
@@ -124,6 +125,31 @@ const WARM_CHAT_TTL_MS = 10 * 60 * 1000;
 const warmChatSessions = new Map<string, WarmChatSessionEntry>();
 const factoryWorkerPools = new Map<string, FactoryWorkerPool>();
 
+function getFactoryWorkerStatus(workspaceRoot: string, processedCountFallback = 0): WorkerPoolStatus {
+  const pool = factoryWorkerPools.get(workspaceRoot);
+  return (
+    pool?.getStatus() ?? {
+      running: false,
+      workerPoolId: 'idle',
+      concurrency: 2,
+      activeJobIds: [],
+      processedCount: processedCountFallback,
+    }
+  );
+}
+
+async function broadcastFactoryUpdated(
+  workspaceRoot: string,
+  ctx: HarnessApiContext,
+  jobsOverride?: FactoryJob[],
+  workerOverride?: WorkerPoolStatus
+): Promise<void> {
+  if (!ctx.broadcast) return;
+  const jobs = jobsOverride ?? (await listJobs(workspaceRoot).catch(() => []));
+  const worker = workerOverride ?? getFactoryWorkerStatus(workspaceRoot);
+  ctx.broadcast({ type: 'factory_updated', jobs, worker });
+}
+
 function disposeWarmChatEntry(key: string): void {
   const entry = warmChatSessions.get(key);
   if (!entry) return;
@@ -155,14 +181,7 @@ export async function dispatchSharedHarnessApi(
       listJobs(currentWorkspaceRoot).catch(() => []),
       listSpecSessions(currentWorkspaceRoot).catch(() => []),
     ]);
-    const pool = factoryWorkerPools.get(currentWorkspaceRoot);
-    const worker = pool?.getStatus() ?? {
-      running: false,
-      workerPoolId: 'idle',
-      concurrency: 2,
-      activeJobIds: [],
-      processedCount: 0,
-    };
+    const worker = getFactoryWorkerStatus(currentWorkspaceRoot);
     const counts = {
       total: jobs.length,
       queued: 0,
@@ -244,18 +263,11 @@ export async function dispatchSharedHarnessApi(
 
   if (upperMethod === 'GET' && urlPath === '/api/factory/jobs') {
     const jobs = await listJobs(currentWorkspaceRoot).catch(() => []);
-    const pool = factoryWorkerPools.get(currentWorkspaceRoot);
     return {
       status: 200,
       body: {
         jobs,
-        worker: pool?.getStatus() ?? {
-          running: false,
-          workerPoolId: 'idle',
-          concurrency: 2,
-          activeJobIds: [],
-          processedCount: 0,
-        },
+        worker: getFactoryWorkerStatus(currentWorkspaceRoot),
       },
     };
   }
@@ -274,6 +286,7 @@ export async function dispatchSharedHarnessApi(
       autoApproveSpec: body.autoApproveSpec !== false,
     });
     const jobs = await listJobs(currentWorkspaceRoot).catch(() => []);
+    await broadcastFactoryUpdated(currentWorkspaceRoot, ctx, jobs);
     return { status: 200, body: { job, jobs } };
   }
 
@@ -286,6 +299,7 @@ export async function dispatchSharedHarnessApi(
       devOrg,
     });
     const jobs = await listJobs(currentWorkspaceRoot).catch(() => []);
+    await broadcastFactoryUpdated(currentWorkspaceRoot, ctx, jobs);
     return { status: 200, body: { ingested, jobs } };
   }
 
@@ -303,6 +317,7 @@ export async function dispatchSharedHarnessApi(
       return { status: 400, body: { error: `Unknown job action: "${action}"` } };
     }
     const jobs = await listJobs(currentWorkspaceRoot).catch(() => []);
+    await broadcastFactoryUpdated(currentWorkspaceRoot, ctx, jobs);
     return { status: 200, body: { jobs } };
   }
 
@@ -329,28 +344,30 @@ export async function dispatchSharedHarnessApi(
           concurrency,
           pollIntervalMs: cfg?.factory?.pollIntervalMs ?? 5000,
           defaultDevOrg,
+          providerOverride: ctx.providerOverride,
+          modelOverride: ctx.getModelOverride(),
+          onJobUpdated: () => {
+            void broadcastFactoryUpdated(currentWorkspaceRoot, ctx);
+          },
         });
         factoryWorkerPools.set(currentWorkspaceRoot, pool);
         pool.start();
       }
-      return { status: 200, body: { worker: pool.getStatus() } };
+      const worker = pool.getStatus();
+      await broadcastFactoryUpdated(currentWorkspaceRoot, ctx, undefined, worker);
+      return { status: 200, body: { worker } };
     }
     if (action === 'stop') {
+      const processedCount = pool?.getStatus().processedCount ?? 0;
       if (pool) {
         await pool.stop();
         factoryWorkerPools.delete(currentWorkspaceRoot);
       }
+      const worker = getFactoryWorkerStatus(currentWorkspaceRoot, processedCount);
+      await broadcastFactoryUpdated(currentWorkspaceRoot, ctx, undefined, worker);
       return {
         status: 200,
-        body: {
-          worker: {
-            running: false,
-            workerPoolId: 'idle',
-            concurrency: 2,
-            activeJobIds: [],
-            processedCount: pool?.getStatus().processedCount ?? 0,
-          },
-        },
+        body: { worker },
       };
     }
     return { status: 400, body: { error: `Unknown worker action: "${action}"` } };

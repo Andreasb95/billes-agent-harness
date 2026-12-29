@@ -636,6 +636,10 @@ pub enum BridgeEvent {
     SpecsUpdated {
         specs: Value,
     },
+    FactoryUpdated {
+        jobs: Vec<FactoryJob>,
+        worker: FactoryWorkerStatus,
+    },
     ImprovementsUpdated {
         proposals: Value,
     },
@@ -841,5 +845,37 @@ mod tests {
         assert_eq!(monitoring.factory.active_jobs[0].status, FactoryJobStatus::Running);
         assert_eq!(monitoring.specs.completed_count, 2);
         assert_eq!(monitoring.usage.active_run_input_tokens, 12000);
+
+        let factory_updated_raw = r#"{
+            "type": "factory_updated",
+            "jobs": [{
+                "id": "job-2",
+                "title": "LWC Dashboard",
+                "featureRequest": "Build Account health LWC",
+                "autoApproveSpec": true,
+                "status": "queued",
+                "priority": 1,
+                "createdAt": "2026-12-29T18:10:00Z",
+                "updatedAt": "2026-12-29T18:10:00Z"
+            }],
+            "worker": {
+                "running": true,
+                "workerPoolId": "pool-2",
+                "concurrency": 2,
+                "activeJobIds": [],
+                "processedCount": 1
+            }
+        }"#;
+        let factory_ev: BridgeEvent =
+            serde_json::from_str(factory_updated_raw).expect("factory_updated");
+        match factory_ev {
+            BridgeEvent::FactoryUpdated { jobs, worker } => {
+                assert_eq!(jobs.len(), 1);
+                assert_eq!(jobs[0].id, "job-2");
+                assert!(worker.running);
+                assert_eq!(worker.concurrency, 2);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }
