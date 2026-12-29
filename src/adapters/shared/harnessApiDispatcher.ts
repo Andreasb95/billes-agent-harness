@@ -14,11 +14,19 @@ import {
   validateModelRoutingConfigWithIssues,
 } from '../../config/schemas/modelRoutingConfig';
 import {
+  LlmProviderName,
   loadHarnessConfig,
   saveAllowedHostsConfig,
   saveHarnessConfig,
   saveWritePathsConfig,
 } from '../../config/schemas/qualityConfig';
+import {
+  getEvalScenariosMeta,
+  loadLatestEvalReport,
+  runEvalSuite,
+  runWhatIfEvalReplay,
+} from '../../evals/evalRunner';
+import { runSelfHealingPass } from '../../self-healing';
 import { ModelRouter } from '../../core/modelRouter';
 import { checkDockerAvailability } from '../../core/dockerSandbox';
 import { listStepCheckpoints } from '../../core/checkpointStore';
@@ -601,6 +609,134 @@ export async function dispatchSharedHarnessApi(
     const proposals = await listImprovementProposals(currentWorkspaceRoot);
     ctx.broadcast?.({ type: 'improvements_updated', proposals });
     return { status: 200, body: { updated, appliedSkill, proposals } };
+  }
+
+  if (upperMethod === 'GET' && urlPath === '/api/eval/scenarios') {
+    return { status: 200, body: { scenarios: getEvalScenariosMeta() } };
+  }
+
+  if (upperMethod === 'GET' && urlPath === '/api/eval/latest') {
+    const report = await loadLatestEvalReport(currentWorkspaceRoot);
+    return { status: 200, body: { report: report ?? null } };
+  }
+
+  if (upperMethod === 'POST' && urlPath === '/api/eval/run') {
+    const harnessConfig = await loadHarnessConfig(currentWorkspaceRoot).catch(() => undefined);
+    const provider = resolveProviderName(
+      typeof body.provider === 'string' ? body.provider : ctx.providerOverride,
+      harnessConfig?.provider
+    ) as LlmProviderName;
+    const scenarioIds = Array.isArray(body.scenarioIds)
+      ? body.scenarioIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      : undefined;
+    const modelOverride =
+      typeof body.modelOverride === 'string' && body.modelOverride.trim()
+        ? body.modelOverride.trim()
+        : ctx.getModelOverride();
+    const devOrg =
+      typeof body.devOrg === 'string' && body.devOrg.trim() ? body.devOrg.trim() : undefined;
+    const trialsRaw = typeof body.trials === 'number' ? body.trials : Number(body.trials ?? 1);
+    const trials = Number.isFinite(trialsRaw) && trialsRaw >= 1 ? Math.floor(trialsRaw) : 1;
+    const outputDir =
+      typeof body.outputDir === 'string' && body.outputDir.trim()
+        ? path.resolve(currentWorkspaceRoot, body.outputDir.trim())
+        : path.join(currentWorkspaceRoot, '.harness', 'evals');
+
+    try {
+      const { report, jsonPath, markdownPath } = await runEvalSuite({
+        scenarioIds,
+        provider,
+        modelOverride,
+        devOrg,
+        outputDir,
+        trials,
+        onProgress: (message) => ctx.broadcast?.({ type: 'eval_progress', message }),
+      });
+      ctx.broadcast?.({ type: 'eval_finished', success: true, markdownPath });
+      return { status: 200, body: { report, jsonPath, markdownPath } };
+    } catch (err: unknown) {
+      const error = err instanceof Error ? err.message : String(err);
+      ctx.broadcast?.({ type: 'eval_finished', success: false, error });
+      return { status: 400, body: { error } };
+    }
+  }
+
+  if (upperMethod === 'POST' && urlPath === '/api/eval/replay') {
+    const recordingRaw = typeof body.recordingPath === 'string' ? body.recordingPath.trim() : '';
+    if (!recordingRaw) {
+      return { status: 400, body: { error: 'recordingPath is required.' } };
+    }
+    const recordingPath = path.isAbsolute(recordingRaw)
+      ? recordingRaw
+      : path.resolve(currentWorkspaceRoot, recordingRaw);
+    const harnessConfig = await loadHarnessConfig(currentWorkspaceRoot).catch(() => undefined);
+    const provider = resolveProviderName(
+      typeof body.provider === 'string' ? body.provider : ctx.providerOverride,
+      harnessConfig?.provider
+    ) as LlmProviderName;
+    const modelOverride =
+      typeof body.modelOverride === 'string' && body.modelOverride.trim()
+        ? body.modelOverride.trim()
+        : ctx.getModelOverride();
+    const overlaySkillsDir =
+      typeof body.overlaySkillsDir === 'string' && body.overlaySkillsDir.trim()
+        ? path.resolve(currentWorkspaceRoot, body.overlaySkillsDir.trim())
+        : undefined;
+    const offlineReplay = Boolean(body.offlineReplay);
+    const trialsRaw = typeof body.trials === 'number' ? body.trials : Number(body.trials ?? 1);
+    const trials = Number.isFinite(trialsRaw) && trialsRaw >= 1 ? Math.floor(trialsRaw) : 1;
+
+    try {
+      const result = await runWhatIfEvalReplay({
+        recordingPath,
+        provider,
+        modelOverride,
+        overlaySkillsDir,
+        trials,
+        offlineReplay,
+        onProgress: (message) => ctx.broadcast?.({ type: 'eval_progress', message }),
+      });
+      ctx.broadcast?.({ type: 'eval_finished', success: true });
+      return { status: 200, body: { ...result } };
+    } catch (err: unknown) {
+      const error = err instanceof Error ? err.message : String(err);
+      ctx.broadcast?.({ type: 'eval_finished', success: false, error });
+      return { status: 400, body: { error } };
+    }
+  }
+
+  if (upperMethod === 'POST' && urlPath === '/api/heal') {
+    const recordingRaw = typeof body.recordingPath === 'string' ? body.recordingPath.trim() : '';
+    if (!recordingRaw) {
+      return { status: 400, body: { error: 'recordingPath is required.' } };
+    }
+    const recordingPath = path.isAbsolute(recordingRaw)
+      ? recordingRaw
+      : path.resolve(currentWorkspaceRoot, recordingRaw);
+    const minOccRaw =
+      typeof body.minOccurrences === 'number'
+        ? body.minOccurrences
+        : body.minOccurrences !== undefined
+          ? Number(body.minOccurrences)
+          : undefined;
+    const minOccurrences =
+      minOccRaw !== undefined && Number.isFinite(minOccRaw) && minOccRaw >= 1
+        ? Math.floor(minOccRaw)
+        : undefined;
+    const dryRun = Boolean(body.dryRun);
+
+    try {
+      const summary = await runSelfHealingPass({
+        repoRoot: currentWorkspaceRoot,
+        recordingPath,
+        minOccurrences,
+        dryRun,
+        onProgress: (message) => ctx.broadcast?.({ type: 'heal_progress', message }),
+      });
+      return { status: 200, body: { ...summary } };
+    } catch (err: unknown) {
+      return { status: 400, body: { error: err instanceof Error ? err.message : String(err) } };
+    }
   }
 
   if (upperMethod === 'GET' && urlPath === '/api/checkpoints') {

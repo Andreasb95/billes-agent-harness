@@ -392,6 +392,70 @@ pub struct MonitoringSnapshot {
     pub usage: MonitoringUsageStats,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvalScenarioMeta {
+    pub id: String,
+    pub title: String,
+    pub domain: String,
+    pub feature_request: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvalRunParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scenario_ids: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_override: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dev_org: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trials: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvalReplayParams {
+    pub recording_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_override: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overlay_skills_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trials: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offline_replay: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelfHealingParams {
+    pub recording_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_occurrences: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelfHealingResult {
+    pub signatures_detected: usize,
+    pub proposals_generated: usize,
+    pub proposals_approved: usize,
+    #[serde(default)]
+    pub staged_files: Vec<String>,
+    #[serde(default)]
+    pub results: Vec<Value>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningStatus {
@@ -407,6 +471,9 @@ pub enum BridgeEvent {
         protocol_version: String,
         #[serde(rename = "workspaceRoot")]
         workspace_root: String,
+    },
+    HealProgress {
+        message: String,
     },
     Pong {
         #[serde(rename = "requestId")]

@@ -220,3 +220,98 @@ test('startRustBridge supports command-center factory jobs, worker lifecycle, an
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('startRustBridge supports eval, self-healing (heal), and skill improvements API routes', async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-rust-bridge-eval-'));
+  await fs.mkdir(path.join(tmpRoot, '.harness', 'checkpoints'), { recursive: true });
+
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const collector = createLineCollector(output);
+
+  const bridge = startRustBridge({
+    workspaceRoot: tmpRoot,
+    input,
+    output,
+    redirectConsoleToStderr: false,
+  });
+
+  try {
+    const ready = await collector.nextMessage();
+    assert.equal(ready.type, 'bridge_ready');
+
+    // GET /api/eval/scenarios
+    input.write(
+      `${JSON.stringify({ type: 'api_request', requestId: 'e1', method: 'GET', endpoint: '/api/eval/scenarios' })}\n`
+    );
+    const scenariosRes = await collector.nextMessage();
+    assert.equal(scenariosRes.status, 200);
+    const scenariosBody = scenariosRes.body as { scenarios: Array<{ id: string }> };
+    assert.ok(Array.isArray(scenariosBody.scenarios));
+    assert.ok(scenariosBody.scenarios.length > 0);
+
+    // GET /api/eval/latest (none yet -> null)
+    input.write(
+      `${JSON.stringify({ type: 'api_request', requestId: 'e2', method: 'GET', endpoint: '/api/eval/latest' })}\n`
+    );
+    const latestRes = await collector.nextMessage();
+    assert.equal(latestRes.status, 200);
+    assert.equal((latestRes.body as { report: unknown }).report, null);
+
+    // POST /api/eval/replay without recordingPath -> 400
+    input.write(
+      `${JSON.stringify({ type: 'api_request', requestId: 'e3', method: 'POST', endpoint: '/api/eval/replay', body: {} })}\n`
+    );
+    const replayErrRes = await collector.nextMessage();
+    assert.equal(replayErrRes.status, 400);
+
+    // POST /api/heal without recordingPath -> 400
+    input.write(
+      `${JSON.stringify({ type: 'api_request', requestId: 'h1', method: 'POST', endpoint: '/api/heal', body: {} })}\n`
+    );
+    const healErrRes = await collector.nextMessage();
+    assert.equal(healErrRes.status, 400);
+
+    // POST /api/heal dryRun with empty checkpoints -> 200 with 0 signatures
+    input.write(
+      `${JSON.stringify({
+        type: 'api_request',
+        requestId: 'h2',
+        method: 'POST',
+        endpoint: '/api/heal',
+        body: { recordingPath: 'nonexistent-recording.json', dryRun: true },
+      })}\n`
+    );
+    let healOkRes = await collector.nextMessage();
+    if (healOkRes.type === 'heal_progress') {
+      healOkRes = await collector.nextMessage();
+    }
+    assert.equal(healOkRes.type, 'api_response');
+    assert.equal(healOkRes.status, 200);
+    const healBody = healOkRes.body as {
+      signaturesDetected: number;
+      proposalsGenerated: number;
+      proposalsApproved: number;
+      stagedFiles: string[];
+    };
+    assert.equal(healBody.signaturesDetected, 0);
+    assert.equal(healBody.proposalsGenerated, 0);
+    assert.equal(healBody.proposalsApproved, 0);
+    assert.deepEqual(healBody.stagedFiles, []);
+
+    // GET /api/improvements
+    input.write(
+      `${JSON.stringify({ type: 'api_request', requestId: 'i1', method: 'GET', endpoint: '/api/improvements' })}\n`
+    );
+    const impRes = await collector.nextMessage();
+    assert.equal(impRes.status, 200);
+    assert.ok(Array.isArray((impRes.body as { proposals: unknown[] }).proposals));
+
+    input.write(`${JSON.stringify({ type: 'shutdown', requestId: 's3' })}\n`);
+    const ack = await collector.nextMessage();
+    assert.equal(ack.type, 'ack');
+    await bridge.done;
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});

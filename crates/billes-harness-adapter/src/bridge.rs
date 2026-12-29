@@ -12,8 +12,9 @@ use serde_json::{json, Value};
 use thiserror::Error;
 
 use crate::protocol::{
-    BridgeCommand, BridgeEvent, FactoryEnqueueParams, FactoryJob, FactoryJobAction,
-    FactoryWorkerStatus, GateResponse, MonitoringSnapshot, SpecSummary, StartRunParams,
+    BridgeCommand, BridgeEvent, EvalReplayParams, EvalRunParams, EvalScenarioMeta,
+    FactoryEnqueueParams, FactoryJob, FactoryJobAction, FactoryWorkerStatus, GateResponse,
+    MonitoringSnapshot, SelfHealingParams, SelfHealingResult, SpecSummary, StartRunParams,
 };
 
 #[derive(Debug, Error)]
@@ -424,6 +425,79 @@ impl HarnessBridge {
             timeout,
         )?;
         Ok(env.worker)
+    }
+
+    /// Lists all available benchmark eval scenarios.
+    pub fn list_eval_scenarios(
+        &self,
+        timeout: Duration,
+    ) -> Result<Vec<EvalScenarioMeta>, BridgeError> {
+        #[derive(serde::Deserialize)]
+        struct ScenariosEnvelope {
+            #[serde(default)]
+            scenarios: Vec<EvalScenarioMeta>,
+        }
+        let env: ScenariosEnvelope = self.api_json("GET", "/api/eval/scenarios", None, timeout)?;
+        Ok(env.scenarios)
+    }
+
+    /// Fetches the latest persisted eval report from `.harness/evals`, if any.
+    pub fn get_latest_eval(&self, timeout: Duration) -> Result<Option<Value>, BridgeError> {
+        let payload: Value = self.api_json("GET", "/api/eval/latest", None, timeout)?;
+        Ok(payload.get("report").cloned().filter(|v| !v.is_null()))
+    }
+
+    /// Runs the benchmark eval suite and returns `{ report, jsonPath, markdownPath }`.
+    pub fn run_eval(&self, params: EvalRunParams, timeout: Duration) -> Result<Value, BridgeError> {
+        let body = serde_json::to_value(params)?;
+        self.api_json("POST", "/api/eval/run", Some(body), timeout)
+    }
+
+    /// Re-runs a recorded run against evals with the current model/skills ("What-If Eval Replay").
+    pub fn replay_eval(
+        &self,
+        params: EvalReplayParams,
+        timeout: Duration,
+    ) -> Result<Value, BridgeError> {
+        let body = serde_json::to_value(params)?;
+        self.api_json("POST", "/api/eval/replay", Some(body), timeout)
+    }
+
+    /// Runs the evidence-gated self-healing pass (`Detect -> Propose -> Validate -> Stage`).
+    pub fn run_self_healing(
+        &self,
+        params: SelfHealingParams,
+        timeout: Duration,
+    ) -> Result<SelfHealingResult, BridgeError> {
+        let body = serde_json::to_value(params)?;
+        self.api_json("POST", "/api/heal", Some(body), timeout)
+    }
+
+    /// Lists agent skill improvement proposals stored in `.harness/improvements`.
+    pub fn list_improvements(&self, timeout: Duration) -> Result<Vec<Value>, BridgeError> {
+        #[derive(serde::Deserialize)]
+        struct ImprovementsEnvelope {
+            #[serde(default)]
+            proposals: Vec<Value>,
+        }
+        let env: ImprovementsEnvelope = self.api_json("GET", "/api/improvements", None, timeout)?;
+        Ok(env.proposals)
+    }
+
+    /// Approves, applies, or rejects a skill improvement proposal by ID.
+    pub fn update_improvement(
+        &self,
+        id: &str,
+        status: &str,
+        rejection_note: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Value, BridgeError> {
+        let body = json!({
+            "id": id,
+            "status": status,
+            "rejectionNote": rejection_note,
+        });
+        self.api_json("PATCH", "/api/improvements", Some(body), timeout)
     }
 
     pub fn shutdown(&self) -> Result<(), BridgeError> {

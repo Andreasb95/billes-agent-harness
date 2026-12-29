@@ -513,6 +513,8 @@ export async function startWebUiServer(
         '/api/checkpoints',
         '/api/rollback',
         '/api/factory',
+        '/api/eval/',
+        '/api/heal',
       ];
       const isSharedRoute =
         SHARED_PREFIXES.some((prefix) => urlPath === prefix || urlPath.startsWith(prefix)) ||
