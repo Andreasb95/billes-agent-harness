@@ -21,6 +21,8 @@ import { runBuiltInSalesforceStaticScan } from '../src/core/stages/reviewStage';
 import { EVAL_SCENARIOS } from '../src/evals/scenarios';
 import { createRollbackSnapshot, executeRollbackSnapshot } from '../src/core/rollbackSnapshot';
 import { synthesizeTestPackagesFromDeveloperOutput } from '../src/core/stages/coordinatorStage';
+import { commitAndPushBranch } from '../src/tools/gitTools';
+import { execGit } from '../src/utils/processRunner';
 
 test('localMetadataPreflightGate catches Apex class filename mismatch and trigger syntax issues', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-preflight-test-'));
@@ -452,6 +454,37 @@ test('synthesizeTestPackagesFromDeveloperOutput resolves existing test classes i
     assert.equal(tps.length, 1);
     assert.deepEqual(tps[0].testClassNames, ['AccountServiceTest']);
     assert.ok(tps[0].allowedFiles.includes('force-app/main/default/classes/tests/AccountServiceTest.cls'));
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('commitAndPushBranch automatically stages companion -meta.xml files', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-git-meta-test-'));
+  try {
+    await execGit(['init'], tmpDir);
+    await execGit(['config', 'user.email', 'test@example.com'], tmpDir);
+    await execGit(['config', 'user.name', 'Test User'], tmpDir);
+    await fs.writeFile(path.join(tmpDir, 'README.md'), '# init\n', 'utf-8');
+    await execGit(['add', 'README.md'], tmpDir);
+    await execGit(['commit', '-m', 'init'], tmpDir);
+
+    const clsDir = path.join(tmpDir, 'force-app', 'main', 'default', 'classes');
+    await fs.mkdir(clsDir, { recursive: true });
+    await fs.writeFile(path.join(clsDir, 'Demo.cls'), 'public with sharing class Demo {}', 'utf-8');
+    await fs.writeFile(
+      path.join(clsDir, 'Demo.cls-meta.xml'),
+      '<ApexClass><apiVersion>62.0</apiVersion><status>Active</status></ApexClass>',
+      'utf-8'
+    );
+
+    const res = await commitAndPushBranch(tmpDir, 'main', 'feat: add Demo', [
+      'force-app/main/default/classes/Demo.cls',
+    ]);
+    assert.equal(res.committed, true);
+    const show = await execGit(['show', '--name-only', '--format='], tmpDir);
+    assert.match(show.stdout, /Demo\.cls/);
+    assert.match(show.stdout, /Demo\.cls-meta\.xml/);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

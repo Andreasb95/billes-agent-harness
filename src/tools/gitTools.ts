@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import { z } from 'zod';
 import { ToolDefinition } from '../core/hostAdapter';
 import { execGh, execGit, toSchemaJson } from '../utils/processRunner';
+import { loadSfdxProjectInfo } from '../utils/sfdxProject';
 import { wrapUntrustedExternalContent } from '../utils/untrustedContent';
 
 const BRANCH_NAME_REGEX = /^[a-zA-Z0-9._/-]+$/;
@@ -459,7 +460,26 @@ export async function commitAndPushBranch(
   commitMessage: string,
   filesToStage: string[]
 ): Promise<GitPushResult> {
-  const rawTargets = filesToStage.length > 0 ? filesToStage : ['force-app'];
+  let rawTargets: string[];
+  if (filesToStage.length > 0) {
+    const expanded = new Set<string>();
+    for (const f of filesToStage) {
+      const norm = f.replace(/\\/g, '/').replace(/^\/+/, '');
+      if (!norm) continue;
+      expanded.add(norm);
+      if (
+        (/\.(cls|trigger|page|component|resource)$/i.test(norm) ||
+          /\/lwc\/([A-Za-z0-9_]+)\/\1\.js$/i.test(norm)) &&
+        !norm.endsWith('-meta.xml')
+      ) {
+        expanded.add(`${norm}-meta.xml`);
+      }
+    }
+    rawTargets = Array.from(expanded);
+  } else {
+    const sfdx = await loadSfdxProjectInfo(workspaceRoot).catch(() => ({ packageDirs: ['force-app'] }));
+    rawTargets = sfdx.packageDirs;
+  }
   const stageTargets: string[] = [];
   for (const raw of rawTargets) {
     const norm = raw.replace(/\\/g, '/').replace(/^\/+/, '');
