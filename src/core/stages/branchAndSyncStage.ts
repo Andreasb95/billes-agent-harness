@@ -141,8 +141,8 @@ export async function runBranchAndSandboxSyncStage(
           featureBranch,
         });
       }
-      // Ensure untracked .agent/ skills or sfdx-project.json are mirrored into the worktree if needed
-      for (const untrackedItem of ['sfdx-project.json', '.agent']) {
+      // Ensure untracked .agent/ skills, sfdx-project.json, or Atlas intelligence index are mirrored into the worktree if needed
+      for (const untrackedItem of ['sfdx-project.json', '.agent', '.vscode/sf-intelligence-index.json']) {
         const srcPath = path.join(adapter.workspaceRoot, untrackedItem);
         const dstPath = path.join(wt.worktreePath, untrackedItem);
         const dstExists = await fs
@@ -150,6 +150,7 @@ export async function runBranchAndSandboxSyncStage(
           .then(() => true)
           .catch(() => false);
         if (!dstExists) {
+          await fs.mkdir(path.dirname(dstPath), { recursive: true }).catch(() => {});
           await fs.cp(srcPath, dstPath, { recursive: true }).catch(() => {});
         }
       }
