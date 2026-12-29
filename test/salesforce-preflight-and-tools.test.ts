@@ -386,6 +386,9 @@ test('EVAL_SCENARIOS includes callout-http-mock-service scenario', () => {
 
 test('createRollbackSnapshot includes LWC .js-meta.xml and executeRollbackSnapshot blocks production orgs', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-rollback-test-'));
+  const tmpSpecsRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'sf-rollback-specs-'));
+  const prevSpecsRoot = process.env.BILLES_SPECS_ROOT;
+  process.env.BILLES_SPECS_ROOT = tmpSpecsRoot;
   try {
     const lwcDir = path.join(tmpDir, 'force-app', 'main', 'default', 'lwc', 'card');
     await fs.mkdir(lwcDir, { recursive: true });
@@ -408,7 +411,10 @@ test('createRollbackSnapshot includes LWC .js-meta.xml and executeRollbackSnapsh
       /PRODUCTION DEPLOYMENT BLOCKED/
     );
   } finally {
+    if (prevSpecsRoot === undefined) delete process.env.BILLES_SPECS_ROOT;
+    else process.env.BILLES_SPECS_ROOT = prevSpecsRoot;
     await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpSpecsRoot, { recursive: true, force: true });
   }
 });
 
