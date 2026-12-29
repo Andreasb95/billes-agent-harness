@@ -3412,7 +3412,7 @@ export function getViewStyles(): string {
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius);
     padding: 12px 14px;
-    max-height: 290px;
+    max-height: 400px;
     overflow-y: auto;
     display: flex;
     flex-direction: column;
@@ -3460,6 +3460,49 @@ export function getViewStyles(): string {
     display: flex;
     flex-direction: column;
     gap: 3px;
+  }
+  .gate-wp-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 2px;
+  }
+  .gate-wp-card {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius);
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .gate-wp-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 0.82rem;
+    color: var(--text-primary);
+  }
+  .gate-wp-instructions {
+    margin: 0;
+    font-size: 0.8rem;
+    line-height: 1.45;
+    color: var(--text-secondary);
+    white-space: pre-wrap;
+  }
+  .gate-wp-files {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .gate-wp-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    font-size: 0.75rem;
+    color: var(--text-muted);
   }
 
   .swarm-dag-root {

@@ -982,6 +982,33 @@ export const RunView: React.FC<RunViewProps> = ({
                         <p style={{ fontSize: '0.84rem' }}>{plan.architectureSummary}</p>
                         <p style={{ fontSize: '0.82rem' }}><strong>Complexity:</strong> {plan.complexity} &mdash; {plan.complexityRationale}</p>
                         <p style={{ fontSize: '0.82rem' }}><strong>Branch:</strong> <code>{activeSpec.featureBranch || plan.suggestedBranchName}</code></p>
+                        {plan.developerPackages.length > 0 && (
+                          <div className="gate-artifact-section" style={{ marginTop: 10 }}>
+                            <span className="gate-artifact-label">Developer WorkPackages ({plan.developerPackages.length})</span>
+                            <div className="gate-wp-list">
+                              {plan.developerPackages.map((wp) => (
+                                <div key={wp.id} className="gate-wp-card">
+                                  <div className="gate-wp-head">
+                                    <span>
+                                      <code>{wp.id}</code> &mdash; <strong>{wp.title}</strong>
+                                    </span>
+                                    <span className="pill pill-open">{wp.specialty}</span>
+                                  </div>
+                                  {wp.instructions && (
+                                    <p className="gate-wp-instructions">{wp.instructions}</p>
+                                  )}
+                                  {wp.allowedFiles && wp.allowedFiles.length > 0 && (
+                                    <div className="gate-wp-files">
+                                      {wp.allowedFiles.map((f) => (
+                                        <span key={f} className="file-tag">{f}</span>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
                       </>
                     ) : (
                       <p className="empty-feed">Waiting for Solution Architect...</p>

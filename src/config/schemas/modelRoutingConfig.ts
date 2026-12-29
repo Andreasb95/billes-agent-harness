@@ -353,6 +353,57 @@ export function buildDefaultModelRoutingConfigForProvider(
 }
 
 /**
+ * Merges user-configured `harnessConfig.models` (tier overrides and per-role overrides from
+ * the Agents & Skills / Settings UI) into an existing `ModelRoutingConfig` so they are not
+ * silently ignored when `model-routing.config.json` is present.
+ */
+export function applyHarnessModelsToRoutingConfig(
+  routingConfig: ModelRoutingConfig,
+  models?: TierModelsConfig
+): ModelRoutingConfig {
+  if (!models) {
+    return routingConfig;
+  }
+  const fast = models.fast?.trim();
+  const standard = models.standard?.trim();
+  const reasoning = models.reasoning?.trim();
+  const rawRoles = models.roles ?? {};
+  const cleanedRoles: Record<string, string> = {};
+  for (const [role, modelId] of Object.entries(rawRoles)) {
+    if (typeof modelId === 'string' && modelId.trim()) {
+      cleanedRoles[role] = modelId.trim();
+    }
+  }
+  if (cleanedRoles['business-developer'] && !cleanedRoles.planner) {
+    cleanedRoles.planner = cleanedRoles['business-developer'];
+  }
+  if (!fast && !standard && !reasoning && Object.keys(cleanedRoles).length === 0) {
+    return routingConfig;
+  }
+
+  const nextProfiles: ModelRoutingConfig['profiles'] = {};
+  for (const [profileName, profile] of Object.entries(routingConfig.profiles)) {
+    nextProfiles[profileName] = {
+      ...profile,
+      tierModels: {
+        ...profile.tierModels,
+        ...(fast ? { fast } : {}),
+        ...(standard ? { standard } : {}),
+        ...(reasoning ? { reasoning } : {}),
+      },
+      roleDefaults: {
+        ...profile.roleDefaults,
+        ...cleanedRoles,
+      },
+    };
+  }
+  return {
+    ...routingConfig,
+    profiles: nextProfiles,
+  };
+}
+
+/**
  * Loads and validates `model-routing.config.json` from `.harness/model-routing.config.json`
  * or `<workspaceRoot>/model-routing.config.json`. Returns `undefined` if no config file
  * is present (unless `explicitPath` is specified, which fails fast if missing).

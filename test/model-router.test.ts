@@ -577,3 +577,89 @@ test('compactToolResultText helper remains backward-compatible while direct API 
   assert.equal(String(toolMsgs[1].output).length, 1500);
   assert.equal(String(toolMsgs[2].output).length, 1500);
 });
+
+test('initPipelineContext respects harness.config.json models.roles over model-routing.config.json and escalation', async () => {
+  const { initPipelineContext } = await import('../src/core/stages/pipelineHelpers');
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-role-override-'));
+  const specsRoot = path.join(tmpDir, 'specs');
+  const prevSpecsRoot = process.env.BILLES_SPECS_ROOT;
+  process.env.BILLES_SPECS_ROOT = specsRoot;
+
+  try {
+    await fs.writeFile(
+      path.join(tmpDir, 'model-routing.config.json'),
+      JSON.stringify({
+        version: 1,
+        defaultProfile: 'balanced',
+        profiles: {
+          balanced: {
+            globalDefault: 'claude-opus-4.5',
+            tierModels: { fast: 'claude-haiku-4.5', standard: 'claude-opus-4.5', reasoning: 'claude-opus-4.5' },
+            roleDefaults: { 'business-developer': 'claude-opus-4.5' },
+            escalationChain: ['claude-opus-4.5'],
+            maxRetriesBeforeEscalation: 1,
+            roleEscalationChains: {},
+            contextRules: [
+              {
+                id: 'force-opus',
+                when: { roles: ['business-developer'] },
+                targetModel: 'claude-opus-4.5',
+              },
+            ],
+            fallbackChains: {},
+          },
+        },
+      }),
+      'utf-8'
+    );
+
+    await fs.writeFile(
+      path.join(tmpDir, 'harness.config.json'),
+      JSON.stringify({
+        models: {
+          roles: {
+            'business-developer': 'claude-haiku-4.5',
+          },
+        },
+      }),
+      'utf-8'
+    );
+
+    const observedModels: Array<string | undefined> = [];
+    const mockAdapter: IdeHostAdapter = {
+      workspaceRoot: tmpDir,
+      streamText: () => {},
+      reportProgress: () => {},
+      requestApproval: async () => true,
+      promptInput: async () => '',
+      generateCompletion: async (_msgs, _tools, _tier, meta) => {
+        observedModels.push(meta?.routingDecision?.selectedModel);
+        return 'ok';
+      },
+    };
+
+    const { ctx } = await initPipelineContext('Build a feature', mockAdapter, {
+      flowMode: 'sdd',
+      initialStage: 'business-developer',
+    });
+
+    // Even on retry attempt 2 (where escalation would normally fire) and with a matching contextRule,
+    // the explicit per-role model from harness.config.json must not be overruled.
+    await ctx.adapter.generateCompletion(
+      [{ role: 'user', content: 'hello' }],
+      [],
+      'standard',
+      { role: 'business-developer', attemptNumber: 2, previousAttemptFailed: true }
+    );
+
+    assert.deepEqual(observedModels, ['claude-haiku-4.5']);
+    assert.equal(ctx.modelRouter.getProfile().roleDefaults['business-developer'], 'claude-haiku-4.5');
+  } finally {
+    if (prevSpecsRoot === undefined) {
+      delete process.env.BILLES_SPECS_ROOT;
+    } else {
+      process.env.BILLES_SPECS_ROOT = prevSpecsRoot;
+    }
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});

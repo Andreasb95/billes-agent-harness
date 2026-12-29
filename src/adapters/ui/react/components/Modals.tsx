@@ -122,30 +122,118 @@ export const GateModal: React.FC<GateModalProps> = ({ gate, activeSpec, minimize
                   <div className="gate-artifact-preview">
                     <div className="gate-artifact-head">
                       <strong>Swarm Architecture Plan</strong>
-                      <span className="pill pill-open">
-                        {p.developerPackages.length} Dev &middot; {p.testPackages.length} Test
-                      </span>
+                      <div className="gate-domain-pills">
+                        <span className="pill pill-open">{p.complexity.toUpperCase()}</span>
+                        <span className="pill pill-open">
+                          {p.developerPackages.length} Dev &middot; {p.testPackages.length} Test
+                        </span>
+                      </div>
                     </div>
-                    <div className="gate-artifact-section">
-                      <span className="gate-artifact-label">Developer WorkPackages</span>
-                      <ul className="gate-artifact-list">
-                        {p.developerPackages.map((wp) => (
-                          <li key={wp.id}>
-                            <code>{wp.id}</code> ({wp.specialty}) &mdash; {wp.title}
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                    {p.testPackages.length > 0 && (
+                    {p.architectureSummary && (
                       <div className="gate-artifact-section">
-                        <span className="gate-artifact-label">Test Packages</span>
+                        <span className="gate-artifact-label">Architecture Summary</span>
+                        <p className="gate-artifact-text">{p.architectureSummary}</p>
+                      </div>
+                    )}
+                    <div className="gate-artifact-section">
+                      <span className="gate-artifact-label">Plan Details</span>
+                      <p className="gate-artifact-text">
+                        <strong>Branch:</strong> <code>{p.suggestedBranchName}</code> &middot;{' '}
+                        <strong>Mocking:</strong> <code>{p.detectedMockingPattern}</code>
+                      </p>
+                      {p.complexityRationale && (
+                        <p className="gate-artifact-text">
+                          <strong>Complexity Rationale:</strong> {p.complexityRationale}
+                        </p>
+                      )}
+                    </div>
+                    {p.designDecisions && p.designDecisions.length > 0 && (
+                      <div className="gate-artifact-section">
+                        <span className="gate-artifact-label">Design Decisions ({p.designDecisions.length})</span>
                         <ul className="gate-artifact-list">
-                          {p.testPackages.map((tp) => (
-                            <li key={tp.id}>
-                              <code>{tp.id}</code> &mdash; {tp.title}
+                          {p.designDecisions.map((dd) => (
+                            <li key={dd.id}>
+                              <strong>{dd.topic}:</strong> {dd.decision}
+                              {dd.rationale ? ` (${dd.rationale})` : ''}
                             </li>
                           ))}
                         </ul>
+                      </div>
+                    )}
+                    {p.openQuestions && p.openQuestions.length > 0 && (
+                      <div className="gate-artifact-section">
+                        <span className="gate-artifact-label">Open Questions ({p.openQuestions.length})</span>
+                        <ul className="gate-artifact-list">
+                          {p.openQuestions.map((oq) => (
+                            <li key={oq.id}>
+                              {oq.question} &rarr; <strong>{oq.selectedAnswer || oq.recommendedAnswer}</strong>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                    <div className="gate-artifact-section">
+                      <span className="gate-artifact-label">Developer WorkPackages ({p.developerPackages.length})</span>
+                      <div className="gate-wp-list">
+                        {p.developerPackages.map((wp) => (
+                          <div key={wp.id} className="gate-wp-card">
+                            <div className="gate-wp-head">
+                              <span>
+                                <code>{wp.id}</code> &mdash; <strong>{wp.title}</strong>
+                              </span>
+                              <span className="pill pill-open">{wp.specialty}</span>
+                            </div>
+                            {wp.instructions && (
+                              <p className="gate-wp-instructions">{wp.instructions}</p>
+                            )}
+                            {wp.allowedFiles && wp.allowedFiles.length > 0 && (
+                              <div className="gate-wp-files">
+                                {wp.allowedFiles.map((f) => (
+                                  <span key={f} className="file-tag">{f}</span>
+                                ))}
+                              </div>
+                            )}
+                            {((wp.dependsOn && wp.dependsOn.length > 0) || (wp.requiredSkills && wp.requiredSkills.length > 0)) && (
+                              <div className="gate-wp-meta">
+                                {wp.dependsOn && wp.dependsOn.length > 0 && (
+                                  <span>Depends on: {wp.dependsOn.map((d) => <code key={d}>{d}</code>)}</span>
+                                )}
+                                {wp.requiredSkills && wp.requiredSkills.length > 0 && (
+                                  <span>Skills: {wp.requiredSkills.join(', ')}</span>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                    {p.testPackages.length > 0 && (
+                      <div className="gate-artifact-section">
+                        <span className="gate-artifact-label">Test Packages ({p.testPackages.length})</span>
+                        <div className="gate-wp-list">
+                          {p.testPackages.map((tp) => (
+                            <div key={tp.id} className="gate-wp-card">
+                              <div className="gate-wp-head">
+                                <span>
+                                  <code>{tp.id}</code> &mdash; <strong>{tp.title}</strong>
+                                </span>
+                                <span className="pill pill-open">
+                                  {tp.testClassNames.length} test class{tp.testClassNames.length === 1 ? '' : 'es'}
+                                </span>
+                              </div>
+                              {tp.instructions && (
+                                <p className="gate-wp-instructions">{tp.instructions}</p>
+                              )}
+                              {tp.allowedFiles && tp.allowedFiles.length > 0 && (
+                                <div className="gate-wp-files">
+                                  {tp.allowedFiles.map((f) => (
+                                    <span key={f} className="file-tag">{f}</span>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
                       </div>
                     )}
                   </div>

@@ -291,8 +291,12 @@ export async function dispatchSharedHarnessApi(
           : await loadModelRoutingConfig(currentWorkspaceRoot, harnessCfg?.modelRoutingConfigPath);
       const profile = typeof body.profile === 'string' && body.profile.trim() ? body.profile.trim() : undefined;
       const router = new ModelRouter(routingCfg, { profile });
+      const simRole = typeof body.role === 'string' && body.role.trim() ? body.role.trim() : undefined;
+      const simRoleOverride =
+        body.config === undefined && simRole ? harnessCfg?.models?.roles?.[simRole]?.trim() || undefined : undefined;
       const decision = router.resolve({
-        role: typeof body.role === 'string' && body.role.trim() ? body.role.trim() : undefined,
+        role: simRole,
+        explicitOverride: simRoleOverride,
         attemptNumber:
           typeof body.attemptNumber === 'number' && Number.isFinite(body.attemptNumber)
             ? body.attemptNumber

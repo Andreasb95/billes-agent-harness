@@ -2,6 +2,7 @@ import * as fs from 'node:fs/promises';
 import { z } from 'zod';
 import { ROLE_POLICIES, SddRole } from '../../config/agentPolicies';
 import {
+  applyHarnessModelsToRoutingConfig,
   buildDefaultModelRoutingConfigForProvider,
   tryLoadModelRoutingConfig,
 } from '../../config/schemas/modelRoutingConfig';
@@ -294,7 +295,8 @@ export function createRoutedAdapter(
   modelRouter: ModelRouter,
   session: SpecSession,
   defaultFlowMode?: FlowMode,
-  compactionRatio = 0.65
+  compactionRatio = 0.65,
+  roleModelOverrides?: Record<string, string>
 ): IdeHostAdapter {
   const baseGenerate = baseAdapter.generateCompletion.bind(baseAdapter);
   const summarizeWithFastModel = async (digest: string): Promise<string> => {
@@ -337,12 +339,13 @@ export function createRoutedAdapter(
       }
 
       const estimatedInputTokens = messages.reduce((sum, m) => sum + estimateTokens(m.content), 0);
+      const roleOverride = meta?.role ? roleModelOverrides?.[meta.role]?.trim() : undefined;
       const { result } = await modelRouter.executeWithFallback(
         {
           role: meta?.role,
           packageId: meta?.packageId,
           tier,
-          explicitOverride: meta?.modelOverride,
+          explicitOverride: meta?.modelOverride?.trim() || roleOverride || undefined,
           attemptNumber: meta?.attemptNumber,
           escalationReason: meta?.escalationReason,
           previousAttemptFailed: meta?.previousAttemptFailed,
@@ -498,9 +501,9 @@ export async function initPipelineContext(
       adapter.workspaceRoot,
       harnessConfig.modelRoutingConfigPath
     );
-    const routingConfig =
-      fileConfig ??
-      buildDefaultModelRoutingConfigForProvider(harnessConfig.provider, harnessConfig.models);
+    const routingConfig = fileConfig
+      ? applyHarnessModelsToRoutingConfig(fileConfig, harnessConfig.models)
+      : buildDefaultModelRoutingConfigForProvider(harnessConfig.provider, harnessConfig.models);
     const profile =
       opts.routingProfile?.trim() ||
       process.env.BILLES_ROUTING_PROFILE?.trim() ||
@@ -515,7 +518,8 @@ export async function initPipelineContext(
     modelRouter,
     session,
     session.flowMode ?? opts.flowMode,
-    harnessConfig.context?.compactionThresholdRatio ?? 0.65
+    harnessConfig.context?.compactionThresholdRatio ?? 0.65,
+    harnessConfig.models?.roles
   );
 
   const ctx: PipelineContext = {
