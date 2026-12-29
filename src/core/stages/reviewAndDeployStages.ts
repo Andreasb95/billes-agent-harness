@@ -22,7 +22,7 @@ export async function runReviewAndDeployStages(
   branchInfo: BranchAndSyncResult
 ): Promise<void> {
   const { adapter, session, harnessConfig, emitText } = ctx;
-  let allModifiedFiles = collectWorkedOnFiles(plan, state.createdFiles);
+  let allModifiedFiles = collectWorkedOnFiles(plan, state.createdFiles, state.developerWorkedFilesByPackage);
   const retryLimits = harnessConfig.retries;
 
   while (true) {
@@ -30,7 +30,7 @@ export async function runReviewAndDeployStages(
       adapter.streamText('\nResuming at Human Review & Deployment stage (Code Review already approved).\n');
     } else {
       await runReviewerRoundLoop(ctx, brief, plan, state, branchInfo, allModifiedFiles);
-      allModifiedFiles = collectWorkedOnFiles(plan, state.createdFiles);
+      allModifiedFiles = collectWorkedOnFiles(plan, state.createdFiles, state.developerWorkedFilesByPackage);
       session.currentStage = 'deploy';
       await persistSession(adapter, session);
     }
@@ -51,9 +51,19 @@ export async function runReviewAndDeployStages(
         testLevel: 'RunLocalTests',
       });
       if (!localTestsRes.success) {
+        const failureSummary =
+          localTestsRes.rawErrorSummary ?? `${localTestsRes.testFailures.length} test failure(s)`;
         emitText(
-          `\n> [!WARNING]\n> **RunLocalTests regression check failed on \`${branchInfo.devOrg}\`:** ${localTestsRes.rawErrorSummary ?? `${localTestsRes.testFailures.length} test failure(s)`}\n`
+          `\n> [!WARNING]\n> **RunLocalTests regression check failed on \`${branchInfo.devOrg}\`:** ${failureSummary}\n`
         );
+        const proceed = await adapter.requestApproval(
+          `RunLocalTests Regression Check Failed on ${branchInfo.devOrg}`,
+          `Risk-based RunLocalTests regression check detected failures:\n\n- ${failureSummary}\n\nApprove to override and continue to PR/Deploy, or Reject to abort.`,
+          { requireHuman: true }
+        );
+        if (!proceed) {
+          throw new Error(`Aborted due to RunLocalTests regression check failure: ${failureSummary}`);
+        }
       } else {
         emitText(`\n- **RunLocalTests Regression Check (\`${branchInfo.devOrg}\`):** Passed\n`);
       }
@@ -90,7 +100,7 @@ export async function runReviewAndDeployStages(
     }
 
     await runDevTestValidationCycle(ctx, brief, plan, state, retryLimits.reviewRepairCycles);
-    allModifiedFiles = collectWorkedOnFiles(plan, state.createdFiles);
+    allModifiedFiles = collectWorkedOnFiles(plan, state.createdFiles, state.developerWorkedFilesByPackage);
   }
 
   if (ctx.harnessConfig.features?.salesforce === false) {

@@ -224,44 +224,57 @@ function injectOscillationEscalation(feedbackMap: Map<string, string[]>): void {
   }
 }
 
-async function findExistingApexClassPath(
-  workspaceRoot: string,
-  className: string
-): Promise<{ className: string; relPath: string } | undefined> {
-  const targetFile = `${className}.cls`.toLowerCase();
+async function buildApexClassIndex(
+  workspaceRoot: string
+): Promise<Map<string, { className: string; relPath: string }>> {
+  const index = new Map<string, { className: string; relPath: string }>();
   const skipDirs = new Set(['node_modules', '.git', '.harness', 'dist', '.sfdx', '.sf']);
 
-  async function walk(dir: string): Promise<{ className: string; relPath: string } | undefined> {
+  async function walk(dir: string): Promise<void> {
     let entries;
     try {
       entries = await fs.readdir(dir, { withFileTypes: true });
     } catch {
-      return undefined;
+      return;
     }
     for (const entry of entries) {
       if (skipDirs.has(entry.name)) continue;
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        const hit = await walk(full);
-        if (hit) return hit;
-      } else if (entry.isFile() && entry.name.toLowerCase() === targetFile) {
-        return {
-          className: entry.name.slice(0, -4),
-          relPath: path.relative(workspaceRoot, full).replace(/\\/g, '/'),
-        };
+        await walk(full);
+      } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.cls')) {
+        const className = entry.name.slice(0, -4);
+        const key = className.toLowerCase();
+        if (!index.has(key)) {
+          index.set(key, {
+            className,
+            relPath: path.relative(workspaceRoot, full).replace(/\\/g, '/'),
+          });
+        }
       }
     }
-    return undefined;
   }
 
-  return walk(workspaceRoot);
+  await walk(workspaceRoot);
+  return index;
+}
+
+async function findExistingApexClassPath(
+  workspaceRoot: string,
+  className: string,
+  precomputedIndex?: Map<string, { className: string; relPath: string }>
+): Promise<{ className: string; relPath: string } | undefined> {
+  const index = precomputedIndex ?? (await buildApexClassIndex(workspaceRoot));
+  return index.get(className.toLowerCase());
 }
 
 async function findEquivalentExistingTestClass(
   workspaceRoot: string,
-  plannedName: string
+  plannedName: string,
+  precomputedIndex?: Map<string, { className: string; relPath: string }>
 ): Promise<{ className: string; relPath: string } | undefined> {
-  const exact = await findExistingApexClassPath(workspaceRoot, plannedName);
+  const index = precomputedIndex ?? (await buildApexClassIndex(workspaceRoot));
+  const exact = index.get(plannedName.toLowerCase());
   if (exact) return exact;
 
   const base = plannedName
@@ -271,42 +284,18 @@ async function findEquivalentExistingTestClass(
 
   for (const variant of [`${base}_Test`, `${base}Test`, `${base}Tests`, `${base}_Tests`, `Test${base}`, `Test_${base}`]) {
     if (variant.toLowerCase() === plannedName.toLowerCase()) continue;
-    const hit = await findExistingApexClassPath(workspaceRoot, variant);
+    const hit = index.get(variant.toLowerCase());
     if (hit) return hit;
   }
 
-  // General scan for arbitrary prefixes/suffixes (e.g. API_ConsentService_Test.cls, API_ConsentServiceTest.cls)
   const compactBase = base.toLowerCase().replace(/_/g, '');
-  const skipDirs = new Set(['node_modules', '.git', '.harness', 'dist', '.sfdx', '.sf']);
-
-  async function walkFuzzy(dir: string): Promise<{ className: string; relPath: string } | undefined> {
-    let entries;
-    try {
-      entries = await fs.readdir(dir, { withFileTypes: true });
-    } catch {
-      return undefined;
+  for (const entry of index.values()) {
+    const compact = entry.className.toLowerCase().replace(/_/g, '');
+    if (compact !== compactBase && compact.includes('test') && compact.includes(compactBase)) {
+      return entry;
     }
-    for (const entry of entries) {
-      if (skipDirs.has(entry.name)) continue;
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        const hit = await walkFuzzy(full);
-        if (hit) return hit;
-      } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.cls')) {
-        const clsName = entry.name.slice(0, -4);
-        const compact = clsName.toLowerCase().replace(/_/g, '');
-        if (compact !== compactBase && compact.includes('test') && compact.includes(compactBase)) {
-          return {
-            className: clsName,
-            relPath: path.relative(workspaceRoot, full).replace(/\\/g, '/'),
-          };
-        }
-      }
-    }
-    return undefined;
   }
-
-  return walkFuzzy(workspaceRoot);
+  return undefined;
 }
 
 /**
@@ -317,11 +306,12 @@ export async function reconcileTestPackagesWithExistingClasses(
   workspaceRoot: string,
   testPackages: TestPackage[]
 ): Promise<boolean> {
+  const classIndex = await buildApexClassIndex(workspaceRoot);
   let changed = false;
   for (const tp of testPackages) {
     const updatedNames: string[] = [];
     for (const rawName of tp.testClassNames) {
-      const hit = await findEquivalentExistingTestClass(workspaceRoot, rawName);
+      const hit = await findEquivalentExistingTestClass(workspaceRoot, rawName, classIndex);
       if (hit && hit.className !== rawName) {
         changed = true;
         updatedNames.push(hit.className);
@@ -405,6 +395,7 @@ export async function resolveExistingApexTestClasses(
   const resolved = new Set<string>(discoveredTestClasses);
   const skippedNonExistent: string[] = [];
 
+  const clsIndex = await buildApexClassIndex(workspaceRoot);
   for (const rawName of plannedTestClasses) {
     const name = rawName.trim();
     if (!name) continue;
@@ -412,7 +403,7 @@ export async function resolveExistingApexTestClasses(
       resolved.add(workedClsByLower.get(name.toLowerCase())!);
       continue;
     }
-    if (await apexClassExistsInWorkspace(workspaceRoot, name)) {
+    if (await findExistingApexClassPath(workspaceRoot, name, clsIndex)) {
       resolved.add(name);
     } else {
       skippedNonExistent.push(name);
@@ -536,8 +527,13 @@ export async function runDevTestValidationCycle(
         state.developerSummaries.set(id, summary);
       }
       if (roundHandovers.length > 0) {
-        state.developerHandovers = roundHandovers;
-        session.developerHandovers = roundHandovers;
+        const handoverByPkg = new Map(state.developerHandovers.map((h) => [h.packageId, h]));
+        for (const h of roundHandovers) {
+          handoverByPkg.set(h.packageId, h);
+        }
+        const mergedHandovers = Array.from(handoverByPkg.values());
+        state.developerHandovers = mergedHandovers;
+        session.developerHandovers = mergedHandovers;
       }
 
       const coordResult = await coordinateDeveloperWorktrees({
@@ -672,7 +668,7 @@ export async function runDevTestValidationCycle(
             }))
           ).catch(() => {});
         }
-        if (!preflight.success && cycle < maxCycles) {
+        if (!preflight.success) {
           const preflightRepair = routeFailuresToPackages(
             plan.developerPackages,
             plan.testPackages,
@@ -685,13 +681,32 @@ export async function runDevTestValidationCycle(
             [],
             state.developerWorkedFilesByPackage
           );
-          if (preflightRepair.developerPackagesToRerun.length > 0) {
+          if (cycle < maxCycles && preflightRepair.developerPackagesToRerun.length > 0) {
             adapter.streamText(
               `\nLocal metadata pre-flight caught ${preflight.failures.length} issue(s) in <15ms — returning directly to Developer...\n`
             );
             state.activeDevPackages = preflightRepair.developerPackagesToRerun;
             state.devFeedbackByPackage = preflightRepair.brokenDeveloperPackages;
             continue;
+          }
+          if (cycle === maxCycles && preflightRepair.developerPackagesToRerun.length > 0) {
+            const summaryItems = preflight.failures.map((f) => `${f.filePath}: ${f.problem}`);
+            if (isSpecToPrMode(harnessConfig)) {
+              throw new CircuitBreakerError(
+                'MAX_DEV_RETRIES',
+                `Local metadata pre-flight did not pass after ${maxCycles} cycles.`,
+                summaryItems
+              );
+            }
+            const overridden = await requestMaxCyclesTestOverride(adapter, maxCycles, summaryItems);
+            if (!overridden) {
+              throw new Error(
+                `Local metadata pre-flight failed after ${maxCycles} cycles:\n- ${summaryItems.join('\n- ')}`
+              );
+            }
+            adapter.streamText(
+              `\n> **Human Override Approved:** Continuing despite local pre-flight issue(s) after ${maxCycles} cycle(s).\n`
+            );
           }
         }
       }
@@ -716,14 +731,16 @@ export async function runDevTestValidationCycle(
         });
 
         if (!compileGate.success) {
+          const compileDepGraph = await buildLocalDependencyGraph(adapter.workspaceRoot).catch(() => undefined);
           const compileRepair = routeFailuresToPackages(
             plan.developerPackages,
             plan.testPackages,
             compileGate,
             [],
-            state.developerWorkedFilesByPackage
+            state.developerWorkedFilesByPackage,
+            compileDepGraph
           );
-          if (compileRepair.developerPackagesToRerun.length > 0) {
+          if (compileRepair.developerPackagesToRerun.length > 0 && cycle < maxCycles) {
             adapter.streamText(
               `\nCompile validation failed in ${compileRepair.brokenDeveloperPackages.size} developer package(s) — returning to Developer...\n`
             );
@@ -731,6 +748,25 @@ export async function runDevTestValidationCycle(
             state.devFeedbackByPackage = compileRepair.brokenDeveloperPackages;
             continue;
           }
+          if (compileRepair.developerPackagesToRerun.length > 0 && cycle === maxCycles) {
+            const summaryItems = Array.from(compileRepair.brokenDeveloperPackages.values()).flat();
+            if (isSpecToPrMode(harnessConfig)) {
+              throw new CircuitBreakerError(
+                'MAX_DEV_RETRIES',
+                `Developer compile validation failed on final cycle ${cycle}/${maxCycles}.`,
+                summaryItems
+              );
+            }
+            const overridden = await requestMaxCyclesTestOverride(adapter, maxCycles, summaryItems);
+            if (!overridden) {
+              throw new Error(
+                `Developer compile validation failed after ${maxCycles} cycles:\n- ${summaryItems.join('\n- ')}`
+              );
+            }
+            adapter.streamText(
+              `\n> **Human Override Approved:** Continuing despite Developer compile error(s) after ${maxCycles} cycle(s).\n`
+            );
+          } else {
           const bypassed = await resolveUnmappedValidationBypass(
             adapter,
             harnessConfig.validation.ignoreUnrelatedValidationErrors ?? false,
@@ -761,6 +797,7 @@ export async function runDevTestValidationCycle(
             state.activeTestPackages = plan.testPackages;
           } else {
             throw new Error(`Salesforce compile gate failed with unmapped errors: ${compileGate.rawErrorSummary}`);
+          }
           }
         } else {
           adapter.streamText('Developer compile check passed.\n');
@@ -1311,12 +1348,14 @@ export async function runDevTestValidationCycle(
       await recordCheckpointFailures(adapter.workspaceRoot, session.id, testGateEntries).catch(() => {});
     }
 
+    const repairDepGraph = await buildLocalDependencyGraph(adapter.workspaceRoot).catch(() => undefined);
     const repair = routeFailuresToPackages(
       plan.developerPackages,
       plan.testPackages,
       state.latestValidationResult,
       testerDefects,
-      state.developerWorkedFilesByPackage
+      state.developerWorkedFilesByPackage,
+      repairDepGraph
     );
 
     if (state.latestValidationResult && !state.latestValidationResult.success && state.latestValidationResult.componentFailures.length > 0) {

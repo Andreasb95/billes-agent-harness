@@ -3,6 +3,12 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { execSf, execSfDeploy } from '../utils/processRunner';
+import {
+  buildPackageXmlFromSpecs,
+  inferMetadataComponentSpec,
+  loadSfdxProjectInfo,
+  resolveSourceDirsOrManifestArgs,
+} from '../utils/sfdxProject';
 import { assertNotProductionOrg } from '../tools/sfOrgUtils';
 import { getSpecsDir } from './specStore';
 
@@ -159,17 +165,19 @@ export async function checkSharedSandboxConflicts(
       await fs.copyFile(src, dst).catch(() => {});
     }
 
-    const args = ['project', 'retrieve', 'start'];
-    for (const rel of checkedFiles) {
-      args.push('--source-dir', rel);
-    }
-    args.push('--target-org', targetOrg, '--json');
+    const resolvedArgs = await resolveSourceDirsOrManifestArgs(tmpDir, checkedFiles);
+    const args = ['project', 'retrieve', 'start', ...resolvedArgs.args, '--target-org', targetOrg, '--json'];
 
-    const res = await execSf(args, tmpDir, 90_000).catch((err) => ({
-      exitCode: 1,
-      stdout: '',
-      stderr: err instanceof Error ? err.message : String(err),
-    }));
+    let res;
+    try {
+      res = await execSf(args, tmpDir, 90_000).catch((err) => ({
+        exitCode: 1,
+        stdout: '',
+        stderr: err instanceof Error ? err.message : String(err),
+      }));
+    } finally {
+      await resolvedArgs.cleanup();
+    }
 
     if (res.exitCode !== 0) {
       return {
@@ -200,13 +208,21 @@ export async function checkSharedSandboxConflicts(
 }
 
 /**
- * Generates and executes (or dry-runs) a reverse-deploy package from `.harness/rollback/<run-id>/`.
+ * Generates and executes (or dry-runs) a reverse-deploy package from `.harness/rollback/<run-id>/`,
+ * including `destructiveChangesPost.xml` for newly created components (`existedBefore: false`).
  */
 export async function executeRollbackSnapshot(
   workspaceRoot: string,
   runId: string,
   opts?: { targetOrg?: string; dryRun?: boolean }
-): Promise<{ success: boolean; targetOrg: string; restoredFiles: string[]; deployId?: string; message: string }> {
+): Promise<{
+  success: boolean;
+  targetOrg: string;
+  restoredFiles: string[];
+  deletedComponents?: string[];
+  deployId?: string;
+  message: string;
+}> {
   const rollbackDir = getRollbackDir(workspaceRoot, runId);
   const raw = await fs.readFile(path.join(rollbackDir, 'manifest.json'), 'utf-8');
   const manifest = JSON.parse(raw) as RollbackManifest;
@@ -214,27 +230,69 @@ export async function executeRollbackSnapshot(
   await assertNotProductionOrg(workspaceRoot, targetOrg);
 
   const restorable = manifest.files.filter((f) => f.existedBefore).map((f) => f.relPath);
-  if (restorable.length === 0) {
+  const newlyCreatedSpecs = Array.from(
+    new Set(
+      manifest.files
+        .filter((f) => !f.existedBefore && !/\.(cls|trigger|resource|page|component)-meta\.xml$/i.test(f.relPath))
+        .map((f) => inferMetadataComponentSpec(f.relPath))
+        .filter((s): s is string => Boolean(s))
+    )
+  );
+
+  if (restorable.length === 0 && newlyCreatedSpecs.length === 0) {
     return {
       success: false,
       targetOrg,
       restoredFiles: [],
-      message: `Rollback snapshot "${runId}" contains no pre-existing files to reverse-deploy.`,
+      message: `Rollback snapshot "${runId}" contains no pre-existing or destructible components to reverse-deploy.`,
     };
   }
 
   const filesDir = path.join(rollbackDir, 'files');
+  await fs.mkdir(filesDir, { recursive: true });
   await fs
     .copyFile(path.join(workspaceRoot, 'sfdx-project.json'), path.join(filesDir, 'sfdx-project.json'))
     .catch(() => {});
 
-  const args = ['project', 'deploy', opts?.dryRun ? 'validate' : 'start'];
-  for (const rel of restorable) {
-    args.push('--source-dir', rel);
-  }
-  args.push('--target-org', targetOrg, '--json');
+  const sfdxInfo = await loadSfdxProjectInfo(workspaceRoot).catch(() => ({ sourceApiVersion: '62.0' }));
+  let destructivePath: string | undefined;
+  let emptyPackagePath: string | undefined;
 
-  const res = await execSfDeploy(args, filesDir, { targetOrg, waitMinutes: 30 });
+  if (newlyCreatedSpecs.length > 0) {
+    destructivePath = path.join(rollbackDir, 'destructiveChangesPost.xml');
+    await fs.writeFile(
+      destructivePath,
+      buildPackageXmlFromSpecs(newlyCreatedSpecs, sfdxInfo.sourceApiVersion, { omitVersion: true }),
+      'utf-8'
+    );
+  }
+
+  let sourceArgs: { args: string[]; cleanup: () => Promise<void> };
+  if (restorable.length > 0) {
+    sourceArgs = await resolveSourceDirsOrManifestArgs(filesDir, restorable);
+  } else {
+    emptyPackagePath = path.join(rollbackDir, 'package.xml');
+    await fs.writeFile(emptyPackagePath, buildPackageXmlFromSpecs([], sfdxInfo.sourceApiVersion), 'utf-8');
+    sourceArgs = { args: ['--manifest', emptyPackagePath], cleanup: async () => {} };
+  }
+
+  const args = [
+    'project',
+    'deploy',
+    opts?.dryRun ? 'validate' : 'start',
+    ...sourceArgs.args,
+    ...(destructivePath ? ['--post-destructive-changes', destructivePath] : []),
+    '--target-org',
+    targetOrg,
+    '--json',
+  ];
+
+  let res;
+  try {
+    res = await execSfDeploy(args, filesDir, { targetOrg, waitMinutes: 30 });
+  } finally {
+    await sourceArgs.cleanup();
+  }
   let deployId: string | undefined;
   let ok = res.exitCode === 0;
   try {
@@ -249,9 +307,10 @@ export async function executeRollbackSnapshot(
     success: ok,
     targetOrg,
     restoredFiles: restorable,
+    ...(newlyCreatedSpecs.length > 0 ? { deletedComponents: newlyCreatedSpecs } : {}),
     deployId,
     message: ok
-      ? `${opts?.dryRun ? 'Dry-run validation' : 'Reverse-deploy rollback'} succeeded on "${targetOrg}" (${restorable.length} file(s)).`
+      ? `${opts?.dryRun ? 'Dry-run validation' : 'Reverse-deploy rollback'} succeeded on "${targetOrg}" (${restorable.length} restored, ${newlyCreatedSpecs.length} deleted).`
       : `Rollback ${opts?.dryRun ? 'validation' : 'deploy'} failed on "${targetOrg}": ${(res.stderr || res.stdout).slice(0, 300)}`,
   };
 }

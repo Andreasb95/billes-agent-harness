@@ -1,7 +1,7 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { analyzeApexAst } from '../utils/apexAst';
-import { execSf } from '../utils/processRunner';
+import { execGit, execSf } from '../utils/processRunner';
 import { loadSfdxProjectInfo } from '../utils/sfdxProject';
 
 export type MetadataNodeKind =
@@ -242,12 +242,51 @@ export async function mergeAtlasIntelligenceIndex(
 
   return mergedCount;
 }
+interface CachedGraphEntry {
+  cacheKey: string;
+  builtAt: number;
+  graph: MetadataDependencyGraph;
+}
+
+const GRAPH_CACHE = new Map<string, CachedGraphEntry>();
+const GRAPH_CACHE_TTL_MS = 30_000;
+
+export function clearDependencyGraphCache(): void {
+  GRAPH_CACHE.clear();
+}
+
+async function computeWorkspaceGraphCacheKey(workspaceRoot: string): Promise<string> {
+  const [headRes, statusRes] = await Promise.all([
+    execGit(['rev-parse', 'HEAD'], workspaceRoot).catch(() => ({ exitCode: 1, stdout: '', stderr: '' })),
+    execGit(['status', '--porcelain'], workspaceRoot).catch(() => ({ exitCode: 1, stdout: '', stderr: '' })),
+  ]);
+  if (headRes.exitCode !== 0) {
+    return `nogit:${Math.floor(Date.now() / 5_000)}`;
+  }
+  return `${headRes.stdout.trim()}|${statusRes.stdout.trim()}`;
+}
+
+function cloneDependencyGraph(graph: MetadataDependencyGraph): MetadataDependencyGraph {
+  return {
+    nodes: new Map(graph.nodes),
+    edges: [...graph.edges],
+  };
+}
+
 /**
  * Builds a fast local metadata dependency graph across Apex classes/triggers, Flows,
  * Validation Rules, Permission Sets, Agentforce GenAi metadata, and Lightning Web Components,
  * using Apex AST comment/string-stripping and `.vscode/sf-intelligence-index.json` when available.
+ * Caches the graph in-memory by Git HEAD + working tree status for rapid enterprise reuse.
  */
 export async function buildLocalDependencyGraph(workspaceRoot: string): Promise<MetadataDependencyGraph> {
+  const absRoot = path.resolve(workspaceRoot);
+  const cacheKey = await computeWorkspaceGraphCacheKey(absRoot);
+  const cached = GRAPH_CACHE.get(absRoot);
+  if (cached && cached.cacheKey === cacheKey && Date.now() - cached.builtAt < GRAPH_CACHE_TTL_MS) {
+    return cloneDependencyGraph(cached.graph);
+  }
+
   const graph: MetadataDependencyGraph = { nodes: new Map(), edges: [] };
   const sfdx = await loadSfdxProjectInfo(workspaceRoot).catch(() => ({ packagePrefixes: ['force-app'] }));
   const allFiles: string[] = [];
@@ -457,6 +496,12 @@ export async function buildLocalDependencyGraph(workspaceRoot: string): Promise<
 
   await mergeAtlasIntelligenceIndex(workspaceRoot, graph);
 
+  GRAPH_CACHE.set(absRoot, {
+    cacheKey,
+    builtAt: Date.now(),
+    graph: cloneDependencyGraph(graph),
+  });
+
   return graph;
 }
 
@@ -470,58 +515,65 @@ export async function enrichGraphFromToolingApi(
   graph: MetadataDependencyGraph,
   componentNames: string[]
 ): Promise<number> {
-  const safeNames = componentNames
-    .map((n) => n.replace(/[^A-Za-z0-9_]/g, ''))
-    .filter(Boolean)
-    .slice(0, 20);
+  const safeNames = Array.from(
+    new Set(
+      componentNames
+        .map((n) => n.replace(/[^A-Za-z0-9_]/g, ''))
+        .filter(Boolean)
+    )
+  );
   if (safeNames.length === 0) {
     return 0;
   }
 
-  const inClause = safeNames.map((n) => `'${n}'`).join(', ');
-  const soql =
-    `SELECT MetadataComponentName, MetadataComponentType, RefMetadataComponentName, RefMetadataComponentType ` +
-    `FROM MetadataComponentDependency ` +
-    `WHERE RefMetadataComponentName IN (${inClause}) OR MetadataComponentName IN (${inClause}) LIMIT 200`;
+  let totalAdded = 0;
+  const CHUNK_SIZE = 20;
+  for (let i = 0; i < safeNames.length; i += CHUNK_SIZE) {
+    const chunk = safeNames.slice(i, i + CHUNK_SIZE);
+    const inClause = chunk.map((n) => `'${n}'`).join(', ');
+    const soql =
+      `SELECT MetadataComponentName, MetadataComponentType, RefMetadataComponentName, RefMetadataComponentType ` +
+      `FROM MetadataComponentDependency ` +
+      `WHERE RefMetadataComponentName IN (${inClause}) OR MetadataComponentName IN (${inClause}) LIMIT 1000`;
 
-  const res = await execSf(
-    ['data', 'query', '--use-tooling-api', '--query', soql, '--target-org', targetOrg, '--json'],
-    workspaceRoot,
-    25_000
-  ).catch(() => ({ exitCode: 1, stdout: '', stderr: '' }));
+    const res = await execSf(
+      ['data', 'query', '--use-tooling-api', '--query', soql, '--target-org', targetOrg, '--json'],
+      workspaceRoot,
+      25_000
+    ).catch(() => ({ exitCode: 1, stdout: '', stderr: '' }));
 
-  if (res.exitCode !== 0 || !res.stdout) {
-    return 0;
-  }
-
-  try {
-    const parsed = JSON.parse(res.stdout) as {
-      result?: {
-        records?: Array<{
-          MetadataComponentName?: string;
-          MetadataComponentType?: string;
-          RefMetadataComponentName?: string;
-          RefMetadataComponentType?: string;
-        }>;
-      };
-    };
-    const records = parsed.result?.records ?? [];
-    let added = 0;
-    for (const r of records) {
-      if (!r.MetadataComponentName || !r.RefMetadataComponentName) continue;
-      const fromType = (r.MetadataComponentType ?? 'ApexClass') as MetadataNodeKind;
-      const toType = (r.RefMetadataComponentType ?? 'ApexClass') as MetadataNodeKind;
-      const fromId = `${fromType}:${r.MetadataComponentName}`;
-      const toId = `${toType}:${r.RefMetadataComponentName}`;
-      addNode(graph, { id: fromId, name: r.MetadataComponentName, kind: fromType });
-      addNode(graph, { id: toId, name: r.RefMetadataComponentName, kind: toType });
-      addEdge(graph, { from: fromId, to: toId, kind: 'calls' });
-      added++;
+    if (res.exitCode !== 0 || !res.stdout) {
+      continue;
     }
-    return added;
-  } catch {
-    return 0;
+
+    try {
+      const parsed = JSON.parse(res.stdout) as {
+        result?: {
+          records?: Array<{
+            MetadataComponentName?: string;
+            MetadataComponentType?: string;
+            RefMetadataComponentName?: string;
+            RefMetadataComponentType?: string;
+          }>;
+        };
+      };
+      const records = parsed.result?.records ?? [];
+      for (const r of records) {
+        if (!r.MetadataComponentName || !r.RefMetadataComponentName) continue;
+        const fromType = (r.MetadataComponentType ?? 'ApexClass') as MetadataNodeKind;
+        const toType = (r.RefMetadataComponentType ?? 'ApexClass') as MetadataNodeKind;
+        const fromId = `${fromType}:${r.MetadataComponentName}`;
+        const toId = `${toType}:${r.RefMetadataComponentName}`;
+        addNode(graph, { id: fromId, name: r.MetadataComponentName, kind: fromType });
+        addNode(graph, { id: toId, name: r.RefMetadataComponentName, kind: toType });
+        addEdge(graph, { from: fromId, to: toId, kind: 'calls' });
+        totalAdded++;
+      }
+    } catch {
+      // Ignore malformed chunk
+    }
   }
+  return totalAdded;
 }
 
 /**
@@ -634,18 +686,39 @@ export function computeBlastRadius(
     }
   }
 
-  // Second hop: if a seed is an Apex class, also include tests of its direct callers
-  const callerIds = new Set(Array.from(callers, (c) => `ApexClass:${c}`));
-  if (callerIds.size > 0) {
-    for (const edge of graph.edges) {
-      if (callerIds.has(edge.to)) {
-        const secondHop = graph.nodes.get(edge.from);
-        if (secondHop?.kind === 'ApexClass' && secondHop.isTestClass) {
-          impactedTestClasses.add(secondHop.name);
-          collectNodeFile(edge.from);
+  // Multi-hop transitive caller/test propagation (up to 3 hops, excluding shared SObject nodes)
+  const visitedCallers = new Set<string>(seedNodeIds);
+  let frontier = new Set<string>(
+    Array.from(callers)
+      .map((c) => {
+        for (const [id, n] of graph.nodes.entries()) {
+          if (n.name === c && n.kind !== 'SObject') return id;
         }
+        return undefined;
+      })
+      .filter((id): id is string => Boolean(id))
+  );
+
+  for (let hop = 0; hop < 2 && frontier.size > 0; hop++) {
+    const nextFrontier = new Set<string>();
+    for (const edge of graph.edges) {
+      if (!frontier.has(edge.to)) continue;
+      const callerNode = graph.nodes.get(edge.from);
+      if (!callerNode || callerNode.kind === 'SObject') continue;
+      collectNodeFile(edge.from);
+      if (callerNode.kind === 'ApexClass' && callerNode.isTestClass) {
+        impactedTestClasses.add(callerNode.name);
+      } else if (hop === 0) {
+        callers.add(callerNode.name);
+      }
+      if (callerNode.kind === 'ApexTrigger') impactedTriggers.add(callerNode.name);
+      if (callerNode.kind === 'Flow') impactedFlows.add(callerNode.name);
+      if (!visitedCallers.has(edge.from)) {
+        visitedCallers.add(edge.from);
+        nextFrontier.add(edge.from);
       }
     }
+    frontier = nextFrontier;
   }
 
   return {
@@ -711,6 +784,11 @@ export async function resolveTargetedTestClasses(
   return blast.impactedTestClasses;
 }
 
+function formatCappedList(items: string[], max = 40): string {
+  if (items.length <= max) return items.join(', ');
+  return `${items.slice(0, max).join(', ')}, ... (+${items.length - max} more)`;
+}
+
 export function formatBlastRadiusForPrompt(blast: BlastRadiusResult): string {
   if (
     blast.seedComponents.length === 0 &&
@@ -721,28 +799,28 @@ export function formatBlastRadiusForPrompt(blast: BlastRadiusResult): string {
   }
   const lines = ['METADATA BLAST RADIUS & DEPENDENCY GRAPH:'];
   if (blast.seedComponents.length > 0) {
-    lines.push(`- Matched Components: ${blast.seedComponents.join(', ')}`);
+    lines.push(`- Matched Components: ${formatCappedList(blast.seedComponents, 40)}`);
   }
   if (blast.callers.length > 0) {
-    lines.push(`- Direct Callers / Dependents: ${blast.callers.join(', ')}`);
+    lines.push(`- Direct Callers / Dependents: ${formatCappedList(blast.callers, 40)}`);
   }
   if (blast.impactedTriggers.length > 0) {
-    lines.push(`- Impacted Triggers: ${blast.impactedTriggers.join(', ')}`);
+    lines.push(`- Impacted Triggers: ${formatCappedList(blast.impactedTriggers, 40)}`);
   }
   if (blast.impactedFlows.length > 0) {
-    lines.push(`- Impacted Flows: ${blast.impactedFlows.join(', ')}`);
+    lines.push(`- Impacted Flows: ${formatCappedList(blast.impactedFlows, 40)}`);
   }
   if (blast.impactedValidationRules.length > 0) {
-    lines.push(`- Impacted Validation Rules: ${blast.impactedValidationRules.join(', ')}`);
+    lines.push(`- Impacted Validation Rules: ${formatCappedList(blast.impactedValidationRules, 40)}`);
   }
   if (blast.impactedPermissionSets.length > 0) {
-    lines.push(`- Impacted Permission Sets: ${blast.impactedPermissionSets.join(', ')}`);
+    lines.push(`- Impacted Permission Sets: ${formatCappedList(blast.impactedPermissionSets, 40)}`);
   }
   if (blast.impactedTestClasses.length > 0) {
-    lines.push(`- Impacted Apex Test Classes (for RunSpecifiedTests): ${blast.impactedTestClasses.join(', ')}`);
+    lines.push(`- Impacted Apex Test Classes (for RunSpecifiedTests): ${formatCappedList(blast.impactedTestClasses, 50)}`);
   }
   if (blast.impactedFiles.length > 0) {
-    lines.push(`- Existing Impacted Files (include in allowedFiles if modified or inspected): ${blast.impactedFiles.join(', ')}`);
+    lines.push(`- Existing Impacted Files (include in allowedFiles if modified or inspected): ${formatCappedList(blast.impactedFiles, 60)}`);
   }
   if (blast.toolingEdgesCount > 0) {
     lines.push(`- Tooling API MetadataComponentDependency edges merged: ${blast.toolingEdgesCount}`);

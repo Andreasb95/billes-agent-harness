@@ -221,9 +221,42 @@ export function computeDynamicTokenThreshold(modelId?: string, ratio = 0.7): num
   return Math.min(Math.round(ctxWindow * ratio), MAX_DYNAMIC_COMPACT_TOKENS);
 }
 
+function summarizeCompactedMessages(middleMessages: ChatMessage[]): string {
+  const filesMentioned = new Set<string>();
+  const errorLines: string[] = [];
+
+  const fileRegex = /\b[A-Za-z0-9_./-]+\.(?:cls|trigger|js|ts|html|css|json|xml|md)\b/g;
+  for (const msg of middleMessages) {
+    const content = msg.content || '';
+    for (const m of content.matchAll(fileRegex)) {
+      if (filesMentioned.size < 40) {
+        filesMentioned.add(m[0]);
+      }
+    }
+    if (errorLines.length < 10 && /\b(error|failed|exception|violation|blocked)\b/i.test(content)) {
+      const firstMatchLine = content
+        .split(/\r?\n/)
+        .find((l) => /\b(error|failed|exception|violation|blocked)\b/i.test(l));
+      if (firstMatchLine) {
+        errorLines.push(firstMatchLine.trim().slice(0, 180));
+      }
+    }
+  }
+
+  const parts = [`[${middleMessages.length} earlier intermediate message(s) compacted to optimize token usage]`];
+  if (filesMentioned.size > 0) {
+    parts.push(`Files referenced/inspected earlier: ${Array.from(filesMentioned).join(', ')}`);
+  }
+  if (errorLines.length > 0) {
+    parts.push(`Key errors/findings seen earlier:\n- ${errorLines.join('\n- ')}`);
+  }
+  return parts.join('\n');
+}
+
 /**
  * Compacts middle conversation turns when estimated input tokens exceed `softMaxTokens`,
- * preserving the system prompt, initial user prompt, and the most recent `tailCount` turns.
+ * preserving the system prompt, initial user prompt, and the most recent `tailCount` turns,
+ * while retaining a structured digest of referenced files and errors.
  */
 export function compactMessagesForTokenBudget(
   messages: ChatMessage[],
@@ -237,12 +270,12 @@ export function compactMessagesForTokenBudget(
 
   const head = messages.slice(0, 2);
   const tail = messages.slice(-tailCount);
-  const middleCount = messages.length - 2 - tailCount;
+  const middle = messages.slice(2, messages.length - tailCount);
   return [
     ...head,
     {
       role: 'user',
-      content: `[${middleCount} earlier intermediate message(s) compacted to optimize token usage]`,
+      content: summarizeCompactedMessages(middle),
     },
     ...tail,
   ];
@@ -532,8 +565,12 @@ export async function initPipelineContext(
         updatedAt: now,
       };
 
+  const MAX_SESSION_TRANSCRIPT_CHARS = 120_000;
   const emitText = (markdown: string) => {
     session.transcript += markdown;
+    if (session.transcript.length > MAX_SESSION_TRANSCRIPT_CHARS) {
+      session.transcript = `${session.transcript.slice(0, 15_000)}\n... [earlier transcript trimmed for session size] ...\n${session.transcript.slice(-90_000)}`;
+    }
     adapter.streamText(markdown);
   };
 
@@ -554,10 +591,14 @@ export async function initPipelineContext(
   await persistSession(adapter, session);
 
   const harnessConfig = await loadHarnessConfig(adapter.workspaceRoot);
+  const skipFingerprintOnResume =
+    opts.flowMode === 'sdd' &&
+    Boolean(opts.resumeSpecId) &&
+    STAGE_ORDER[session.currentStage] >= STAGE_ORDER['deploy'];
   const [rolePrompts, skills, fingerprint] = await Promise.all([
     loadAllRolePrompts(adapter.workspaceRoot, harnessConfig),
     discoverSkills(adapter.workspaceRoot).catch(() => []),
-    buildCodebaseFingerprint(adapter.workspaceRoot),
+    skipFingerprintOnResume ? Promise.resolve(undefined) : buildCodebaseFingerprint(adapter.workspaceRoot),
   ]);
 
   let modelRouter = opts.modelRouter;
@@ -601,7 +642,7 @@ export async function initPipelineContext(
     modelRouter,
     skillIndex: skills.map((s) => `- ${s.name}: ${compactSkillDescription(s.description)}`).join('\n'),
     attachedSection: formatAttachedFilesSection(attachedFiles),
-    projectFingerprint: fingerprint.promptSection || undefined,
+    projectFingerprint: fingerprint?.promptSection || undefined,
     resumeFailureContext,
     emitText,
   };

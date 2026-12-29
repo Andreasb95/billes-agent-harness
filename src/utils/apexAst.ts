@@ -235,6 +235,19 @@ export function analyzeApexAst(source: string): ApexAstAnalysis {
 
     // Track loop header `( ... )` after `for` / `while`
     if (awaitingLoopBody) {
+      const inOuterLoop = loopBraceStack.length > 0 || pendingSingleStatementLoop;
+      if (inOuterLoop && tok.value === '[' && tokens[idx + 1]?.lower === 'select') {
+        soqlInLoopLines.add(lineNumberAt(stripped, tok.offset));
+      } else if (
+        inOuterLoop &&
+        tok.type === 'word' &&
+        tok.lower === 'database' &&
+        tokens[idx + 1]?.value === '.' &&
+        tokens[idx + 2]?.type === 'word' &&
+        /^query(?:locator)?$/i.test(tokens[idx + 2].value)
+      ) {
+        soqlInLoopLines.add(lineNumberAt(stripped, tok.offset));
+      }
       if (tok.value === '(') {
         loopHeaderParenDepth++;
         continue;

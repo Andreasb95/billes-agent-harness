@@ -167,7 +167,9 @@ export function isStructuralArchitectureBlocker(
         pkg &&
         b.blockingFiles.some((bf) => {
           const norm = bf.replace(/\\/g, '/').replace(/^\/+/, '');
-          return norm.startsWith('force-app/') && !allowedSet.has(norm);
+          const isCodeOrMeta =
+            /\.(cls|trigger|js|html|css|xml)$/i.test(norm) || norm.includes('/main/default/');
+          return isCodeOrMeta && !allowedSet.has(norm);
         })
       ) {
         return true;

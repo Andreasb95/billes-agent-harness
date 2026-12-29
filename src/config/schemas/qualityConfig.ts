@@ -40,6 +40,7 @@ export const SfCodeAnalyzerToolConfigSchema = z.object({
   preset: z.literal('sf-code-analyzer'),
   ruleSelector: z.string().min(1).default('Recommended'),
   severityThreshold: z.number().int().min(1).max(5).default(3),
+  projectWideContext: z.boolean().optional(),
   timeoutMs: z.number().int().min(5000).max(600_000).default(180_000),
 });
 
@@ -189,6 +190,9 @@ export const ValidationConfigSchema = z.object({
   runLocalTestsOnMetadataChanges: z.boolean().default(false),
   ignoreUnrelatedValidationErrors: z.boolean().default(false),
   scopeToChangedAndBlastRadius: z.boolean().default(true),
+  defaultTestLevelByOrg: z
+    .record(z.string(), z.enum(['RunSpecifiedTests', 'RunLocalTests', 'NoTestRun']))
+    .optional(),
   quarantine: ValidationQuarantineConfigSchema.default({
     ...DEFAULT_VALIDATION_QUARANTINE_CONFIG,
     appliesTo: [...DEFAULT_VALIDATION_QUARANTINE_CONFIG.appliesTo],

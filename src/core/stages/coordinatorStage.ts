@@ -31,14 +31,21 @@ function toPascalIdentifier(raw: string): string {
   return /^[A-Za-z]/.test(joined) ? joined : `Sf${joined}`;
 }
 
-function inferClassesDir(files: string[], defaultPrefix: string): string {
+function inferClassesDir(files: string[], packagePrefixes: string[]): string {
   for (const f of files) {
     const idx = f.indexOf('/classes/');
     if (idx !== -1) {
       return f.slice(0, idx + '/classes/'.length);
     }
   }
-  const normPrefix = defaultPrefix.endsWith('/') ? defaultPrefix : `${defaultPrefix}/`;
+  const matchedPrefix =
+    packagePrefixes.find((prefix) => {
+      const norm = prefix.endsWith('/') ? prefix : `${prefix}/`;
+      return files.some((f) => f.replace(/\\/g, '/').startsWith(norm));
+    }) ??
+    packagePrefixes[0] ??
+    'force-app/';
+  const normPrefix = matchedPrefix.endsWith('/') ? matchedPrefix : `${matchedPrefix}/`;
   return `${normPrefix}main/default/classes/`;
 }
 
@@ -73,7 +80,7 @@ interface ClsFileEntry {
   relToClassesDir: string;
 }
 
-function collectClsFilesRecursive(absDir: string, prefix = '', acc: ClsFileEntry[] = [], limit = 500): ClsFileEntry[] {
+function collectClsFilesRecursive(absDir: string, prefix = '', acc: ClsFileEntry[] = [], limit = 20_000): ClsFileEntry[] {
   if (acc.length >= limit) return acc;
   let entries: fs.Dirent[];
   try {
@@ -139,7 +146,11 @@ function resolvePreferredTestClassName(
 
         // Content fallback: any @IsTest class in classesDir (including subfolders) referencing the target class name
         const targetRefRegex = new RegExp(`\\b${baseTargetName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
-        for (const e of clsEntries) {
+        const testNamedFirst = [
+          ...clsEntries.filter((e) => /test/i.test(e.className)),
+          ...clsEntries.filter((e) => !/test/i.test(e.className)),
+        ].slice(0, 1000);
+        for (const e of testNamedFirst) {
           if (e.className.toLowerCase() === lowerBase) continue;
           try {
             const content = fs.readFileSync(path.join(absClassesDir, e.relToClassesDir), 'utf-8');
@@ -197,7 +208,7 @@ export function synthesizeTestPackagesFromDeveloperOutput(params: {
 
     const apexNames = extractApexAndTriggerNames(allPkgFiles);
     const lwcTests = extractLwcTestFiles(allPkgFiles);
-    const classesDir = inferClassesDir(allPkgFiles, defaultPrefix);
+    const classesDir = inferClassesDir(allPkgFiles, packagePrefixes);
 
     const pkgTestClasses: string[] = [];
     const candidateAllowed: string[] = [];
@@ -238,7 +249,7 @@ export function synthesizeTestPackagesFromDeveloperOutput(params: {
           }
         }
       }
-    } else {
+    } else if (lwcTests.length === 0) {
       const fallbackBaseName = `${toPascalIdentifier(pkg.id.replace(/^wp-/, ''))}Test`;
       const preferred = resolvePreferredTestClassName(
         params.workspaceRoot,

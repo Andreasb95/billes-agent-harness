@@ -1,4 +1,5 @@
 import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
 import * as path from 'node:path';
 
 export interface SfdxProjectInfo {
@@ -68,4 +69,183 @@ export async function loadSfdxProjectInfo(workspaceRoot: string): Promise<SfdxPr
   } catch {
     return DEFAULT_SFDX_INFO;
   }
+}
+
+/**
+ * Maps an SFDX relative file path to a Salesforce `--metadata` / `package.xml` specifier (`Type:Member`).
+ */
+export function inferMetadataComponentSpec(relFile: string): string | undefined {
+  const norm = relFile.replace(/\\/g, '/');
+  const cls = norm.match(/\/classes\/([A-Za-z0-9_]+)\.cls$/);
+  if (cls) return `ApexClass:${cls[1]}`;
+  const trg = norm.match(/\/triggers\/([A-Za-z0-9_]+)\.trigger$/);
+  if (trg) return `ApexTrigger:${trg[1]}`;
+  const flow = norm.match(/\/flows\/([A-Za-z0-9_-]+)\.flow-meta\.xml$/);
+  if (flow) return `Flow:${flow[1]}`;
+  const perm = norm.match(/\/permissionsets\/([A-Za-z0-9_]+)\.permissionset-meta\.xml$/);
+  if (perm) return `PermissionSet:${perm[1]}`;
+  const lwc = norm.match(/\/lwc\/([A-Za-z0-9_]+)\//);
+  if (lwc) return `LightningComponentBundle:${lwc[1]}`;
+  const plannerBundle = norm.match(/\/genAiPlannerBundles\/([A-Za-z0-9_]+)\//);
+  if (plannerBundle) return `GenAiPlannerBundle:${plannerBundle[1]}`;
+  const planner = norm.match(/\/genAiPlanners\/([A-Za-z0-9_]+)\.genAiPlanner-meta\.xml$/);
+  if (planner) return `GenAiPlanner:${planner[1]}`;
+  const plugin = norm.match(/\/genAiPlugins\/([A-Za-z0-9_]+)\.genAiPlugin-meta\.xml$/);
+  if (plugin) return `GenAiPlugin:${plugin[1]}`;
+  const fn = norm.match(/\/genAiFunctions\/([A-Za-z0-9_]+)\//);
+  if (fn) return `GenAiFunction:${fn[1]}`;
+  const promptTpl = norm.match(/\/genAiPromptTemplates\/([A-Za-z0-9_]+)\.genAiPromptTemplate-meta\.xml$/);
+  if (promptTpl) return `GenAiPromptTemplate:${promptTpl[1]}`;
+  const field = norm.match(/\/objects\/([A-Za-z0-9_]+)\/fields\/([A-Za-z0-9_]+)\.field-meta\.xml$/);
+  if (field) return `CustomField:${field[1]}.${field[2]}`;
+  const valRule = norm.match(/\/objects\/([A-Za-z0-9_]+)\/validationRules\/([A-Za-z0-9_]+)\.validationRule-meta\.xml$/);
+  if (valRule) return `ValidationRule:${valRule[1]}.${valRule[2]}`;
+  const customObj = norm.match(/\/objects\/([A-Za-z0-9_]+)\/([A-Za-z0-9_]+)\.object-meta\.xml$/);
+  if (customObj) return `CustomObject:${customObj[1]}`;
+  const cmdt = norm.match(/\/customMetadata\/([A-Za-z0-9_.]+)\.md-meta\.xml$/);
+  if (cmdt) return `CustomMetadata:${cmdt[1]}`;
+  const aura = norm.match(/\/aura\/([A-Za-z0-9_]+)\//);
+  if (aura) return `AuraDefinitionBundle:${aura[1]}`;
+  const staticRes = norm.match(/\/staticresources\/([A-Za-z0-9_]+)\.(?:resource|resource-meta\.xml)$/);
+  if (staticRes) return `StaticResource:${staticRes[1]}`;
+  const layout = norm.match(/\/layouts\/([^/]+)\.layout-meta\.xml$/);
+  if (layout) return `Layout:${layout[1]}`;
+  const flexiPage = norm.match(/\/flexipages\/([A-Za-z0-9_]+)\.flexipage-meta\.xml$/);
+  if (flexiPage) return `FlexiPage:${flexiPage[1]}`;
+  const profile = norm.match(/\/profiles\/([^/]+)\.profile-meta\.xml$/);
+  if (profile) return `Profile:${profile[1]}`;
+  const recordType = norm.match(/\/objects\/([A-Za-z0-9_]+)\/recordTypes\/([A-Za-z0-9_]+)\.recordType-meta\.xml$/);
+  if (recordType) return `RecordType:${recordType[1]}.${recordType[2]}`;
+  const businessProc = norm.match(/\/objects\/([A-Za-z0-9_]+)\/businessProcesses\/([A-Za-z0-9_]+)\.businessProcess-meta\.xml$/);
+  if (businessProc) return `BusinessProcess:${businessProc[1]}.${businessProc[2]}`;
+  const compactLayout = norm.match(/\/objects\/([A-Za-z0-9_]+)\/compactLayouts\/([A-Za-z0-9_]+)\.compactLayout-meta\.xml$/);
+  if (compactLayout) return `CompactLayout:${compactLayout[1]}.${compactLayout[2]}`;
+  const quickAction = norm.match(/\/quickActions\/([A-Za-z0-9_.]+)\.quickAction-meta\.xml$/);
+  if (quickAction) return `QuickAction:${quickAction[1]}`;
+  const customLabels = norm.match(/\/labels\/CustomLabels\.labels-meta\.xml$/);
+  if (customLabels) return 'CustomLabels:CustomLabels';
+  const customTab = norm.match(/\/tabs\/([A-Za-z0-9_]+)\.tab-meta\.xml$/);
+  if (customTab) return `CustomTab:${customTab[1]}`;
+  const customApp = norm.match(/\/applications\/([A-Za-z0-9_]+)\.app-meta\.xml$/);
+  if (customApp) return `CustomApplication:${customApp[1]}`;
+  const lmc = norm.match(/\/messageChannels\/([A-Za-z0-9_]+)\.messageChannel-meta\.xml$/);
+  if (lmc) return `LightningMessageChannel:${lmc[1]}`;
+  const sharingRules = norm.match(/\/sharingRules\/([A-Za-z0-9_]+)\.sharingRules-meta\.xml$/);
+  if (sharingRules) return `SharingRules:${sharingRules[1]}`;
+  const namedCred = norm.match(/\/namedCredentials\/([A-Za-z0-9_]+)\.namedCredential-meta\.xml$/);
+  if (namedCred) return `NamedCredential:${namedCred[1]}`;
+  return undefined;
+}
+
+function escapeXmlText(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+/**
+ * Builds a Salesforce `package.xml` (or `destructiveChangesPost.xml`) from `Type:Member` specs.
+ */
+export function buildPackageXmlFromSpecs(
+  specs: string[],
+  apiVersion = '62.0',
+  options?: { omitVersion?: boolean }
+): string {
+  const byType = new Map<string, Set<string>>();
+  for (const spec of specs) {
+    const colon = spec.indexOf(':');
+    if (colon <= 0) continue;
+    const typeName = spec.slice(0, colon).trim();
+    const member = spec.slice(colon + 1).trim();
+    if (!typeName || !member) continue;
+    const set = byType.get(typeName) ?? new Set<string>();
+    set.add(member);
+    byType.set(typeName, set);
+  }
+
+  const typesXml = Array.from(byType.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([typeName, members]) => {
+      const memberLines = Array.from(members)
+        .sort()
+        .map((m) => `        <members>${escapeXmlText(m)}</members>`)
+        .join('\n');
+      return `    <types>\n${memberLines}\n        <name>${escapeXmlText(typeName)}</name>\n    </types>`;
+    })
+    .join('\n');
+
+  const versionLine = options?.omitVersion ? '' : `\n    <version>${escapeXmlText(apiVersion)}</version>`;
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<Package xmlns="http://soap.sforce.com/2006/04/metadata">\n${typesXml}${versionLine}\n</Package>\n`;
+}
+
+/**
+ * Attempts to convert a list of relative file paths into a `package.xml` string.
+ * Returns `undefined` if any non-companion file cannot be mapped to a metadata component spec.
+ */
+export function buildPackageXmlFromFiles(relFiles: string[], apiVersion = '62.0'): string | undefined {
+  const specs: string[] = [];
+  for (const raw of relFiles) {
+    const norm = raw.replace(/\\/g, '/').replace(/^\/+/, '').trim();
+    if (!norm) continue;
+    if (/\.(cls|trigger|resource|page|component)-meta\.xml$/i.test(norm)) {
+      continue;
+    }
+    const spec = inferMetadataComponentSpec(norm);
+    if (!spec) {
+      return undefined;
+    }
+    specs.push(spec);
+  }
+  if (specs.length === 0) {
+    return undefined;
+  }
+  return buildPackageXmlFromSpecs(specs, apiVersion);
+}
+
+const CLI_SOURCE_DIR_THRESHOLD = 25;
+const CLI_ARGS_CHAR_THRESHOLD = 3500;
+
+/**
+ * Returns `--manifest <tmpPackageXml>` arguments when `--source-dir` paths exceed safe Windows/OS
+ * CLI command-line limits and all paths map cleanly to metadata specs; otherwise returns `--source-dir ...`.
+ */
+export async function resolveSourceDirsOrManifestArgs(
+  workspaceRoot: string,
+  paths: string[],
+  options?: { forceManifest?: boolean }
+): Promise<{ args: string[]; usedManifest: boolean; cleanup: () => Promise<void> }> {
+  const unique = Array.from(new Set(paths.map((p) => p.replace(/\\/g, '/').trim()).filter(Boolean)));
+  const totalSourceDirChars = unique.reduce((sum, p) => sum + '--source-dir '.length + p.length + 1, 0);
+  const shouldUseManifest =
+    Boolean(options?.forceManifest) ||
+    unique.length > CLI_SOURCE_DIR_THRESHOLD ||
+    totalSourceDirChars > CLI_ARGS_CHAR_THRESHOLD;
+
+  if (shouldUseManifest) {
+    const sfdxInfo = await loadSfdxProjectInfo(workspaceRoot).catch(() => DEFAULT_SFDX_INFO);
+    const xml = buildPackageXmlFromFiles(unique, sfdxInfo.sourceApiVersion);
+    if (xml) {
+      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-manifest-'));
+      const manifestPath = path.join(tmpDir, 'package.xml');
+      await fs.writeFile(manifestPath, xml, 'utf-8');
+      return {
+        args: ['--manifest', manifestPath],
+        usedManifest: true,
+        cleanup: () => fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {}),
+      };
+    }
+  }
+
+  const args: string[] = [];
+  for (const p of unique) {
+    args.push('--source-dir', p);
+  }
+  return {
+    args,
+    usedManifest: false,
+    cleanup: async () => {},
+  };
 }

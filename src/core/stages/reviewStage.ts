@@ -378,6 +378,7 @@ export async function runReviewerRoundLoop(
   const reviewJsonSchema = toCompactPromptSchemaJson(ReviewVerdictSchema);
   const retryLimits = harnessConfig.retries;
 
+  const qualityTargetFiles = [...allModifiedFiles];
   const revTools = wrapToolsWithTelemetry(
     adapter,
     'reviewer',
@@ -392,7 +393,7 @@ export async function runReviewerRoundLoop(
         ...(enabledQualityTools.length > 0
           ? [
               createQualityToolsTool(adapter.workspaceRoot, enabledQualityTools, {
-                targetFiles: allModifiedFiles,
+                targetFiles: qualityTargetFiles,
                 branch: branchInfo.featureBranch,
                 sandbox: ctx.harnessConfig.sandbox,
               }),
@@ -601,7 +602,8 @@ export async function runReviewerRoundLoop(
 
     routeReviewIssuesToState(verdict, plan, state);
     await runDevTestValidationCycle(ctx, brief, plan, state, retryLimits.reviewRepairCycles);
-    currentModifiedFiles = collectWorkedOnFiles(plan, state.createdFiles);
+    currentModifiedFiles = collectWorkedOnFiles(plan, state.createdFiles, state.developerWorkedFilesByPackage);
+    qualityTargetFiles.splice(0, qualityTargetFiles.length, ...currentModifiedFiles);
   }
 
   throw new Error('Critical Code Reviewer loop exited without a verdict.');

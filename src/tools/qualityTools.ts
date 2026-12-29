@@ -14,6 +14,7 @@ import {
 import { execCommandWithSandbox } from '../core/dockerSandbox';
 import { ToolDefinition } from '../core/hostAdapter';
 import { CommandResult, execLocalCommand, execSf, toSchemaJson } from '../utils/processRunner';
+import { loadSfdxProjectInfo } from '../utils/sfdxProject';
 
 export interface QualityToolContext {
   targetFiles: string[];
@@ -281,7 +282,12 @@ async function runSfCodeAnalyzer(
     });
   }
   const tmpFile = path.join(os.tmpdir(), `sf-ca-${Date.now()}-${Math.random().toString(36).slice(2)}.json`);
-  const targets = targetFiles;
+  const sfdxInfo = tool.projectWideContext ? await loadSfdxProjectInfo(workspaceRoot).catch(() => undefined) : undefined;
+  const targets =
+    tool.projectWideContext && sfdxInfo?.packagePrefixes?.length
+      ? sfdxInfo.packagePrefixes
+      : targetFiles;
+  const normalizedTargetSet = new Set(targetFiles.map((f) => f.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase()));
 
   try {
     const cliArgs = ['code-analyzer', 'run', '--rule-selector', tool.ruleSelector, '--output-file', tmpFile];
@@ -311,7 +317,14 @@ async function runSfCodeAnalyzer(
         }>;
       };
 
-      const violations = (parsed.violations ?? []).filter((v) => (v.severity ?? 5) <= tool.severityThreshold);
+      const violations = (parsed.violations ?? []).filter((v) => {
+        if ((v.severity ?? 5) > tool.severityThreshold) return false;
+        if (!tool.projectWideContext || normalizedTargetSet.size === 0) return true;
+        const locFile = v.locations?.[0]?.file;
+        if (!locFile) return true;
+        const rel = path.relative(workspaceRoot, locFile).replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+        return normalizedTargetSet.has(rel);
+      });
       const lines = violations.slice(0, 40).map((v) => {
         const loc = v.locations?.[0];
         const filePart = loc?.file ? path.relative(workspaceRoot, loc.file).replace(/\\/g, '/') : 'unknown';

@@ -36,23 +36,39 @@ export const WorkPackageSchema = z.object({
   dependsOn: z.array(z.string()).default([]),
 });
 
-export const TestPackageSchema = z.object({
+const TestPackageBaseSchema = z.object({
   id: z.string().regex(/^tp-[a-z0-9-]+$/, 'Must start with tp-, e.g. tp-account-tier'),
   title: z.string().min(5),
   instructions: z.string().min(15),
   targetDeveloperPackages: z.array(z.string()).min(1),
-  testClassNames: z.array(z.string().regex(/^[A-Za-z][A-Za-z0-9_]*$/)).min(1),
+  testClassNames: z.array(z.string().regex(/^[A-Za-z][A-Za-z0-9_]*$/)).default([]),
   allowedFiles: z.array(ForceAppFilePathSchema).min(1),
 });
+
+function validateTestPackageSemantics(
+  tp: { testClassNames: string[]; allowedFiles: string[] },
+  ctx: z.RefinementCtx
+): void {
+  const hasLwcTests = tp.allowedFiles.some((f) => /__tests__\/|\.test\.(?:js|ts)$/i.test(f));
+  if (tp.testClassNames.length === 0 && !hasLwcTests) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'testClassNames must contain at least one Apex test class unless allowedFiles includes LWC Jest tests.',
+      path: ['testClassNames'],
+    });
+  }
+}
+
+export const TestPackageSchema = TestPackageBaseSchema.superRefine(validateTestPackageSemantics);
 
 export function createSwarmPlanSchema(allowedPackagePrefixes: string[] = ['force-app/']) {
   const filePathSchema = createPackageFilePathSchema(allowedPackagePrefixes);
   const workPackageSchema = WorkPackageSchema.extend({
     allowedFiles: z.array(filePathSchema).min(1),
   });
-  const testPackageSchema = TestPackageSchema.extend({
+  const testPackageSchema = TestPackageBaseSchema.extend({
     allowedFiles: z.array(filePathSchema).min(1),
-  });
+  }).superRefine(validateTestPackageSemantics);
 
   return z
     .object({
@@ -61,7 +77,7 @@ export function createSwarmPlanSchema(allowedPackagePrefixes: string[] = ['force
       complexityRationale: z.string().min(10),
       suggestedBranchName: z
         .string()
-        .regex(/^[a-z0-9/_-]+$/, 'Branch name must use lowercase letters, digits, /, _, or -')
+        .regex(/^[A-Za-z0-9/_-]+$/, 'Branch name must use letters, digits, /, _, or -')
         .min(3),
       detectedMockingPattern: z.string().min(3),
       existingFilesToRetrieve: z.array(filePathSchema).default([]),

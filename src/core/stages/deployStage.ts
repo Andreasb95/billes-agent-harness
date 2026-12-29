@@ -6,6 +6,7 @@ import {
   createOrGetPullRequest,
   fetchPullRequestFeedback,
   getChangedFilesBetweenBranches,
+  getDeletedFilesBetweenBranches,
 } from '../../tools/gitTools';
 import { createScopedTools } from '../../tools/scopedFileTools';
 import { createSfDeployTool, isProductionOrg, listAuthenticatedOrgs } from '../../tools/sfCliTool';
@@ -13,7 +14,7 @@ import { wrapToolsWithTelemetry } from '../telemetry';
 import { BranchAndSyncResult } from './branchAndSyncStage';
 import { DevTestCycleState, computeFilesContentHash, resolveExistingApexTestClasses } from './devTestStage';
 import { resolveTargetedTestClasses } from '../dependencyGraph';
-import { buildPrHandoffPack, savePrHandoffPack } from '../prHandoffPack';
+import { buildPrHandoffPack, formatPrBodyWithinLimit, savePrHandoffPack } from '../prHandoffPack';
 import { checkSharedSandboxConflicts, createRollbackSnapshot } from '../rollbackSnapshot';
 import { PipelineContext, askReviewGate, persistSession } from './pipelineHelpers';
 
@@ -42,19 +43,22 @@ export async function pushAndOpenPullRequest(
   }
 
   adapter.reportProgress(`Creating Pull Request for branch "${branchInfo.featureBranch}"...`);
-  const gitChangedFiles = await getChangedFilesBetweenBranches(adapter.workspaceRoot, branchInfo.baseBranch);
+  const [gitChangedFiles, gitDeletedFiles] = await Promise.all([
+    getChangedFilesBetweenBranches(adapter.workspaceRoot, branchInfo.baseBranch, { diffFilter: 'ACMRT' }),
+    getDeletedFilesBetweenBranches(adapter.workspaceRoot, branchInfo.baseBranch),
+  ]);
   const prFiles = gitChangedFiles.length > 0 ? gitChangedFiles : allModifiedFiles;
-  const handoffPack = buildPrHandoffPack(ctx.session, brief, prFiles);
+  const handoffPack = buildPrHandoffPack(ctx.session, brief, prFiles, gitDeletedFiles);
   const handoffPath = await savePrHandoffPack(adapter.workspaceRoot, ctx.session.id, handoffPack).catch(() => undefined);
   if (handoffPath) {
     emitText(`- **PR / Copado Handoff Pack:** Saved to \`${handoffPath}\`\n`);
   }
   if (handoffPack.postDeployFlags.length > 0) {
     emitText(
-      `- **Post-Deploy / Destructive Flags (${handoffPack.postDeployFlags.length}):**\n${handoffPack.postDeployFlags.map((fl) => `  - [${fl.category}] \`${fl.filePath}\` — ${fl.actionRequired}`).join('\n')}\n`
+      `- **Post-Deploy / Destructive Flags (${handoffPack.postDeployFlags.length}):**\n${handoffPack.postDeployFlags.slice(0, 30).map((fl) => `  - [${fl.category}] \`${fl.filePath}\` — ${fl.actionRequired}`).join('\n')}${handoffPack.postDeployFlags.length > 30 ? `\n  - ... (+${handoffPack.postDeployFlags.length - 30} more in handoff pack)` : ''}\n`
     );
   }
-  const prBody = handoffPack.markdown;
+  const prBody = formatPrBodyWithinLimit(handoffPack.markdown, handoffPath);
 
   const prRes = await createOrGetPullRequest(adapter.workspaceRoot, {
     headBranch: branchInfo.featureBranch,
@@ -252,12 +256,18 @@ export async function executeDeployManagerStage(
     );
   }
 
+  const orgTestLevelMap = ctx.harnessConfig.validation.defaultTestLevelByOrg ?? {};
+  const matchedTestLevel =
+    orgTestLevelMap[targetDeployOrg] ??
+    Object.entries(orgTestLevelMap).find(([k]) => k.toLowerCase() === targetDeployOrg.toLowerCase())?.[1] ??
+    'RunSpecifiedTests';
+
   const testLevelChoice = await adapter.promptInput(
     'Select Deployment Test Level',
     'Choose the Apex test level for deployment:',
     {
       choices: ['RunSpecifiedTests', 'RunLocalTests', 'NoTestRun'],
-      defaultValue: 'RunSpecifiedTests',
+      defaultValue: matchedTestLevel,
       requireHuman: true,
     }
   );

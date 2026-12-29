@@ -35,8 +35,27 @@ async function fileExists(workspaceRoot: string, relPath: string): Promise<boole
     .catch(() => false);
 }
 
+const VALIDATION_NODE_KINDS = new Set([
+  'ApexClass',
+  'ApexTrigger',
+  'Flow',
+  'LightningComponentBundle',
+  'PermissionSet',
+  'GenAiFunction',
+  'ValidationRule',
+]);
+
+const VALIDATION_EDGE_KINDS = new Set([
+  'calls',
+  'tests',
+  'triggers-on',
+  'invokes-apex',
+  'imports-apex',
+]);
+
 /**
- * Expands a scoped Salesforce validation path list with referenced local Apex dependencies
+ * Expands a scoped Salesforce validation path list with referenced local metadata dependencies
+ * (Apex, Triggers, Flows, LWC, PermissionSets, GenAiFunctions)
  * ONLY when those dependencies are already permitted in `allowedFiles`.
  * Local dependencies outside `allowedFiles` are never added automatically.
  */
@@ -58,7 +77,7 @@ export async function expandValidationScopeWithApexDependencies(params: {
   const seedNodeIds: string[] = [];
 
   for (const node of graph.nodes.values()) {
-    if (!node.filePath || (node.kind !== 'ApexClass' && node.kind !== 'ApexTrigger')) {
+    if (!node.filePath || !VALIDATION_NODE_KINDS.has(node.kind)) {
       continue;
     }
     const rel = normalizeRel(node.filePath);
@@ -77,11 +96,11 @@ export async function expandValidationScopeWithApexDependencies(params: {
     const currentId = queue.shift()!;
     for (const edge of graph.edges) {
       if (edge.from !== currentId) continue;
-      if (edge.kind !== 'calls' && edge.kind !== 'tests' && edge.kind !== 'triggers-on') continue;
+      if (!VALIDATION_EDGE_KINDS.has(edge.kind)) continue;
 
       const targetNode = graph.nodes.get(edge.to);
       if (!targetNode?.filePath) continue;
-      if (targetNode.kind !== 'ApexClass' && targetNode.kind !== 'ApexTrigger') continue;
+      if (!VALIDATION_NODE_KINDS.has(targetNode.kind)) continue;
 
       const depRel = normalizeRel(targetNode.filePath);
       if (allowedSet.has(depRel)) {

@@ -259,6 +259,32 @@ async function buildPackageTools(params: {
   return wrapToolsWithTelemetry(adapter, role, budgeted, packageId);
 }
 
+const orgValidationLockQueues = new Map<string, Promise<void>>();
+
+/**
+ * Serializes Metadata API validation calls targeting the same Salesforce org so
+ * concurrent Best-of-N candidates do not trigger org deployment queue / row locks.
+ */
+async function withOrgValidationLock<T>(targetOrg: string, fn: () => Promise<T>): Promise<T> {
+  const key = targetOrg.trim().toLowerCase();
+  const prev = orgValidationLockQueues.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => gate);
+  orgValidationLockQueues.set(key, chained);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (orgValidationLockQueues.get(key) === chained) {
+      orgValidationLockQueues.delete(key);
+    }
+  }
+}
+
 async function isWorkspacePopulated(primaryRoot: string, targetRoot: string): Promise<boolean> {
   const primaryStat = await fs.stat(primaryRoot).catch(() => undefined);
   if (!primaryStat || !primaryStat.isDirectory()) {
@@ -369,12 +395,27 @@ export async function prepareIsolatedCandidateWorkspace(
 
   const sfdxInfo = await loadSfdxProjectInfo(primaryRoot).catch(() => ({ packagePrefixes: ['force-app'] }));
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), `billes-wt-${shortPkg}-c${candidateIdx}-`));
+  const pkgAllowedWithMeta = pkg.allowedFiles.flatMap((f) =>
+    f.endsWith('-meta.xml') ? [f] : [f, `${f}-meta.xml`]
+  );
+  let hasExistingAllowed = false;
+  for (const rel of pkgAllowedWithMeta) {
+    const ok = await fs
+      .access(path.resolve(primaryRoot, rel))
+      .then(() => true)
+      .catch(() => false);
+    if (ok) {
+      hasExistingAllowed = true;
+      break;
+    }
+  }
   await mirrorItems(tmpDir, [
     'sfdx-project.json',
+    'package.json',
     '.forceignore',
     '.agent',
-    ...sfdxInfo.packagePrefixes,
-    ...pkg.allowedFiles,
+    ...pkgAllowedWithMeta,
+    ...(hasExistingAllowed ? [] : sfdxInfo.packagePrefixes),
   ]);
   await seedExtraFiles(tmpDir);
   if (!(await isWorkspacePopulated(primaryRoot, tmpDir))) {
@@ -508,9 +549,11 @@ async function runSpeculativeBestOfNDeveloperPackage(params: {
               if (ok) existingDirs.push(rel);
             }
             if (existingDirs.length > 0) {
-              const valRes = await runSalesforceValidationGate(handle.workspaceRoot, options.devOrg, {
-                sourceDirs: existingDirs,
-              });
+              const valRes = await withOrgValidationLock(options.devOrg, () =>
+                runSalesforceValidationGate(handle.workspaceRoot, options.devOrg!, {
+                  sourceDirs: existingDirs,
+                })
+              );
               score += valRes.success ? 25 : Math.max(0, 20 - valRes.componentFailures.length * 10);
             }
           } else if (!options.devOrg && preflight.failures.length === 0) {

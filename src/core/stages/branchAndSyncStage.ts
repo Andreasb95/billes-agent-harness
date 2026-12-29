@@ -4,6 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { SwarmPlan } from '../../config/schemas/swarmPlan';
 import {
+  commitBranchChanges,
   createFeatureBranch,
   createGitWorktree,
   getCurrentBranch,
@@ -325,6 +326,23 @@ export async function runBranchAndSandboxSyncStage(
       adapter.streamText(
         `- **Org Drift Synced (${retrieveRes.driftedFiles.length} file(s) differed in sandbox vs Git base):** ${retrieveRes.driftedFiles.map((f) => `\`${f}\``).join(', ')}\n`
       );
+      if (inGitRepo) {
+        const driftWithMeta = Array.from(
+          new Set(
+            retrieveRes.driftedFiles.flatMap((f) =>
+              f.endsWith('-meta.xml') ? [f] : [f, `${f}-meta.xml`]
+            )
+          )
+        );
+        const driftCommit = await commitBranchChanges(
+          adapter.workspaceRoot,
+          `chore(billes-harness): sync shared sandbox baseline drift (${devOrg})`,
+          driftWithMeta
+        ).catch(() => undefined);
+        if (driftCommit?.committed) {
+          adapter.streamText(`- ${driftCommit.message}\n`);
+        }
+      }
     }
     if (retrieveRes.warnings.length > 0) {
       adapter.streamText(`- Warnings:\n${retrieveRes.warnings.map((w) => `  - ${w}`).join('\n')}\n`);

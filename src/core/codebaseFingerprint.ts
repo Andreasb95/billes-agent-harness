@@ -24,7 +24,7 @@ export interface CodebaseFingerprint {
   promptSection: string;
 }
 
-async function walkPackageFiles(dir: string, root: string, out: string[], limit = 1500): Promise<void> {
+async function walkPackageFiles(dir: string, root: string, out: string[], limit = 50_000): Promise<void> {
   if (out.length >= limit) {
     return;
   }
@@ -191,8 +191,8 @@ export async function buildCodebaseFingerprint(workspaceRoot: string): Promise<C
     if (/Service$/i.test(base) && !/Test$/i.test(base)) archLayerSet.add('Service layer (*Service)');
   }
 
-  // Sample up to 25 test classes to confirm actual mocking usage in code (comment/string-stripped)
-  const sampleTests = classFiles.filter((f) => /Test\.cls$/i.test(f)).slice(0, 25);
+  // Sample up to 100 test classes to confirm actual mocking usage in code (comment/string-stripped)
+  const sampleTests = classFiles.filter((f) => /Test\.cls$|_Test\.cls$/i.test(f)).slice(0, 100);
   for (const testRel of sampleTests) {
     try {
       const rawContent = await fs.readFile(path.join(workspaceRoot, testRel), 'utf-8');
@@ -209,7 +209,7 @@ export async function buildCodebaseFingerprint(workspaceRoot: string): Promise<C
   }
 
   // Parse trigger headers (`trigger <Name> on <SObject> (...)`) to map existing triggers per SObject
-  for (const trgRel of triggerFiles.slice(0, 60)) {
+  for (const trgRel of triggerFiles.slice(0, 250)) {
     try {
       const rawHead = (await fs.readFile(path.join(workspaceRoot, trgRel), 'utf-8')).slice(0, 1600);
       const head = stripApexCommentsAndStrings(rawHead);
@@ -268,16 +268,18 @@ export async function buildCodebaseFingerprint(workspaceRoot: string): Promise<C
         `- **Agentforce DX Assets**: ${agentforceAssets.planners} planner(s), ${agentforceAssets.plugins} topic(s), ${agentforceAssets.functions} action(s), ${agentforceAssets.promptTemplates} prompt template(s)`
       );
     }
-    const triggerEntries = Object.entries(triggersBySObject);
+    const triggerEntries = Object.entries(triggersBySObject).sort(([a], [b]) => a.localeCompare(b));
     if (triggerEntries.length > 0) {
       const formatted = triggerEntries
-        .slice(0, 20)
-        .map(([obj, trgs]) => `${obj}: ${trgs.join(', ')}`)
+        .slice(0, 120)
+        .map(([obj, trgs]) => `${obj}: ${trgs.map((t) => t.split(' ')[0]).join(', ')}`)
         .join('; ');
-      lines.push(`- **Existing SObject Triggers (maintain one-trigger-per-object)**: ${formatted}`);
+      const suffix = triggerEntries.length > 120 ? `; ... (+${triggerEntries.length - 120} more)` : '';
+      lines.push(`- **Existing SObject Triggers (maintain one-trigger-per-object)**: ${formatted}${suffix}`);
     }
     if (testUtilityClasses.length > 0) {
-      lines.push(`- **Existing Test Utilities / Factories**: ${testUtilityClasses.slice(0, 15).join(', ')}`);
+      const utilSuffix = testUtilityClasses.length > 30 ? `, ... (+${testUtilityClasses.length - 30} more)` : '';
+      lines.push(`- **Existing Test Utilities / Factories**: ${testUtilityClasses.slice(0, 30).join(', ')}${utilSuffix}`);
     }
     if (atlasIndexed) {
       const countLabel = atlasSummary.symbolCount > 0 ? ` (${atlasSummary.symbolCount} indexed symbols)` : '';

@@ -74,7 +74,7 @@ function buildScopeMatchers(options?: ValidationScopeFilterOptions): {
     if (stem) {
       stems.add(stem.toLowerCase());
       if (/\.(cls|trigger)$/i.test(base)) {
-        if (/test$/i.test(stem) || /^test_?/i.test(stem)) {
+        if (/tests?$/i.test(stem) || /^tests?_?/i.test(stem)) {
           testClassNames.add(stem.toLowerCase());
         } else {
           prodApexStems.add(stem.toLowerCase());
@@ -162,7 +162,10 @@ interface SummarizedCodeCoverage {
   uncoveredLines: number[];
 }
 
-function summarizeCodeCoverageEntries(rawCov: unknown): SummarizedCodeCoverage[] {
+function summarizeCodeCoverageEntries(
+  rawCov: unknown,
+  matchers?: ReturnType<typeof buildScopeMatchers>
+): SummarizedCodeCoverage[] {
   const unwrapped =
     rawCov && typeof rawCov === 'object' && !Array.isArray(rawCov) && 'coverage' in rawCov
       ? (rawCov as { coverage?: unknown }).coverage
@@ -218,8 +221,13 @@ function summarizeCodeCoverageEntries(rawCov: unknown): SummarizedCodeCoverage[]
     });
   }
 
-  // Prioritize classes with < 100% coverage so actionable gaps stay within the slice
-  summarized.sort((a, b) => a.coveragePct - b.coveragePct);
+  // Prioritize scoped (worked-on) classes first, then lowest coveragePct so worked-on gaps are never displaced
+  summarized.sort((a, b) => {
+    const aScoped = matchers?.hasScope && matchers.prodApexStems.has(a.name.toLowerCase()) ? 1 : 0;
+    const bScoped = matchers?.hasScope && matchers.prodApexStems.has(b.name.toLowerCase()) ? 1 : 0;
+    if (aScoped !== bScoped) return bScoped - aScoped;
+    return a.coveragePct - b.coveragePct;
+  });
   return summarized.slice(0, 25);
 }
 
@@ -295,7 +303,7 @@ export function compressDeployValidationResult(
           numTestsRun: r.details.runTestResult.numTestsRun,
           numFailures: r.details.runTestResult.numFailures,
           failures: testFailList.slice(0, 30),
-          codeCoverage: summarizeCodeCoverageEntries(r.details.runTestResult.codeCoverage),
+          codeCoverage: summarizeCodeCoverageEntries(r.details.runTestResult.codeCoverage, matchers),
           codeCoverageWarnings: covWarnList.slice(0, 20),
         }
       : undefined,

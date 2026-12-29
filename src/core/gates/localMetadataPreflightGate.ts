@@ -284,6 +284,13 @@ export function validateCoreSalesforceXmlSemantics(
         problem: `Flow "${relFile}" is missing <status> (e.g. Active, Draft, Obsolete, InvalidDraft).`,
       };
     }
+    const processTypeMatch = xml.match(/<processType>([\s\S]*?)<\/processType>/);
+    if (processTypeMatch && !processTypeMatch[1].trim()) {
+      return {
+        componentType: 'Flow',
+        problem: `Flow "${relFile}" has an empty <processType> tag (e.g. AutoLaunchedFlow, Flow, Workflow).`,
+      };
+    }
     return undefined;
   }
 
@@ -345,13 +352,49 @@ export function validateCoreSalesforceXmlSemantics(
     return undefined;
   }
 
-  // PermissionSet metadata
-  if (norm.endsWith('.permissionset-meta.xml')) {
-    if (!/<PermissionSet[\s>]/i.test(xml)) {
-      return { componentType: 'PermissionSet', problem: `Root <PermissionSet> tag is missing in "${relFile}".` };
+  // PermissionSet & Profile metadata
+  if (norm.endsWith('.permissionset-meta.xml') || norm.endsWith('.profile-meta.xml')) {
+    const isProfile = norm.endsWith('.profile-meta.xml');
+    const compType = isProfile ? 'Profile' : 'PermissionSet';
+    const rootTag = isProfile ? 'Profile' : 'PermissionSet';
+    if (!new RegExp(`<${rootTag}[\\s>]`, 'i').test(xml)) {
+      return { componentType: compType, problem: `Root <${rootTag}> tag is missing in "${relFile}".` };
     }
-    if (!extractXmlTagText(xml, 'label')) {
+    if (!isProfile && !extractXmlTagText(xml, 'label')) {
       return { componentType: 'PermissionSet', problem: `PermissionSet "${relFile}" is missing a non-empty <label>.` };
+    }
+    for (const m of xml.matchAll(/<fieldPermissions>([\s\S]*?)<\/fieldPermissions>/g)) {
+      const block = m[1];
+      const fieldName = extractXmlTagText(block, 'field') ?? 'unknown';
+      const editable = extractXmlTagText(block, 'editable')?.toLowerCase() === 'true';
+      const readable = extractXmlTagText(block, 'readable')?.toLowerCase() === 'true';
+      if (editable && !readable) {
+        return {
+          componentType: compType,
+          problem: `${compType} "${relFile}" sets <editable>true</editable> without <readable>true</readable> on field "${fieldName}".`,
+        };
+      }
+    }
+    for (const m of xml.matchAll(/<objectPermissions>([\s\S]*?)<\/objectPermissions>/g)) {
+      const block = m[1];
+      const objName = extractXmlTagText(block, 'object') ?? 'unknown';
+      const allowRead = extractXmlTagText(block, 'allowRead')?.toLowerCase() === 'true';
+      const allowEdit = extractXmlTagText(block, 'allowEdit')?.toLowerCase() === 'true';
+      const allowDelete = extractXmlTagText(block, 'allowDelete')?.toLowerCase() === 'true';
+      const viewAll = extractXmlTagText(block, 'viewAllRecords')?.toLowerCase() === 'true';
+      const modifyAll = extractXmlTagText(block, 'modifyAllRecords')?.toLowerCase() === 'true';
+      if ((allowEdit || allowDelete) && !allowRead) {
+        return {
+          componentType: compType,
+          problem: `${compType} "${relFile}" grants edit/delete without <allowRead>true</allowRead> on object "${objName}".`,
+        };
+      }
+      if (modifyAll && !viewAll) {
+        return {
+          componentType: compType,
+          problem: `${compType} "${relFile}" sets <modifyAllRecords>true</modifyAllRecords> without <viewAllRecords>true</viewAllRecords> on object "${objName}".`,
+        };
+      }
     }
     return undefined;
   }
@@ -429,60 +472,71 @@ export async function runLocalMetadataPreflightGate(
     new Set(Array.from(candidateFiles, (f) => f.replace(/\\/g, '/').replace(/^\/+/, '')).filter(Boolean))
   );
 
-  for (const relFile of normalized) {
+  const BATCH_SIZE = 32;
+  const checkSingleFile = async (relFile: string): Promise<ComponentFailure[]> => {
+    const localFailures: ComponentFailure[] = [];
     const fullPath = path.resolve(workspaceRoot, relFile);
     if (!(await fileExistsOnDisk(fullPath))) {
-      continue;
+      return localFailures;
     }
 
     if (relFile.endsWith('.xml') || relFile.endsWith('.genAiPlannerBundle')) {
       const xml = await fs.readFile(fullPath, 'utf-8');
       const issue = validateSalesforceXmlContent(xml);
       if (issue) {
-        failures.push({
+        localFailures.push({
           filePath: relFile,
           componentType: 'LocalXmlPreflight',
           fullName: path.basename(relFile),
           lineNumber: issue.lineNumber,
           problem: issue.problem,
         });
-        continue;
+        return localFailures;
       }
 
       const agentforceIssue = validateAgentforceXmlSemantics(relFile, xml);
       if (agentforceIssue) {
-        failures.push({
+        localFailures.push({
           filePath: relFile,
           componentType: agentforceIssue.componentType,
           fullName: path.basename(relFile),
           problem: agentforceIssue.problem,
         });
-        continue;
+        return localFailures;
       }
 
       const coreXmlIssue = validateCoreSalesforceXmlSemantics(relFile, xml);
       if (coreXmlIssue) {
-        failures.push({
+        localFailures.push({
           filePath: relFile,
           componentType: coreXmlIssue.componentType,
           fullName: path.basename(relFile),
           problem: coreXmlIssue.problem,
         });
       }
-      continue;
+      return localFailures;
     }
 
-    // Validate Apex class filename match and @InvocableMethod(label='...' description='...')
+    // Validate Apex class filename match, 40-char API limit, and @InvocableMethod(label='...' description='...')
     if (relFile.endsWith('.cls')) {
       const apexSource = await fs.readFile(fullPath, 'utf-8');
       const ast = analyzeApexAst(apexSource);
       const expectedClassName = path.basename(relFile, '.cls');
+      if (expectedClassName.length > 40) {
+        localFailures.push({
+          filePath: relFile,
+          componentType: 'ApexClass',
+          fullName: expectedClassName,
+          lineNumber: 1,
+          problem: `ApexClass name "${expectedClassName}" exceeds Salesforce's 40-character Metadata API limit (${expectedClassName.length} chars).`,
+        });
+      }
       const topLevelDecls = ast.classes.filter((c) => c.isTopLevel);
       if (
         topLevelDecls.length > 0 &&
         !topLevelDecls.some((c) => c.name.toLowerCase() === expectedClassName.toLowerCase())
       ) {
-        failures.push({
+        localFailures.push({
           filePath: relFile,
           componentType: 'ApexClass',
           fullName: expectedClassName,
@@ -492,7 +546,7 @@ export async function runLocalMetadataPreflightGate(
       }
       for (const inv of ast.invocableMethods) {
         if (!inv.label || !inv.description || inv.description.length < 10) {
-          failures.push({
+          localFailures.push({
             filePath: relFile,
             componentType: 'ApexClass',
             fullName: expectedClassName,
@@ -503,34 +557,44 @@ export async function runLocalMetadataPreflightGate(
       }
     }
 
-    // Validate Apex trigger declaration, filename match, and trigger events
+    // Validate Apex trigger declaration, filename match, 40-char API limit, and trigger events
     if (relFile.endsWith('.trigger')) {
+      const expectedTriggerName = path.basename(relFile, '.trigger');
+      if (expectedTriggerName.length > 40) {
+        localFailures.push({
+          filePath: relFile,
+          componentType: 'ApexTrigger',
+          fullName: expectedTriggerName,
+          lineNumber: 1,
+          problem: `ApexTrigger name "${expectedTriggerName}" exceeds Salesforce's 40-character Metadata API limit (${expectedTriggerName.length} chars).`,
+        });
+      }
       const triggerSource = await fs.readFile(fullPath, 'utf-8');
       const triggerIssue = validateApexTriggerSyntax(relFile, triggerSource);
       if (triggerIssue) {
-        failures.push({
+        localFailures.push({
           filePath: relFile,
           componentType: 'ApexTrigger',
-          fullName: path.basename(relFile, '.trigger'),
+          fullName: expectedTriggerName,
           lineNumber: triggerIssue.lineNumber,
           problem: triggerIssue.problem,
         });
       }
     }
 
-    if (!requireCompanionMeta) continue;
+    if (!requireCompanionMeta) return localFailures;
 
     if (relFile.endsWith('.cls') || relFile.endsWith('.trigger')) {
       const companionRel = `${relFile}-meta.xml`;
       if (!(await fileExistsOnDisk(path.resolve(workspaceRoot, companionRel)))) {
-        failures.push({
+        localFailures.push({
           filePath: relFile,
           componentType: relFile.endsWith('.cls') ? 'ApexClass' : 'ApexTrigger',
           fullName: path.basename(relFile),
           problem: `Missing companion metadata file "${companionRel}". Create it with valid <apiVersion> and <status>Active</status>.`,
         });
       }
-      continue;
+      return localFailures;
     }
 
     // Root LWC controller: .../lwc/<compName>/<compName>.js
@@ -538,13 +602,22 @@ export async function runLocalMetadataPreflightGate(
     if (lwcMatch && lwcMatch[2] === lwcMatch[3]) {
       const companionRel = `${relFile}-meta.xml`;
       if (!(await fileExistsOnDisk(path.resolve(workspaceRoot, companionRel)))) {
-        failures.push({
+        localFailures.push({
           filePath: relFile,
           componentType: 'LightningComponentBundle',
           fullName: lwcMatch[2],
           problem: `Missing LWC bundle metadata file "${companionRel}".`,
         });
       }
+    }
+    return localFailures;
+  };
+
+  for (let i = 0; i < normalized.length; i += BATCH_SIZE) {
+    const batch = normalized.slice(i, i + BATCH_SIZE);
+    const batchResults = await Promise.all(batch.map(checkSingleFile));
+    for (const itemFailures of batchResults) {
+      failures.push(...itemFailures);
     }
   }
 

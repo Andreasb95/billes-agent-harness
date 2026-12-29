@@ -1,5 +1,6 @@
 import { TestPackage, WorkPackage } from '../../config/schemas/swarmPlan';
 import { TesterDefect } from '../../config/schemas/testerReport';
+import { computeBlastRadius, MetadataDependencyGraph } from '../dependencyGraph';
 import { ValidationGateResult } from './salesforceValidationGate';
 
 export interface RoutedRepairPlan {
@@ -23,7 +24,8 @@ export function routeFailuresToPackages(
   testPackages: TestPackage[],
   validationResult?: ValidationGateResult,
   testerDefects: TesterDefect[] = [],
-  workedFilesByPackage?: Map<string, Set<string>>
+  workedFilesByPackage?: Map<string, Set<string>>,
+  depGraph?: MetadataDependencyGraph
 ): RoutedRepairPlan {
   const brokenDeveloperPackages = new Map<string, string[]>();
   const brokenTestPackages = new Map<string, string[]>();
@@ -134,6 +136,35 @@ export function routeFailuresToPackages(
         }
       }
       continue;
+    }
+
+    if (depGraph) {
+      const blast = computeBlastRadius(depGraph, [
+        ...developerPackages.flatMap((p) => getPackageCandidateFiles(p.id, p.allowedFiles)),
+      ]);
+      const impactedNames = new Set(
+        [
+          ...blast.callers,
+          ...blast.impactedTriggers,
+          ...blast.impactedFlows,
+          ...blast.impactedValidationRules,
+        ].map((n) => n.toLowerCase())
+      );
+      const failureName = (failure.fullName ?? '').toLowerCase();
+      const failureStem = extractComponentStem(failure.filePath ?? '');
+      if (
+        (failureName && impactedNames.has(failureName)) ||
+        (failureStem && impactedNames.has(failureStem))
+      ) {
+        for (const devPkg of developerPackages) {
+          appendError(
+            brokenDeveloperPackages,
+            devPkg.id,
+            `Impacted downstream component failure in ${label}${lineInfo}: ${failure.problem} — verify whether your changes broke an existing Flow, Trigger, ValidationRule, or caller.`
+          );
+        }
+        continue;
+      }
     }
 
     unmappedErrors.push(msg);

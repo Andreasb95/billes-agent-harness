@@ -203,6 +203,23 @@ export function buildPrHandoffPack(
 }
 
 /**
+ * Ensures PR body fits comfortably inside GitHub/GitLab API limits (65,536 chars on GitHub)
+ * while preserving the full detailed report in `.harness/handoffs/<specId>.md`.
+ */
+export function formatPrBodyWithinLimit(
+  markdown: string,
+  handoffPath?: string,
+  maxChars = 58_000
+): string {
+  if (markdown.length <= maxChars) {
+    return markdown;
+  }
+  const suffix = `\n\n> *PR description truncated at ${maxChars} chars to satisfy platform limits.${handoffPath ? ` Full handoff pack saved at \`${handoffPath}\`.` : ''}*\n`;
+  const budget = Math.max(1000, maxChars - suffix.length);
+  return `${markdown.slice(0, budget)}${suffix}`;
+}
+
+/**
  * Persists the generated PR / Copado handoff pack to `.harness/handoffs/<specId>.md`.
  */
 export async function savePrHandoffPack(

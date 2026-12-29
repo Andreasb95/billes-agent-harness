@@ -5,7 +5,8 @@ import { ToolDefinition } from '../core/hostAdapter';
 import type { IdeHostAdapter } from '../core/hostAdapter';
 import { loadSkillContent } from '../core/skillLoader';
 import { analyzeApexAst } from '../utils/apexAst';
-import { execLocalCommand, toSchemaJson } from '../utils/processRunner';
+import { execGit, execLocalCommand, toSchemaJson } from '../utils/processRunner';
+import { loadSfdxProjectInfo } from '../utils/sfdxProject';
 
 export interface SharedSandboxWriteGuard {
   requireRetrieveBeforeModify: boolean;
@@ -227,8 +228,9 @@ const LoadSkillSchema = z.object({
 });
 
 const ListFilesSchema = z.object({
-  directory: z.string().default('force-app'),
+  directory: z.string().optional(),
   maxEntries: z.number().int().min(1).max(500).default(200),
+  offset: z.number().int().min(0).default(0),
 });
 
 const SearchFilesSchema = z.object({
@@ -591,14 +593,39 @@ export function createScopedTools(
     },
     {
       name: 'list_project_files',
-      description: 'List existing files under a relative project directory (defaults to force-app).',
+      description:
+        'List existing files under a relative project directory (defaults to configured SFDX packageDirectories or workspace root). Supports offset/maxEntries pagination.',
       inputSchema: toSchemaJson(ListFilesSchema),
       execute: async (rawArgs) => {
-        const { directory, maxEntries } = ListFilesSchema.parse(rawArgs ?? {});
-        const { cleanRel, fullPath } = resolveSafeWorkspacePath(workspaceRoot, directory);
-        const files: string[] = [];
-        await collectFilesRecursively(fullPath, path.resolve(workspaceRoot), files, maxEntries);
-        return { directory: cleanRel, count: files.length, files };
+        const { directory, maxEntries, offset } = ListFilesSchema.parse(rawArgs ?? {});
+        const resolvedRoot = path.resolve(workspaceRoot);
+        const allFiles: string[] = [];
+        let dirLabel = directory ?? '';
+
+        if (directory) {
+          const { cleanRel, fullPath } = resolveSafeWorkspacePath(workspaceRoot, directory);
+          dirLabel = cleanRel;
+          await collectFilesRecursively(fullPath, resolvedRoot, allFiles, offset + maxEntries + 1);
+        } else {
+          const sfdx = await loadSfdxProjectInfo(workspaceRoot).catch(() => undefined);
+          const candidateDirs = sfdx?.hasSfdxProjectJson ? sfdx.packageDirs : ['.'];
+          dirLabel = candidateDirs.join(', ');
+          for (const d of candidateDirs) {
+            if (allFiles.length >= offset + maxEntries + 1) break;
+            const { fullPath } = resolveSafeWorkspacePath(workspaceRoot, d);
+            await collectFilesRecursively(fullPath, resolvedRoot, allFiles, offset + maxEntries + 1);
+          }
+        }
+
+        const page = allFiles.slice(offset, offset + maxEntries);
+        const truncated = allFiles.length > offset + maxEntries;
+        return {
+          directory: dirLabel,
+          count: page.length,
+          offset,
+          ...(truncated ? { truncated: true, nextOffset: offset + page.length } : {}),
+          files: page,
+        };
       },
     },
     {
@@ -610,7 +637,7 @@ export function createScopedTools(
         const { query, directory, filePattern, isRegex, caseSensitive, maxMatches } = SearchFilesSchema.parse(
           rawArgs ?? {}
         );
-        const { fullPath } = resolveSafeWorkspacePath(workspaceRoot, directory);
+        const { cleanRel, fullPath } = resolveSafeWorkspacePath(workspaceRoot, directory);
         const resolvedRoot = path.resolve(workspaceRoot);
 
         const rgAllowed = options?.useRipgrep ?? (await isRipgrepAvailable());
@@ -635,8 +662,46 @@ export function createScopedTools(
           }
         }
 
+        // Fast Git-native fallback when ripgrep is absent in enterprise repos
+        if (options?.useRipgrep === undefined) {
+          const grepArgs = ['grep', '-n', '-I', isRegex ? '-E' : '-F'];
+          if (!caseSensitive) grepArgs.push('-i');
+          grepArgs.push('--', query);
+          if (cleanRel && cleanRel !== '.') {
+            grepArgs.push(cleanRel);
+          }
+          const gitGrep = await execGit(grepArgs, resolvedRoot).catch(() => ({ exitCode: 2, stdout: '', stderr: '' }));
+          if (gitGrep.exitCode === 0 || gitGrep.exitCode === 1) {
+            const patternLower = filePattern?.trim().toLowerCase();
+            const matches: Array<{ filePath: string; line: number; preview: string }> = [];
+            let truncated = false;
+            for (const rawLine of gitGrep.stdout.split(/\r?\n/)) {
+              if (!rawLine) continue;
+              const firstColon = rawLine.indexOf(':');
+              const secondColon = firstColon !== -1 ? rawLine.indexOf(':', firstColon + 1) : -1;
+              if (firstColon <= 0 || secondColon <= firstColon) continue;
+              const relFile = rawLine.slice(0, firstColon).replace(/\\/g, '/');
+              if (patternLower && !relFile.toLowerCase().includes(patternLower)) continue;
+              const lineNum = Number(rawLine.slice(firstColon + 1, secondColon)) || 1;
+              const preview = rawLine.slice(secondColon + 1).trim().slice(0, 220);
+              if (matches.length >= maxMatches) {
+                truncated = true;
+                break;
+              }
+              matches.push({ filePath: relFile, line: lineNum, preview });
+            }
+            return {
+              query,
+              engine: 'git-grep',
+              matchCount: matches.length,
+              ...(truncated ? { truncated: true } : {}),
+              matches,
+            };
+          }
+        }
+
         const candidateFiles: string[] = [];
-        await collectFilesRecursively(fullPath, resolvedRoot, candidateFiles, 2500);
+        await collectFilesRecursively(fullPath, resolvedRoot, candidateFiles, 25_000);
 
         const patternLower = filePattern?.trim().toLowerCase();
         const filteredFiles = patternLower

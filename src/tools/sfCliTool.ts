@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { SfCliOperation } from '../config/agentPolicies';
 import { ToolDefinition } from '../core/hostAdapter';
 import { execSf, execSfDeploy, toSchemaJson } from '../utils/processRunner';
-import { loadSfdxProjectInfo } from '../utils/sfdxProject';
+import { loadSfdxProjectInfo, resolveSourceDirsOrManifestArgs } from '../utils/sfdxProject';
 import { wrapUntrustedExternalContent } from '../utils/untrustedContent';
 import {
   ORG_ALIAS_REGEX,
@@ -69,6 +69,8 @@ const SfCliInputSchema = z.object({
   query: z.string().optional(),
   sobject: z.string().optional(),
   fieldFilter: z.string().optional(),
+  customOnly: z.boolean().optional(),
+  offset: z.number().int().min(0).optional(),
   testClasses: z.array(z.string().regex(TEST_NAME_REGEX)).optional(),
   agentTestApiName: z.string().regex(/^[A-Za-z][A-Za-z0-9_]*$/).optional(),
 });
@@ -243,6 +245,7 @@ async function buildScopedDeployArgs(params: {
   cliArgs: string[];
   validationScope: string[];
   addedDependencies: string[];
+  cleanup: () => Promise<void>;
 }> {
   const requestedPaths = [...(params.sourceDirs ?? []), ...(params.sourceDir ? [params.sourceDir] : [])];
   const scopedDirs = await resolveScopedSourceDirs(
@@ -266,12 +269,9 @@ async function buildScopedDeployArgs(params: {
     addedDependencies = expanded.addedAllowedDependencies;
   }
 
-  const cliArgs = ['project', 'deploy', params.subcommand];
-  for (const dir of validationScope) {
-    cliArgs.push('--source-dir', dir);
-  }
-  cliArgs.push('--target-org', params.targetOrg);
-  return { cliArgs, validationScope, addedDependencies };
+  const resolvedArgs = await resolveSourceDirsOrManifestArgs(params.workspaceRoot, validationScope);
+  const cliArgs = ['project', 'deploy', params.subcommand, ...resolvedArgs.args, '--target-org', params.targetOrg];
+  return { cliArgs, validationScope, addedDependencies, cleanup: resolvedArgs.cleanup };
 }
 
 async function markPathAsRetrieved(
@@ -337,11 +337,25 @@ export function createSfCliTool(
           if (requestedPaths.length > 0) {
             const sfdxInfo = await loadSfdxProjectInfo(workspaceRoot);
             const blockedRoots = new Set<string>(['.']);
+            const broadTypeDirs = [
+              'classes',
+              'triggers',
+              'objects',
+              'flows',
+              'lwc',
+              'permissionsets',
+              'layouts',
+              'profiles',
+              'flexipages',
+            ];
             for (const pkgDir of sfdxInfo.packageDirs) {
               const cleanPkg = pkgDir.replace(/\/+$/, '');
               blockedRoots.add(cleanPkg);
               blockedRoots.add(`${cleanPkg}/main`);
               blockedRoots.add(`${cleanPkg}/main/default`);
+              for (const tDir of broadTypeDirs) {
+                blockedRoots.add(`${cleanPkg}/main/default/${tDir}`);
+              }
             }
             retrieveDirs = requestedPaths.map((p) => {
               const clean = sanitizeRelativeSourceDir(workspaceRoot, p).replace(/\/+$/, '');
@@ -363,13 +377,15 @@ export function createSfCliTool(
           }
 
           const uniqueRetrieveDirs = Array.from(new Set(retrieveDirs));
-          const retrieveArgs = ['project', 'retrieve', 'start'];
-          for (const dir of uniqueRetrieveDirs) {
-            retrieveArgs.push('--source-dir', dir);
-          }
-          retrieveArgs.push('--target-org', targetOrg, '--json');
+          const resolvedRetrieve = await resolveSourceDirsOrManifestArgs(workspaceRoot, uniqueRetrieveDirs);
+          const retrieveArgs = ['project', 'retrieve', 'start', ...resolvedRetrieve.args, '--target-org', targetOrg, '--json'];
 
-          const res = await execSf(retrieveArgs, workspaceRoot, 120_000);
+          let res;
+          try {
+            res = await execSf(retrieveArgs, workspaceRoot, 120_000);
+          } finally {
+            await resolvedRetrieve.cleanup();
+          }
           if (res.exitCode === 0) {
             for (const dir of uniqueRetrieveDirs) {
               await markPathAsRetrieved(workspaceRoot, dir, options?.retrievedFiles);
@@ -429,7 +445,7 @@ export function createSfCliTool(
           if (!SOBJECT_REGEX.test(sobject)) {
             throw new Error(`Invalid SObject API name: "${sobject}".`);
           }
-          const cacheKey = `${targetOrg}::${sobject}::${args.fieldFilter?.trim().toLowerCase() ?? ''}`;
+          const cacheKey = `${targetOrg}::${sobject}::${args.fieldFilter?.trim().toLowerCase() ?? ''}::${Boolean(args.customOnly)}::${args.offset ?? 0}`;
           if (describeCache.has(cacheKey)) {
             return describeCache.get(cacheKey);
           }
@@ -456,28 +472,37 @@ export function createSfCliTool(
           if (parsed?.result?.fields) {
             const MAX_DESCRIBE_FIELDS = 50;
             const filterLower = args.fieldFilter?.trim().toLowerCase();
-            const filteredFields = filterLower
-              ? parsed.result.fields.filter(
-                  (f) =>
-                    (f.name ?? '').toLowerCase().includes(filterLower) ||
-                    (f.label ?? '').toLowerCase().includes(filterLower)
-                )
+            let filteredFields = args.customOnly
+              ? parsed.result.fields.filter((f) => Boolean(f.custom))
               : parsed.result.fields;
-            const truncated = filteredFields.length > MAX_DESCRIBE_FIELDS;
-            const orderedFields = truncated
-              ? [
-                  ...filteredFields.filter((f) => f.custom || f.nillable === false),
-                  ...filteredFields.filter((f) => !f.custom && f.nillable !== false),
-                ].slice(0, MAX_DESCRIBE_FIELDS)
-              : filteredFields;
+            if (filterLower) {
+              filteredFields = filteredFields.filter(
+                (f) =>
+                  (f.name ?? '').toLowerCase().includes(filterLower) ||
+                  (f.label ?? '').toLowerCase().includes(filterLower)
+              );
+            }
+            const sortedFields = [
+              ...filteredFields.filter((f) => f.custom || f.nillable === false),
+              ...filteredFields.filter((f) => !f.custom && f.nillable !== false),
+            ];
+            const offset = args.offset ?? 0;
+            const orderedFields = sortedFields.slice(offset, offset + MAX_DESCRIBE_FIELDS);
+            const hasMore = offset + orderedFields.length < sortedFields.length;
             const resultPayload = {
               name: parsed.result.name ?? sobject,
               label: parsed.result.label,
               custom: parsed.result.custom,
               totalFieldCount: parsed.result.fields.length,
+              matchedFieldCount: sortedFields.length,
+              offset,
               returnedFieldCount: orderedFields.length,
-              ...(truncated
-                ? { truncated: true, hint: 'Pass fieldFilter to inspect specific fields.' }
+              ...(hasMore
+                ? {
+                    truncated: true,
+                    nextOffset: offset + orderedFields.length,
+                    hint: `Pass offset=${offset + orderedFields.length}, customOnly=true, or fieldFilter to inspect remaining fields.`,
+                  }
                 : {}),
               fields: orderedFields.map((f) => ({
                 name: f.name,
@@ -496,7 +521,7 @@ export function createSfCliTool(
 
         case 'validate': {
           const allowedValidateFiles = options?.allowedValidateFiles ?? [];
-          const { cliArgs, validationScope, addedDependencies } = await buildScopedDeployArgs({
+          const { cliArgs, validationScope, addedDependencies, cleanup } = await buildScopedDeployArgs({
             subcommand: 'validate',
             workspaceRoot,
             sourceDir: args.sourceDir,
@@ -506,7 +531,12 @@ export function createSfCliTool(
             targetOrg,
           });
           cliArgs.push('--json');
-          const res = await execSfDeploy(cliArgs, workspaceRoot, { targetOrg, waitMinutes: 30 });
+          let res;
+          try {
+            res = await execSfDeploy(cliArgs, workspaceRoot, { targetOrg, waitMinutes: 30 });
+          } finally {
+            await cleanup();
+          }
           const formatted = compressDeployValidationResult(parseJsonOrText(res.stdout, res.stderr, res.exitCode), {
             scopedFiles: allowedValidateFiles,
             scopedTestClasses: options?.defaultTestClasses,
@@ -522,7 +552,7 @@ export function createSfCliTool(
 
         case 'validate_with_tests': {
           const allowedValidateFiles = options?.allowedValidateFiles ?? [];
-          const { cliArgs, validationScope, addedDependencies } = await buildScopedDeployArgs({
+          const { cliArgs, validationScope, addedDependencies, cleanup } = await buildScopedDeployArgs({
             subcommand: 'validate',
             workspaceRoot,
             sourceDir: args.sourceDir,
@@ -536,13 +566,19 @@ export function createSfCliTool(
               ? args.testClasses
               : options?.defaultTestClasses ?? [];
           if (testsToRun.length === 0) {
+            await cleanup();
             throw new Error(
               'validate_with_tests requires testClasses (or package testClassNames) and never falls back to RunLocalTests.'
             );
           }
           cliArgs.push('--test-level', 'RunSpecifiedTests', '--tests', ...testsToRun);
           cliArgs.push('--json');
-          const res = await execSfDeploy(cliArgs, workspaceRoot, { targetOrg, waitMinutes: 45 });
+          let res;
+          try {
+            res = await execSfDeploy(cliArgs, workspaceRoot, { targetOrg, waitMinutes: 45 });
+          } finally {
+            await cleanup();
+          }
           const formatted = compressDeployValidationResult(parseJsonOrText(res.stdout, res.stderr, res.exitCode), {
             scopedFiles: allowedValidateFiles,
             scopedTestClasses: testsToRun,
@@ -647,7 +683,7 @@ export function createSfDeployTool(
         return parseJsonOrText(res.stdout, res.stderr, res.exitCode);
       }
 
-      const { cliArgs } = await buildScopedDeployArgs({
+      const { cliArgs, cleanup } = await buildScopedDeployArgs({
         subcommand: 'start',
         workspaceRoot,
         sourceDir: args.sourceDir,
@@ -660,6 +696,7 @@ export function createSfDeployTool(
       cliArgs.push('--test-level', args.testLevel);
       if (args.testLevel === 'RunSpecifiedTests') {
         if (!args.testClasses || args.testClasses.length === 0) {
+          await cleanup();
           throw new Error('RunSpecifiedTests requires non-empty testClasses.');
         }
         cliArgs.push('--tests', ...args.testClasses);
@@ -667,6 +704,7 @@ export function createSfDeployTool(
 
       if (args.destructiveManifestPath) {
         if (!options?.allowDestructiveChanges) {
+          await cleanup();
           throw new Error(
             'DESTRUCTIVE DEPLOY BLOCKED: destructiveManifestPath requires explicit human approval (allowDestructiveChanges).'
           );
@@ -676,8 +714,12 @@ export function createSfDeployTool(
       }
 
       cliArgs.push('--json');
-      const res = await execSfDeploy(cliArgs, workspaceRoot, { targetOrg: approvedTargetOrg, waitMinutes: 45 });
-      return parseJsonOrText(res.stdout, res.stderr, res.exitCode);
+      try {
+        const res = await execSfDeploy(cliArgs, workspaceRoot, { targetOrg: approvedTargetOrg, waitMinutes: 45 });
+        return parseJsonOrText(res.stdout, res.stderr, res.exitCode);
+      } finally {
+        await cleanup();
+      }
     },
   };
 }

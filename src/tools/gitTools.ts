@@ -2,6 +2,7 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { z } from 'zod';
+import { validateSalesforceXmlContent } from '../core/gates/localMetadataPreflightGate';
 import { ToolDefinition } from '../core/hostAdapter';
 import { execGh, execGit, toSchemaJson } from '../utils/processRunner';
 import { loadSfdxProjectInfo } from '../utils/sfdxProject';
@@ -232,11 +233,51 @@ export interface WorktreeFileMergeResult {
   message?: string;
 }
 
+const XML_CONFLICT_BLOCK_RE = /<<<<<<<[^\r\n]*\r?\n([\s\S]*?)=======\r?\n([\s\S]*?)>>>>>>>[^\r\n]*(?:\r?\n)?/g;
+
+/**
+ * Deterministically resolves additive XML merge conflicts (e.g. two worktrees appending
+ * distinct `<fieldPermissions>`, `<labels>`, `<classAccesses>` blocks in the same Salesforce XML file).
+ * Returns the merged XML string only if every conflict block resolves cleanly and the resulting XML is well-formed.
+ */
+export function tryResolveSalesforceXmlMergeConflict(conflictedContent: string): string | undefined {
+  if (!conflictedContent.includes('<<<<<<<')) {
+    return undefined;
+  }
+
+  let hasUnresolvable = false;
+  const resolved = conflictedContent.replace(XML_CONFLICT_BLOCK_RE, (_full, ours: string, theirs: string) => {
+    const oursTrim = ours.trim();
+    const theirsTrim = theirs.trim();
+    if (!oursTrim) return theirs;
+    if (!theirsTrim) return ours;
+    if (oursTrim === theirsTrim) return ours;
+
+    const looksLikeCompleteElements = (chunk: string): boolean =>
+      /^<[A-Za-z_][A-Za-z0-9_.:-]*[\s>]/.test(chunk) && /<\/[A-Za-z_][A-Za-z0-9_.:-]*>$/.test(chunk);
+
+    if (!looksLikeCompleteElements(oursTrim) || !looksLikeCompleteElements(theirsTrim)) {
+      hasUnresolvable = true;
+      return _full;
+    }
+
+    const sep = ours.endsWith('\n') ? '' : '\n';
+    return `${ours}${sep}${theirs}`;
+  });
+
+  if (hasUnresolvable || resolved.includes('<<<<<<<')) {
+    return undefined;
+  }
+
+  const xmlError = validateSalesforceXmlContent(resolved);
+  return xmlError ? undefined : resolved;
+}
+
 /**
  * Merges a single relative file from a developer worktree back into `primaryRoot`.
  * When `previousOwner` is undefined, the file is copied directly.
  * When another worktree already modified the same file in this round, performs a 3-way
- * `git merge-file` against HEAD (falling back to conflict detection if non-git or overlapping).
+ * `git merge-file` against HEAD (falling back to XML additive merge or conflict detection).
  */
 export async function mergeWorktreeFile(
   primaryRoot: string,
@@ -290,6 +331,14 @@ export async function mergeWorktreeFile(
       await fs.mkdir(path.dirname(dstPath), { recursive: true });
       await fs.writeFile(dstPath, mergeRes.stdout, 'utf-8');
       return { merged: true, conflict: false, filePath: normRel };
+    }
+    if (normRel.toLowerCase().endsWith('.xml') && mergeRes.stdout.includes('<<<<<<<')) {
+      const xmlMerged = tryResolveSalesforceXmlMergeConflict(mergeRes.stdout);
+      if (xmlMerged !== undefined) {
+        await fs.mkdir(path.dirname(dstPath), { recursive: true });
+        await fs.writeFile(dstPath, xmlMerged, 'utf-8');
+        return { merged: true, conflict: false, filePath: normRel };
+      }
     }
     return {
       merged: false,
@@ -558,7 +607,8 @@ export async function commitAndPushBranch(
 
 export async function getChangedFilesBetweenBranches(
   workspaceRoot: string,
-  baseBranch?: string
+  baseBranch?: string,
+  options?: { diffFilter?: string }
 ): Promise<string[]> {
   let baseRef = baseBranch;
   if (baseBranch) {
@@ -577,7 +627,12 @@ export async function getChangedFilesBetweenBranches(
     return [];
   }
 
-  const diffRes = await execGit(['diff', '--name-only', `${baseRef}...HEAD`], workspaceRoot);
+  const diffArgs = ['diff', '--name-only'];
+  if (options?.diffFilter) {
+    diffArgs.push(`--diff-filter=${options.diffFilter}`);
+  }
+  diffArgs.push(`${baseRef}...HEAD`);
+  const diffRes = await execGit(diffArgs, workspaceRoot);
   if (diffRes.exitCode !== 0) {
     return [];
   }
@@ -586,6 +641,13 @@ export async function getChangedFilesBetweenBranches(
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean);
+}
+
+export async function getDeletedFilesBetweenBranches(
+  workspaceRoot: string,
+  baseBranch?: string
+): Promise<string[]> {
+  return getChangedFilesBetweenBranches(workspaceRoot, baseBranch, { diffFilter: 'D' });
 }
 
 export function buildComparePrUrl(

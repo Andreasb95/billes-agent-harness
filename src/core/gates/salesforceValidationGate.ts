@@ -1,5 +1,6 @@
 import * as path from 'node:path';
 import { execSfDeploy } from '../../utils/processRunner';
+import { resolveSourceDirsOrManifestArgs } from '../../utils/sfdxProject';
 
 export interface ComponentFailure {
   filePath: string;
@@ -42,6 +43,82 @@ export interface ValidationGateResult {
   rawErrorSummary?: string;
 }
 
+export function evaluateValidationCoverageFailures(
+  rawCov: unknown,
+  options?: {
+    minCoveragePct?: number;
+    requiredApexClasses?: string[];
+    requiredTriggerNames?: string[];
+    testsWereRequested?: boolean;
+  }
+): ApexCoverageFailure[] {
+  const covEntries = Array.isArray(rawCov) ? rawCov : rawCov ? [rawCov] : [];
+  const minCov = options?.minCoveragePct ?? 0;
+  const targetApexSet = new Set((options?.requiredApexClasses ?? []).map((c) => c.toLowerCase()));
+  const triggerSet = new Set((options?.requiredTriggerNames ?? []).map((t) => t.toLowerCase()));
+  const coverageFailures: ApexCoverageFailure[] = [];
+
+  if (covEntries.length === 0) {
+    if (!options?.testsWereRequested && (triggerSet.size > 0 || (minCov > 0 && targetApexSet.size > 0))) {
+      for (const trg of options?.requiredTriggerNames ?? []) {
+        coverageFailures.push({
+          className: trg,
+          coveragePct: 0,
+          requiredPct: Math.max(1, minCov),
+          uncoveredLines: [],
+        });
+      }
+      if (minCov > 0) {
+        for (const cls of options?.requiredApexClasses ?? []) {
+          if (triggerSet.has(cls.toLowerCase())) continue;
+          coverageFailures.push({
+            className: cls,
+            coveragePct: 0,
+            requiredPct: minCov,
+            uncoveredLines: [],
+          });
+        }
+      }
+    }
+    return coverageFailures;
+  }
+
+  if ((minCov > 0 && targetApexSet.size > 0) || triggerSet.size > 0) {
+    for (const rawEntry of covEntries) {
+      const entry = rawEntry as Record<string, unknown>;
+      const name = String(entry.name ?? '');
+      const lowerName = name.toLowerCase();
+      const isTrigger = triggerSet.has(lowerName);
+      if (!name || (!targetApexSet.has(lowerName) && !isTrigger)) continue;
+      const numLocations = Number(entry.numLocations ?? 0);
+      const numNotCovered = Number(entry.numLocationsNotCovered ?? 0);
+      if (numLocations <= 0) continue;
+      const pct = Math.round(((numLocations - numNotCovered) / numLocations) * 100);
+      const effectiveReq = isTrigger ? Math.max(1, minCov) : minCov;
+      if (pct < effectiveReq || (isTrigger && pct === 0)) {
+        const rawUncovered = entry.locationsNotCovered;
+        const uncovList = Array.isArray(rawUncovered)
+          ? rawUncovered
+          : rawUncovered
+            ? [rawUncovered]
+            : [];
+        const uncoveredLines = uncovList
+          .map((loc) => Number((loc as Record<string, unknown>).line ?? 0))
+          .filter((n) => n > 0)
+          .slice(0, 25);
+        coverageFailures.push({
+          className: name,
+          coveragePct: pct,
+          requiredPct: effectiveReq,
+          uncoveredLines,
+        });
+      }
+    }
+  }
+
+  return coverageFailures;
+}
+
 export async function runSalesforceValidationGate(
   workspaceRoot: string,
   targetOrg: string,
@@ -53,13 +130,8 @@ export async function runSalesforceValidationGate(
       'VALIDATION BLOCKED: sourceDirs is required and must contain at least one worked-on file or directory (refusing to fall back to "force-app").'
     );
   }
-  const cliArgs = ['project', 'deploy', 'validate'];
-
-  for (const dir of sourceDirs) {
-    cliArgs.push('--source-dir', dir);
-  }
-
-  cliArgs.push('--target-org', targetOrg);
+  const resolvedSourceArgs = await resolveSourceDirsOrManifestArgs(workspaceRoot, sourceDirs);
+  const cliArgs = ['project', 'deploy', 'validate', ...resolvedSourceArgs.args, '--target-org', targetOrg];
 
   if (options?.testLevel === 'RunLocalTests') {
     cliArgs.push('--test-level', 'RunLocalTests');
@@ -69,7 +141,12 @@ export async function runSalesforceValidationGate(
 
   cliArgs.push('--json');
 
-  const res = await execSfDeploy(cliArgs, workspaceRoot, { targetOrg, waitMinutes: 45 });
+  let res;
+  try {
+    res = await execSfDeploy(cliArgs, workspaceRoot, { targetOrg, waitMinutes: 45 });
+  } finally {
+    await resolvedSourceArgs.cleanup();
+  }
   const stdout = res.stdout.trim();
 
   if (!stdout) {
@@ -103,44 +180,15 @@ export async function runSalesforceValidationGate(
     const jobId = typeof parsed.result?.id === 'string' && parsed.result.id ? parsed.result.id : undefined;
 
     const rawCov = parsed.result?.details?.runTestResult?.codeCoverage;
-    const covEntries = Array.isArray(rawCov) ? rawCov : rawCov ? [rawCov] : [];
     const minCov = options?.minCoveragePct ?? 0;
-    const targetApexSet = new Set((options?.requiredApexClasses ?? []).map((c) => c.toLowerCase()));
-    const triggerSet = new Set((options?.requiredTriggerNames ?? []).map((t) => t.toLowerCase()));
-    const coverageFailures: ApexCoverageFailure[] = [];
-
-    if ((minCov > 0 && targetApexSet.size > 0 || triggerSet.size > 0) && covEntries.length > 0) {
-      for (const rawEntry of covEntries) {
-        const entry = rawEntry as Record<string, unknown>;
-        const name = String(entry.name ?? '');
-        const lowerName = name.toLowerCase();
-        const isTrigger = triggerSet.has(lowerName);
-        if (!name || (!targetApexSet.has(lowerName) && !isTrigger)) continue;
-        const numLocations = Number(entry.numLocations ?? 0);
-        const numNotCovered = Number(entry.numLocationsNotCovered ?? 0);
-        if (numLocations <= 0) continue;
-        const pct = Math.round(((numLocations - numNotCovered) / numLocations) * 100);
-        const effectiveReq = isTrigger ? Math.max(1, minCov) : minCov;
-        if (pct < effectiveReq || (isTrigger && pct === 0)) {
-          const rawUncovered = entry.locationsNotCovered;
-          const uncovList = Array.isArray(rawUncovered)
-            ? rawUncovered
-            : rawUncovered
-              ? [rawUncovered]
-              : [];
-          const uncoveredLines = uncovList
-            .map((loc) => Number((loc as Record<string, unknown>).line ?? 0))
-            .filter((n) => n > 0)
-            .slice(0, 25);
-          coverageFailures.push({
-            className: name,
-            coveragePct: pct,
-            requiredPct: effectiveReq,
-            uncoveredLines,
-          });
-        }
-      }
-    }
+    const testsWereRequested =
+      options?.testLevel === 'RunLocalTests' || Boolean(options?.testClasses && options.testClasses.length > 0);
+    const coverageFailures = evaluateValidationCoverageFailures(rawCov, {
+      minCoveragePct: minCov,
+      requiredApexClasses: options?.requiredApexClasses,
+      requiredTriggerNames: options?.requiredTriggerNames,
+      testsWereRequested,
+    });
 
     if (parsed.status === 0 && parsed.result?.success === true && coverageFailures.length === 0) {
       return {
