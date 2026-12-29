@@ -21,6 +21,7 @@ export interface WorkerPoolStatus {
   running: boolean;
   workerPoolId: string;
   concurrency: number;
+  defaultDevOrg?: string;
   activeJobIds: string[];
   processedCount: number;
   startedAt?: string;
@@ -39,6 +40,7 @@ export interface FactoryWorkerPoolOptions {
   workspaceRoot: string;
   concurrency?: number;
   pollIntervalMs?: number;
+  defaultDevOrg?: string;
   providerOverride?: string;
   modelOverride?: string;
   once?: boolean;
@@ -53,6 +55,7 @@ export class FactoryWorkerPool {
   private readonly workerPoolId: string;
   private readonly concurrency: number;
   private readonly pollIntervalMs: number;
+  private readonly defaultDevOrg?: string;
   private readonly providerOverride?: string;
   private readonly modelOverride?: string;
   private readonly once: boolean;
@@ -71,6 +74,7 @@ export class FactoryWorkerPool {
     this.workerPoolId = `worker-${process.pid}-${crypto.randomBytes(2).toString('hex')}`;
     this.concurrency = Math.max(1, options.concurrency ?? 2);
     this.pollIntervalMs = Math.max(200, options.pollIntervalMs ?? 5000);
+    this.defaultDevOrg = options.defaultDevOrg?.trim() || undefined;
     this.providerOverride = options.providerOverride;
     this.modelOverride = options.modelOverride;
     this.once = Boolean(options.once);
@@ -84,6 +88,7 @@ export class FactoryWorkerPool {
       running: this.running,
       workerPoolId: this.workerPoolId,
       concurrency: this.concurrency,
+      ...(this.defaultDevOrg ? { defaultDevOrg: this.defaultDevOrg } : {}),
       activeJobIds: Array.from(this.activeJobs.keys()),
       processedCount: this.processedCount,
       startedAt: this.startedAt,
@@ -256,7 +261,7 @@ export class FactoryWorkerPool {
 
     const adapter = new HeadlessHostAdapter({
       workspaceRoot: this.workspaceRoot,
-      devOrg: job.devOrg,
+      devOrg: job.devOrg ?? this.defaultDevOrg,
       baseBranch,
       useWorktrees: true,
       signal,

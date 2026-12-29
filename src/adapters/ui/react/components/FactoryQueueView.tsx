@@ -13,9 +13,11 @@ import {
 } from 'lucide-react';
 import type { FactoryJob } from '../../../../core/jobQueue';
 import type { WorkerPoolStatus } from '../../../../core/workerPool';
+import type { SfOrgInfo } from '../../../../tools/sfOrgUtils';
 import { fetchFromHost } from '../transport';
 
 interface FactoryQueueViewProps {
+  orgs: SfOrgInfo[];
   onToast: (message: string, variant?: 'info' | 'success' | 'error') => void;
 }
 
@@ -29,7 +31,7 @@ const STATUS_COLORS: Record<FactoryJob['status'], string> = {
   cancelled: '#64748b',
 };
 
-export const FactoryQueueView: React.FC<FactoryQueueViewProps> = ({ onToast }) => {
+export const FactoryQueueView: React.FC<FactoryQueueViewProps> = ({ orgs, onToast }) => {
   const [jobs, setJobs] = useState<FactoryJob[]>([]);
   const [worker, setWorker] = useState<WorkerPoolStatus>({
     running: false,
@@ -39,12 +41,19 @@ export const FactoryQueueView: React.FC<FactoryQueueViewProps> = ({ onToast }) =
     processedCount: 0,
   });
   const [concurrency, setConcurrency] = useState(2);
+  const [workerDevOrg, setWorkerDevOrg] = useState('');
   const [title, setTitle] = useState('');
   const [featureRequest, setFeatureRequest] = useState('');
   const [baseBranch, setBaseBranch] = useState('');
+  const [jobDevOrg, setJobDevOrg] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [selectedLogJobId, setSelectedLogJobId] = useState<string | null>(null);
   const [logContent, setLogContent] = useState('');
+
+  const nonProdOrgs = orgs.filter((o) => {
+    const typeLower = (o.type || '').toLowerCase();
+    return o.isSandbox || o.isScratch || typeLower.includes('sandbox') || typeLower.includes('scratch');
+  });
 
   const refresh = useCallback(async () => {
     try {
@@ -82,6 +91,7 @@ export const FactoryQueueView: React.FC<FactoryQueueViewProps> = ({ onToast }) =
             title: title.trim() || undefined,
             featureRequest: featureRequest.trim(),
             baseBranch: baseBranch.trim() || undefined,
+            devOrg: (jobDevOrg || workerDevOrg).trim() || undefined,
             autoApproveSpec: true,
           }),
         }
@@ -103,7 +113,11 @@ export const FactoryQueueView: React.FC<FactoryQueueViewProps> = ({ onToast }) =
     try {
       const res = await fetchFromHost<{ ingested: FactoryJob[]; jobs: FactoryJob[] }>(
         '/api/factory/jobs/ingest',
-        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ devOrg: workerDevOrg.trim() || undefined }),
+        }
       );
       if (res) {
         setJobs(res.jobs);
@@ -120,7 +134,11 @@ export const FactoryQueueView: React.FC<FactoryQueueViewProps> = ({ onToast }) =
       const res = await fetchFromHost<{ worker: WorkerPoolStatus }>('/api/factory/worker', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action, concurrency }),
+        body: JSON.stringify({
+          action,
+          concurrency,
+          devOrg: workerDevOrg.trim() || undefined,
+        }),
       });
       if (res) {
         setWorker(res.worker);
@@ -173,10 +191,28 @@ export const FactoryQueueView: React.FC<FactoryQueueViewProps> = ({ onToast }) =
             <strong style={{ color: worker.running ? '#22c55e' : 'inherit' }}>
               {worker.running ? `Running (${worker.activeJobIds.length}/${worker.concurrency} active)` : 'Stopped'}
             </strong>
+            {worker.running && worker.defaultDevOrg ? ` · Sandbox: ${worker.defaultDevOrg}` : ''}
             {' · '}Processed: {worker.processedCount}
           </p>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+          <label style={{ fontSize: '12px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+            Sandbox:
+            <select
+              value={workerDevOrg}
+              disabled={worker.running}
+              onChange={(e) => setWorkerDevOrg(e.target.value)}
+              style={{ padding: '4px 8px', borderRadius: '6px', maxWidth: '180px' }}
+              title="Default sandbox/scratch org used by Factory Workers when a job has no org specified"
+            >
+              <option value="">(Offline / Per-Job)</option>
+              {nonProdOrgs.map((o) => (
+                <option key={o.alias} value={o.alias}>
+                  {o.alias}{o.isDefault ? ' (default)' : ''}
+                </option>
+              ))}
+            </select>
+          </label>
           <label style={{ fontSize: '12px', display: 'flex', alignItems: 'center', gap: '6px' }}>
             Concurrency:
             <input
@@ -236,6 +272,21 @@ export const FactoryQueueView: React.FC<FactoryQueueViewProps> = ({ onToast }) =
             onChange={(e) => setBaseBranch(e.target.value)}
             style={{ flex: '1 1 140px', padding: '8px 10px', borderRadius: '6px' }}
           />
+          <select
+            value={jobDevOrg}
+            onChange={(e) => setJobDevOrg(e.target.value)}
+            style={{ flex: '1 1 160px', padding: '8px 10px', borderRadius: '6px' }}
+            title="Optional sandbox override for this spec"
+          >
+            <option value="">
+              {workerDevOrg ? `Use worker sandbox (${workerDevOrg})` : 'Sandbox: (Offline / Default)'}
+            </option>
+            {nonProdOrgs.map((o) => (
+              <option key={o.alias} value={o.alias}>
+                {o.alias}{o.isDefault ? ' (default)' : ''}
+              </option>
+            ))}
+          </select>
         </div>
         <textarea
           rows={4}
@@ -297,6 +348,7 @@ export const FactoryQueueView: React.FC<FactoryQueueViewProps> = ({ onToast }) =
                     <span style={{ fontSize: '11px', opacity: 0.6 }}>{job.id}</span>
                   </div>
                   <div style={{ fontSize: '12px', opacity: 0.75, marginTop: '4px', display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
+                    {job.devOrg && <span>Sandbox: <code>{job.devOrg}</code></span>}
                     {job.branchName && <span>Branch: <code>{job.branchName}</code></span>}
                     {typeof job.costUsd === 'number' && <span>Cost: ${job.costUsd.toFixed(4)}</span>}
                     {job.error && <span style={{ color: '#ef4444' }}>{job.error}</span>}

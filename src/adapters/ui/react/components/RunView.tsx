@@ -157,6 +157,7 @@ export const RunView: React.FC<RunViewProps> = ({
   const streamRef = useRef<HTMLDivElement>(null);
   const chatInputRef = useRef<HTMLTextAreaElement>(null);
   const chatFileInputRef = useRef<HTMLInputElement>(null);
+  const programmaticScrollRef = useRef(false);
 
   const isChatMode =
     activeRunFlowMode === 'system-design' ||
@@ -164,14 +165,26 @@ export const RunView: React.FC<RunViewProps> = ({
     Boolean(activeGate?.isInteractiveChat);
   const isWaitingChat = Boolean(isChatMode && activeGate?.isInteractiveChat && activeGate.kind === 'review');
 
+  const scrollContainerToBottom = (el: HTMLDivElement | null) => {
+    if (!el) return;
+    programmaticScrollRef.current = true;
+    el.scrollTop = el.scrollHeight;
+    requestAnimationFrame(() => {
+      if (el) el.scrollTop = el.scrollHeight;
+      requestAnimationFrame(() => {
+        programmaticScrollRef.current = false;
+      });
+    });
+  };
+
   const handleContainerScroll = (el: HTMLDivElement | null) => {
-    if (!el) {
+    if (!el || programmaticScrollRef.current) {
       return;
     }
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (distanceFromBottom > 48 && autoScroll) {
+    if (distanceFromBottom > 64 && autoScroll) {
       setAutoScroll(false);
-    } else if (distanceFromBottom <= 16 && !autoScroll) {
+    } else if (distanceFromBottom <= 24 && !autoScroll) {
       setAutoScroll(true);
     }
   };
@@ -184,15 +197,15 @@ export const RunView: React.FC<RunViewProps> = ({
 
   useEffect(() => {
     if (autoScroll && feedRef.current) {
-      feedRef.current.scrollTop = feedRef.current.scrollHeight;
+      scrollContainerToBottom(feedRef.current);
     }
-  }, [rawFeed, autoScroll]);
+  }, [rawFeed, toolActivities.length, agentActivities.length, isWaitingChat, autoScroll]);
 
   useEffect(() => {
     if (autoScroll && streamRef.current) {
-      streamRef.current.scrollTop = streamRef.current.scrollHeight;
+      scrollContainerToBottom(streamRef.current);
     }
-  }, [agentActivities.length, autoScroll]);
+  }, [agentActivities.length, toolActivities.length, autoScroll]);
 
   const chatTurns = useMemo(() => (isChatMode ? parseChatTurns(rawFeed) : []), [isChatMode, rawFeed]);
 
@@ -643,7 +656,8 @@ export const RunView: React.FC<RunViewProps> = ({
                       className="btn-secondary btn-xs"
                       type="button"
                       onClick={() => {
-                        if (feedRef.current) feedRef.current.scrollTop = feedRef.current.scrollHeight;
+                        setAutoScroll(true);
+                        scrollContainerToBottom(feedRef.current);
                       }}
                     >
                       &#8595; Latest
@@ -849,6 +863,7 @@ export const RunView: React.FC<RunViewProps> = ({
                             ? `[Referenced Context: ${contextTags.map((t) => `#${t}`).join(', ')}]`
                             : '';
                         const composed = [text, tagsNote, filesSection].filter(Boolean).join('\n\n');
+                        setAutoScroll(true);
                         onChatReply(activeGate.gateId, composed);
                       }}
                     />
@@ -951,7 +966,7 @@ export const RunView: React.FC<RunViewProps> = ({
               ) : activeSpec.flowMode === 'system-design' || activeSpec.flowMode === 'build-on-the-go' ? (
                 <div className="subcard">
                   <h3>
-                    {activeSpec.flowMode === 'system-design' ? 'System Design — Architect Chat' : 'Build on the Go — Prototype'}
+                    {activeSpec.flowMode === 'system-design' ? 'Factory Spec — Interactive Spec Builder' : 'Build on the Go — Prototype'}
                     <span className={`pill pill-${activeSpec.status}`} style={{ marginLeft: 8 }}>{activeSpec.status}</span>
                   </h3>
                   <p><strong>Prompt:</strong> {activeSpec.featureRequest}</p>

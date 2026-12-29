@@ -102,15 +102,15 @@ export const FLOW_MODES: Record<FlowMode, FlowModeConfig> = {
   },
   'system-design': {
     id: 'system-design',
-    name: 'System Design',
-    subtitle: 'Architect Sparring',
-    buttonLabel: 'Start System Design',
-    cardTitle: 'System Design — Architect Sparring',
-    promptLabel: 'Describe the architecture challenge, data model, or trade-offs you want to discuss',
+    name: 'Factory Spec',
+    subtitle: 'Spec & Architecture',
+    buttonLabel: 'Start Spec Builder',
+    cardTitle: 'Factory Spec — Interactive Spec Builder',
+    promptLabel: 'Describe the feature or problem you want to turn into a Factory Spec',
     promptPlaceholder:
-      'Example: Design a scalable integration between Salesforce Order and ERP using Platform Events vs. Change Data Capture...',
-    endpointTag: 'Architect Chat',
-    showOrgBranch: false,
+      'Example: Build an Order to ERP integration using Platform Events with retry handling and status tracking...',
+    endpointTag: 'Spec → Factory',
+    showOrgBranch: true,
     showSkipTests: false,
   },
   'build-on-the-go': {

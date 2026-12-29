@@ -633,6 +633,15 @@ test('runFlowPipeline executes System Design (Architect Sparring) with revision 
     assert.equal(full.designApproved, true);
     assert.ok(full.transcript.includes('**You:** Design Order to ERP integration'));
     assert.ok(full.transcript.includes('**You:** Compare Platform Events vs CDC more explicitly.'));
+
+    const { listJobs } = await import('../src/core/jobQueue.ts');
+    const jobs = await listJobs(tmpDir);
+    assert.equal(jobs.length, 1);
+    assert.equal(jobs[0].status, 'queued');
+    assert.equal(jobs[0].autoApproveSpec, true);
+    assert.ok(jobs[0].specPath?.startsWith('.harness/specs/'));
+    const savedSpec = await fs.readFile(path.join(tmpDir, jobs[0].specPath!), 'utf-8');
+    assert.ok(savedSpec.includes('Order ERP Sync v2'));
   } finally {
     if (prevSpecsRoot === undefined) delete process.env.BILLES_SPECS_ROOT;
     else process.env.BILLES_SPECS_ROOT = prevSpecsRoot;
@@ -723,7 +732,7 @@ test('getUiHtml renders System Design and Build on the Go as live flows without 
   const html = getUiHtml('http');
   assert.ok(!html.includes('Coming Soon (UI Stub)'));
   assert.ok(!html.includes('flow-mode-card is-stub'));
-  assert.ok(html.includes('Start System Design'));
+  assert.ok(html.includes('Start Spec Builder'));
   assert.ok(html.includes('Start Build on the Go'));
   assert.ok(html.includes('quickAgentSelect'));
 });

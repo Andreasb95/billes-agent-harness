@@ -183,6 +183,7 @@ async function runInteractiveCodingLoop(
       [
         ...createScopedTools(adapter.workspaceRoot, [], undefined, {
           allowCreateUnderPrefixes: sfdxInfo.packagePrefixes,
+          allowUnrestrictedWorkspaceWrites: true,
           createdFiles,
           writtenFiles,
           fastApplyFn:
@@ -237,19 +238,27 @@ async function runInteractiveCodingLoop(
   const filteredSkillIndex = filterSkillIndexForRole(skillIndex, selectedRole);
   const sfdxDirsLine = `SFDX Package Directories: ${sfdxInfo.packagePrefixes.join(', ')} (sourceApiVersion: ${sfdxInfo.sourceApiVersion})`;
 
+  const standaloneBuildOnTheGoRolePrompt = [
+    '# Role: Autonomous Full-Stack & Salesforce Engineer (Build on the Go)',
+    'You are operating in **Build on the Go** mode, completely independent of the SDD multi-agent swarm.',
+    '- **No Coordinator / No `allowedFiles` Restrictions:** You do NOT need permission from a Coordinator or Architect to read, edit, or create any project file in the workspace (existing or new).',
+    '- **End-to-End Task Ownership:** Complete the user\'s task from start to finish — inspect the codebase, implement production code and metadata, write or update `@IsTest` unit tests / LWC Jest tests when needed, and run `sf_cli`, `run_lwc_jest`, or quality checks directly.',
+    '- **Skills & Best Practices:** Load relevant skills on demand via `load_skill` (not all skills are required). Always use modern `Assert.*` methods in Apex tests and pair new Apex/LWC files with `-meta.xml` when Salesforce is enabled.',
+  ].join('\n');
+
   const systemPrompt = [
-    rolePrompts[effectiveRole],
+    selectedRole ? rolePrompts[effectiveRole] : standaloneBuildOnTheGoRolePrompt,
     [
       opts.modeBanner,
       selectedRole
-        ? `Selected Agent Persona: ${selectedRole}.`
-        : 'No specific agent selected — running freely with whatever skills are available (not all skills are required).',
-      'You are having a direct, interactive coding chat with the user. Build, explain, or refine Salesforce code directly in the workspace using your file tools.',
+        ? `Selected Agent Persona: ${selectedRole} (Note: SDD allowedFiles/Coordinator write restrictions are DISABLED in this interactive session — you have full permission to read, edit, and create any workspace file directly).`
+        : 'Running independently of the SDD flow with full workspace read/write/test capabilities.',
+      'You are having a direct, interactive coding chat with the user. Build, explain, or refine code directly in the workspace using your file tools from start to finish.',
       Boolean(harnessConfig.budgets?.fastApplyEnabled)
         ? 'For existing files, ALWAYS prefer `edit_project_file` first (targeted search/replace diffs with zero extra LLM cost); use `fast_apply_file` (with `// ... existing code ...`) only as a fallback when >50% of a large file changes, instead of rewriting full files with `write_project_file`.'
         : 'For existing files, ALWAYS use `edit_project_file` (targeted search/replace diffs) instead of rewriting full files with `write_project_file`.',
       'Format method signatures, constructors, and method calls on one line when they fit within ~120 characters (avoid putting every parameter on its own line).',
-      `Create new files under: ${sfdxInfo.packagePrefixes.join(', ')}.`,
+      `You may modify any existing workspace file or create new files (e.g. under ${sfdxInfo.packagePrefixes.join(', ')}).`,
       'Respond in clear, concise Markdown (explain what you changed, show Mermaid diagrams or snippets when helpful, and suggest how to test). Do NOT wrap your reply in JSON.',
       session.devOrg && !adapter.skipTests
         ? `A sandbox org ("${session.devOrg}") is connected; you may validate your changes with sf_cli if helpful.`

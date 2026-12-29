@@ -1888,6 +1888,8 @@ export function getViewStyles(): string {
     flex-direction: column;
     gap: 12px;
     padding: 16px;
+    overflow-y: auto;
+    overflow-x: hidden;
   }
   .chat-msg {
     display: flex;
@@ -3173,15 +3175,21 @@ export function getViewStyles(): string {
     flex-direction: column;
     gap: 18px;
     width: 100%;
+    min-width: 0;
   }
   .chat-turn {
     display: flex;
     flex-direction: column;
     gap: 6px;
+    min-width: 0;
+    max-width: 100%;
   }
   .chat-turn-user {
     align-self: flex-end;
     max-width: min(78%, 620px);
+    min-width: 0;
+    overflow-wrap: anywhere;
+    word-break: break-word;
     background: var(--accent-soft);
     border: 1px solid var(--accent-border);
     border-radius: 14px 14px 4px 14px;
@@ -3200,6 +3208,7 @@ export function getViewStyles(): string {
     align-self: flex-start;
     max-width: min(90%, 720px);
     width: 100%;
+    min-width: 0;
     padding: 4px 2px;
   }
   .chat-turn-header {
@@ -3259,6 +3268,14 @@ export function getViewStyles(): string {
     padding-left: 29px;
     font-size: 0.9rem;
     line-height: 1.6;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    overflow-x: auto;
+  }
+  .chat-turn-body pre {
+    max-width: 100%;
+    overflow-x: auto;
   }
   .chat-turn-body > :first-child { margin-top: 0; }
   .chat-turn-body > :last-child { margin-bottom: 0; }
@@ -5444,6 +5461,10 @@ export function getViewStyles(): string {
   }
   .floating-chat-input-row textarea {
     flex: 1;
+    min-width: 0;
+    max-height: 140px;
+    overflow-y: auto;
+    overflow-wrap: anywhere;
     resize: none;
     font-size: 0.83rem;
     padding: 7px 9px;

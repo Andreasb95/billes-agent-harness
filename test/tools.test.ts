@@ -658,3 +658,44 @@ test('sf_cli retrieve blocks broad force-app root retrieves and omitted sourceDi
     /RETRIEVE BLOCKED.*Provide specific file or component path/
   );
 });
+
+test('allowUnrestrictedWorkspaceWrites permits editing existing files and creating files outside force-app while blocking .git/', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-botg-writes-'));
+  try {
+    const existingCls = 'force-app/main/default/classes/ExistingSvc.cls';
+    const configRel = 'scripts/apex/run.apex';
+    await fs.mkdir(path.dirname(path.join(tmpDir, existingCls)), { recursive: true });
+    await fs.writeFile(path.join(tmpDir, existingCls), 'public class ExistingSvc {\n  public static void run() {}\n}\n', 'utf-8');
+
+    const writtenFiles = new Set<string>();
+    const tools = createScopedTools(tmpDir, [], undefined, {
+      allowCreateUnderPrefixes: ['force-app'],
+      allowUnrestrictedWorkspaceWrites: true,
+      writtenFiles,
+    });
+    const editTool = tools.find((t) => t.name === 'edit_project_file')!;
+    const writeTool = tools.find((t) => t.name === 'write_project_file')!;
+
+    await editTool.execute({
+      filePath: existingCls,
+      target: 'public static void run() {}',
+      replacement: 'public static void run() { System.debug(1); }',
+    });
+    const updated = await fs.readFile(path.join(tmpDir, existingCls), 'utf-8');
+    assert.ok(updated.includes('System.debug(1);'));
+    assert.ok(writtenFiles.has(existingCls));
+
+    await writeTool.execute({
+      filePath: configRel,
+      content: 'ExistingSvc.run();\n',
+    });
+    assert.ok(writtenFiles.has(configRel));
+
+    await assert.rejects(
+      () => writeTool.execute({ filePath: '.git/config', content: 'bad' }),
+      /ACCESS DENIED.*Writing inside "\.git\/"/
+    );
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {});
+  }
+});

@@ -180,9 +180,11 @@ export async function dispatchSharedHarnessApi(
 
   if (upperMethod === 'POST' && urlPath === '/api/factory/jobs/ingest') {
     const cfg = await loadHarnessConfig(currentWorkspaceRoot).catch(() => undefined);
+    const devOrg = typeof body.devOrg === 'string' && body.devOrg.trim() ? body.devOrg.trim() : undefined;
     const ingested = await ingestInboxSpecs(currentWorkspaceRoot, {
       inboxDir: cfg?.factory?.inboxDir,
       baseBranch: cfg?.autonomy?.defaultBaseBranch,
+      devOrg,
     });
     const jobs = await listJobs(currentWorkspaceRoot).catch(() => []);
     return { status: 200, body: { ingested, jobs } };
@@ -221,10 +223,13 @@ export async function dispatchSharedHarnessApi(
           typeof body.concurrency === 'number' && body.concurrency > 0
             ? body.concurrency
             : cfg?.factory?.concurrency ?? 2;
+        const defaultDevOrg =
+          typeof body.devOrg === 'string' && body.devOrg.trim() ? body.devOrg.trim() : undefined;
         pool = new FactoryWorkerPool({
           workspaceRoot: currentWorkspaceRoot,
           concurrency,
           pollIntervalMs: cfg?.factory?.pollIntervalMs ?? 5000,
+          defaultDevOrg,
         });
         factoryWorkerPools.set(currentWorkspaceRoot, pool);
         pool.start();

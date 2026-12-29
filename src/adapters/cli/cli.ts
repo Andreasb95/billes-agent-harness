@@ -322,12 +322,14 @@ async function main() {
       : cfg?.factory?.concurrency ?? 2;
     const providerFlag = getFlagValue(args, '--provider');
     const modelOverride = getFlagValue(args, '--model');
+    const defaultDevOrg = getFlagValue(args, '--dev-org') ?? getFlagValue(args, '--org');
     const once = args.includes('--once');
 
     const pool = new FactoryWorkerPool({
       workspaceRoot: ws,
       concurrency,
       pollIntervalMs: cfg?.factory?.pollIntervalMs ?? 5000,
+      defaultDevOrg,
       providerOverride: providerFlag,
       modelOverride,
       once,

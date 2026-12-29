@@ -164,9 +164,9 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
         ]
       : selectedFlowMode === 'system-design'
         ? [
-            { name: '1. Solution Architect', tag: 'Sparring Chat' },
-            { name: '2. Trade-off Analysis', tag: 'Mermaid & ADR' },
-            { name: '3. Design Sign-off', tag: 'No Code Edits' },
+            { name: '1. Spec & Architect Chat', tag: 'Read-Only' },
+            { name: '2. Scope & Acceptance Criteria', tag: 'Codebase-Aware' },
+            { name: '3. Save & Queue Spec', tag: 'Factory Queue' },
           ]
         : [
             { name: '1. Rapid Prototype', tag: 'Interactive' },
@@ -210,7 +210,7 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
                 onClick={() => onSelectFlowMode('system-design')}
               >
                 <LayoutGrid size={15} strokeWidth={1.9} aria-hidden="true" />
-                <span>System Design</span>
+                <span>Factory Spec</span>
               </button>
               <button
                 type="button"

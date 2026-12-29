@@ -68,6 +68,8 @@ export function createFastApplyHandler(
 
 export interface ScopedFileToolOptions {
   allowCreateUnderPrefixes?: string[];
+  /** Allow reading, creating, and modifying any workspace file (outside .git/) without SDD allowedFiles restrictions. */
+  allowUnrestrictedWorkspaceWrites?: boolean;
   reservedFiles?: string[];
   createdFiles?: Set<string>;
   writtenFiles?: Set<string>;
@@ -468,6 +470,7 @@ export function createScopedTools(
 ): ToolDefinition[] {
   const normalizedAllowed = new Set(allowedWriteFiles.map((f) => f.replace(/\\/g, '/')));
   const allowCreatePrefixes = (options?.allowCreateUnderPrefixes ?? []).map((p) => p.replace(/\\/g, '/'));
+  const allowUnrestrictedWorkspaceWrites = options?.allowUnrestrictedWorkspaceWrites ?? false;
   const reservedSet = new Set((options?.reservedFiles ?? []).map((f) => f.replace(/\\/g, '/')));
   const createdFiles = options?.createdFiles ?? new Set<string>();
   const writtenFiles = options?.writtenFiles;
@@ -527,6 +530,22 @@ export function createScopedTools(
   }
 
   function validateWritePermissions(cleanRel: string, fileExists: boolean): void {
+    if (allowUnrestrictedWorkspaceWrites) {
+      if (cleanRel === '.git' || cleanRel.startsWith('.git/')) {
+        throw new Error(`ACCESS DENIED: Writing inside ".git/" ("${cleanRel}") is not permitted.`);
+      }
+      if (
+        sharedSandboxGuard?.requireRetrieveBeforeModify &&
+        fileExists &&
+        !sharedSandboxGuard.retrievedFiles.has(cleanRel)
+      ) {
+        throw new Error(
+          `SHARED SANDBOX GUARD: "${cleanRel}" already exists and has not been retrieved from the shared sandbox in this session. Call sf_cli with operation="retrieve" for "${cleanRel}" and read it before modifying.`
+        );
+      }
+      return;
+    }
+
     const isExplicitlyAllowed = normalizedAllowed.has(cleanRel);
     if (isExplicitlyAllowed) {
       if (
