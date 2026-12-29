@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { SwarmPlan } from '../src/config/schemas/swarmPlan';
 import { routeFailuresToPackages } from '../src/core/gates/errorRouter';
 import { collectWorkedOnFiles, createDevTestCycleState } from '../src/core/stages/devTestStage';
+import { routeReviewIssuesToState } from '../src/core/stages/reviewStage';
 import { SpecSession } from '../src/core/specStore';
 
 const basePlan: SwarmPlan = {
@@ -163,4 +164,35 @@ test('createDevTestCycleState resumes directly at Tester when Developers complet
     'developer'
   );
   assert.equal(explicitDevState.activeDevPackages.map((p) => p.id).join(','), 'dev-1');
+});
+
+test('routeReviewIssuesToState routes Tester issues referencing a production file to the targeting TestPackage with feedback', () => {
+  const state = createDevTestCycleState(basePlan, 'dev-org', new Set());
+  routeReviewIssuesToState(
+    {
+      approved: false,
+      summary: 'Missing negative path coverage',
+      simplicityAssessment: 'OK',
+      securityAndBulkificationAssessment: 'OK',
+      testAndMockingAssessment: 'Needs negative test',
+      issues: [
+        {
+          severity: 'major',
+          ownerRole: 'tester',
+          filePath: 'force-app/main/default/classes/AccountService.cls',
+          description: 'No negative test for null input',
+          recommendation: 'Add null-input test in AccountServiceTest',
+        },
+      ],
+    },
+    basePlan,
+    state
+  );
+
+  assert.equal(state.activeDevPackages.length, 0);
+  assert.equal(state.activeTestPackages.map((p) => p.id).join(','), 'test-1');
+  const fb = state.testFeedbackByPackage.get('test-1') ?? [];
+  assert.equal(fb.length, 1);
+  assert.ok(fb[0].includes('No negative test for null input'));
+  assert.ok(fb[0].includes('defectsForDeveloper'));
 });

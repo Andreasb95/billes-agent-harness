@@ -46,7 +46,7 @@ export function findOwningPackages(filePath: string, plan: SwarmPlan): OwningPac
   };
 }
 
-function routeReviewIssuesToState(
+export function routeReviewIssuesToState(
   verdict: ReviewVerdict,
   plan: SwarmPlan,
   state: DevTestCycleState
@@ -63,17 +63,31 @@ function routeReviewIssuesToState(
     const owners = findOwningPackages(issue.filePath, plan);
     if (issue.ownerRole === 'developer') {
       const explicit = issue.packageId ? plan.developerPackages.find((p) => p.id === issue.packageId) : undefined;
-      const target = explicit ?? owners.developerPackages[0];
+      const viaTestTarget =
+        owners.testPackages.length > 0
+          ? plan.developerPackages.find((p) => owners.testPackages[0].targetDeveloperPackages.includes(p.id))
+          : undefined;
+      const target = explicit ?? owners.developerPackages[0] ?? viaTestTarget ?? plan.developerPackages[0];
       if (target) {
         devRerunSet.add(target.id);
         devFeedback.set(target.id, [...(devFeedback.get(target.id) ?? []), msg]);
       }
     } else {
       const explicit = issue.packageId ? plan.testPackages.find((p) => p.id === issue.packageId) : undefined;
-      const target = explicit ?? owners.testPackages[0];
+      const viaDevTarget =
+        owners.developerPackages.length > 0
+          ? plan.testPackages.find((tp) =>
+              owners.developerPackages.some((dp) => tp.targetDeveloperPackages.includes(dp.id))
+            )
+          : undefined;
+      const target = explicit ?? owners.testPackages[0] ?? viaDevTarget ?? plan.testPackages[0];
       if (target) {
+        const scopedNote =
+          owners.developerPackages.length > 0 && owners.testPackages.length === 0
+            ? `${msg} (Note: only edit your assigned test files; if production code must change, report it in defectsForDeveloper.)`
+            : msg;
         testRerunSet.add(target.id);
-        testFeedback.set(target.id, [...(testFeedback.get(target.id) ?? []), msg]);
+        testFeedback.set(target.id, [...(testFeedback.get(target.id) ?? []), scopedNote]);
       }
     }
   }
@@ -86,6 +100,13 @@ function routeReviewIssuesToState(
   if (state.activeDevPackages.length === 0 && state.activeTestPackages.length === 0) {
     state.activeDevPackages = plan.developerPackages;
     state.activeTestPackages = plan.testPackages;
+    const summaryMsg = `[Reviewer changes requested] ${verdict.summary}`;
+    for (const dp of plan.developerPackages) {
+      devFeedback.set(dp.id, [...(devFeedback.get(dp.id) ?? []), summaryMsg]);
+    }
+    for (const tp of plan.testPackages) {
+      testFeedback.set(tp.id, [...(testFeedback.get(tp.id) ?? []), summaryMsg]);
+    }
   }
 
   state.devFeedbackByPackage = devFeedback;
