@@ -677,11 +677,20 @@ describe('Enterprise Salesforce SDD scalability', () => {
       await fs.mkdir(path.dirname(path.join(tmp, flowRel)), { recursive: true });
       await fs.writeFile(path.join(tmp, flowRel), '<Flow><status>Active</status></Flow>');
       const tracker = new Set<string>();
-      // Must attempt retrieve for the declarative .flow-meta.xml (hitting NamedOrgNotFoundError) rather than dropping it
-      await assert.rejects(
-        () => retrieveExistingFilesFromSharedSandbox(tmp, 'nonexistent-org', [flowRel], tracker),
-        /authentication error/i
-      );
+      // Must attempt retrieve for the declarative .flow-meta.xml rather than dropping it:
+      // throws NamedOrgNotFoundError when `sf` CLI is installed, or records warning/skippedNewOrMissing when `sf` is absent (CI).
+      let authErrorThrown = false;
+      let fallbackResult: Awaited<ReturnType<typeof retrieveExistingFilesFromSharedSandbox>> | undefined;
+      try {
+        fallbackResult = await retrieveExistingFilesFromSharedSandbox(tmp, 'nonexistent-org', [flowRel], tracker);
+      } catch (err: unknown) {
+        authErrorThrown = /authentication error/i.test(err instanceof Error ? err.message : String(err));
+        if (!authErrorThrown) throw err;
+      }
+      if (!authErrorThrown) {
+        assert.ok(fallbackResult?.skippedNewOrMissing.includes(flowRel));
+        assert.ok((fallbackResult?.warnings.length ?? 0) >= 1);
+      }
     } finally {
       await fs.rm(tmp, { recursive: true, force: true });
     }
