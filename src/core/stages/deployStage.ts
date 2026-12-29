@@ -34,9 +34,16 @@ export async function pushAndOpenPullRequest(
     adapter.workspaceRoot,
     branchInfo.featureBranch,
     `feat: ${brief.featureTitle}`,
-    allModifiedFiles
+    allModifiedFiles,
+    {
+      baseBranch: branchInfo.baseBranch,
+      syncBaseBranch: ctx.harnessConfig.git?.syncBaseBranch ?? 'merge',
+    }
   );
   emitText(`\n### 6. Git Branch Push & Pull Request\n${pushRes.message}\n`);
+  if (pushRes.baseSync?.conflict) {
+    emitText(`\n> [!WARNING]\n> **Base Branch Sync Conflict:** ${pushRes.baseSync.message}\n`);
+  }
 
   if (!pushRes.pushed) {
     return {};
@@ -58,7 +65,12 @@ export async function pushAndOpenPullRequest(
       `- **Post-Deploy / Destructive Flags (${handoffPack.postDeployFlags.length}):**\n${handoffPack.postDeployFlags.slice(0, 30).map((fl) => `  - [${fl.category}] \`${fl.filePath}\` — ${fl.actionRequired}`).join('\n')}${handoffPack.postDeployFlags.length > 30 ? `\n  - ... (+${handoffPack.postDeployFlags.length - 30} more in handoff pack)` : ''}\n`
     );
   }
-  const prBody = formatPrBodyWithinLimit(handoffPack.markdown, handoffPath);
+  const prBody = formatPrBodyWithinLimit(
+    pushRes.baseSync?.conflict
+      ? `> [!WARNING]\n> **Base Branch Sync Conflict:** ${pushRes.baseSync.message}\n\n${handoffPack.markdown}`
+      : handoffPack.markdown,
+    handoffPath
+  );
 
   const prRes = await createOrGetPullRequest(adapter.workspaceRoot, {
     headBranch: branchInfo.featureBranch,

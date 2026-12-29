@@ -10,7 +10,7 @@ import { IdeHostAdapter } from '../src/core/hostAdapter';
 import { loadSpecSession } from '../src/core/specStore';
 import { coordinateDeveloperWorktrees } from '../src/core/stages/coordinatorStage';
 import { createDevTestCycleState } from '../src/core/stages/devTestStage';
-import { getCurrentBranch } from '../src/tools/gitTools';
+import { commitAndPushBranch, createFeatureBranch, getCurrentBranch } from '../src/tools/gitTools';
 import { execGit } from '../src/utils/processRunner';
 
 async function initSfdxGitRepo(
@@ -1152,6 +1152,57 @@ describe('SDD Flow End-to-End Stress Suite', () => {
       else process.env.BILLES_SPECS_ROOT = prevSpecs;
       await repo.cleanup();
       await fs.rm(tmpSpecs, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it('Stress 7: Auto-fetches stale local main on branch creation and merges new origin/main commits before push', async () => {
+    const repo = await initSfdxGitRepo({ multiPackage: false, withBareRemote: true });
+    const teammateWs = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-teammate-'));
+    try {
+      // Teammate clones bare remote (main branch) and pushes a new commit to origin/main
+      await execGit(['clone', '-b', 'main', repo.remoteDir!, '.'], teammateWs);
+      await execGit(['config', 'user.email', 'teammate@example.com'], teammateWs);
+      await execGit(['config', 'user.name', 'Teammate'], teammateWs);
+      const teammateCls = path.join(teammateWs, 'force-app', 'main', 'default', 'classes', 'TeammateHelper.cls');
+      await fs.writeFile(teammateCls, 'public with sharing class TeammateHelper {}', 'utf-8');
+      await execGit(['add', '.'], teammateWs);
+      await execGit(['commit', '-m', 'feat: teammate helper on main'], teammateWs);
+      await execGit(['push', 'origin', 'main'], teammateWs);
+
+      // Local repo's main is behind origin/main; createFeatureBranch must auto-fetch and include TeammateHelper.cls
+      await createFeatureBranch(repo.ws, 'main', 'feat/SF-707-sync-test');
+      const teammateFileInFeature = await fs
+        .access(path.join(repo.ws, 'force-app', 'main', 'default', 'classes', 'TeammateHelper.cls'))
+        .then(() => true)
+        .catch(() => false);
+      assert.equal(teammateFileInFeature, true, 'New feature branch must include latest origin/main commits');
+
+      // While feature branch works on FeatureHelper.cls, teammate pushes ANOTHER commit to origin/main
+      const teammateCls2 = path.join(teammateWs, 'force-app', 'main', 'default', 'classes', 'TeammateHelper2.cls');
+      await fs.writeFile(teammateCls2, 'public with sharing class TeammateHelper2 {}', 'utf-8');
+      await execGit(['add', '.'], teammateWs);
+      await execGit(['commit', '-m', 'feat: teammate helper 2 on main'], teammateWs);
+      await execGit(['push', 'origin', 'main'], teammateWs);
+
+      const featureCls = 'force-app/main/default/classes/FeatureHelper.cls';
+      await fs.writeFile(path.join(repo.ws, featureCls), 'public with sharing class FeatureHelper {}', 'utf-8');
+
+      const pushRes = await commitAndPushBranch(
+        repo.ws,
+        'feat/SF-707-sync-test',
+        'feat: add FeatureHelper',
+        [featureCls],
+        { baseBranch: 'main', syncBaseBranch: 'merge' }
+      );
+      assert.equal(pushRes.pushed, true);
+      assert.equal(pushRes.baseSync?.synced, true);
+      assert.equal(pushRes.baseSync?.conflict, false);
+
+      // Feature branch now contains both FeatureHelper.cls and TeammateHelper2.cls
+      await fs.access(path.join(repo.ws, 'force-app', 'main', 'default', 'classes', 'TeammateHelper2.cls'));
+    } finally {
+      await fs.rm(teammateWs, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+      await repo.cleanup();
     }
   });
 });

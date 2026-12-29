@@ -224,10 +224,15 @@ export const DEFAULT_CONTEXT_ENGINEERING_CONFIG = {
   compactionThresholdRatio: 0.65,
 } as const;
 
+export const BaseBranchSyncModeSchema = z.enum(['merge', 'rebase', 'warn-only', 'off']);
+export type BaseBranchSyncMode = z.infer<typeof BaseBranchSyncModeSchema>;
+
 export const GitWorktreeConfigSchema = z.object({
   useWorktrees: z.boolean().default(false),
   worktreesDir: z.string().min(1).default('.harness/worktrees'),
   cleanupWorktreeOnComplete: z.boolean().default(true),
+  autoFetchBaseBranch: z.boolean().optional(),
+  syncBaseBranch: BaseBranchSyncModeSchema.optional(),
 });
 
 export const DEFAULT_GIT_WORKTREE_CONFIG = {

@@ -15,6 +15,23 @@ export interface GitPushResult {
   pushed: boolean;
   branch: string;
   message: string;
+  baseSync?: BaseBranchFeatureSyncResult;
+}
+
+export interface BaseBranchSyncResult {
+  fetched: boolean;
+  updatedLocal: boolean;
+  startRef: string;
+  note?: string;
+}
+
+export interface BaseBranchFeatureSyncResult {
+  synced: boolean;
+  upToDate: boolean;
+  conflict: boolean;
+  conflictFiles?: string[];
+  targetRef?: string;
+  message: string;
 }
 
 export interface PullRequestResult {
@@ -122,10 +139,241 @@ export async function resolveUniqueBranchName(
   return `${trimmed}-${Date.now()}`;
 }
 
+/**
+ * Fetches `origin/<baseBranch>` (fail-soft when offline/no remote) and fast-forwards
+ * the local `<baseBranch>` ref when strictly behind, returning the freshest `startRef`
+ * so new feature branches and worktrees start up-to-date with `origin`.
+ */
+export async function syncBaseBranchWithOrigin(
+  workspaceRoot: string,
+  baseBranch: string
+): Promise<BaseBranchSyncResult> {
+  const normalizedBase = baseBranch.replace(/^remotes\//, '').replace(/^origin\//, '');
+  const remotesRes = await execGit(['remote'], workspaceRoot);
+  const hasOrigin = remotesRes.stdout
+    .split(/\r?\n/)
+    .map((r) => r.trim())
+    .includes('origin');
+
+  if (!hasOrigin) {
+    return { fetched: false, updatedLocal: false, startRef: baseBranch };
+  }
+
+  const fetchRes = await execGit(['fetch', 'origin', normalizedBase], workspaceRoot, 20_000).catch(() => ({
+    exitCode: 1,
+    stdout: '',
+    stderr: '',
+  }));
+  const fetched = fetchRes.exitCode === 0;
+
+  const remoteRef = `refs/remotes/origin/${normalizedBase}`;
+  const remoteShaRes = await execGit(['rev-parse', '--verify', remoteRef], workspaceRoot);
+  if (remoteShaRes.exitCode !== 0) {
+    return { fetched, updatedLocal: false, startRef: baseBranch };
+  }
+  const remoteSha = remoteShaRes.stdout.trim();
+
+  const localRef = `refs/heads/${normalizedBase}`;
+  const localShaRes = await execGit(['rev-parse', '--verify', localRef], workspaceRoot);
+  if (localShaRes.exitCode !== 0) {
+    return { fetched, updatedLocal: false, startRef: `origin/${normalizedBase}` };
+  }
+  const localSha = localShaRes.stdout.trim();
+
+  if (localSha === remoteSha) {
+    return { fetched, updatedLocal: false, startRef: normalizedBase };
+  }
+
+  const behindCheck = await execGit(['merge-base', '--is-ancestor', localRef, remoteRef], workspaceRoot);
+  if (behindCheck.exitCode === 0) {
+    const current = await getCurrentBranch(workspaceRoot);
+    if (current !== normalizedBase) {
+      const upd = await execGit(['update-ref', localRef, remoteSha, localSha], workspaceRoot);
+      if (upd.exitCode === 0) {
+        return {
+          fetched,
+          updatedLocal: true,
+          startRef: normalizedBase,
+          note: `Fast-forwarded local "${normalizedBase}" to origin/${normalizedBase}.`,
+        };
+      }
+    } else {
+      const statusRes = await execGit(['status', '--porcelain'], workspaceRoot);
+      if (!statusRes.stdout.trim()) {
+        const ffRes = await execGit(['merge', '--ff-only', `origin/${normalizedBase}`], workspaceRoot);
+        if (ffRes.exitCode === 0) {
+          return {
+            fetched,
+            updatedLocal: true,
+            startRef: normalizedBase,
+            note: `Fast-forwarded checked-out "${normalizedBase}" to origin/${normalizedBase}.`,
+          };
+        }
+      }
+    }
+    return {
+      fetched,
+      updatedLocal: false,
+      startRef: `origin/${normalizedBase}`,
+      note: `Local "${normalizedBase}" was behind; branching from origin/${normalizedBase}.`,
+    };
+  }
+
+  return {
+    fetched,
+    updatedLocal: false,
+    startRef: normalizedBase,
+    note: `Local "${normalizedBase}" has unpushed/diverged commits vs origin/${normalizedBase}; keeping local "${normalizedBase}".`,
+  };
+}
+
+/**
+ * Syncs the current feature branch against the latest `origin/<baseBranch>` (or local `<baseBranch>`)
+ * using `merge` (default, with Salesforce additive XML conflict auto-resolution), `rebase`, or `warn-only`.
+ */
+export async function syncFeatureBranchWithBase(
+  workspaceRoot: string,
+  baseBranch: string,
+  mode: 'merge' | 'rebase' | 'warn-only' | 'off' = 'merge'
+): Promise<BaseBranchFeatureSyncResult> {
+  if (mode === 'off') {
+    return { synced: false, upToDate: true, conflict: false, message: 'Base branch sync disabled.' };
+  }
+
+  const normalizedBase = baseBranch.replace(/^remotes\//, '').replace(/^origin\//, '');
+  const remotesRes = await execGit(['remote'], workspaceRoot);
+  const hasOrigin = remotesRes.stdout
+    .split(/\r?\n/)
+    .map((r) => r.trim())
+    .includes('origin');
+
+  if (hasOrigin) {
+    await execGit(['fetch', 'origin', normalizedBase], workspaceRoot, 20_000).catch(() => ({
+      exitCode: 1,
+      stdout: '',
+      stderr: '',
+    }));
+  }
+
+  let targetRef = normalizedBase;
+  const remoteVerify = await execGit(['rev-parse', '--verify', `refs/remotes/origin/${normalizedBase}`], workspaceRoot);
+  if (remoteVerify.exitCode === 0) {
+    targetRef = `origin/${normalizedBase}`;
+  } else {
+    const localVerify = await execGit(['rev-parse', '--verify', `refs/heads/${normalizedBase}`], workspaceRoot);
+    if (localVerify.exitCode !== 0) {
+      return {
+        synced: false,
+        upToDate: true,
+        conflict: false,
+        message: `Skipped base sync: "${baseBranch}" not found locally or on origin.`,
+      };
+    }
+  }
+
+  const ancestorRes = await execGit(['merge-base', '--is-ancestor', targetRef, 'HEAD'], workspaceRoot);
+  if (ancestorRes.exitCode === 0) {
+    return {
+      synced: false,
+      upToDate: true,
+      conflict: false,
+      targetRef,
+      message: `Branch is already up to date with ${targetRef}.`,
+    };
+  }
+
+  if (mode === 'warn-only') {
+    return {
+      synced: false,
+      upToDate: false,
+      conflict: false,
+      targetRef,
+      message: `Warning: current branch is behind ${targetRef} (syncBaseBranch=warn-only).`,
+    };
+  }
+
+  if (mode === 'rebase') {
+    const rebaseRes = await execGit(['rebase', targetRef], workspaceRoot, 60_000);
+    if (rebaseRes.exitCode === 0) {
+      return {
+        synced: true,
+        upToDate: false,
+        conflict: false,
+        targetRef,
+        message: `Rebased feature branch onto latest ${targetRef}.`,
+      };
+    }
+    const unmerged = await execGit(['diff', '--name-only', '--diff-filter=U'], workspaceRoot);
+    const conflictFiles = unmerged.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    await execGit(['rebase', '--abort'], workspaceRoot).catch(() => {});
+    return {
+      synced: false,
+      upToDate: false,
+      conflict: true,
+      conflictFiles,
+      targetRef,
+      message: `Rebase conflict against ${targetRef}${conflictFiles.length ? ` in: ${conflictFiles.join(', ')}` : ''}; aborted rebase to keep branch intact.`,
+    };
+  }
+
+  // mode === 'merge'
+  const mergeRes = await execGit(['merge', '--no-edit', targetRef], workspaceRoot, 60_000);
+  if (mergeRes.exitCode === 0) {
+    return {
+      synced: true,
+      upToDate: false,
+      conflict: false,
+      targetRef,
+      message: `Merged latest ${targetRef} into feature branch.`,
+    };
+  }
+
+  const unmerged = await execGit(['diff', '--name-only', '--diff-filter=U'], workspaceRoot);
+  const conflictFiles = unmerged.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+
+  if (conflictFiles.length > 0 && conflictFiles.every((f) => f.toLowerCase().endsWith('.xml'))) {
+    let allResolved = true;
+    for (const rel of conflictFiles) {
+      const full = path.resolve(workspaceRoot, rel);
+      const raw = await fs.readFile(full, 'utf-8').catch(() => '');
+      const resolved = tryResolveSalesforceXmlMergeConflict(raw);
+      if (resolved === undefined) {
+        allResolved = false;
+        break;
+      }
+      await fs.writeFile(full, resolved, 'utf-8');
+    }
+    if (allResolved) {
+      await execGit(['add', '--', ...conflictFiles], workspaceRoot);
+      const commitMerge = await execGit(['commit', '--no-edit'], workspaceRoot);
+      if (commitMerge.exitCode === 0) {
+        return {
+          synced: true,
+          upToDate: false,
+          conflict: false,
+          targetRef,
+          message: `Merged latest ${targetRef} (auto-resolved additive Salesforce XML conflicts in ${conflictFiles.join(', ')}).`,
+        };
+      }
+    }
+  }
+
+  await execGit(['merge', '--abort'], workspaceRoot).catch(() => {});
+  return {
+    synced: false,
+    upToDate: false,
+    conflict: true,
+    conflictFiles,
+    targetRef,
+    message: `Merge conflict against ${targetRef}${conflictFiles.length ? ` in: ${conflictFiles.join(', ')}` : ''}; aborted merge to preserve feature branch.`,
+  };
+}
+
 export async function createFeatureBranch(
   workspaceRoot: string,
   baseBranch: string,
-  newBranch: string
+  newBranch: string,
+  options?: { autoFetch?: boolean }
 ): Promise<void> {
   if (!BRANCH_NAME_REGEX.test(baseBranch) || baseBranch.includes('..')) {
     throw new Error(`Invalid base branch name: "${baseBranch}".`);
@@ -149,11 +397,22 @@ export async function createFeatureBranch(
     return;
   }
 
+  let startRef = baseBranch;
+  if (options?.autoFetch !== false) {
+    const sync = await syncBaseBranchWithOrigin(workspaceRoot, baseBranch);
+    startRef = sync.startRef;
+  }
+
   const localBase = await execGit(['rev-parse', '--verify', `refs/heads/${baseBranch}`], workspaceRoot);
-  if (localBase.exitCode === 0) {
+  if (localBase.exitCode === 0 && startRef === baseBranch) {
     const checkoutBase = await execGit(['checkout', baseBranch], workspaceRoot);
     if (checkoutBase.exitCode !== 0) {
       throw new Error(`Failed to check out base branch "${baseBranch}": ${checkoutBase.stderr || checkoutBase.stdout}`);
+    }
+  } else if (startRef !== baseBranch) {
+    const checkoutStart = await execGit(['checkout', startRef], workspaceRoot);
+    if (checkoutStart.exitCode !== 0) {
+      throw new Error(`Failed to check out base ref "${startRef}": ${checkoutStart.stderr || checkoutStart.stdout}`);
     }
   } else {
     const remoteBase = await execGit(['rev-parse', '--verify', `refs/remotes/origin/${baseBranch}`], workspaceRoot);
@@ -358,6 +617,7 @@ export async function createGitWorktree(
     baseBranch: string;
     featureBranch?: string;
     detach?: boolean;
+    autoFetch?: boolean;
   }
 ): Promise<{ worktreePath: string; branch?: string }> {
   const { baseBranch, featureBranch, detach } = options;
@@ -385,7 +645,11 @@ export async function createGitWorktree(
 
   let baseRef = baseBranch;
   const normalizedBase = baseBranch.replace(/^remotes\//, '');
-  const localBase = await execGit(['rev-parse', '--verify', `refs/heads/${normalizedBase}`], workspaceRoot);
+  if (options.autoFetch !== false && !options.detach && normalizedBase !== 'HEAD') {
+    const sync = await syncBaseBranchWithOrigin(workspaceRoot, normalizedBase);
+    baseRef = sync.startRef;
+  }
+  const localBase = await execGit(['rev-parse', '--verify', baseRef], workspaceRoot);
   if (localBase.exitCode !== 0) {
     const directRef = await execGit(['rev-parse', '--verify', normalizedBase], workspaceRoot);
     if (directRef.exitCode === 0) {
@@ -507,7 +771,11 @@ export async function commitAndPushBranch(
   workspaceRoot: string,
   branchName: string,
   commitMessage: string,
-  filesToStage: string[]
+  filesToStage: string[],
+  options?: {
+    baseBranch?: string;
+    syncBaseBranch?: 'merge' | 'rebase' | 'warn-only' | 'off';
+  }
 ): Promise<GitPushResult> {
   let rawTargets: string[];
   if (filesToStage.length > 0) {
@@ -581,6 +849,15 @@ export async function commitAndPushBranch(
     };
   }
 
+  let baseSync: BaseBranchFeatureSyncResult | undefined;
+  if (options?.baseBranch && options.syncBaseBranch !== 'off') {
+    baseSync = await syncFeatureBranchWithBase(
+      workspaceRoot,
+      options.baseBranch,
+      options.syncBaseBranch ?? 'merge'
+    );
+  }
+
   const currentBranch = await getCurrentBranch(workspaceRoot);
   const pushRefspec =
     !currentBranch || currentBranch === 'HEAD' || currentBranch !== branchName
@@ -593,15 +870,22 @@ export async function commitAndPushBranch(
       committed,
       pushed: false,
       branch: branchName,
+      ...(baseSync ? { baseSync } : {}),
       message: `Committed locally on "${branchName}", but git push failed: ${pushRes.stderr || pushRes.stdout}`,
     };
   }
 
+  const syncSuffix = baseSync?.synced
+    ? ` (${baseSync.message})`
+    : baseSync?.conflict
+      ? ` (WARNING: ${baseSync.message})`
+      : '';
   return {
     committed,
     pushed: true,
     branch: branchName,
-    message: `Committed and pushed branch "${branchName}" to origin.`,
+    ...(baseSync ? { baseSync } : {}),
+    message: `Committed and pushed branch "${branchName}" to origin.${syncSuffix}`,
   };
 }
 
