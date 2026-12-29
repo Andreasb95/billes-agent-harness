@@ -12,7 +12,12 @@ import { toSchemaJson } from '../../utils/processRunner';
 import { wrapUntrustedExternalContent } from '../../utils/untrustedContent';
 import { resolveAgentFile } from '../agentAssets';
 import { preloadRoleSkills } from '../skillLoader';
-import { findCheckpointForTarget, restoreStepCheckpoint } from '../checkpointStore';
+import {
+  CheckpointFailureEntry,
+  findCheckpointForTarget,
+  loadCheckpointFailures,
+  restoreStepCheckpoint,
+} from '../checkpointStore';
 import { buildCodebaseFingerprint } from '../codebaseFingerprint';
 import { estimateTokens } from '../contextWindow';
 import { ChatMessage, CompletionMeta, GateMeta, IdeHostAdapter, ReviewGateResult, ToolDefinition } from '../hostAdapter';
@@ -51,6 +56,7 @@ export interface PipelineContext {
   skillIndex: string;
   attachedSection: string;
   projectFingerprint?: string;
+  resumeFailureContext?: string;
   emitText: (markdown: string) => void;
 }
 
@@ -405,6 +411,55 @@ export function createRoutedAdapter(
   return wrapped;
 }
 
+function buildResumeFailureContext(
+  priorSession: SpecSession | undefined,
+  priorFailures: CheckpointFailureEntry[]
+): string | undefined {
+  if (!priorSession) {
+    return undefined;
+  }
+  const sections: string[] = [];
+  const lastErr = priorSession.lastError?.trim();
+  if (lastErr) {
+    const truncatedErr = lastErr.length > 1500 ? `${lastErr.slice(0, 1500)}... [truncated]` : lastErr;
+    sections.push(`Previous Run Error (stage "${priorSession.currentStage}"):\n${truncatedErr}`);
+  }
+  if (priorFailures.length > 0) {
+    const recent = priorFailures.slice(-5).map((f) => {
+      const filesPart = f.files.length > 0 ? ` [${f.files.join(', ')}]` : '';
+      return `- [${f.source}/${f.code}]${filesPart}: ${f.message.slice(0, 400)}`;
+    });
+    sections.push(`Recent Gate / Preflight Failures:\n${recent.join('\n')}`);
+  }
+  const blockedHandovers = (priorSession.developerHandovers ?? []).filter(
+    (h) => h.status === 'blocked' || h.blockers.length > 0
+  );
+  if (blockedHandovers.length > 0) {
+    const blockerLines = blockedHandovers.slice(0, 5).map((h) => {
+      const items = h.blockers.map((b) => `${b.id} (${b.category}): ${b.question}`).join('; ');
+      return `- Developer ${h.packageId}: ${items || h.summary}`;
+    });
+    sections.push(`Prior Developer Blockers:\n${blockerLines.join('\n')}`);
+  }
+  const failedReports = (priorSession.testerReports ?? []).filter(
+    (r) => !r.passed || r.defectsForDeveloper.length > 0
+  );
+  if (failedReports.length > 0) {
+    const testLines = failedReports.slice(0, 5).map((r) => {
+      const defects = r.defectsForDeveloper
+        .slice(0, 4)
+        .map((d) => `${d.filePath}: ${d.reason}`)
+        .join('; ');
+      return `- Tester ${r.packageId}: ${defects || r.testsSummary}`;
+    });
+    sections.push(`Prior Test Failures / Defects:\n${testLines.join('\n')}`);
+  }
+  if (sections.length === 0) {
+    return undefined;
+  }
+  return sections.join('\n\n');
+}
+
 /**
  * Initializes or resumes a SpecSession and builds the shared PipelineContext.
  */
@@ -441,6 +496,11 @@ export async function initPipelineContext(
   const attachedFiles = opts.attachedFiles?.length
     ? opts.attachedFiles
     : existingSession?.attachedFiles ?? [];
+
+  const priorFailures = existingSession
+    ? await loadCheckpointFailures(adapter.workspaceRoot, existingSession.id).catch(() => [])
+    : [];
+  const resumeFailureContext = buildResumeFailureContext(existingSession, priorFailures);
 
   const now = new Date().toISOString();
   const session: SpecSession = existingSession
@@ -482,6 +542,11 @@ export async function initPipelineContext(
     adapter.streamText(
       `${existingSession.transcript}\n---\n**Resuming \`${session.id}\` from stage \`${session.currentStage}\`...**\n\n`
     );
+    if (resumeFailureContext) {
+      adapter.streamText(
+        `> **Resume Failure Context:** Loaded prior failure diagnostics for the resumed stage.\n\n`
+      );
+    }
   } else {
     adapter.reportProgress(`Initializing "${session.featureTitle}"...`);
   }
@@ -537,6 +602,7 @@ export async function initPipelineContext(
     skillIndex: skills.map((s) => `- ${s.name}: ${compactSkillDescription(s.description)}`).join('\n'),
     attachedSection: formatAttachedFilesSection(attachedFiles),
     projectFingerprint: fingerprint.promptSection || undefined,
+    resumeFailureContext,
     emitText,
   };
 

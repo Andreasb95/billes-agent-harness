@@ -1675,3 +1675,110 @@ test('single-call Architect blocker resolution, non-escalating JSON retry, and c
     );
   });
 });
+
+test('resuming a failed spec preserves lastError and checkpoint failures for Developer and Tester', async () => {
+  const { initPipelineContext } = await import('../src/core/stages/pipelineHelpers');
+  const { createDevTestCycleState } = await import('../src/core/stages/devTestStage');
+  const { recordCheckpointFailures } = await import('../src/core/checkpointStore');
+
+  await withTempDir('billes-resume-failure-', async (ws) => {
+    const specId = 'spec-failed-resume-test';
+    const plan: SwarmPlan = {
+      architectureSummary: 'Consent service',
+      complexity: 'medium',
+      complexityRationale: 'Standard Apex',
+      detectedMockingPattern: 'StubProvider',
+      suggestedBranchName: 'feat/consent',
+      existingFilesToRetrieve: [],
+      developerPackages: [
+        {
+          id: 'wp-1',
+          specialty: 'apex-backend',
+          title: 'Consent Service',
+          instructions: 'Implement ConsentService',
+          requiredSkills: [],
+          allowedFiles: ['force-app/main/default/classes/ConsentService.cls'],
+          dependsOn: [],
+        },
+      ],
+      testPackages: [
+        {
+          id: 'tp-1',
+          title: 'Verify Consent Service',
+          instructions: 'Test ConsentService',
+          targetDeveloperPackages: ['wp-1'],
+          testClassNames: ['ConsentServiceTest'],
+          allowedFiles: ['force-app/main/default/classes/ConsentServiceTest.cls'],
+        },
+      ],
+    };
+
+    const failedSession: SpecSession = {
+      id: specId,
+      flowMode: 'sdd',
+      featureTitle: 'Consent Fix',
+      featureRequest: 'Fix consent upsert',
+      attachedFiles: [],
+      status: 'failed',
+      currentStage: 'development-and-test',
+      lastError: 'Apex compile error: Variable does not exist: Quote_Number__c',
+      plan,
+      briefApproved: true,
+      planApproved: true,
+      testerReports: [
+        {
+          packageId: 'tp-1',
+          passed: false,
+          testsSummary: 'ConsentServiceTest failed assertion on null quoteNumber',
+          testClassesCreatedOrUpdated: ['force-app/main/default/classes/ConsentServiceTest.cls'],
+          cliValidationExecuted: true,
+          mockingPatternUsed: 'StubProvider',
+          defectsForDeveloper: [
+            {
+              filePath: 'force-app/main/default/classes/ConsentService.cls',
+              reason: 'Missing null guard for quoteNumber',
+            },
+          ],
+          acceptanceCriteriaCoverage: [],
+        },
+      ],
+      transcript: 'Previous run log',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+
+    await saveSpecSession(ws, failedSession);
+    await recordCheckpointFailures(ws, specId, [
+      {
+        source: 'test_gate',
+        code: 'ASSERT_FAIL',
+        message: 'ConsentServiceTest.testMissingQuote failed',
+        files: ['force-app/main/default/classes/ConsentServiceTest.cls'],
+      },
+    ]);
+
+    const { ctx } = await initPipelineContext('', {
+      workspaceRoot: ws,
+      streamText: () => {},
+      reportProgress: () => {},
+      requestApproval: async () => true,
+      promptInput: async () => '',
+      generateCompletion: async () => '{}',
+    }, {
+      flowMode: 'sdd',
+      initialStage: 'business-developer',
+      resumeSpecId: specId,
+    });
+
+    assert.ok(ctx.resumeFailureContext, 'resumeFailureContext must be populated');
+    assert.match(ctx.resumeFailureContext!, /Quote_Number__c/);
+    assert.match(ctx.resumeFailureContext!, /ConsentServiceTest\.testMissingQuote failed/);
+    assert.match(ctx.resumeFailureContext!, /Missing null guard for quoteNumber/);
+
+    const state = createDevTestCycleState(plan, undefined, new Set(), ctx.session, ctx.resumeFailureContext);
+    assert.ok((state.devFeedbackByPackage.get('wp-1')?.length ?? 0) > 0);
+    assert.ok((state.testFeedbackByPackage.get('tp-1')?.length ?? 0) > 0);
+    assert.match(state.devFeedbackByPackage.get('wp-1')![0], /Quote_Number__c/);
+    assert.match(state.testFeedbackByPackage.get('tp-1')![0], /ConsentServiceTest\.testMissingQuote failed/);
+  });
+});

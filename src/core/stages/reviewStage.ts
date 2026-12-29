@@ -459,6 +459,9 @@ export async function runReviewerRoundLoop(
             `DETECTED CODEBASE MOCKING PATTERN: ${plan.detectedMockingPattern}`,
             `MODIFIED / CREATED FILES:\n${currentModifiedFiles.map((f) => `- ${f}`).join('\n')}`,
             qualitySection,
+            reviewCycle === 1 && ctx.resumeFailureContext
+              ? `PREVIOUS RUN FAILURE CONTEXT (address this root cause on resume):\n${ctx.resumeFailureContext}`
+              : '',
             'Use git_diff (or read_project_file with startLine/endLine for specific sections) and run_quality_tool (if configured) to inspect changes without duplicating full-file reads.',
             `Respond EXCLUSIVELY with valid JSON matching ReviewVerdict:\n${reviewJsonSchema}`,
           ]

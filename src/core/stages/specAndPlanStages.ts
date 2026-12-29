@@ -81,6 +81,9 @@ export async function runBusinessDeveloperStage(
         `Respond EXCLUSIVELY with valid JSON matching this schema:\n${briefJsonSchema}`,
         `FEATURE REQUEST:\n${effectiveRequest}`,
         attachedSection,
+        ctx.resumeFailureContext
+          ? `PREVIOUS RUN FAILURE CONTEXT (address this root cause on resume):\n${ctx.resumeFailureContext}`
+          : '',
       ]
         .filter(Boolean)
         .join('\n\n'),
@@ -248,6 +251,9 @@ export async function runArchitectStage(
         `Respond EXCLUSIVELY with valid JSON matching this schema:\n${swarmPlanJsonSchema}`,
         `ARCHITECT BRIEF:\n${JSON.stringify(brief)}`,
         blastRadiusSection,
+        ctx.resumeFailureContext
+          ? `PREVIOUS RUN FAILURE CONTEXT (address this root cause on resume):\n${ctx.resumeFailureContext}`
+          : '',
       ]
         .filter(Boolean)
         .join('\n\n'),

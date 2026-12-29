@@ -154,7 +154,13 @@ export async function runHarnessPipeline(
     }).catch(() => {});
 
     // Stage 4 & 5: Developer Swarm <-> Tester Handover & Validation Loop
-    const devTestState = createDevTestCycleState(plan, branchInfo.devOrg, branchInfo.retrievedFiles, session);
+    const devTestState = createDevTestCycleState(
+      plan,
+      branchInfo.devOrg,
+      branchInfo.retrievedFiles,
+      session,
+      ctx.resumeFailureContext
+    );
     if (resumePackageId) {
       if (resumePackageId === 'tester') {
         devTestState.activeDevPackages = [];

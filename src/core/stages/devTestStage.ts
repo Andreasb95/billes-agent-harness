@@ -52,13 +52,34 @@ export function createDevTestCycleState(
   plan: SwarmPlan,
   devOrg: string | undefined,
   retrievedFiles: Set<string>,
-  session?: SpecSession
+  session?: SpecSession,
+  resumeFailureContext?: string
 ): DevTestCycleState {
   const workedFilesByPackage = new Map<string, Set<string>>();
   for (const [pkgId, files] of Object.entries(session?.workedFilesByPackage ?? {})) {
     workedFilesByPackage.set(pkgId, new Set(files));
   }
   const developerSummaries = new Map<string, string>(Object.entries(session?.developerSummaries ?? {}));
+  const devFeedbackByPackage = new Map<string, string[]>();
+  const testFeedbackByPackage = new Map<string, string[]>();
+
+  if (resumeFailureContext) {
+    const resumeBanner = `PREVIOUS RUN FAILURE CONTEXT (address this root cause on resume):\n${resumeFailureContext}`;
+    for (const pkg of plan.developerPackages) {
+      const handover = (session?.developerHandovers ?? []).find((h) => h.packageId === pkg.id);
+      const handoverNote =
+        handover && (handover.status === 'blocked' || handover.blockers.length > 0)
+          ? `Prior blocker on ${pkg.id}: ${handover.blockers.map((b) => b.question).join('; ') || handover.summary}`
+          : undefined;
+      devFeedbackByPackage.set(pkg.id, [resumeBanner, ...(handoverNote ? [handoverNote] : [])]);
+    }
+    for (const tp of plan.testPackages) {
+      const report = (session?.testerReports ?? []).find((r) => r.packageId === tp.id);
+      const reportNote =
+        report && !report.passed ? `Prior test failure on ${tp.id}: ${report.testsSummary}` : undefined;
+      testFeedbackByPackage.set(tp.id, [resumeBanner, ...(reportNote ? [reportNote] : [])]);
+    }
+  }
 
   return {
     devOrg,
@@ -70,8 +91,8 @@ export function createDevTestCycleState(
     developerWorkedFilesByPackage: workedFilesByPackage,
     activeDevPackages: plan.developerPackages,
     activeTestPackages: plan.testPackages,
-    devFeedbackByPackage: new Map<string, string[]>(),
-    testFeedbackByPackage: new Map<string, string[]>(),
+    devFeedbackByPackage,
+    testFeedbackByPackage,
     latestTesterReports: session?.testerReports ?? [],
     latestValidationResult: undefined,
   };
@@ -720,6 +741,14 @@ export async function runDevTestValidationCycle(
         plan.testPackages = synthesized;
         session.plan = plan;
         state.activeTestPackages = synthesized;
+        if (ctx.resumeFailureContext) {
+          const resumeBanner = `PREVIOUS RUN FAILURE CONTEXT (address this root cause on resume):\n${ctx.resumeFailureContext}`;
+          for (const tp of synthesized) {
+            if (!state.testFeedbackByPackage.has(tp.id)) {
+              state.testFeedbackByPackage.set(tp.id, [resumeBanner]);
+            }
+          }
+        }
         await persistSession(adapter, session);
       }
     }

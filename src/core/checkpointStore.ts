@@ -68,6 +68,23 @@ export async function recordCheckpointFailures(
   await fs.writeFile(failuresPath, JSON.stringify([...existing, ...normalized], null, 2), 'utf-8');
 }
 
+/**
+ * Loads previously recorded checkpoint failures for a spec (empty array if none).
+ */
+export async function loadCheckpointFailures(
+  workspaceRoot: string,
+  specId: string
+): Promise<CheckpointFailureEntry[]> {
+  const failuresPath = path.join(getCheckpointsDir(workspaceRoot, specId), 'failures.json');
+  try {
+    const raw = await fs.readFile(failuresPath, 'utf-8');
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as CheckpointFailureEntry[]) : [];
+  } catch {
+    return [];
+  }
+}
+
 function collectCandidateFiles(session: SpecSession, extraFiles: string[] = []): string[] {
   const files = new Set<string>(extraFiles);
   for (const f of session.retrievedFiles ?? []) files.add(f);
