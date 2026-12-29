@@ -176,13 +176,17 @@ describe('spec-to-pr autonomous mode', () => {
   });
 
   it('enforces maxRunCostUsd circuit breaker', () => {
+    // AI credits alone do not equate 1:1 to USD ($0.04/credit fallback when tokens=0, or token-based when tokens>0)
     assert.doesNotThrow(() => {
-      assertRunCostWithinBudget(makeUsage({ totalAiCredits: 2.5 }), 5.0);
+      assertRunCostWithinBudget(makeUsage({ totalAiCredits: 10, totalInputTokens: 50_000, totalOutputTokens: 5_000 }), 5.0);
+    });
+    assert.doesNotThrow(() => {
+      assertRunCostWithinBudget(makeUsage({ totalAiCredits: 50, totalInputTokens: 0, totalOutputTokens: 0 }), 5.0);
     });
 
     assert.throws(
       () => {
-        assertRunCostWithinBudget(makeUsage({ totalAiCredits: 5.01 }), 5.0);
+        assertRunCostWithinBudget(makeUsage({ totalAiCredits: 130, totalInputTokens: 0, totalOutputTokens: 0 }), 5.0);
       },
       (err: unknown) => err instanceof CircuitBreakerError && err.breaker === 'MAX_RUN_COST'
     );

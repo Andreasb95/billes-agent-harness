@@ -132,20 +132,27 @@ export function evaluatePlanGuardrails(
   };
 }
 
+const COPILOT_USD_PER_AI_CREDIT = 0.04;
+
 /**
  * Estimates run cost in USD from WorkflowUsageSummary.
- * Uses reported `totalAiCredits` when > 0, or a conservative token-based fallback estimate.
+ * Computes token-based USD cost when token telemetry is present (so AI credits are
+ * never conflated 1:1 with USD), falling back to `$0.04 / AI credit` only when token
+ * counts are unavailable.
  */
 export function estimateRunCostUsd(summary: WorkflowUsageSummary): number {
-  if (summary.totalAiCredits > 0) {
-    return summary.totalAiCredits;
-  }
   const uncachedInput = Math.max(0, summary.totalInputTokens - summary.totalCacheReadTokens);
-  // Conservative blended estimate ($3 / 1M uncached input, $0.30 / 1M cached, $15 / 1M output)
-  return (
-    (uncachedInput * 3 + summary.totalCacheReadTokens * 0.3 + summary.totalOutputTokens * 15) /
-    1_000_000
-  );
+  if (summary.totalInputTokens > 0 || summary.totalOutputTokens > 0) {
+    // Conservative blended estimate ($3 / 1M uncached input, $0.30 / 1M cached, $15 / 1M output)
+    return (
+      (uncachedInput * 3 + summary.totalCacheReadTokens * 0.3 + summary.totalOutputTokens * 15) /
+      1_000_000
+    );
+  }
+  if (summary.totalAiCredits > 0) {
+    return summary.totalAiCredits * COPILOT_USD_PER_AI_CREDIT;
+  }
+  return 0;
 }
 
 /**
