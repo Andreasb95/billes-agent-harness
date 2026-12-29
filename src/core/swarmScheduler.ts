@@ -728,7 +728,7 @@ async function runSingleDeveloperPackage(params: {
 
   const feedbackSection =
     feedbackList.length > 0
-      ? `### FAILURES / REVIEW FEEDBACK TO FIX\n${feedbackList.map((f) => `- ${f}`).join('\n')}`
+      ? `### FAILURES / REVIEW FEEDBACK TO FIX\n${feedbackList.map((f) => `- ${f}`).join('\n')}\n- IMPORTANT: If a test failure is reported above, read the failing test class with read_project_file first to see the exact assertion/setup, fix the root cause in your code, and verify with sf_cli validate_with_tests before returning.`
       : '';
 
   const hasSiblingMetadata = plan.developerPackages.some(
@@ -920,6 +920,11 @@ export async function runDeveloperSwarm(
           }
           for (const f of options.createdFiles ?? []) {
             extraSeedFiles.push({ sourceRoot: adapter.workspaceRoot, relPath: f });
+          }
+          for (const tp of plan.testPackages) {
+            for (const f of tp.allowedFiles) {
+              extraSeedFiles.push({ sourceRoot: adapter.workspaceRoot, relPath: f });
+            }
           }
           for (const depId of pkg.dependsOn) {
             const depOut = completedWorktreeOutputs.get(depId);

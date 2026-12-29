@@ -801,6 +801,15 @@ export async function runDevTestValidationCycle(
         autoFormat: harnessConfig.formatting?.autoFormat ?? true,
         maxLineLength: harnessConfig.formatting?.maxLineLength ?? 120,
       });
+      for (const tf of testerFiles) {
+        const exists = await fs
+          .stat(path.resolve(adapter.workspaceRoot, tf))
+          .then((s) => s.isFile())
+          .catch(() => false);
+        if (exists) {
+          state.createdFiles.add(tf);
+        }
+      }
       syncCycleStateToSession(state, session);
       await persistSession(adapter, session);
       for (const tp of state.activeTestPackages) {
