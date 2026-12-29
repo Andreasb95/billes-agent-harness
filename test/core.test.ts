@@ -1074,6 +1074,9 @@ test('Async post-run evaluation: collects friction, runs read-only evaluation ag
 
 test('applySkillProposal creates new skill and updates existing skill on accept', async () => {
   const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-harness-skill-apply-'));
+  const targetWorkspace = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-target-ws-'));
+  const prevAgentRoot = process.env.BILLES_AGENT_ROOT;
+  process.env.BILLES_AGENT_ROOT = path.join(tmpRoot, '.agent');
   try {
     const [createdProposal] = await addImprovementProposals(tmpRoot, [
       {
@@ -1157,11 +1160,36 @@ test('applySkillProposal creates new skill and updates existing skill on accept'
       assert.equal(patchJson.appliedSkill?.actionApplied, 'created');
       const diskContent = await fs.readFile(path.join(tmpRoot, '.agent', 'skills', 'soql-user-mode', 'SKILL.md'), 'utf-8');
       assert.match(diskContent, /WITH USER_MODE/);
+
+      // Verify applying a skill for a separate target workspace writes to harness agent root, not targetWorkspace
+      const [externalProp] = await addImprovementProposals(targetWorkspace, [
+        {
+          title: 'External Workspace Isolation',
+          summary: 'Skills must live in harness repo, not target workspace.',
+          targetType: 'skill',
+          targetName: 'external-ws-isolation',
+          skillAction: 'create',
+          source: { runId: 'spec-4', flowType: 'SDD' },
+          problemDescription: 'Target workspace was polluted.',
+          proposedChange: 'Keep skills in harness repo.',
+          frictionMoments: [],
+          priority: 'high',
+        },
+      ]);
+      const extRes = await applySkillProposal(targetWorkspace, externalProp);
+      assert.ok(extRes.filePath.startsWith(path.join(tmpRoot, '.agent')));
+      await assert.rejects(() => fs.access(path.join(targetWorkspace, '.agent')));
     } finally {
       await server.close();
     }
   } finally {
+    if (prevAgentRoot === undefined) {
+      delete process.env.BILLES_AGENT_ROOT;
+    } else {
+      process.env.BILLES_AGENT_ROOT = prevAgentRoot;
+    }
     await fs.rm(tmpRoot, { recursive: true, force: true });
+    await fs.rm(targetWorkspace, { recursive: true, force: true });
   }
 });
 

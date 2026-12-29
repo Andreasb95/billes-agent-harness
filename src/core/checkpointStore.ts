@@ -1,7 +1,7 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import type { SddRole } from '../config/agentPolicies';
-import type { SpecSession, SpecStage } from './specStore';
+import { getSpecsDir, type SpecSession, type SpecStage } from './specStore';
 import type { WorkflowUsageSummary } from './usageTracker';
 
 export interface StepCheckpoint {
@@ -29,7 +29,7 @@ export interface CheckpointFailureEntry {
 
 export function getCheckpointsDir(workspaceRoot: string, specId: string): string {
   const safeSpecId = specId.replace(/[^a-zA-Z0-9._-]/g, '_');
-  return path.join(workspaceRoot, '.harness', 'checkpoints', safeSpecId);
+  return path.join(getSpecsDir(workspaceRoot), 'checkpoints', safeSpecId);
 }
 
 /**

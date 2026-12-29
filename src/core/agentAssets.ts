@@ -14,31 +14,43 @@ export function getHarnessRoot(): string {
 }
 
 /**
- * Resolves an .agent/ file path, preferring the harness's bundled .agent/ directory
- * and falling back to a workspace-local .agent/ file only if not present in the harness.
+ * Returns the writable .agent/ directory for learned skills and role prompt updates
+ * inside the harness's own repository (overridable via `BILLES_AGENT_ROOT` for tests).
  */
-export async function resolveAgentFile(workspaceRoot: string, ...subPaths: string[]): Promise<string> {
-  const harnessCandidate = path.join(getHarnessRoot(), '.agent', ...subPaths);
-  try {
-    await fs.access(harnessCandidate);
-    return harnessCandidate;
-  } catch {
-    const workspaceCandidate = path.join(workspaceRoot, '.agent', ...subPaths);
-    try {
-      await fs.access(workspaceCandidate);
-      return workspaceCandidate;
-    } catch {
-      return harnessCandidate;
-    }
+export function getWritableAgentRoot(): string {
+  const envRoot = process.env.BILLES_AGENT_ROOT?.trim();
+  if (envRoot) {
+    return path.resolve(envRoot);
   }
+  return path.join(getHarnessRoot(), '.agent');
 }
 
 /**
- * Returns ordered .agent/<subDir> directories (bundled harness root first, then workspace fallback),
- * deduplicated when running inside the harness repository itself.
+ * Resolves an .agent/ file path, preferring the writable/harness .agent/ directory
+ * and falling back to a workspace-local .agent/ file only if not present in the harness.
+ */
+export async function resolveAgentFile(workspaceRoot: string, ...subPaths: string[]): Promise<string> {
+  const writableCandidate = path.join(getWritableAgentRoot(), ...subPaths);
+  const harnessCandidate = path.join(getHarnessRoot(), '.agent', ...subPaths);
+  const workspaceCandidate = path.join(workspaceRoot, '.agent', ...subPaths);
+  for (const candidate of [writableCandidate, harnessCandidate, workspaceCandidate]) {
+    try {
+      await fs.access(candidate);
+      return candidate;
+    } catch {
+      // Try next candidate
+    }
+  }
+  return harnessCandidate;
+}
+
+/**
+ * Returns ordered .agent/<subDir> directories (writable/harness root first, then workspace fallback),
+ * deduplicated.
  */
 export function getAgentSearchDirs(workspaceRoot: string, subDir: string): string[] {
+  const writableDir = path.resolve(getWritableAgentRoot(), subDir);
   const harnessDir = path.resolve(getHarnessRoot(), '.agent', subDir);
   const workspaceDir = path.resolve(workspaceRoot, '.agent', subDir);
-  return harnessDir === workspaceDir ? [harnessDir] : [harnessDir, workspaceDir];
+  return Array.from(new Set([writableDir, harnessDir, workspaceDir]));
 }

@@ -4,7 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { test } from 'node:test';
 import { DEFAULT_SELF_HEALING_CONFIG } from '../../src/config/schemas/qualityConfig.ts';
-import { listStepCheckpoints, recordCheckpointFailures } from '../../src/core/checkpointStore.ts';
+import { getCheckpointsDir, listStepCheckpoints, recordCheckpointFailures } from '../../src/core/checkpointStore.ts';
 import { detectRecurringFailures, hashFailureSignature } from '../../src/self-healing/detector.ts';
 import type { EvalReplaySummary, HealingProposal } from '../../src/self-healing/types.ts';
 import {
@@ -15,6 +15,8 @@ import {
 
 test('recordCheckpointFailures writes failures.json and listStepCheckpoints skips it', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-sh-cp-'));
+  const prevSpecsRoot = process.env.BILLES_SPECS_ROOT;
+  process.env.BILLES_SPECS_ROOT = path.join(tmpDir, 'specs');
   try {
     await recordCheckpointFailures(tmpDir, 'spec-1', [
       {
@@ -33,7 +35,7 @@ test('recordCheckpointFailures writes failures.json and listStepCheckpoints skip
       },
     ]);
 
-    const raw = await fs.readFile(path.join(tmpDir, '.harness', 'checkpoints', 'spec-1', 'failures.json'), 'utf-8');
+    const raw = await fs.readFile(path.join(getCheckpointsDir(tmpDir, 'spec-1'), 'failures.json'), 'utf-8');
     const entries = JSON.parse(raw) as Array<{ source: string; code: string }>;
     assert.equal(entries.length, 2);
     assert.equal(entries[0].source, 'preflight');
@@ -42,6 +44,11 @@ test('recordCheckpointFailures writes failures.json and listStepCheckpoints skip
     const checkpoints = await listStepCheckpoints(tmpDir, 'spec-1');
     assert.equal(checkpoints.length, 0);
   } finally {
+    if (prevSpecsRoot === undefined) {
+      delete process.env.BILLES_SPECS_ROOT;
+    } else {
+      process.env.BILLES_SPECS_ROOT = prevSpecsRoot;
+    }
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
 });

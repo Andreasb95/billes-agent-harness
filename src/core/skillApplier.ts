@@ -1,6 +1,6 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { getAgentSearchDirs, resolveAgentFile } from './agentAssets';
+import { getAgentSearchDirs, getWritableAgentRoot, resolveAgentFile } from './agentAssets';
 import { ImprovementProposal } from './improvementStore';
 
 export interface ApplySkillResult {
@@ -54,7 +54,7 @@ async function readIfExists(filePath: string): Promise<string | undefined> {
 
 /**
  * Creates a new skill or appends an addition to an existing skill under
- * `<workspaceRoot>/.agent/skills/<skillName>/SKILL.md` when a proposal is accepted.
+ * the harness's own `.agent/skills/<skillName>/SKILL.md` when a proposal is accepted.
  */
 export async function applySkillProposal(
   workspaceRoot: string,
@@ -62,9 +62,11 @@ export async function applySkillProposal(
 ): Promise<ApplySkillResult> {
   const skillName = normalizeSkillName(proposal.targetName || proposal.title);
   const searchDirs = getAgentSearchDirs(workspaceRoot, 'skills');
-  const workspaceSkillsDir = path.resolve(workspaceRoot, '.agent', 'skills');
-  const targetSkillDir = path.join(workspaceSkillsDir, skillName);
+  const agentRoot = getWritableAgentRoot();
+  const harnessSkillsDir = path.join(agentRoot, 'skills');
+  const targetSkillDir = path.join(harnessSkillsDir, skillName);
   const targetSkillFile = path.join(targetSkillDir, 'SKILL.md');
+  const relativeBase = path.dirname(agentRoot);
 
   let existingContent: string | undefined;
   for (const dir of searchDirs) {
@@ -89,7 +91,7 @@ export async function applySkillProposal(
       skillName,
       actionApplied: 'updated',
       filePath: targetSkillFile,
-      relativePath: path.relative(workspaceRoot, targetSkillFile).replace(/\\/g, '/'),
+      relativePath: path.relative(relativeBase, targetSkillFile).replace(/\\/g, '/'),
     };
   }
 
@@ -99,7 +101,7 @@ export async function applySkillProposal(
     skillName,
     actionApplied: 'created',
     filePath: targetSkillFile,
-    relativePath: path.relative(workspaceRoot, targetSkillFile).replace(/\\/g, '/'),
+    relativePath: path.relative(relativeBase, targetSkillFile).replace(/\\/g, '/'),
   };
 }
 
@@ -113,8 +115,7 @@ const VALID_ROLES = new Set([
 ]);
 
 /**
- * Applies an `agent-prompt` proposal to `<workspaceRoot>/.agent/roles/<role>.md`,
- * seeding from the bundled role prompt if the workspace does not yet override it.
+ * Applies an `agent-prompt` proposal to the harness's own `.agent/roles/<role>.md`.
  */
 export async function applyAgentPromptProposal(
   workspaceRoot: string,
@@ -122,8 +123,10 @@ export async function applyAgentPromptProposal(
 ): Promise<ApplySkillResult> {
   const rawRole = normalizeSkillName(proposal.targetName || proposal.source.stage || 'developer');
   const roleName = VALID_ROLES.has(rawRole) ? rawRole : 'developer';
-  const rolesDir = path.resolve(workspaceRoot, '.agent', 'roles');
+  const agentRoot = getWritableAgentRoot();
+  const rolesDir = path.join(agentRoot, 'roles');
   const targetRoleFile = path.join(rolesDir, `${roleName}.md`);
+  const relativeBase = path.dirname(agentRoot);
 
   let existingContent = await readIfExists(targetRoleFile);
   if (existingContent === undefined) {
@@ -146,7 +149,7 @@ export async function applyAgentPromptProposal(
     skillName: roleName,
     actionApplied: existingContent !== undefined ? 'updated' : 'created',
     filePath: targetRoleFile,
-    relativePath: path.relative(workspaceRoot, targetRoleFile).replace(/\\/g, '/'),
+    relativePath: path.relative(relativeBase, targetRoleFile).replace(/\\/g, '/'),
   };
 }
 

@@ -4,6 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { execSf, execSfDeploy } from '../utils/processRunner';
 import { assertNotProductionOrg } from '../tools/sfOrgUtils';
+import { getSpecsDir } from './specStore';
 
 export interface RollbackFileEntry {
   relPath: string;
@@ -27,7 +28,7 @@ export interface SandboxConflictCheckResult {
 }
 
 export function getRollbackDir(workspaceRoot: string, runId?: string): string {
-  const base = path.join(workspaceRoot, '.harness', 'rollback');
+  const base = path.join(getSpecsDir(workspaceRoot), 'rollback');
   if (!runId) {
     return base;
   }

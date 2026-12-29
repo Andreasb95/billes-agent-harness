@@ -2,6 +2,7 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { ChatMessage, CompletionMeta, IdeHostAdapter, ToolDefinition } from './hostAdapter';
 import type { RoutingDecision } from './modelRouter';
+import { getSpecsDir } from './specStore';
 
 export interface RecordedFileWrite {
   filePath: string;
@@ -40,7 +41,7 @@ export interface RunRecording {
 export function createRunRecorder(
   adapter: IdeHostAdapter,
   featureRequest: string,
-  recordingsDir = path.join(adapter.workspaceRoot, '.harness', 'recordings')
+  recordingsDir = path.join(getSpecsDir(adapter.workspaceRoot), 'recordings')
 ): { adapter: IdeHostAdapter; save: () => Promise<string>; getRecording: () => RunRecording } {
   const completions: RecordedCompletion[] = [];
   const startedAt = new Date().toISOString();

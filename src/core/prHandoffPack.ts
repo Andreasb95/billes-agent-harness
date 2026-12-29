@@ -1,7 +1,7 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import type { ArchitectBrief } from '../config/schemas/architectBrief';
-import type { SpecSession } from './specStore';
+import { getSpecsDir, type SpecSession } from './specStore';
 
 export interface PostDeployChecklistItem {
   category:
@@ -210,7 +210,7 @@ export async function savePrHandoffPack(
   specId: string,
   pack: PrHandoffPack
 ): Promise<string> {
-  const dir = path.join(workspaceRoot, '.harness', 'handoffs');
+  const dir = path.join(getSpecsDir(workspaceRoot), 'handoffs');
   await fs.mkdir(dir, { recursive: true });
   const safeId = specId.replace(/[^a-zA-Z0-9._-]/g, '_');
   const outPath = path.join(dir, `${safeId}.md`);
