@@ -7,7 +7,7 @@ import { FrictionMoment } from '../../core/improvementStore';
 import { runFlowPipeline } from '../../core/harnessOrchestrator';
 import { AttachedContextFile, FlowMode, listSpecSessions } from '../../core/specStore';
 import { PipelineAbortedError } from '../../core/telemetry';
-import { UsageEventInput, UsageTracker } from '../../core/usageTracker';
+import { UsageEventInput, UsageTracker, WorkflowUsageSummary } from '../../core/usageTracker';
 import { runWithProcessAbortSignal } from '../../utils/processRunner';
 import { createUnifiedLlmProvider } from '../../providers/providerFactory';
 import { McpClientManager } from '../mcp/mcpClient';
@@ -51,6 +51,8 @@ export interface CoordinatedRunHandle {
   };
 }
 
+const usageUpdatedListeners = new WeakMap<UsageTracker, (summary: WorkflowUsageSummary) => void>();
+
 /**
  * Creates a UsageTracker and provider telemetry callbacks wired to a UI event sink.
  */
@@ -89,6 +91,7 @@ export function createRunTelemetryWiring(
       },
       onUsage: (u) => {
         const summary = usageTracker.recordUsage(u);
+        usageUpdatedListeners.get(usageTracker)?.(summary);
         emitEvent({ type: 'workflow_usage', usage: summary });
       },
       onContextWindow: (breakdown) => {
@@ -160,6 +163,9 @@ export function launchCoordinatedRun(
   );
 
   const wrappedAdapter = liveFriction.wrapAdapter(adapter);
+  usageUpdatedListeners.set(usageTracker, (summary) => {
+    adapter.onUsageUpdated?.(summary);
+  });
 
   opts.emitEvent({
     type: 'run_started',

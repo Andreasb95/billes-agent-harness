@@ -386,7 +386,8 @@ export const RunView: React.FC<RunViewProps> = ({
           </div>
         </div>
 
-        {(usageSummary && usageSummary.totalCalls > 0) || contextWindows.length > 0 ? (() => {
+        {(isRunning || (usageSummary ?? activeSpec?.usageSummary) || contextWindows.length > 0) ? (() => {
+          const effectiveUsage = usageSummary ?? activeSpec?.usageSummary ?? null;
           const latestCtx = contextWindows.length > 0 ? contextWindows[contextWindows.length - 1] : undefined;
           const ctxPct = latestCtx && latestCtx.maxPromptTokens
             ? Math.min(100, Math.round((latestCtx.totalTokens / latestCtx.maxPromptTokens) * 100))
@@ -396,23 +397,23 @@ export const RunView: React.FC<RunViewProps> = ({
               <div className="telemetry-metric">
                 <span className="telemetry-label">AI Credits</span>
                 <span className="telemetry-value">
-                  {usageSummary ? usageSummary.totalAiCredits.toFixed(4) : '0.0000'}
-                  {usageSummary?.maxCreditsPerRun !== undefined && usageSummary.maxCreditsPerRun > 0
-                    ? ` / ${usageSummary.maxCreditsPerRun}`
+                  {effectiveUsage ? effectiveUsage.totalAiCredits.toFixed(4) : '0.0000'}
+                  {effectiveUsage?.maxCreditsPerRun !== undefined && effectiveUsage.maxCreditsPerRun > 0
+                    ? ` / ${effectiveUsage.maxCreditsPerRun}`
                     : ''}
                 </span>
               </div>
               <div className="telemetry-metric">
                 <span className="telemetry-label">Tokens (In / Out)</span>
                 <span className="telemetry-value">
-                  {usageSummary
-                    ? `${usageSummary.totalInputTokens.toLocaleString()} / ${usageSummary.totalOutputTokens.toLocaleString()}`
+                  {effectiveUsage
+                    ? `${effectiveUsage.totalInputTokens.toLocaleString()} / ${effectiveUsage.totalOutputTokens.toLocaleString()}`
                     : '0 / 0'}
                 </span>
               </div>
               <div className="telemetry-metric">
                 <span className="telemetry-label">Tool Calls</span>
-                <span className="telemetry-value">{toolActivities.length}</span>
+                <span className="telemetry-value">{toolActivities.length || effectiveUsage?.totalToolCalls || 0}</span>
               </div>
               <div className="telemetry-metric">
                 <span className="telemetry-label">Context Window</span>
@@ -1103,16 +1104,18 @@ export const RunView: React.FC<RunViewProps> = ({
         )}
 
         {/* TAB: CONTEXT WINDOW */}
-        {activeRunTab === 'context' && (
+        {activeRunTab === 'context' && (() => {
+          const effectiveUsage = usageSummary ?? activeSpec?.usageSummary ?? null;
+          return (
           <div id="tab-context" className="tab-panel active">
             <div id="contextPanel">
-              {(modelUsages.length > 0 || (usageSummary && usageSummary.totalCalls > 0)) && (
+              {(modelUsages.length > 0 || (effectiveUsage && effectiveUsage.totalCalls > 0)) && (
                 <div className="subcard" style={{ marginBottom: 12 }} data-testid="routing-efficiency-panel">
                   <div className="context-card-head" style={{ marginBottom: 8 }}>
                     <h4 style={{ margin: 0 }}>Model Routing &amp; Token Efficiency</h4>
-                    {usageSummary && (
+                    {effectiveUsage && (
                       <span className="context-pct-label">
-                        {usageSummary.totalCacheReadTokens.toLocaleString()} cached tokens
+                        {effectiveUsage.totalCacheReadTokens.toLocaleString()} cached tokens
                       </span>
                     )}
                   </div>
@@ -1130,7 +1133,7 @@ export const RunView: React.FC<RunViewProps> = ({
                       <tbody>
                         {(modelUsages.length > 0
                           ? modelUsages
-                          : Object.values(usageSummary?.byAgent ?? {}).map((a): ModelUsageInfo => ({
+                          : Object.values(effectiveUsage?.byAgent ?? {}).map((a): ModelUsageInfo => ({
                               role: a.role,
                               packageId: a.packageId,
                               tier: 'standard',
@@ -1139,7 +1142,7 @@ export const RunView: React.FC<RunViewProps> = ({
                             }))
                         ).map((mu, idx) => {
                           const agentKey = mu.packageId ? `${mu.role}:${mu.packageId}` : mu.role;
-                          const agentUsage = usageSummary?.byAgent?.[agentKey];
+                          const agentUsage = effectiveUsage?.byAgent?.[agentKey];
                           const dec = mu.routingDecision;
                           return (
                             <tr key={`${agentKey}-${idx}`}>
@@ -1417,7 +1420,8 @@ export const RunView: React.FC<RunViewProps> = ({
               )}
             </div>
           </div>
-        )}
+          );
+        })()}
 
       </div>
     </section>

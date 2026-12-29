@@ -513,6 +513,12 @@ export async function initPipelineContext(
   }
   session.routingProfile = modelRouter.getProfileName();
 
+  const prevOnUsageUpdated = adapter.onUsageUpdated?.bind(adapter);
+  adapter.onUsageUpdated = (summary) => {
+    session.usageSummary = summary;
+    prevOnUsageUpdated?.(summary);
+  };
+
   const routedAdapter = createRoutedAdapter(
     adapter,
     modelRouter,
