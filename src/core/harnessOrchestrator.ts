@@ -173,8 +173,14 @@ export async function runHarnessPipeline(
       branchInfo.devOrg,
       branchInfo.retrievedFiles,
       session,
-      ctx.resumeFailureContext
+      ctx.resumeFailureContext,
+      options?.resumeFrom
     );
+    if (!resumePackageId && devTestState.activeDevPackages.length === 0 && devTestState.activeTestPackages.length > 0) {
+      adapter.streamText(
+        `- Resuming directly at **Tester** (all ${plan.developerPackages.length} Developer package(s) already completed without blockers).\n`
+      );
+    }
     if (resumePackageId) {
       if (resumePackageId === 'tester') {
         devTestState.activeDevPackages = [];

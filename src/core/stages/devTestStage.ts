@@ -44,6 +44,42 @@ export interface DevTestCycleState {
   latestValidationResult?: ValidationGateResult;
 }
 
+export function shouldResumeDirectlyAtTester(
+  plan: SwarmPlan,
+  session?: SpecSession,
+  resumeFailureContext?: string,
+  explicitResumeFrom?: string
+): boolean {
+  const explicitTarget = explicitResumeFrom?.trim().toLowerCase();
+  if (explicitTarget === 'developer') {
+    return false;
+  }
+  if (!session || !resumeFailureContext || plan.testPackages.length === 0) {
+    return false;
+  }
+
+  const handovers = session.developerHandovers ?? [];
+  const allDevelopersCompleted = plan.developerPackages.every((pkg) =>
+    handovers.some(
+      (h) => h.packageId === pkg.id && h.status !== 'blocked' && h.blockers.length === 0
+    )
+  );
+  if (!allDevelopersCompleted) {
+    return false;
+  }
+
+  const reports = session.testerReports ?? [];
+  const hasDeveloperDefects = reports.some((r) => r.defectsForDeveloper.length > 0);
+  if (hasDeveloperDefects) {
+    return false;
+  }
+
+  const reachedTesterPreviously =
+    reports.length > 0 ||
+    /\b(tester|coverage|apex test|lwc-browser-qa|sfdx-lwc-jest)\b/i.test(resumeFailureContext);
+  return reachedTesterPreviously;
+}
+
 /**
  * Creates the initial mutable state shared across development, test, and review-repair cycles,
  * hydrating any previously persisted files/summaries when resuming an interrupted spec.
@@ -53,7 +89,8 @@ export function createDevTestCycleState(
   devOrg: string | undefined,
   retrievedFiles: Set<string>,
   session?: SpecSession,
-  resumeFailureContext?: string
+  resumeFailureContext?: string,
+  explicitResumeFrom?: string
 ): DevTestCycleState {
   const workedFilesByPackage = new Map<string, Set<string>>();
   for (const [pkgId, files] of Object.entries(session?.workedFilesByPackage ?? {})) {
@@ -81,6 +118,13 @@ export function createDevTestCycleState(
     }
   }
 
+  const resumeAtTester = shouldResumeDirectlyAtTester(
+    plan,
+    session,
+    resumeFailureContext,
+    explicitResumeFrom
+  );
+
   return {
     devOrg,
     retrievedFiles,
@@ -89,7 +133,7 @@ export function createDevTestCycleState(
     handoverWarnings: [],
     createdFiles: new Set<string>(session?.createdFiles ?? []),
     developerWorkedFilesByPackage: workedFilesByPackage,
-    activeDevPackages: plan.developerPackages,
+    activeDevPackages: resumeAtTester ? [] : plan.developerPackages,
     activeTestPackages: plan.testPackages,
     devFeedbackByPackage,
     testFeedbackByPackage,

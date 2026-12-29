@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { SwarmPlan } from '../src/config/schemas/swarmPlan';
 import { routeFailuresToPackages } from '../src/core/gates/errorRouter';
-import { collectWorkedOnFiles } from '../src/core/stages/devTestStage';
+import { collectWorkedOnFiles, createDevTestCycleState } from '../src/core/stages/devTestStage';
+import { SpecSession } from '../src/core/specStore';
 
 const basePlan: SwarmPlan = {
   summary: 'Test plan',
@@ -103,4 +104,63 @@ test('routeFailuresToPackages routes class-specific and aggregate coverageWarnin
 
   assert.equal(aggregateRepair.testPackagesToRerun.map((p) => p.id).join(','), 'test-1');
   assert.equal(aggregateRepair.unmappedErrors.length, 0);
+});
+
+test('createDevTestCycleState resumes directly at Tester when Developers completed without blockers and Tester failed without defectsForDeveloper', () => {
+  const session: SpecSession = {
+    id: 'spec-resume-tester',
+    title: 'Resume Tester',
+    featureRequest: 'Test resume',
+    createdAt: '2026-12-29T00:00:00Z',
+    updatedAt: '2026-12-29T00:00:00Z',
+    currentStage: 'development-and-test',
+    briefApproved: true,
+    planApproved: true,
+    retrievedFiles: [],
+    createdFiles: [],
+    developerHandovers: [
+      {
+        packageId: 'dev-1',
+        status: 'completed',
+        summary: 'Implemented AccountService',
+        filesModified: ['force-app/main/default/classes/AccountService.cls'],
+        entryPoints: [],
+        mockableCollaborators: [],
+        blockers: [],
+      },
+    ],
+    testerReports: [
+      {
+        packageId: 'test-1',
+        passed: false,
+        testsSummary: 'Apex coverage for AccountService is 68% (required >= 75%)',
+        testClassesCreatedOrUpdated: ['force-app/main/default/classes/AccountServiceTest.cls'],
+        mockingPatternUsed: 'StubProvider',
+        cliValidationExecuted: true,
+        acceptanceCriteriaCoverage: [],
+        defectsForDeveloper: [],
+      },
+    ],
+  };
+
+  const state = createDevTestCycleState(
+    basePlan,
+    'dev-org',
+    new Set(),
+    session,
+    'Previous Run Error: coverage below 75%'
+  );
+  assert.equal(state.activeDevPackages.length, 0);
+  assert.equal(state.activeTestPackages.map((p) => p.id).join(','), 'test-1');
+
+  // If explicit resumeFrom="developer", Developer must still run
+  const explicitDevState = createDevTestCycleState(
+    basePlan,
+    'dev-org',
+    new Set(),
+    session,
+    'Previous Run Error: coverage below 75%',
+    'developer'
+  );
+  assert.equal(explicitDevState.activeDevPackages.map((p) => p.id).join(','), 'dev-1');
 });
