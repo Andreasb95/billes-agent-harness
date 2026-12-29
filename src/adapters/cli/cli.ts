@@ -24,6 +24,15 @@ import { startMcpHttpServer, startMcpServer } from '../mcp/mcpServer';
 import { startRustBridge } from '../rust/rustBridge';
 import { applyGitHubReleaseUpdate, checkForGitHubReleaseUpdate } from '../../core/selfUpdater';
 import { setGlobalOtelExporter } from '../../core/telemetry';
+import {
+  cancelJob,
+  enqueueJob,
+  ingestInboxSpecs,
+  listJobs,
+  readJobLog,
+  retryJob,
+} from '../../core/jobQueue';
+import { FactoryWorkerPool } from '../../core/workerPool';
 import { CliHostAdapter } from './cliHostAdapter';
 import { runTerminalChat } from './terminalChat';
 
@@ -73,6 +82,9 @@ async function main() {
         "  billes-harness eval [--trials k]  Run the Bille's Agent Harness benchmark evaluation suite (pass@k & pass^k)",
         '  billes-harness eval --replay <p>  Re-run a recorded run against evals with current model/skills',
         '  billes-harness eval --list        List all available Salesforce benchmark scenarios',
+        '  billes-harness enqueue <spec>     Enqueue a spec file (.md) or prompt for background factory workers',
+        '  billes-harness worker [--once]    Start background factory worker pool (--concurrency <n>)',
+        '  billes-harness jobs [ingest|...]  List, ingest inbox, retry, cancel, or inspect factory jobs',
         '  billes-harness heal --recording <path> [--min-occurrences <n>] [--dry-run]  Run evidence-gated self-healing pass',
         '  billes-harness update [--check]   Check for and install the latest GitHub Release',
       ].join('\n')
@@ -180,6 +192,156 @@ async function main() {
       return;
     }
     await startMcpServer(workspaceRoot);
+    return;
+  }
+
+  if (args[0] === 'enqueue') {
+    const targetDir = getFlagValue(args, '--project') ?? getFlagValue(args, '--cwd');
+    const ws = targetDir ? path.resolve(process.cwd(), targetDir) : process.cwd();
+    const baseBranch = getFlagValue(args, '--base-branch');
+    const devOrg = getFlagValue(args, '--dev-org') ?? getFlagValue(args, '--org');
+    const providerFlag = getFlagValue(args, '--provider');
+    const modelOverride = getFlagValue(args, '--model');
+    const titleFlag = getFlagValue(args, '--title');
+    const priorityRaw = getFlagValue(args, '--priority');
+    const priority = priorityRaw ? Number(priorityRaw) || 0 : 0;
+
+    const valueFlags = new Set([
+      '--project',
+      '--cwd',
+      '--base-branch',
+      '--dev-org',
+      '--org',
+      '--provider',
+      '--model',
+      '--title',
+      '--priority',
+    ]);
+    const positional: string[] = [];
+    for (let i = 1; i < args.length; i++) {
+      if (valueFlags.has(args[i])) {
+        i += 1;
+        continue;
+      }
+      if (!args[i].startsWith('-')) {
+        positional.push(args[i]);
+      }
+    }
+    const rawTarget = positional.join(' ').trim();
+    if (!rawTarget) {
+      console.error('Usage: billes-harness enqueue <spec.md | "feature request">');
+      process.exitCode = 1;
+      return;
+    }
+
+    let featureRequest = rawTarget;
+    let specPath: string | undefined;
+    if (positional.length === 1) {
+      const candidatePath = path.resolve(ws, positional[0]);
+      const exists = await fs
+        .stat(candidatePath)
+        .then((s) => s.isFile())
+        .catch(() => false);
+      if (exists) {
+        featureRequest = await fs.readFile(candidatePath, 'utf-8');
+        specPath = path.relative(ws, candidatePath).replace(/\\/g, '/');
+      }
+    }
+
+    const job = await enqueueJob(ws, {
+      title: titleFlag,
+      featureRequest,
+      specPath,
+      baseBranch,
+      devOrg,
+      provider: providerFlag,
+      model: modelOverride,
+      autoApproveSpec: true,
+      priority,
+    });
+    console.log(`Enqueued factory job ${job.id}: "${job.title}"`);
+    return;
+  }
+
+  if (args[0] === 'jobs') {
+    const targetDir = getFlagValue(args, '--project') ?? getFlagValue(args, '--cwd');
+    const ws = targetDir ? path.resolve(process.cwd(), targetDir) : process.cwd();
+    const sub = args[1];
+
+    if (sub === 'ingest') {
+      const cfg = await loadHarnessConfig(ws).catch(() => undefined);
+      const ingested = await ingestInboxSpecs(ws, {
+        inboxDir: cfg?.factory?.inboxDir,
+        baseBranch: cfg?.autonomy?.defaultBaseBranch,
+      });
+      console.log(`Ingested ${ingested.length} spec(s) from inbox.`);
+      for (const j of ingested) {
+        console.log(`  + ${j.id}: ${j.title}`);
+      }
+      return;
+    }
+
+    if (sub === 'retry' && args[2]) {
+      const updated = await retryJob(ws, args[2]);
+      console.log(updated ? `Re-queued job ${updated.id}` : `Job "${args[2]}" not found.`);
+      return;
+    }
+
+    if (sub === 'cancel' && args[2]) {
+      const updated = await cancelJob(ws, args[2]);
+      console.log(updated ? `Cancelled job ${updated.id}` : `Job "${args[2]}" not found.`);
+      return;
+    }
+
+    if (sub === 'logs' && args[2]) {
+      const log = await readJobLog(ws, args[2]);
+      console.log(log || `No logs found for job "${args[2]}".`);
+      return;
+    }
+
+    const jobs = await listJobs(ws);
+    if (jobs.length === 0) {
+      console.log('No factory jobs in queue.');
+      return;
+    }
+    for (const j of jobs) {
+      const prPart = j.prUrl ? ` | PR: ${j.prUrl}` : '';
+      const errPart = j.error ? ` | Error: ${j.error}` : '';
+      console.log(`[${j.status.toUpperCase()}] ${j.id} — ${j.title}${prPart}${errPart}`);
+    }
+    return;
+  }
+
+  if (args[0] === 'worker') {
+    const targetDir = getFlagValue(args, '--project') ?? getFlagValue(args, '--cwd');
+    const ws = targetDir ? path.resolve(process.cwd(), targetDir) : process.cwd();
+    const cfg = await loadHarnessConfig(ws).catch(() => undefined);
+    const concurrencyRaw = getFlagValue(args, '--concurrency');
+    const concurrency = concurrencyRaw
+      ? Number(concurrencyRaw) || 2
+      : cfg?.factory?.concurrency ?? 2;
+    const providerFlag = getFlagValue(args, '--provider');
+    const modelOverride = getFlagValue(args, '--model');
+    const once = args.includes('--once');
+
+    const pool = new FactoryWorkerPool({
+      workspaceRoot: ws,
+      concurrency,
+      pollIntervalMs: cfg?.factory?.pollIntervalMs ?? 5000,
+      providerOverride: providerFlag,
+      modelOverride,
+      once,
+      onLog: (msg) => process.stdout.write(msg),
+    });
+
+    const shutdown = () => {
+      void pool.stop();
+    };
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
+
+    pool.start();
+    await pool.waitForCompletion();
     return;
   }
 

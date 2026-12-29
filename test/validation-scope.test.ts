@@ -215,3 +215,70 @@ test('validationScope includes Developer-modified metadata fields and worked Ape
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('sfOutputFormatter preserves per-class codeCoverage percentages and uncovered line numbers', () => {
+  const deployOut = compressDeployValidationResult({
+    status: 1,
+    result: {
+      success: false,
+      status: 'Failed',
+      details: {
+        runTestResult: {
+          numTestsRun: 3,
+          numFailures: 0,
+          codeCoverage: [
+            {
+              name: 'FullyCovered',
+              type: 'ApexClass',
+              numLocations: 10,
+              numLocationsNotCovered: 0,
+              locationsNotCovered: [],
+            },
+            {
+              name: 'AccountService',
+              type: 'ApexClass',
+              numLocations: 20,
+              numLocationsNotCovered: 6,
+              locationsNotCovered: [{ line: 42 }, { line: 43 }, { line: 58 }],
+            },
+          ],
+          codeCoverageWarnings: [
+            { name: 'AccountService', message: 'Test coverage of selected Apex Class AccountService is 70%.' },
+          ],
+        },
+      },
+    },
+  }) as {
+    testSummary?: {
+      codeCoverage?: Array<{ name: string; coveragePct: number; uncoveredLines: number[] }>;
+    };
+  };
+
+  assert.ok(deployOut.testSummary?.codeCoverage);
+  assert.equal(deployOut.testSummary?.codeCoverage?.[0].name, 'AccountService');
+  assert.equal(deployOut.testSummary?.codeCoverage?.[0].coveragePct, 70);
+  assert.deepEqual(deployOut.testSummary?.codeCoverage?.[0].uncoveredLines, [42, 43, 58]);
+
+  const apexOut = compressApexTestResult({
+    status: 0,
+    result: {
+      summary: { outcome: 'Passed' },
+      tests: [{ FullName: 'AccountServiceTest.testRun', Outcome: 'Pass' }],
+      coverage: {
+        coverage: [
+          {
+            name: 'AccountService',
+            coveredPercent: 65,
+            lines: { '10': 1, '11': 0, '12': 0 },
+          },
+        ],
+      },
+    },
+  }) as {
+    codeCoverage?: Array<{ name: string; coveragePct: number; uncoveredLines: number[] }>;
+  };
+
+  assert.equal(apexOut.codeCoverage?.[0].name, 'AccountService');
+  assert.equal(apexOut.codeCoverage?.[0].coveragePct, 65);
+  assert.deepEqual(apexOut.codeCoverage?.[0].uncoveredLines, [11, 12]);
+});

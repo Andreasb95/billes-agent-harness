@@ -4,6 +4,7 @@ import {
   Box,
   ChevronRight,
   Download,
+  Factory,
   Folder,
   Globe,
   Hammer,
@@ -126,6 +127,10 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
           <button type="button" className={`nav-item${activeNav === 'launcher' ? ' active' : ''}`} data-nav="launcher" title="Start Flow" onClick={() => onNavigate('launcher')}>
             <Zap size={16} strokeWidth={1.8} aria-hidden="true" />
             <span className="nav-label">Start Flow</span>
+          </button>
+          <button type="button" className={`nav-item${activeNav === 'factory' ? ' active' : ''}`} data-nav="factory" title="Factory Queue" onClick={() => onNavigate('factory')}>
+            <Factory size={16} strokeWidth={1.8} aria-hidden="true" />
+            <span className="nav-label">Factory Queue</span>
           </button>
           <button type="button" className={`nav-item${activeNav === 'run' ? ' active' : ''}`} data-nav="run" title="Active Run" onClick={() => onNavigate('run')}>
             <Terminal size={16} strokeWidth={1.8} aria-hidden="true" />

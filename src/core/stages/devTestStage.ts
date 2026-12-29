@@ -449,6 +449,7 @@ export async function runDevTestValidationCycle(
   const sfdxInfo = await loadSfdxProjectInfo(adapter.workspaceRoot);
   const requireCompanionMeta = Boolean(state.devOrg || sfdxInfo.hasSfdxProjectJson);
   let previousFailureFingerprint: string | undefined;
+  let consecutiveCoverageOnlyCycles = 0;
 
   for (let cycle = 1; cycle <= maxCycles; cycle++) {
     assertNotAborted(adapter);
@@ -1298,29 +1299,48 @@ export async function runDevTestValidationCycle(
     );
     const isOscillating = previousFailureFingerprint === currentFingerprint;
     previousFailureFingerprint = currentFingerprint;
-    if (isOscillating) {
+
+    const hasCoverageGap = Boolean(
+      state.latestValidationResult &&
+        ((state.latestValidationResult.coverageFailures?.length ?? 0) > 0 ||
+          state.latestValidationResult.coverageWarnings.length > 0)
+    );
+    const isCoverageOnlyFailure =
+      hasCoverageGap &&
+      (state.latestValidationResult?.componentFailures.length ?? 0) === 0 &&
+      (state.latestValidationResult?.testFailures.length ?? 0) === 0 &&
+      testerDefects.length === 0;
+    consecutiveCoverageOnlyCycles = isCoverageOnlyFailure ? consecutiveCoverageOnlyCycles + 1 : 0;
+
+    if (isOscillating || consecutiveCoverageOnlyCycles >= 2) {
       adapter.streamText(
-        '\n> **Repeated Failure Detected:** Injecting oscillation-breaker escalation guidance into retry prompt.\n'
+        consecutiveCoverageOnlyCycles >= 2 && !isOscillating
+          ? '\n> **Repeated Coverage Gap Detected:** Escalating uncovered lines to Developer for testability/dead-code review alongside Tester retry.\n'
+          : '\n> **Repeated Failure Detected:** Injecting oscillation-breaker escalation guidance into retry prompt.\n'
       );
       if (repair.developerPackagesToRerun.length === 0 && repair.testPackagesToRerun.length > 0) {
         const targetDevIds = new Set<string>(
           repair.testPackagesToRerun.flatMap((tp) => tp.targetDeveloperPackages)
         );
         const repeatedSummary = Array.from(repair.brokenTestPackages.values()).flat().slice(0, 5).join(' | ');
+        const escalationMsg =
+          consecutiveCoverageOnlyCycles >= 2
+            ? `REPEATED COVERAGE FAILURE ESCALATION (${consecutiveCoverageOnlyCycles} cycles): Tester could not reach required Apex coverage (${repeatedSummary}). Inspect the uncovered lines in your production class/trigger: remove dead/unreachable branches, add @TestVisible on private helpers if needed, or introduce DI/mocking hooks so Tester can cover all branches.`
+            : `REPEATED TESTER FAILURE ESCALATION: Tester failed identically across cycles (${repeatedSummary}). Inspect whether your production code or metadata is missing a variable, field, method, or behavior required by the tests.`;
         for (const devPkg of plan.developerPackages) {
           if (!targetDevIds.has(devPkg.id)) continue;
           const existing = repair.brokenDeveloperPackages.get(devPkg.id) ?? [];
-          existing.push(
-            `REPEATED TESTER FAILURE ESCALATION: Tester failed identically across cycles (${repeatedSummary}). Inspect whether your production code or metadata is missing a variable, field, method, or behavior required by the tests.`
-          );
+          existing.push(escalationMsg);
           repair.brokenDeveloperPackages.set(devPkg.id, existing);
           if (!repair.developerPackagesToRerun.some((p) => p.id === devPkg.id)) {
             repair.developerPackagesToRerun.push(devPkg);
           }
         }
       }
-      injectOscillationEscalation(repair.brokenDeveloperPackages);
-      injectOscillationEscalation(repair.brokenTestPackages);
+      if (isOscillating) {
+        injectOscillationEscalation(repair.brokenDeveloperPackages);
+        injectOscillationEscalation(repair.brokenTestPackages);
+      }
     }
 
     if (

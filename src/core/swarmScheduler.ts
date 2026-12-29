@@ -1094,9 +1094,13 @@ async function runSingleTesterPackage(params: {
       : '';
 
   const feedbackList = options.feedbackByPackage?.get(testPkg.id) ?? [];
+  const hasCoverageFeedback = feedbackList.some((f) => /coverage|uncovered lines/i.test(f));
+  const coverageGuidance = hasCoverageFeedback
+    ? '\n- **Coverage Remediation Tip:** Inspect `testSummary.codeCoverage` from `sf_cli validate_with_tests` and read the production `.cls`/`.trigger` file at the listed `uncoveredLines`. Write targeted tests covering those branches; if any uncovered lines are unreachable dead code or untestable without refactoring (e.g. missing `@TestVisible` or DI hooks), report them in `defectsForDeveloper` with exact file path and line numbers.'
+    : '';
   const feedbackSection =
     feedbackList.length > 0
-      ? `### PRIOR TEST / REVIEW FAILURES TO ADDRESS\n${feedbackList.map((f) => `- ${f}`).join('\n')}`
+      ? `### PRIOR TEST / REVIEW FAILURES TO ADDRESS\n${feedbackList.map((f) => `- ${f}`).join('\n')}${coverageGuidance}`
       : '';
 
   const orgContext = options.devOrg

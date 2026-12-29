@@ -153,6 +153,76 @@ function isTestFailureInScope(
   return false;
 }
 
+interface SummarizedCodeCoverage {
+  name: string;
+  type?: string;
+  coveragePct: number;
+  numLocations?: number;
+  numLocationsNotCovered?: number;
+  uncoveredLines: number[];
+}
+
+function summarizeCodeCoverageEntries(rawCov: unknown): SummarizedCodeCoverage[] {
+  const unwrapped =
+    rawCov && typeof rawCov === 'object' && !Array.isArray(rawCov) && 'coverage' in rawCov
+      ? (rawCov as { coverage?: unknown }).coverage
+      : rawCov;
+  const entries = Array.isArray(unwrapped) ? unwrapped : unwrapped ? [unwrapped] : [];
+  const summarized: SummarizedCodeCoverage[] = [];
+
+  for (const rawEntry of entries) {
+    if (!rawEntry || typeof rawEntry !== 'object') continue;
+    const entry = rawEntry as Record<string, unknown>;
+    const name = String(entry.name ?? '');
+    if (!name) continue;
+
+    let numLocations = entry.numLocations !== undefined ? Number(entry.numLocations) : undefined;
+    let numNotCovered =
+      entry.numLocationsNotCovered !== undefined ? Number(entry.numLocationsNotCovered) : undefined;
+
+    let uncoveredLines: number[] = [];
+    if (entry.locationsNotCovered !== undefined) {
+      const rawUncov = entry.locationsNotCovered;
+      const uncovList = Array.isArray(rawUncov) ? rawUncov : rawUncov ? [rawUncov] : [];
+      uncoveredLines = uncovList
+        .map((loc) => Number((loc as Record<string, unknown>)?.line ?? 0))
+        .filter((n) => n > 0);
+    } else if (entry.lines && typeof entry.lines === 'object') {
+      const lineEntries = Object.entries(entry.lines as Record<string, unknown>);
+      const total = lineEntries.length;
+      const uncov = lineEntries
+        .filter(([, covered]) => Number(covered) === 0)
+        .map(([line]) => Number(line))
+        .filter((n) => n > 0);
+      if (numLocations === undefined) numLocations = total;
+      if (numNotCovered === undefined) numNotCovered = uncov.length;
+      uncoveredLines = uncov;
+    }
+
+    let coveragePct: number;
+    if (typeof entry.coveredPercent === 'number') {
+      coveragePct = Math.round(entry.coveredPercent);
+    } else if (numLocations && numLocations > 0 && numNotCovered !== undefined) {
+      coveragePct = Math.round(((numLocations - numNotCovered) / numLocations) * 100);
+    } else {
+      continue;
+    }
+
+    summarized.push({
+      name,
+      ...(entry.type ? { type: String(entry.type) } : {}),
+      coveragePct,
+      ...(numLocations !== undefined ? { numLocations } : {}),
+      ...(numNotCovered !== undefined ? { numLocationsNotCovered: numNotCovered } : {}),
+      uncoveredLines: uncoveredLines.slice(0, 25),
+    });
+  }
+
+  // Prioritize classes with < 100% coverage so actionable gaps stay within the slice
+  summarized.sort((a, b) => a.coveragePct - b.coveragePct);
+  return summarized.slice(0, 25);
+}
+
 export function compressDeployValidationResult(
   parsed: unknown,
   scopeOptions?: ValidationScopeFilterOptions
@@ -175,6 +245,7 @@ export function compressDeployValidationResult(
           numTestsRun?: number;
           numFailures?: number;
           failures?: unknown[] | unknown;
+          codeCoverage?: unknown[] | unknown;
           codeCoverageWarnings?: unknown[] | unknown;
         };
       };
@@ -224,6 +295,7 @@ export function compressDeployValidationResult(
           numTestsRun: r.details.runTestResult.numTestsRun,
           numFailures: r.details.runTestResult.numFailures,
           failures: testFailList.slice(0, 30),
+          codeCoverage: summarizeCodeCoverageEntries(r.details.runTestResult.codeCoverage),
           codeCoverageWarnings: covWarnList.slice(0, 20),
         }
       : undefined,
@@ -243,6 +315,7 @@ export function compressApexTestResult(
     result?: {
       summary?: Record<string, unknown>;
       tests?: Array<{ FullName?: string; Outcome?: string; Message?: string; StackTrace?: string }>;
+      coverage?: unknown;
     };
   };
   if (!obj.result?.tests) {
@@ -258,11 +331,13 @@ export function compressApexTestResult(
     scopeMetadata.scopedTestErrorCount = scopedFailures.length;
     scopeMetadata.unrelatedTestErrorCount = unrelatedFailures.length;
   }
+  const codeCoverage = summarizeCodeCoverageEntries(obj.result.coverage);
   return {
     status: obj.status,
     message: obj.message,
     ...scopeMetadata,
     summary: obj.result.summary,
     failedTests: failures.slice(0, 30),
+    ...(codeCoverage.length > 0 ? { codeCoverage } : {}),
   };
 }

@@ -57,7 +57,8 @@ export async function resolveUnansweredOpenQuestions(
  */
 export async function runBusinessDeveloperStage(
   ctx: PipelineContext,
-  effectiveRequest: string
+  effectiveRequest: string,
+  autoApproveSpecOverride?: boolean
 ): Promise<ArchitectBrief | undefined> {
   const { adapter, session, rolePrompts, attachedSection, projectFingerprint, emitText } = ctx;
   const bdPolicy = ROLE_POLICIES['business-developer'];
@@ -102,6 +103,9 @@ export async function runBusinessDeveloperStage(
     gateDescription: 'Approve this specification to send to the Solution Architect, or provide feedback to revise it:',
     existingValue: session.brief,
     isAlreadyApproved: session.briefApproved,
+    autoApprove:
+      isSpecToPrMode(ctx.harnessConfig) &&
+      (ctx.harnessConfig.autonomy.autoApproveSpec || Boolean(autoApproveSpecOverride)),
     onGenerated: async (brief) => {
       session.brief = brief;
       session.featureTitle = brief.featureTitle;

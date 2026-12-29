@@ -19,6 +19,7 @@ import type {
 
 export type NavKey =
   | 'launcher'
+  | 'factory'
   | 'history'
   | 'history-design'
   | 'history-prototype'

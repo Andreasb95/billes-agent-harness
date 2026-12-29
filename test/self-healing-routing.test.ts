@@ -80,3 +80,27 @@ test('routeFailuresToPackages matches Apex test stacktraces case-insensitively',
   assert.equal(repair.developerPackagesToRerun.map((p) => p.id).join(','), 'dev-1');
   assert.equal(repair.testPackagesToRerun.map((p) => p.id).join(','), 'test-1');
 });
+
+test('routeFailuresToPackages routes class-specific and aggregate coverageWarnings to Tester packages', () => {
+  const specificRepair = routeFailuresToPackages(basePlan.developerPackages, basePlan.testPackages, {
+    success: false,
+    componentFailures: [],
+    testFailures: [],
+    coverageWarnings: ['Test coverage of selected Apex Class AccountService is 60%, at least 75% test coverage is required'],
+  });
+
+  assert.equal(specificRepair.developerPackagesToRerun.length, 0);
+  assert.equal(specificRepair.testPackagesToRerun.map((p) => p.id).join(','), 'test-1');
+  assert.equal(specificRepair.unmappedErrors.length, 0);
+  assert.ok(specificRepair.brokenTestPackages.get('test-1')?.some((m) => m.includes('AccountService')));
+
+  const aggregateRepair = routeFailuresToPackages(basePlan.developerPackages, basePlan.testPackages, {
+    success: false,
+    componentFailures: [],
+    testFailures: [],
+    coverageWarnings: ['Average test coverage across all Apex Classes and Triggers is 72%, at least 75% test coverage is required.'],
+  });
+
+  assert.equal(aggregateRepair.testPackagesToRerun.map((p) => p.id).join(','), 'test-1');
+  assert.equal(aggregateRepair.unmappedErrors.length, 0);
+});

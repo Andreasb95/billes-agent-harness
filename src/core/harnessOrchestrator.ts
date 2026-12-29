@@ -35,6 +35,8 @@ export interface RunPipelineOptions {
   modelRouter?: ModelRouter;
   routingProfile?: string;
   useWorktrees?: boolean;
+  autoApproveSpec?: boolean;
+  forceSpecToPr?: boolean;
 }
 
 /**
@@ -83,6 +85,18 @@ export async function runHarnessPipeline(
     modelRouter: options?.modelRouter,
     routingProfile: options?.routingProfile,
   });
+  if (options?.forceSpecToPr) {
+    ctx.harnessConfig = {
+      ...ctx.harnessConfig,
+      autonomy: {
+        ...ctx.harnessConfig.autonomy,
+        mode: 'spec-to-pr',
+        ...(options.autoApproveSpec !== undefined
+          ? { autoApproveSpec: options.autoApproveSpec }
+          : {}),
+      },
+    };
+  }
   const { session, harnessConfig } = ctx;
   const autonomousMode = isSpecToPrMode(harnessConfig);
   const maxRunCostUsd = harnessConfig.autonomy?.maxRunCostUsd ?? 0;
@@ -112,7 +126,7 @@ export async function runHarnessPipeline(
 
   try {
     // Stage 1: Business Developer -> ArchitectBrief
-    const brief = await runBusinessDeveloperStage(ctx, effectiveRequest);
+    const brief = await runBusinessDeveloperStage(ctx, effectiveRequest, options?.autoApproveSpec);
     if (!brief) {
       return;
     }

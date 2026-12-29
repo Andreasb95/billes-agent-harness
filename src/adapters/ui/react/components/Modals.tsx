@@ -628,6 +628,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           ...(qualityConfig?.autonomy || {
             mode: 'interactive' as const,
             defaultBaseBranch: 'main',
+            autoApproveSpec: false,
             autoApprovePlan: true,
             planGuardrails: {
               maxPackages: 6,

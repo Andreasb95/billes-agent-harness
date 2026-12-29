@@ -15,6 +15,7 @@ import { FloatingAiChat } from './components/FloatingAiChat';
 import { GateModal, SettingsModal } from './components/Modals';
 import { AgentsSkillsView } from './components/AgentsSkillsView';
 import { AllowlistView } from './components/AllowlistView';
+import { FactoryQueueView } from './components/FactoryQueueView';
 import { WritePathsView } from './components/WritePathsView';
 import { HistoryView } from './components/HistoryView';
 import { ImprovementsView } from './components/ImprovementsView';
@@ -683,6 +684,8 @@ export const App: React.FC = () => {
   const pageTitle =
     state.activeNav === 'launcher'
       ? 'Start Flow'
+      : state.activeNav === 'factory'
+        ? 'Factory Queue'
       : state.activeNav === 'history'
         ? 'Spec History'
         : state.activeNav === 'history-design'
@@ -899,6 +902,10 @@ export const App: React.FC = () => {
                 onOpenSettings={handleOpenSettings}
                 onToast={showToast}
               />
+            )}
+
+            {state.activeNav === 'factory' && (
+              <FactoryQueueView onToast={showToast} />
             )}
 
             {(state.activeNav === 'history' ||

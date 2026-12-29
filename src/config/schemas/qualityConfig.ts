@@ -415,6 +415,7 @@ export const DEFAULT_AUTONOMY_PLAN_GUARDRAILS = {
 export const AutonomyConfigSchema = z.object({
   mode: AutonomyModeSchema.default('interactive'),
   defaultBaseBranch: z.string().min(1).default('main'),
+  autoApproveSpec: z.boolean().default(false),
   autoApprovePlan: z.boolean().default(true),
   planGuardrails: AutonomyPlanGuardrailsSchema.default({
     ...DEFAULT_AUTONOMY_PLAN_GUARDRAILS,
@@ -430,6 +431,7 @@ export const AutonomyConfigSchema = z.object({
 export const DEFAULT_AUTONOMY_CONFIG = {
   mode: 'interactive' as const,
   defaultBaseBranch: 'main',
+  autoApproveSpec: false,
   autoApprovePlan: true,
   planGuardrails: {
     ...DEFAULT_AUTONOMY_PLAN_GUARDRAILS,
@@ -441,6 +443,30 @@ export const DEFAULT_AUTONOMY_CONFIG = {
   autoCreatePr: true,
   skipDeployGate: true,
 };
+
+export const FactoryWebhookTypeSchema = z.enum(['generic', 'slack', 'discord', 'teams']);
+
+export const FactoryConfigSchema = z.object({
+  concurrency: z.number().int().min(1).max(16).default(2),
+  pollIntervalMs: z.number().int().min(500).max(300_000).default(5000),
+  inboxDir: z.string().min(1).default('.harness/inbox'),
+  webhookUrl: z.string().url().optional(),
+  webhookType: FactoryWebhookTypeSchema.default('generic'),
+  desktopNotifications: z.boolean().default(true),
+  autoStartWorker: z.boolean().default(false),
+});
+
+export const DEFAULT_FACTORY_CONFIG = {
+  concurrency: 2,
+  pollIntervalMs: 5000,
+  inboxDir: '.harness/inbox',
+  webhookType: 'generic' as const,
+  desktopNotifications: true,
+  autoStartWorker: false,
+};
+
+export type FactoryWebhookType = z.infer<typeof FactoryWebhookTypeSchema>;
+export type FactoryConfig = z.infer<typeof FactoryConfigSchema>;
 
 export type AutonomyPlanGuardrails = z.infer<typeof AutonomyPlanGuardrailsSchema>;
 export type AutonomyConfig = z.infer<typeof AutonomyConfigSchema>;
@@ -476,6 +502,7 @@ export const HarnessConfigSchema = z
         protectedPaths: [...DEFAULT_AUTONOMY_PROTECTED_PATHS],
       },
     }),
+    factory: FactoryConfigSchema.default({ ...DEFAULT_FACTORY_CONFIG }),
     selfHealing: SelfHealingConfigSchema.default({ ...DEFAULT_SELF_HEALING_CONFIG }),
     reviewer: z
       .object({
@@ -604,6 +631,7 @@ export async function loadHarnessConfig(workspaceRoot: string): Promise<HarnessC
           protectedPaths: [...DEFAULT_AUTONOMY_PROTECTED_PATHS],
         },
       },
+      factory: { ...DEFAULT_FACTORY_CONFIG },
       selfHealing: {
         ...DEFAULT_SELF_HEALING_CONFIG,
         mutablePathPrefixes: [...DEFAULT_SELF_HEALING_CONFIG.mutablePathPrefixes],
@@ -686,6 +714,7 @@ export function getDefaultHarnessConfig(): HarnessConfig {
         protectedPaths: [...DEFAULT_AUTONOMY_PROTECTED_PATHS],
       },
     },
+    factory: { ...DEFAULT_FACTORY_CONFIG },
     selfHealing: {
       ...DEFAULT_SELF_HEALING_CONFIG,
       mutablePathPrefixes: [...DEFAULT_SELF_HEALING_CONFIG.mutablePathPrefixes],

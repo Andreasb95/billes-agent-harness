@@ -207,6 +207,51 @@ export function routeFailuresToPackages(
     }
   }
 
+  // 2c. Route Salesforce codeCoverageWarnings (e.g. org-wide <75% or 0% trigger warnings) to Tester packages
+  const covFailureNamesLower = new Set(
+    (validationResult?.coverageFailures ?? []).map((cf) => cf.className.toLowerCase())
+  );
+  for (const warning of validationResult?.coverageWarnings ?? []) {
+    const trimmed = warning.trim();
+    if (!trimmed) continue;
+    const warningLower = trimmed.toLowerCase();
+
+    // Skip if already represented by a more specific per-class coverageFailure with line numbers
+    const alreadyCoveredBySpecificFailure = Array.from(covFailureNamesLower).some((cls) =>
+      new RegExp(`\\b${cls}\\b`, 'i').test(trimmed)
+    );
+    if (alreadyCoveredBySpecificFailure) continue;
+
+    const matchingDevPkgs = developerPackages.filter((pkg) => {
+      const candidateFiles = getPackageCandidateFiles(pkg.id, pkg.allowedFiles);
+      return candidateFiles.some((f) => {
+        const stem = extractComponentStem(f);
+        return stem.length > 0 && new RegExp(`\\b${stem}\\b`, 'i').test(warningLower);
+      });
+    });
+
+    const targetTestPkgs =
+      matchingDevPkgs.length > 0
+        ? testPackages.filter((tp) =>
+            tp.targetDeveloperPackages.some((devId) => matchingDevPkgs.some((dp) => dp.id === devId))
+          )
+        : [];
+
+    const msg = `Apex coverage warning: ${trimmed}. Inspect uncovered lines via sf_cli validate_with_tests and add test coverage.`;
+    if (targetTestPkgs.length > 0) {
+      for (const tp of targetTestPkgs) {
+        appendError(brokenTestPackages, tp.id, msg);
+      }
+    } else if (testPackages.length > 0 && (validationResult?.coverageFailures?.length ?? 0) === 0) {
+      // Aggregate/org-level coverage warning with no per-class breakdown: route to all test packages
+      for (const tp of testPackages) {
+        appendError(brokenTestPackages, tp.id, msg);
+      }
+    } else if ((validationResult?.coverageFailures?.length ?? 0) === 0) {
+      unmappedErrors.push(msg);
+    }
+  }
+
   // 3. Route Tester-reported defects directly to Developer packages (ignoring external files outside the spec)
   const isSpecificMetadataFile = (p: string): boolean =>
     /\.(cls|trigger|flow-meta\.xml|validationRule-meta\.xml|permissionset-meta\.xml|field-meta\.xml|object-meta\.xml|layout-meta\.xml|flexipage-meta\.xml|md-meta\.xml|namedCredential-meta\.xml|externalCredential-meta\.xml|genAiPlanner-meta\.xml|genAiPlannerBundle|genAiPlugin-meta\.xml|genAiFunction-meta\.xml|genAiPromptTemplate-meta\.xml|js-meta\.xml|js|html|css)(-meta\.xml)?$/i.test(
