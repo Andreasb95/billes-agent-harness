@@ -1719,3 +1719,118 @@ test('requestMaxCyclesTestOverride prompts human approval and returns decision',
   const rejected = await requestMaxCyclesTestOverride(rejectAdapter, 3, ['Still failing']);
   assert.equal(rejected, false);
 });
+
+test('prepareIsolatedCandidateWorkspace throws when source workspace does not exist', async () => {
+  const { prepareIsolatedCandidateWorkspace } = await import('../src/core/swarmScheduler.ts');
+  const missingRoot = path.join(os.tmpdir(), `billes-nonexistent-${Date.now()}`);
+  const pkg: WorkPackage = {
+    id: 'wp-consent',
+    specialty: 'apex-backend',
+    title: 'Consent Service',
+    instructions: 'Update ConsentService.',
+    requiredSkills: [],
+    allowedFiles: ['force-app/main/default/classes/ConsentService.cls'],
+    dependsOn: [],
+  };
+
+  await assert.rejects(
+    () => prepareIsolatedCandidateWorkspace(missingRoot, pkg, 1),
+    /does not exist or is not a directory/
+  );
+});
+
+test('runBranchAndSandboxSyncStage recreates missing/prunable Git worktree on resume', async () => {
+  const { runBranchAndSandboxSyncStage } = await import('../src/core/stages/branchAndSyncStage.ts');
+  const { createGitWorktree, removeGitWorktree } = await import('../src/tools/gitTools.ts');
+  const { execGit } = await import('../src/utils/processRunner.ts');
+
+  const tmpRepo = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-resume-wt-repo-'));
+  const wtPath = path.join(os.tmpdir(), `billes-resume-wt-${Date.now()}`);
+  try {
+    await execGit(['init', '-b', 'main'], tmpRepo);
+    await execGit(['config', 'user.email', 'test@example.com'], tmpRepo);
+    await execGit(['config', 'user.name', 'Test User'], tmpRepo);
+    const clsDir = path.join(tmpRepo, 'force-app', 'main', 'default', 'classes');
+    await fs.mkdir(clsDir, { recursive: true });
+    await fs.writeFile(path.join(clsDir, 'ConsentService.cls'), 'public class ConsentService {}', 'utf-8');
+    await execGit(['add', '.'], tmpRepo);
+    await execGit(['commit', '-m', 'init'], tmpRepo);
+    // Untracked sfdx-project.json to verify mirroring on recreation
+    await fs.writeFile(
+      path.join(tmpRepo, 'sfdx-project.json'),
+      JSON.stringify({ packageDirectories: [{ path: 'force-app', default: true }], sourceApiVersion: '62.0' }),
+      'utf-8'
+    );
+
+    const created = await createGitWorktree(tmpRepo, {
+      worktreePath: wtPath,
+      baseBranch: 'main',
+      featureBranch: 'feat/consent-fix',
+    });
+
+    // Simulate OS / temp cleanup deleting the worktree folder while git still tracks it as prunable
+    await fs.rm(created.worktreePath, { recursive: true, force: true });
+    assert.equal(await fs.stat(created.worktreePath).then(() => true).catch(() => false), false);
+
+    const streamed: string[] = [];
+    const adapter = {
+      workspaceRoot: tmpRepo,
+      streamText: (s: string) => streamed.push(s),
+      reportProgress: () => {},
+      promptInput: async () => {
+        throw new Error('Should not prompt on resume');
+      },
+      requestApproval: async () => true,
+    } as unknown as import('../src/core/hostAdapter.ts').IdeHostAdapter;
+
+    const session = {
+      id: 'spec-resume-wt-1',
+      featureTitle: 'Consent Fix',
+      featureRequest: 'Fix ConsentService',
+      attachedFiles: [],
+      status: 'open',
+      currentStage: 'development-and-test',
+      baseBranch: 'main',
+      featureBranch: 'feat/consent-fix',
+      worktreePath: created.worktreePath,
+      retrievedFiles: ['force-app/main/default/classes/ConsentService.cls'],
+      transcript: '',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    } as import('../src/core/specStore.ts').SpecSession;
+
+    const ctx = {
+      adapter,
+      session,
+      harnessConfig: { features: { salesforce: false } },
+    } as unknown as import('../src/core/stages/pipelineHelpers.ts').PipelineContext;
+
+    const plan = {
+      architectureSummary: 'Fix ConsentService',
+      complexity: 'low',
+      complexityRationale: 'Single class',
+      suggestedBranchName: 'feat/consent-fix',
+      detectedMockingPattern: 'StubProvider',
+      existingFilesToRetrieve: ['force-app/main/default/classes/ConsentService.cls'],
+      developerPackages: [],
+      testPackages: [],
+    } as unknown as SwarmPlan;
+
+    const res = await runBranchAndSandboxSyncStage(ctx, plan);
+    assert.ok(res.worktreePath);
+    assert.equal(adapter.workspaceRoot, res.worktreePath);
+    assert.ok(streamed.some((m) => m.includes('Worktree Restored on Resume')));
+    const restoredCls = await fs.readFile(
+      path.join(res.worktreePath, 'force-app', 'main', 'default', 'classes', 'ConsentService.cls'),
+      'utf-8'
+    );
+    assert.match(restoredCls, /class ConsentService/);
+    const mirroredSfdx = await fs.readFile(path.join(res.worktreePath, 'sfdx-project.json'), 'utf-8');
+    assert.match(mirroredSfdx, /force-app/);
+
+    await removeGitWorktree(tmpRepo, res.worktreePath);
+  } finally {
+    await fs.rm(wtPath, { recursive: true, force: true }).catch(() => {});
+    await fs.rm(tmpRepo, { recursive: true, force: true }).catch(() => {});
+  }
+});

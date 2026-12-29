@@ -90,10 +90,12 @@ test('resolveEffectiveTier routes cheap models for low complexity and escalates 
   assert.equal(resolveEffectiveTier('developer', { complexity: 'medium', specialty: 'apex-backend' }), 'standard');
   assert.equal(resolveEffectiveTier('developer', { complexity: 'high', specialty: 'apex-backend' }), 'reasoning');
   assert.equal(resolveEffectiveTier('developer', { complexity: 'low', hasRetryFeedback: true }), 'standard');
-  assert.equal(resolveEffectiveTier('developer', { complexity: 'medium', cycle: 2 }), 'reasoning');
+  assert.equal(resolveEffectiveTier('developer', { complexity: 'medium', cycle: 2 }), 'standard');
+  assert.equal(resolveEffectiveTier('developer', { complexity: 'high', cycle: 2 }), 'reasoning');
 
   assert.equal(resolveEffectiveTier('tester', { complexity: 'low' }), 'fast');
   assert.equal(resolveEffectiveTier('tester', { complexity: 'medium' }), 'standard');
+  assert.equal(resolveEffectiveTier('tester', { complexity: 'medium', cycle: 2 }), 'standard');
   assert.equal(resolveEffectiveTier('tester', { complexity: 'high' }), 'reasoning');
 
   assert.equal(resolveEffectiveTier('reviewer', { complexity: 'low' }), 'standard');
@@ -726,5 +728,142 @@ test('createCopilotCliProvider prefers copilotUsage.totalNanoAiu over model mult
     assert.equal(usages[1].aiCredits, 1);
   } finally {
     await provider.dispose();
+  }
+});
+
+test('copilotCliProvider offloads oversized tool output, deduplicates usage, caps fallback cost per turn, and optimizes fusionTier/systemMessage/toolSearch', async () => {
+  const { buildSdkTools, createCopilotCliProvider } = await import('../src/providers/copilotCliProvider.ts');
+  const tmpWs = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-copilot-opt-'));
+  const sessionConfigs: Array<Record<string, unknown>> = [];
+
+  try {
+    // 1. Verify buildSdkTools offloads large output to .harness/scratch/
+    let recordedTokens = 0;
+    const sdkTools = buildSdkTools(
+      [
+        {
+          name: 'big_read',
+          description: 'Returns large content',
+          inputSchema: { type: 'object', properties: {} },
+          execute: async () => 'A'.repeat(20_000),
+        },
+      ],
+      (tokens) => {
+        recordedTokens += tokens;
+      },
+      undefined,
+      { workspaceRoot: tmpWs, sessionOrPackageId: 'wp-opt', maxInlineChars: 2_000 }
+    );
+    const offloadedOut = (await sdkTools[0].handler!(
+      {},
+      { sessionId: 's', toolCallId: 'tc-big', toolName: 'big_read', arguments: {} }
+    )) as string;
+    assert.match(offloadedOut, /OFF-CONTEXT SCRATCHPAD/);
+    assert.ok(offloadedOut.length < 3_000);
+    assert.ok(recordedTokens < 1_000);
+
+    // 2. Verify usage dedup + fallback cost once per turn + systemMessage/fusionTier/toolSearch
+    const mockClient = {
+      async start() {},
+      async stop() {},
+      async listModels() {
+        return [];
+      },
+      async createSession(cfg: Record<string, unknown>) {
+        sessionConfigs.push(cfg);
+        return {
+          on(handler: (event: unknown) => void) {
+            setImmediate(() => {
+              // Duplicate usageId should be ignored
+              handler({
+                type: 'assistant.usage',
+                data: {
+                  model: 'claude-opus-4.5',
+                  inputTokens: 1000,
+                  outputTokens: 10,
+                  cost: 3,
+                  accounting: { usageId: 'u-dup', sequence: 1, sourceSessionId: 's' },
+                },
+              });
+              handler({
+                type: 'assistant.usage',
+                data: {
+                  model: 'claude-opus-4.5',
+                  inputTokens: 1000,
+                  outputTokens: 10,
+                  cost: 3,
+                  accounting: { usageId: 'u-dup', sequence: 1, sourceSessionId: 's' },
+                },
+              });
+              // Second internal step in same turn without totalNanoAiu should NOT double-charge fallback cost
+              handler({
+                type: 'assistant.usage',
+                data: {
+                  model: 'claude-opus-4.5',
+                  inputTokens: 1500,
+                  outputTokens: 20,
+                  cost: 3,
+                  accounting: { usageId: 'u-step2', sequence: 2, sourceSessionId: 's' },
+                },
+              });
+              handler({ type: 'assistant.message', data: { content: 'done' } });
+              handler({ type: 'session.idle', data: {} });
+            });
+            return () => {};
+          },
+          async send() {},
+          async disconnect() {},
+        };
+      },
+    };
+
+    const reportedCredits: number[] = [];
+    const provider = createCopilotCliProvider({
+      modelOverride: 'fusion',
+      onUsage: (u) => reportedCredits.push(u.aiCredits),
+      clientFactory: () => mockClient as never,
+    });
+
+    try {
+      // Utility role without tools uses mode='replace'
+      await provider([{ role: 'system', content: 'Compact only' }, { role: 'user', content: 'hi' }], [], 'fast', {
+        role: 'compactor',
+      });
+      assert.equal((sessionConfigs[0].systemMessage as { mode?: string }).mode, 'replace');
+      assert.equal(sessionConfigs[0].fusionTier, 'standard');
+
+      // Medium reasoning stays fusionTier='standard' and SDD role uses mode='customize' + toolSearch when >10 tools
+      const elevenTools = Array.from({ length: 11 }, (_, idx) => ({
+        name: `t_${idx}`,
+        description: 'tool',
+        inputSchema: { type: 'object', properties: {} },
+        execute: async () => 'ok',
+      }));
+      await provider(
+        [{ role: 'system', content: 'Arch prompt' }, { role: 'user', content: 'plan' }],
+        elevenTools,
+        'reasoning',
+        { role: 'architect', complexity: 'medium' }
+      );
+      assert.equal((sessionConfigs[1].systemMessage as { mode?: string }).mode, 'customize');
+      assert.equal(sessionConfigs[1].fusionTier, 'standard');
+      assert.deepEqual(sessionConfigs[1].toolSearch, { enabled: true, deferThreshold: 10 });
+
+      // High complexity reasoning enables fusionTier='high'
+      await provider([{ role: 'system', content: 'Arch prompt' }, { role: 'user', content: 'plan hard' }], [], 'reasoning', {
+        role: 'architect',
+        complexity: 'high',
+      });
+      assert.equal(sessionConfigs[2].fusionTier, 'high');
+
+      // Usage events: duplicate u-dup filtered, and second step fallback cost capped to 0 (3 + 0)
+      const sumFirstTurnCredits = reportedCredits[0] + reportedCredits[1];
+      assert.equal(sumFirstTurnCredits, 3);
+      assert.equal(reportedCredits[1], 0);
+    } finally {
+      await provider.dispose();
+    }
+  } finally {
+    await fs.rm(tmpWs, { recursive: true, force: true }).catch(() => {});
   }
 });

@@ -624,10 +624,9 @@ export async function generateValidatedJson<T>(
       adapter.reportProgress(`${label} (attempt ${attempt}/${limit})...`);
       const attemptMeta: CompletionMeta = {
         ...callMeta,
-        attemptNumber: Math.max(callMeta?.attemptNumber ?? 1, attempt),
-        ...(attempt > 1 && !callMeta?.escalationReason
-          ? { escalationReason: 'json_validation_retry', previousAttemptFailed: true }
-          : {}),
+        // Keep the caller's outer cycle/attemptNumber so JSON formatting retries
+        // reuse the same model and session instead of escalating to expensive reasoning models.
+        attemptNumber: callMeta?.attemptNumber ?? 1,
       };
       const raw = await adapter.generateCompletion(messages, tools, tier, attemptMeta);
 

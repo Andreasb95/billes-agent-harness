@@ -91,18 +91,18 @@ export const DEFAULT_RETRY_LIMITS = {
 } as const;
 
 export const BudgetsConfigSchema = z.object({
-  maxToolCallsPerAgent: z.number().int().min(1).max(1000).default(100),
+  maxToolCallsPerAgent: z.number().int().min(1).max(1000).default(35),
   maxParallelToolCalls: z.number().int().min(1).max(32).default(8),
   maxCreditsPerRun: z.number().min(0).optional(),
   maxTokensPerRun: z.number().int().min(0).optional(),
-  maxAgentTurns: z.number().int().min(1).max(200).default(25),
+  maxAgentTurns: z.number().int().min(1).max(200).default(12),
   fastApplyEnabled: z.boolean().default(false),
 });
 
 export const DEFAULT_BUDGETS = {
-  maxToolCallsPerAgent: 100,
+  maxToolCallsPerAgent: 35,
   maxParallelToolCalls: 8,
-  maxAgentTurns: 25,
+  maxAgentTurns: 12,
   fastApplyEnabled: false,
 } as const;
 
@@ -211,12 +211,12 @@ export const DEFAULT_VALIDATION_CONFIG = {
 };
 
 export const ContextEngineeringConfigSchema = z.object({
-  maxInlineToolResultChars: z.number().int().min(1000).max(200_000).default(12_000),
+  maxInlineToolResultChars: z.number().int().min(1000).max(200_000).default(8_000),
   compactionThresholdRatio: z.number().min(0.3).max(0.95).default(0.65),
 });
 
 export const DEFAULT_CONTEXT_ENGINEERING_CONFIG = {
-  maxInlineToolResultChars: 12_000,
+  maxInlineToolResultChars: 8_000,
   compactionThresholdRatio: 0.65,
 } as const;
 

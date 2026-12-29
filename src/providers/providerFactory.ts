@@ -370,6 +370,7 @@ export interface UnifiedProviderOptions extends CopilotCliProviderOptions {
   maxHttpRetries?: number;
   retryBaseDelayMs?: number;
   enablePromptCaching?: boolean;
+  maxInlineToolResultChars?: number;
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
 }
@@ -412,6 +413,7 @@ export function createUnifiedLlmProvider(options?: UnifiedProviderOptions): Copi
     maxHttpRetries: options?.maxHttpRetries,
     retryBaseDelayMs: options?.retryBaseDelayMs,
     enablePromptCaching: options?.enablePromptCaching,
+    maxInlineToolResultChars: options?.maxInlineToolResultChars,
     workingDirectory: options?.workingDirectory,
     signal: options?.signal,
     fetchImpl: options?.fetchImpl,

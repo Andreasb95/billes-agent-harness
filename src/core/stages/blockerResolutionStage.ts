@@ -1,13 +1,20 @@
-import { ROLE_POLICIES, isToolAllowed } from '../../config/agentPolicies';
+import { z } from 'zod';
+import { ROLE_POLICIES, isToolAllowed, resolveEffectiveTier } from '../../config/agentPolicies';
 import { ArchitectBrief } from '../../config/schemas/architectBrief';
 import { DeveloperBlocker, DeveloperHandover } from '../../config/schemas/developerHandover';
-import { SwarmPlan, createSwarmPlanSchema } from '../../config/schemas/swarmPlan';
+import { SwarmPlan, WorkPackageSchema, createSwarmPlanSchema } from '../../config/schemas/swarmPlan';
 import { createScopedTools } from '../../tools/scopedFileTools';
 import { createSfCliTool } from '../../tools/sfCliTool';
+import { extractJsonString } from '../../utils/jsonExtractor';
 import { toCompactPromptSchemaJson } from '../../utils/processRunner';
 import { loadSfdxProjectInfo } from '../../utils/sfdxProject';
 import { assertNotAborted, wrapToolsWithTelemetry } from '../telemetry';
 import { PipelineContext, generateValidatedJson } from './pipelineHelpers';
+
+const CombinedBlockerDecisionSchema = z.object({
+  resolutionMarkdown: z.string().min(1),
+  updatedDeveloperPackages: z.array(WorkPackageSchema).optional(),
+});
 
 export interface BlockerResolutionOutcome {
   action: 'apply-architect' | 'replan' | 'guidance' | 'continue' | 'stop';
@@ -345,7 +352,7 @@ export async function replanAffectedWorkPackages(
       ],
       archTools,
       planSchema,
-      'reasoning',
+      resolveEffectiveTier('architect', { complexity: currentPlan.complexity }),
       'Solution Architect dynamically re-planning affected WorkPackages',
       Math.max(1, harnessConfig.retries.jsonSchemaAttempts ?? 2),
       {
@@ -444,6 +451,17 @@ export async function resolveDeveloperBlockers(
     .join('\n\n');
 
   const archTools = buildArchitectBlockerTools(ctx);
+  const structuralBlocker = isStructuralArchitectureBlocker(blocked, plan);
+  const archTier = resolveEffectiveTier('architect', { complexity: plan.complexity });
+
+  const combinedGuidanceInstruction = structuralBlocker
+    ? [
+        'One or more blockers are STRUCTURAL (architecture, file-scope, or dependency).',
+        'To resolve this in a SINGLE step without a second Architect call, you MAY respond with a compact JSON object:',
+        '{ "resolutionMarkdown": "<concise markdown guidance>", "updatedDeveloperPackages": [ /* ONLY modified or newly added WorkPackage objects */ ] }',
+        'Alternatively, if no WorkPackage fields/files need changing, respond concisely in Markdown.',
+      ].join('\n')
+    : 'Respond ONLY in concise, human-readable Markdown with bullet points (do NOT output raw JSON or a SwarmPlan JSON object).';
 
   const rawArchitectResponse = await adapter.generateCompletion(
     [
@@ -452,7 +470,7 @@ export async function resolveDeveloperBlockers(
         role: 'user',
         content: [
           'Developer packages reported blockers during implementation.',
-          'Respond ONLY in concise, human-readable Markdown with bullet points (do NOT output raw JSON or a SwarmPlan JSON object).',
+          combinedGuidanceInstruction,
           'Answer all technical, dependency, architecture, file-scope, and implementation questions autonomously within the boundaries of the approved ArchitectBrief, Acceptance Criteria, and Design Decisions below.',
           'CRITICAL RULE: NEVER reduce, defer, or drop planned classes, packages, or deliverables (e.g., NEVER proceed with only a subset of classes) because of unrelated org validation/compile errors outside the spec. Unrelated org validation errors are bypassed automatically by the harness — instruct Developers to implement 100% of their planned files.',
           'Do NOT escalate or ask the human user — make a concrete, spec-compliant architectural decision so the Developer can proceed immediately.',
@@ -480,18 +498,50 @@ export async function resolveDeveloperBlockers(
       },
     ],
     archTools,
-    'reasoning',
-    { role: 'architect' }
+    archTier,
+    { role: 'architect', complexity: plan.complexity }
   );
 
-  const architectResponse = formatArchitectBlockerResponse(rawArchitectResponse);
-  const structuralBlocker = isStructuralArchitectureBlocker(blocked, plan);
+  let inlineCombinedPlan: SwarmPlan | undefined;
+  let architectResponse: string;
+  try {
+    const parsedCandidate = CombinedBlockerDecisionSchema.safeParse(
+      JSON.parse(extractJsonString(rawArchitectResponse))
+    );
+    if (parsedCandidate.success) {
+      architectResponse = parsedCandidate.data.resolutionMarkdown;
+      if (parsedCandidate.data.updatedDeveloperPackages?.length) {
+        const mergedPlan = structuredClone(plan);
+        for (const updatedPkg of parsedCandidate.data.updatedDeveloperPackages) {
+          const idx = mergedPlan.developerPackages.findIndex((p) => p.id === updatedPkg.id);
+          if (idx >= 0) {
+            mergedPlan.developerPackages[idx] = updatedPkg;
+          } else {
+            mergedPlan.developerPackages.push(updatedPkg);
+          }
+        }
+        const sfdxInfo = await loadSfdxProjectInfo(adapter.workspaceRoot).catch(() => ({
+          packagePrefixes: ['force-app/'],
+        }));
+        const validated = createSwarmPlanSchema(sfdxInfo.packagePrefixes).safeParse(mergedPlan);
+        if (validated.success) {
+          const preserved = preserveSpecDeliverablesOnReplan(plan, validated.data);
+          inlineCombinedPlan = preserved.plan;
+        }
+      }
+    } else {
+      architectResponse = formatArchitectBlockerResponse(rawArchitectResponse);
+    }
+  } catch {
+    architectResponse = formatArchitectBlockerResponse(rawArchitectResponse);
+  }
+
   // Auto-resolve only once per package for non-business-rule structured blockers; escalate to human if it repeats.
   const canAutoResolve = shouldAutoResolveBlockers(blocked, previousGuidance);
 
   if (canAutoResolve) {
-    let updatedPlan: SwarmPlan | undefined;
-    if (structuralBlocker) {
+    let updatedPlan: SwarmPlan | undefined = inlineCombinedPlan;
+    if (structuralBlocker && !updatedPlan) {
       adapter.reportProgress('Structural blocker detected — Solution Architect dynamically re-planning affected WorkPackages...');
       updatedPlan = await replanAffectedWorkPackages(ctx, brief, plan, blocked, architectResponse);
     }

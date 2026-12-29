@@ -526,6 +526,8 @@ async function main() {
     modelOverride,
     tierModels: harnessConfig?.models,
     maxAgentTurns: harnessConfig?.budgets?.maxAgentTurns,
+    maxParallelToolCalls: harnessConfig?.budgets?.maxParallelToolCalls,
+    maxInlineToolResultChars: harnessConfig?.context?.maxInlineToolResultChars,
     sandbox: harnessConfig?.sandbox,
     workingDirectory: workspaceRoot,
     onModelSelected: ({ tier, model, meta }) => {

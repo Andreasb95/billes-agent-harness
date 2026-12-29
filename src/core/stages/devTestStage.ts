@@ -459,6 +459,7 @@ export async function runDevTestValidationCycle(
           workspaceCommands: harnessConfig.workspaceCommands,
           orgStrategy: harnessConfig.orgStrategy,
           features: harnessConfig.features,
+          fastApplyEnabled: harnessConfig.budgets.fastApplyEnabled,
           usePackageWorktrees: true,
           worktreeResults,
           bestOfN: harnessConfig.swarm?.bestOfN,
@@ -756,6 +757,7 @@ export async function runDevTestValidationCycle(
           workspaceCommands: harnessConfig.workspaceCommands,
           orgStrategy: harnessConfig.orgStrategy,
           features: harnessConfig.features,
+          fastApplyEnabled: harnessConfig.budgets.fastApplyEnabled,
         }
       );
       session.testerReports = state.latestTesterReports;

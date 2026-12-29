@@ -56,6 +56,8 @@ export interface DeveloperSwarmOptions {
   workspaceCommands?: WorkspaceCommandsConfig;
   orgStrategy?: OrgEnvironmentMode;
   features?: { salesforce?: boolean; agentforce?: boolean };
+  /** Enable fast_apply_file LLM-merge tool (disabled by default to avoid extra LLM sessions). */
+  fastApplyEnabled?: boolean;
   /** Run each developer package in its own isolated git worktree / temp workspace for Coordinator merge. */
   usePackageWorktrees?: boolean;
   /** Populated with each developer package's isolated worktree & written files when `usePackageWorktrees` is true. */
@@ -88,6 +90,8 @@ export interface TesterSwarmOptions {
   workspaceCommands?: WorkspaceCommandsConfig;
   orgStrategy?: OrgEnvironmentMode;
   features?: { salesforce?: boolean; agentforce?: boolean };
+  /** Enable fast_apply_file LLM-merge tool (disabled by default to avoid extra LLM sessions). */
+  fastApplyEnabled?: boolean;
   /** Optional Best-of-N candidate count (for complexity === 'high' WorkPackages). */
   bestOfN?: number;
   /** Optional deterministic candidate scorer hook used in Best-of-N selection / tests. */
@@ -203,7 +207,7 @@ async function buildPackageTools(params: {
       forbidTestClasses: role === 'developer',
       forbidDeprecatedTestPatterns: role === 'tester',
       writePrerequisites: flowWritePrerequisites,
-      fastApplyFn: params.fastApplyEnabled !== false ? createFastApplyHandler(adapter) : undefined,
+      fastApplyFn: Boolean(params.fastApplyEnabled) ? createFastApplyHandler(adapter) : undefined,
     }),
     createLoadReferenceTool(adapter.workspaceRoot, policy.references, (refName) => loadedReferences.add(refName)),
   ];
@@ -254,13 +258,25 @@ async function buildPackageTools(params: {
 }
 
 async function isWorkspacePopulated(primaryRoot: string, targetRoot: string): Promise<boolean> {
-  const primaryEntries = (await fs.readdir(primaryRoot).catch(() => [])).filter(
+  const primaryStat = await fs.stat(primaryRoot).catch(() => undefined);
+  if (!primaryStat || !primaryStat.isDirectory()) {
+    return false;
+  }
+  const primaryRaw = await fs.readdir(primaryRoot).catch(() => undefined);
+  if (!primaryRaw) {
+    return false;
+  }
+  const primaryEntries = primaryRaw.filter(
     (name) => name !== '.git' && name !== '.harness'
   );
   if (primaryEntries.length === 0) {
     return true;
   }
-  const targetEntries = (await fs.readdir(targetRoot).catch(() => [])).filter((name) => name !== '.git');
+  const targetRaw = await fs.readdir(targetRoot).catch(() => undefined);
+  if (!targetRaw) {
+    return false;
+  }
+  const targetEntries = targetRaw.filter((name) => name !== '.git');
   if (targetEntries.length === 0) {
     return false;
   }
@@ -276,6 +292,12 @@ export async function prepareIsolatedCandidateWorkspace(
   candidateIdx: number,
   extraSeedFiles: Array<{ sourceRoot: string; relPath: string }> = []
 ): Promise<{ workspaceRoot: string; isGitWorktree: boolean; cleanup: () => Promise<void> }> {
+  const primaryStat = await fs.stat(primaryRoot).catch(() => undefined);
+  if (!primaryStat || !primaryStat.isDirectory()) {
+    throw new Error(
+      `Cannot prepare isolated workspace for ${pkg.id}: source workspace "${primaryRoot}" does not exist or is not a directory.`
+    );
+  }
   const stamp = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
   const shortPkg = pkg.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24) || 'wp';
   // Place worktrees in os.tmpdir() with a short path to avoid polluting the target workspace,
@@ -659,6 +681,7 @@ async function runSingleDeveloperPackage(params: {
     orgStrategy: options.orgStrategy,
     features: options.features,
     workspaceCommands: options.workspaceCommands,
+    fastApplyEnabled: options.fastApplyEnabled,
   });
   const trackedTools = rawTools.map((t) =>
     t.name === 'write_project_file' || t.name === 'edit_project_file' || t.name === 'fast_apply_file'
@@ -715,6 +738,9 @@ async function runSingleDeveloperPackage(params: {
 
   const skillIndexSection = await indexRoleSkills(adapter.workspaceRoot, suggestedSkills, { role: 'developer' });
   const isRetry = feedbackList.length > 0 || cycle > 1;
+  const writeStepInstruction = options.fastApplyEnabled
+    ? 'Turn 2: batch ALL edit_project_file (preferred for existing files), fast_apply_file (only for broader edits using "// ... existing code ..."), or write_project_file (new/small files only) calls in parallel in ONE turn.'
+    : 'Turn 2: batch ALL edit_project_file (preferred for existing files) or write_project_file (new/small files) calls in parallel in ONE turn.';
 
   const userPrompt = (
     isRetry
@@ -725,7 +751,7 @@ async function runSingleDeveloperPackage(params: {
           upstreamSection,
           `ORIGINAL PACKAGE INSTRUCTIONS (preserve all existing requirements while fixing the reported issues):\n${pkg.instructions}`,
           `ALLOWED FILES:\n${pkg.allowedFiles.map((f) => `- ${f}`).join('\n')}`,
-          `TURN EFFICIENCY (TARGET 2-3 TURNS TOTAL): Turn 1: batch ALL read_project_file, search_project_files, and (only if needed) load_skill calls in parallel in ONE turn. Turn 2: batch ALL edit_project_file (preferred for existing files), fast_apply_file (for broader edits using "// ... existing code ..."), or write_project_file (new/small files only) calls in parallel in ONE turn. Turn 3: return your DeveloperHandover JSON immediately (skip redundant re-reads after writing).`,
+          `TURN EFFICIENCY (TARGET 2-3 TURNS TOTAL): Turn 1: batch ALL read_project_file, search_project_files, and (only if needed) load_skill calls in parallel in ONE turn. ${writeStepInstruction} Turn 3: return your DeveloperHandover JSON immediately (skip redundant re-reads after writing).`,
           skillIndexSection,
           `Read the existing files on disk, apply the targeted fix, and respond EXCLUSIVELY with valid JSON matching DeveloperHandover (packageId="${pkg.id}").`,
         ]
@@ -737,7 +763,7 @@ async function runSingleDeveloperPackage(params: {
           `WORK PACKAGE (${pkg.id} / ${pkg.specialty}): ${pkg.title}`,
           `INSTRUCTIONS:\n${pkg.instructions}`,
           `ALLOWED FILES:\n${pkg.allowedFiles.map((f) => `- ${f}`).join('\n')}`,
-          `TURN EFFICIENCY (TARGET 2-3 TURNS TOTAL): Turn 1: batch ALL read_project_file, search_project_files, and (only if needed) load_skill calls in parallel in ONE turn. Turn 2: batch ALL edit_project_file (preferred for existing files), fast_apply_file (for broader edits using "// ... existing code ..."), or write_project_file (new/small files only) calls in parallel in ONE turn. Turn 3: return your DeveloperHandover JSON immediately (skip redundant re-reads after writing).`,
+          `TURN EFFICIENCY (TARGET 2-3 TURNS TOTAL): Turn 1: batch ALL read_project_file, search_project_files, and (only if needed) load_skill calls in parallel in ONE turn. ${writeStepInstruction} Turn 3: return your DeveloperHandover JSON immediately (skip redundant re-reads after writing).`,
           plan.existingFilesToRetrieve.length > 0
             ? `PRE-EXISTING FILES FLAGGED FOR SHARED SANDBOX RETRIEVAL:\n${plan.existingFilesToRetrieve.join(', ')}`
             : '',
@@ -1038,6 +1064,7 @@ async function runSingleTesterPackage(params: {
     orgStrategy: options.orgStrategy,
     features: options.features,
     workspaceCommands: options.workspaceCommands,
+    fastApplyEnabled: options.fastApplyEnabled,
   });
 
   const handoverSections = testPkg.targetDeveloperPackages.map((devId) => {

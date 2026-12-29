@@ -1,3 +1,4 @@
+import * as fs from 'node:fs/promises';
 import { SddRole } from '../config/agentPolicies';
 import { loadHarnessConfig } from '../config/schemas/qualityConfig';
 import { removeGitWorktree } from '../tools/gitTools';
@@ -135,6 +136,15 @@ export async function runHarnessPipeline(
     // Stage 3: Feature Branch (or isolated Git Worktree) & Shared Sandbox Retrieve
     const branchInfo = await runBranchAndSandboxSyncStage(ctx, plan);
     if (session.worktreePath) {
+      const worktreeExists = await fs
+        .stat(session.worktreePath)
+        .then((s) => s.isDirectory())
+        .catch(() => false);
+      if (!worktreeExists) {
+        throw new Error(
+          `Expected Git worktree "${session.worktreePath}" does not exist after branch-and-sync stage.`
+        );
+      }
       ctx.adapter.workspaceRoot = session.worktreePath;
       await persistPrimarySession();
     }

@@ -22,6 +22,29 @@ import { PipelineContext, STAGE_ORDER, persistSession } from './pipelineHelpers'
 
 const SKIP_ORG_CHOICE = 'Skip org validation (offline workspace mode)';
 const CREATE_SCRATCH_ORG_CHOICE = 'Create ephemeral Scratch Org (isolated)';
+const WORKTREE_UNTRACKED_ITEMS = ['sfdx-project.json', '.agent', '.vscode/sf-intelligence-index.json'];
+
+async function mirrorUntrackedItems(srcRoot: string, dstRoot: string): Promise<void> {
+  for (const untrackedItem of WORKTREE_UNTRACKED_ITEMS) {
+    const srcPath = path.join(srcRoot, untrackedItem);
+    const dstPath = path.join(dstRoot, untrackedItem);
+    const dstExists = await fs
+      .access(dstPath)
+      .then(() => true)
+      .catch(() => false);
+    if (!dstExists) {
+      await fs.mkdir(path.dirname(dstPath), { recursive: true }).catch(() => {});
+      await fs.cp(srcPath, dstPath, { recursive: true }).catch(() => {});
+    }
+  }
+}
+
+async function isExistingDirectory(dirPath: string): Promise<boolean> {
+  return fs
+    .stat(dirPath)
+    .then((s) => s.isDirectory())
+    .catch(() => false);
+}
 
 export interface BranchAndSyncResult {
   inGitRepo: boolean;
@@ -42,12 +65,36 @@ export async function runBranchAndSandboxSyncStage(
   plan: SwarmPlan
 ): Promise<BranchAndSyncResult> {
   const { adapter, session } = ctx;
+  const primaryWorkspaceRoot = adapter.workspaceRoot;
   const resumedPastBranchSync = STAGE_ORDER[session.currentStage] > STAGE_ORDER['branch-and-sync'];
   let baseBranch: string | undefined = session.baseBranch ?? adapter.baseBranch;
   let featureBranch: string | undefined = session.featureBranch;
   const inGitRepo = await isGitRepo(adapter.workspaceRoot);
 
   if (resumedPastBranchSync && (!inGitRepo || featureBranch)) {
+    if (inGitRepo && session.worktreePath && !(await isExistingDirectory(session.worktreePath))) {
+      const missingPath = session.worktreePath;
+      const fallbackBase = baseBranch ?? (await getCurrentBranch(primaryWorkspaceRoot)) ?? 'HEAD';
+      adapter.reportProgress(
+        `Missing Git worktree "${missingPath}" detected on resume — safely recreating on branch "${featureBranch ?? fallbackBase}"...`
+      );
+      const wt = await createGitWorktree(primaryWorkspaceRoot, {
+        worktreePath: missingPath,
+        baseBranch: fallbackBase,
+        featureBranch,
+      });
+      await mirrorUntrackedItems(primaryWorkspaceRoot, wt.worktreePath);
+      session.worktreePath = wt.worktreePath;
+      await persistSession(adapter, session);
+      adapter.workspaceRoot = wt.worktreePath;
+      adapter.streamText(
+        `\n> **Worktree Restored on Resume:** Previous Git worktree \`${missingPath}\` was missing/prunable and has been safely recreated at \`${wt.worktreePath}\` on branch \`${featureBranch ?? fallbackBase}\`.\n`
+      );
+    } else if (!inGitRepo && session.worktreePath && !(await isExistingDirectory(session.worktreePath))) {
+      throw new Error(
+        `Cannot resume session "${session.id}": recorded worktree "${session.worktreePath}" does not exist and "${primaryWorkspaceRoot}" is not a Git repository.`
+      );
+    }
     adapter.streamText(
       `\nResuming past branch & sandbox sync (${featureBranch ? `branch \`${featureBranch}\`` : 'no git'}${session.devOrg ? `, org \`${session.devOrg}\`` : ''}).\n`
     );
@@ -142,18 +189,7 @@ export async function runBranchAndSandboxSyncStage(
         });
       }
       // Ensure untracked .agent/ skills, sfdx-project.json, or Atlas intelligence index are mirrored into the worktree if needed
-      for (const untrackedItem of ['sfdx-project.json', '.agent', '.vscode/sf-intelligence-index.json']) {
-        const srcPath = path.join(adapter.workspaceRoot, untrackedItem);
-        const dstPath = path.join(wt.worktreePath, untrackedItem);
-        const dstExists = await fs
-          .access(dstPath)
-          .then(() => true)
-          .catch(() => false);
-        if (!dstExists) {
-          await fs.mkdir(path.dirname(dstPath), { recursive: true }).catch(() => {});
-          await fs.cp(srcPath, dstPath, { recursive: true }).catch(() => {});
-        }
-      }
+      await mirrorUntrackedItems(adapter.workspaceRoot, wt.worktreePath);
       session.worktreePath = wt.worktreePath;
       session.baseBranch = baseBranch;
       session.featureBranch = featureBranch;

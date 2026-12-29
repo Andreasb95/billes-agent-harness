@@ -170,7 +170,7 @@ export async function evaluateRunFriction(
       { role: 'user', content: userPrompt },
     ],
     [],
-    'standard',
+    'fast',
     { role: 'evaluation-agent', sessionKey: `eval-${report.runId}` }
   );
 

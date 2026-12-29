@@ -1,7 +1,7 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 
-export const DEFAULT_MAX_INLINE_TOOL_RESULT_CHARS = 12_000;
+export const DEFAULT_MAX_INLINE_TOOL_RESULT_CHARS = 8_000;
 const HEAD_SLICE_CHARS = 4_000;
 const TAIL_SLICE_CHARS = 2_000;
 

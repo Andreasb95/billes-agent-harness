@@ -400,12 +400,38 @@ export async function startWebUiServer(
         });
         return;
       }
+      if (harnessConfig?.selfHealing?.enabled === false || session.status === 'aborted') {
+        broadcast({
+          type: 'evaluation_finished',
+          runId,
+          createdCount: 0,
+          skippedReason:
+            harnessConfig?.selfHealing?.enabled === false
+              ? 'Self-healing er slået fra.'
+              : 'Kørslen blev afbrudt.',
+        });
+        return;
+      }
       const report = collectFrictionFromSession(session, liveMoments, flowModeToFlowType(session.flowMode));
+      if (report.moments.length === 0) {
+        await evaluateRunFriction(workspaceRoot, report, async () => '{"proposals":[]}');
+        broadcast({
+          type: 'evaluation_finished',
+          runId,
+          createdCount: 0,
+          skippedReason: 'Ingen friktion eller instruks-behov registreret i dette run.',
+        });
+        return;
+      }
+      const fastEvalModel =
+        harnessConfig?.models?.fast?.trim() ||
+        (providerName === 'copilot' ? 'gpt-4.1-mini' : undefined);
       evalProvider = createUnifiedLlmProvider({
         provider: providerName,
-        modelOverride: activeModelOverride,
+        modelOverride: fastEvalModel,
         tierModels: harnessConfig?.models,
-        maxAgentTurns: 3,
+        maxAgentTurns: 1,
+        maxInlineToolResultChars: harnessConfig?.context?.maxInlineToolResultChars,
         sandbox: harnessConfig?.sandbox,
         workingDirectory: workspaceRoot,
       });
@@ -697,6 +723,8 @@ export async function startWebUiServer(
             modelOverride: reqModel,
             tierModels: harnessConfig?.models,
             maxAgentTurns: harnessConfig?.budgets?.maxAgentTurns,
+            maxParallelToolCalls: harnessConfig?.budgets?.maxParallelToolCalls,
+            maxInlineToolResultChars: harnessConfig?.context?.maxInlineToolResultChars,
             sandbox: harnessConfig?.sandbox,
             workingDirectory: currentWorkspaceRoot,
             signal: activeAbortController.signal,

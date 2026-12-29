@@ -74,6 +74,34 @@ export interface HarnessApiContext {
  * Returns `null` when the route is not handled here (e.g. HTTP-only SSE/static routes
  * or stateful run lifecycle routes like `/api/start`, `/api/cancel`, `/api/gate`).
  */
+interface WarmChatSessionEntry {
+  key: string;
+  provider: ReturnType<typeof createUnifiedLlmProvider>;
+  mcpManager: McpClientManager;
+  mcpTools: ReturnType<McpClientManager['getTools']>;
+  onUsageRef: { current?: (ev: { inputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number; outputTokens?: number; aiCredits?: number }) => void };
+  onModelRef: { current?: (model: string) => void };
+  idleTimer?: NodeJS.Timeout;
+}
+
+const WARM_CHAT_TTL_MS = 10 * 60 * 1000;
+const warmChatSessions = new Map<string, WarmChatSessionEntry>();
+
+function disposeWarmChatEntry(key: string): void {
+  const entry = warmChatSessions.get(key);
+  if (!entry) return;
+  warmChatSessions.delete(key);
+  if (entry.idleTimer) clearTimeout(entry.idleTimer);
+  void entry.provider.dispose().catch(() => {});
+  void entry.mcpManager.close().catch(() => {});
+}
+
+function scheduleWarmChatEviction(entry: WarmChatSessionEntry): void {
+  if (entry.idleTimer) clearTimeout(entry.idleTimer);
+  entry.idleTimer = setTimeout(() => disposeWarmChatEntry(entry.key), WARM_CHAT_TTL_MS);
+  entry.idleTimer.unref?.();
+}
+
 export async function dispatchSharedHarnessApi(
   method: string,
   endpoint: string,
@@ -598,16 +626,54 @@ export async function dispatchSharedHarnessApi(
         ? body.modelOverride.trim()
         : ctx.getModelOverride();
 
-    const mcpManager = new McpClientManager(currentWorkspaceRoot, {
-      sandbox: harnessConfig?.sandbox,
-      timeoutMs: 8000,
-    });
-    let mcpTools: ReturnType<McpClientManager['getTools']> = [];
-    try {
-      mcpTools = await mcpManager.start().catch(() => []);
-    } catch {
-      mcpTools = [];
+    const cacheKey = `${currentWorkspaceRoot}::${resolvedProvider}::${reqModel ?? ''}::${mode}::${selectedAgent ?? 'default'}`;
+    let warmEntry = warmChatSessions.get(cacheKey);
+    if (!warmEntry) {
+      // Keep cache small (max 3 warm chat entries)
+      if (warmChatSessions.size >= 3) {
+        const oldestKey = warmChatSessions.keys().next().value;
+        if (oldestKey) disposeWarmChatEntry(oldestKey);
+      }
+      const mcpManager = new McpClientManager(currentWorkspaceRoot, {
+        sandbox: harnessConfig?.sandbox,
+        timeoutMs: 8000,
+      });
+      let mcpTools: ReturnType<McpClientManager['getTools']> = [];
+      try {
+        mcpTools = await mcpManager.start().catch(() => []);
+      } catch {
+        mcpTools = [];
+      }
+
+      const onUsageRef: WarmChatSessionEntry['onUsageRef'] = {};
+      const onModelRef: WarmChatSessionEntry['onModelRef'] = {};
+      const provider = createUnifiedLlmProvider({
+        provider: resolvedProvider,
+        modelOverride: reqModel,
+        tierModels: harnessConfig?.models,
+        maxAgentTurns: harnessConfig?.budgets?.maxAgentTurns ?? 12,
+        maxParallelToolCalls: harnessConfig?.budgets?.maxParallelToolCalls,
+        maxInlineToolResultChars: harnessConfig?.context?.maxInlineToolResultChars,
+        sandbox: harnessConfig?.sandbox,
+        workingDirectory: currentWorkspaceRoot,
+        onModelSelected: (info) => {
+          onModelRef.current?.(info.model);
+        },
+        onUsage: (event) => {
+          onUsageRef.current?.(event);
+        },
+      });
+      warmEntry = {
+        key: cacheKey,
+        provider,
+        mcpManager,
+        mcpTools,
+        onUsageRef,
+        onModelRef,
+      };
+      warmChatSessions.set(cacheKey, warmEntry);
     }
+    const mcpTools = warmEntry.mcpTools;
 
     const lastUserMsg = [...rawMessages]
       .reverse()
@@ -690,6 +756,7 @@ export async function dispatchSharedHarnessApi(
     const agentRoleSection = selectedAgent
       ? `Active Agent Persona: ${selectedAgent} (respond and operate from this SDD role's perspective).`
       : '';
+    // Keep systemPrompt static across turns so server-side prompt cache stays warm
     const systemPrompt = [
       "You are the Bille's Agent Harness AI Assistant.",
       `Workspace: ${currentWorkspaceRoot}`,
@@ -699,23 +766,32 @@ export async function dispatchSharedHarnessApi(
         ? 'Salesforce features are enabled in this workspace.'
         : 'Salesforce features are disabled; treat this as a general software/Git repository.',
       'Answer concisely and accurately. Use your tools to inspect files before answering questions about code. Support slash commands like /plan (outline a clear step-by-step plan without editing files yet), /explain, /fix, /test, /review, and /mcp naturally.',
-      resolvedContextBlocks.length > 0 ? `\nAttached #context:\n${resolvedContextBlocks.join('\n\n')}` : '',
     ]
       .filter(Boolean)
       .join('\n');
 
-    const chatMessages = [
-      { role: 'system' as const, content: systemPrompt },
-      ...rawMessages
-        .filter(
-          (m): m is { role: 'user' | 'assistant'; content: string } =>
-            Boolean(m) &&
-            typeof m === 'object' &&
-            (m.role === 'user' || m.role === 'assistant') &&
-            typeof m.content === 'string'
-        )
-        .slice(-24),
-    ];
+    const historySlice = rawMessages
+      .filter(
+        (m): m is { role: 'user' | 'assistant'; content: string } =>
+          Boolean(m) &&
+          typeof m === 'object' &&
+          (m.role === 'user' || m.role === 'assistant') &&
+          typeof m.content === 'string'
+      )
+      .slice(-24)
+      .map((m) => ({ role: m.role, content: m.content }));
+
+    if (resolvedContextBlocks.length > 0 && historySlice.length > 0) {
+      const lastIdx = historySlice.length - 1;
+      if (historySlice[lastIdx].role === 'user') {
+        historySlice[lastIdx] = {
+          role: 'user',
+          content: `${historySlice[lastIdx].content}\n\nAttached #context:\n${resolvedContextBlocks.join('\n\n')}`,
+        };
+      }
+    }
+
+    const chatMessages = [{ role: 'system' as const, content: systemPrompt }, ...historySlice];
 
     let selectedModel = reqModel || resolvedProvider;
     const turnUsage = {
@@ -725,31 +801,24 @@ export async function dispatchSharedHarnessApi(
       outputTokens: 0,
       aiCredits: 0,
     };
-    const provider = createUnifiedLlmProvider({
-      provider: resolvedProvider,
-      modelOverride: reqModel,
-      tierModels: harnessConfig?.models,
-      maxAgentTurns: 12,
-      sandbox: harnessConfig?.sandbox,
-      workingDirectory: currentWorkspaceRoot,
-      onModelSelected: (info) => {
-        selectedModel = info.model;
-      },
-      onUsage: (event) => {
-        turnUsage.inputTokens += event.inputTokens ?? 0;
-        turnUsage.cacheReadTokens += event.cacheReadTokens ?? 0;
-        turnUsage.cacheWriteTokens += event.cacheWriteTokens ?? 0;
-        turnUsage.outputTokens += event.outputTokens ?? 0;
-        turnUsage.aiCredits += event.aiCredits ?? 0;
-      },
-    });
+    warmEntry.onModelRef.current = (model) => {
+      selectedModel = model;
+    };
+    warmEntry.onUsageRef.current = (event) => {
+      turnUsage.inputTokens += event.inputTokens ?? 0;
+      turnUsage.cacheReadTokens += event.cacheReadTokens ?? 0;
+      turnUsage.cacheWriteTokens += event.cacheWriteTokens ?? 0;
+      turnUsage.outputTokens += event.outputTokens ?? 0;
+      turnUsage.aiCredits += event.aiCredits ?? 0;
+    };
 
     try {
-      const reply = await provider(chatMessages, allTools, 'standard', {
+      const reply = await warmEntry.provider(chatMessages, allTools, 'standard', {
         role: selectedAgent ?? 'developer',
         workspaceRoot: currentWorkspaceRoot,
-        sessionKey: 'general-chat',
+        sessionKey: `general-chat-${cacheKey}`,
       });
+      scheduleWarmChatEviction(warmEntry);
       return {
         status: 200,
         body: {
@@ -761,10 +830,11 @@ export async function dispatchSharedHarnessApi(
         },
       };
     } catch (err: unknown) {
+      disposeWarmChatEntry(cacheKey);
       return { status: 500, body: { error: err instanceof Error ? err.message : String(err) } };
     } finally {
-      await mcpManager.close().catch(() => {});
-      await provider.dispose().catch(() => {});
+      warmEntry.onModelRef.current = undefined;
+      warmEntry.onUsageRef.current = undefined;
     }
   }
 

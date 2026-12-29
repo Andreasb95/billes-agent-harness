@@ -280,7 +280,7 @@ export function resolveEffectiveTier(role: SddRole, options?: TierResolutionOpti
 
   if (role === 'developer') {
     if (isRetry) {
-      return complexity === 'low' ? 'standard' : 'reasoning';
+      return complexity === 'high' ? 'reasoning' : 'standard';
     }
     if (complexity === 'low') {
       return options?.specialty === 'agentforce-ai' ? 'standard' : 'fast';
@@ -295,7 +295,7 @@ export function resolveEffectiveTier(role: SddRole, options?: TierResolutionOpti
 
   if (role === 'tester') {
     if (isRetry) {
-      return complexity === 'low' ? 'standard' : 'reasoning';
+      return complexity === 'high' ? 'reasoning' : 'standard';
     }
     if (complexity === 'low') {
       return 'fast';

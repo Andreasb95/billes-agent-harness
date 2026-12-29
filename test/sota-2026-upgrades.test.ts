@@ -1536,3 +1536,142 @@ test('prepareIsolatedCandidateWorkspace populates sfdx-project.json and package 
     }
   });
 });
+
+test('single-call Architect blocker resolution, non-escalating JSON retry, and credit-saving default budgets', async () => {
+  const { BudgetsConfigSchema, ContextEngineeringConfigSchema, DEFAULT_BUDGETS, DEFAULT_CONTEXT_ENGINEERING_CONFIG } =
+    await import('../src/config/schemas/qualityConfig');
+
+  assert.equal(DEFAULT_BUDGETS.maxToolCallsPerAgent, 35);
+  assert.equal(DEFAULT_BUDGETS.maxAgentTurns, 12);
+  assert.equal(DEFAULT_BUDGETS.fastApplyEnabled, false);
+  assert.equal(DEFAULT_CONTEXT_ENGINEERING_CONFIG.maxInlineToolResultChars, 8_000);
+  const parsedBudgets = BudgetsConfigSchema.parse({});
+  const parsedContext = ContextEngineeringConfigSchema.parse({});
+  assert.equal(parsedBudgets.maxAgentTurns, 12);
+  assert.equal(parsedBudgets.fastApplyEnabled, false);
+  assert.equal(parsedContext.maxInlineToolResultChars, 8_000);
+
+  await withTempDir('billes-credit-opt-', async (ws) => {
+    // 1. generateValidatedJson must NOT escalate attemptNumber on JSON syntax retries
+    const seenAttempts: Array<number | undefined> = [];
+    let jsonTry = 0;
+    const jsonAdapter: IdeHostAdapter = {
+      workspaceRoot: ws,
+      streamText: () => {},
+      reportProgress: () => {},
+      requestApproval: async () => true,
+      promptInput: async () => '',
+      generateCompletion: async (_msgs, _tools, _tier, meta) => {
+        seenAttempts.push(meta?.attemptNumber);
+        jsonTry += 1;
+        return jsonTry === 1 ? 'not-json' : JSON.stringify({ ok: true });
+      },
+    };
+    const jsonOut = await generateValidatedJson(
+      jsonAdapter,
+      [{ role: 'user', content: 'Return JSON' }],
+      [],
+      z.object({ ok: z.boolean() }),
+      'standard',
+      'Test JSON retry',
+      2,
+      { role: 'architect' }
+    );
+    assert.deepEqual(jsonOut, { ok: true });
+    assert.deepEqual(seenAttempts, [1, 1]);
+
+    // 2. resolveDeveloperBlockers handles structural blocker in ONE combined Architect call
+    const plan: SwarmPlan = {
+      architectureSummary: 'Service + selector',
+      complexity: 'medium',
+      complexityRationale: 'Two classes',
+      detectedMockingPattern: 'StubProvider',
+      suggestedBranchName: 'feat/credit-opt',
+      existingFilesToRetrieve: [],
+      developerPackages: [
+        {
+          id: 'wp-1',
+          specialty: 'apex-backend',
+          title: 'Service',
+          instructions: 'Implement FooService',
+          requiredSkills: [],
+          allowedFiles: ['force-app/main/default/classes/FooService.cls'],
+          dependsOn: [],
+        },
+      ],
+      testPackages: [],
+    };
+    const brief: any = {
+      featureTitle: 'Foo Feature',
+      businessSummary: 'Build FooService',
+      userStory: 'As a user...',
+      acceptanceCriteria: ['Works'],
+      functionalRequirements: ['Build FooService'],
+      nonFunctionalRequirements: [],
+      affectedDomains: ['apex'],
+      edgeCases: [],
+      assumptions: [],
+      openQuestions: [],
+      designDecisions: [],
+      architectPrompt: 'Design Foo',
+    };
+    let architectCalls = 0;
+    const singleCallOutcome = await resolveDeveloperBlockers(
+      {
+        adapter: {
+          workspaceRoot: ws,
+          streamText: () => {},
+          reportProgress: () => {},
+          requestApproval: async () => true,
+          promptInput: async () => 'apply',
+          generateCompletion: async () => {
+            architectCalls += 1;
+            return JSON.stringify({
+              resolutionMarkdown: 'Added FooSelector.cls to wp-1 allowedFiles.',
+              updatedDeveloperPackages: [
+                {
+                  ...plan.developerPackages[0],
+                  allowedFiles: [
+                    'force-app/main/default/classes/FooService.cls',
+                    'force-app/main/default/classes/FooSelector.cls',
+                  ],
+                },
+              ],
+            });
+          },
+        },
+        rolePrompts: { architect: 'Architect' },
+        harnessConfig: { validation: { ignoreUnrelatedValidationErrors: true }, retries: { jsonSchemaAttempts: 2 } },
+      } as any,
+      brief,
+      plan,
+      [
+        {
+          packageId: 'wp-1',
+          status: 'blocked',
+          summary: 'Need FooSelector',
+          filesWritten: [],
+          entryPoints: [],
+          mockableCollaborators: [],
+          fixedClaims: [],
+          blockers: [
+            {
+              id: 'B1',
+              category: 'file-scope',
+              question: 'Need write access to FooSelector.cls',
+              blockingFiles: ['force-app/main/default/classes/FooSelector.cls'],
+            },
+          ],
+        },
+      ]
+    );
+    assert.equal(architectCalls, 1, 'Combined blocker decision must require only 1 Architect LLM call');
+    assert.equal(singleCallOutcome.action, 'replan');
+    assert.equal(singleCallOutcome.autoResolved, true);
+    assert.ok(
+      singleCallOutcome.updatedPlan?.developerPackages[0].allowedFiles.includes(
+        'force-app/main/default/classes/FooSelector.cls'
+      )
+    );
+  });
+});

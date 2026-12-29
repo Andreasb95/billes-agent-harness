@@ -13,6 +13,7 @@ import { CopilotSandboxConfig, DEFAULT_COPILOT_SANDBOX_CONFIG } from '../config/
 import { ToolConcurrencyGateOptions, wrapToolsWithConcurrencyGate } from './llmDecorators';
 import { ContextWindowBreakdown, computeContextWindowBreakdown, estimateTokens } from '../core/contextWindow';
 import { ChatMessage, CompletionMeta, ToolDefinition } from '../core/hostAdapter';
+import { DEFAULT_MAX_INLINE_TOOL_RESULT_CHARS, maybeOffloadToolResult } from '../core/scratchpad';
 import { PipelineAbortedError } from '../core/telemetry';
 
 export interface ModelSelectionEvent {
@@ -44,6 +45,7 @@ export interface CopilotCliProviderOptions {
   timeoutMs?: number;
   maxAgentTurns?: number;
   maxParallelToolCalls?: number;
+  maxInlineToolResultChars?: number;
   sandbox?: CopilotSandboxConfig;
   workingDirectory?: string;
   signal?: AbortSignal;
@@ -128,12 +130,22 @@ export function buildCopilotSdkSandboxConfig(
   };
 }
 
+export interface SdkToolOffloadOptions {
+  workspaceRoot?: string;
+  sessionOrPackageId?: string;
+  maxInlineChars?: number;
+}
+
 export function buildSdkTools(
   tools: ToolDefinition[],
   onToolTokens: (tokens: number, toolName?: string) => void,
-  gateOptions?: ToolConcurrencyGateOptions
+  gateOptions?: ToolConcurrencyGateOptions,
+  offloadOptions?: SdkToolOffloadOptions
 ): Tool<unknown>[] {
   const gatedTools = wrapToolsWithConcurrencyGate(tools, gateOptions);
+  const maxInlineChars = offloadOptions?.maxInlineChars ?? DEFAULT_MAX_INLINE_TOOL_RESULT_CHARS;
+  let sdkCallSeq = 0;
+
   return gatedTools.map((t) => {
     const runtimeSchema: z.ZodType<unknown> =
       t.zodSchema ??
@@ -142,7 +154,7 @@ export function buildSdkTools(
     return defineTool<unknown>(t.name, {
       description: t.description,
       parameters: t.inputSchema,
-      handler: async (args: unknown): Promise<ToolResultObject | unknown> => {
+      handler: async (args: unknown, invocation?: { toolCallId?: string }): Promise<ToolResultObject | unknown> => {
         const parsed = runtimeSchema.safeParse(args);
         if (!parsed.success) {
           const errMsg = `Invalid tool arguments for "${t.name}": ${parsed.error.issues
@@ -156,26 +168,46 @@ export function buildSdkTools(
           } satisfies ToolResultObject;
         }
 
+        const toolCallId = invocation?.toolCallId ?? `sdk-${++sdkCallSeq}`;
         try {
           const res = await t.execute(parsed.data);
-          const text = typeof res === 'string' ? res : JSON.stringify(res);
-          onToolTokens(estimateTokens(text), t.name);
+          const rawText = typeof res === 'string' ? res : JSON.stringify(res);
+          const offloaded = await maybeOffloadToolResult(rawText, {
+            workspaceRoot: offloadOptions?.workspaceRoot,
+            sessionOrPackageId: offloadOptions?.sessionOrPackageId ?? 'copilot',
+            toolCallId,
+            toolName: t.name,
+            maxInlineChars,
+          });
+          const effectiveText = offloaded.text;
+          onToolTokens(estimateTokens(effectiveText), t.name);
+
           if (res && typeof res === 'object' && 'error' in res && (res as { error?: unknown }).error) {
             const errText = String((res as { error: unknown }).error);
             return {
-              textResultForLlm: text,
+              textResultForLlm: effectiveText,
               resultType: 'failure',
               error: errText,
             } satisfies ToolResultObject;
           }
+          if (effectiveText !== rawText) {
+            return effectiveText;
+          }
           return res;
         } catch (err: unknown) {
           const errMsg = err instanceof Error ? err.message : String(err);
-          onToolTokens(estimateTokens(errMsg), t.name);
+          const offloaded = await maybeOffloadToolResult(errMsg, {
+            workspaceRoot: offloadOptions?.workspaceRoot,
+            sessionOrPackageId: offloadOptions?.sessionOrPackageId ?? 'copilot',
+            toolCallId,
+            toolName: t.name,
+            maxInlineChars,
+          });
+          onToolTokens(estimateTokens(offloaded.text), t.name);
           return {
-            textResultForLlm: errMsg,
+            textResultForLlm: offloaded.text,
             resultType: 'failure',
-            error: errMsg,
+            error: offloaded.text,
           } satisfies ToolResultObject;
         }
       },
@@ -288,17 +320,34 @@ function createSettledPromise(): {
 
 const NANO_AIU_PER_AIU = 1e9;
 
+interface UsageTurnState {
+  seenUsageIds: Set<string>;
+  billedFallbackCostInTurn: boolean;
+}
+
 /**
  * Resolves AI credits from `assistant.usage` event data.
- * Prefers `copilotUsage.totalNanoAiu` (1 AI credit = 1e9 nano-AIU) over `cost`,
- * which represents the model's billing multiplier rather than token-based credits.
+ * Prefers `copilotUsage.totalNanoAiu` (1 AI credit = 1e9 nano-AIU).
+ * When falling back to `d.cost` (billing multiplier), only counts it once per
+ * user-initiated turn so multi-step internal tool loops do not multiply `d.cost` by N.
  */
-function resolveAiCredits(d: Extract<SessionEvent, { type: 'assistant.usage' }>['data']): number {
+function resolveAiCredits(
+  d: Extract<SessionEvent, { type: 'assistant.usage' }>['data'],
+  turnState?: UsageTurnState
+): number {
   const totalNanoAiu = d.copilotUsage?.totalNanoAiu;
   if (typeof totalNanoAiu === 'number' && Number.isFinite(totalNanoAiu)) {
     return totalNanoAiu / NANO_AIU_PER_AIU;
   }
-  return d.cost ?? 0;
+  const fallbackCost = d.cost ?? 0;
+  if (fallbackCost <= 0 || !turnState) {
+    return fallbackCost;
+  }
+  if (d.initiator === 'sub-agent' || turnState.billedFallbackCostInTurn) {
+    return 0;
+  }
+  turnState.billedFallbackCostInTurn = true;
+  return fallbackCost;
 }
 
 function reportUsageAndContext(params: {
@@ -310,9 +359,17 @@ function reportUsageAndContext(params: {
   toolResultsTokens: number;
   toolResultsByTool?: Record<string, number>;
   options?: CopilotCliProviderOptions;
+  turnState?: UsageTurnState;
 }): void {
-  const { event, modelId, meta, messages, tools, toolResultsTokens, toolResultsByTool, options } = params;
+  const { event, modelId, meta, messages, tools, toolResultsTokens, toolResultsByTool, options, turnState } = params;
   const d = event.data;
+  const usageId = d.accounting?.usageId ?? d.apiCallId;
+  if (usageId && turnState) {
+    if (turnState.seenUsageIds.has(usageId)) {
+      return;
+    }
+    turnState.seenUsageIds.add(usageId);
+  }
   const role = meta?.role ?? 'unknown';
   const usedModel = d.model || modelId || 'fusion';
   const inputTokens = d.inputTokens ?? 0;
@@ -325,7 +382,7 @@ function reportUsageAndContext(params: {
     cacheReadTokens: d.cacheReadTokens ?? 0,
     cacheWriteTokens: d.cacheWriteTokens ?? 0,
     outputTokens: d.outputTokens ?? 0,
-    aiCredits: resolveAiCredits(d),
+    aiCredits: resolveAiCredits(d, turnState),
     maxPromptTokens: d.maxPromptTokens,
   });
 
@@ -344,11 +401,63 @@ function reportUsageAndContext(params: {
   );
 }
 
+function buildSessionSystemMessage(
+  systemContent: string,
+  meta?: CompletionMeta,
+  toolCount = 0
+):
+  | {
+      systemMessage:
+        | { mode: 'append'; content: string }
+        | { mode: 'replace'; content: string }
+        | {
+            mode: 'customize';
+            sections: Record<string, { action: 'remove' }>;
+            content: string;
+          };
+    }
+  | Record<string, never> {
+  if (!systemContent) {
+    return {};
+  }
+  const role = meta?.role;
+  if (
+    toolCount === 0 &&
+    (role === 'compactor' || role === 'fast-apply' || role === 'evaluation-agent')
+  ) {
+    return { systemMessage: { mode: 'replace' as const, content: systemContent } };
+  }
+  if (
+    role === 'business-developer' ||
+    role === 'architect' ||
+    role === 'developer' ||
+    role === 'tester' ||
+    role === 'reviewer' ||
+    role === 'deploy-manager'
+  ) {
+    return {
+      systemMessage: {
+        mode: 'customize' as const,
+        sections: {
+          tone: { action: 'remove' as const },
+          code_change_rules: { action: 'remove' as const },
+          tool_efficiency: { action: 'remove' as const },
+          custom_instructions: { action: 'remove' as const },
+          last_instructions: { action: 'remove' as const },
+        },
+        content: systemContent,
+      },
+    };
+  }
+  return { systemMessage: { mode: 'append' as const, content: systemContent } };
+}
+
 export function createCopilotCliProvider(options?: CopilotCliProviderOptions): CopilotCliCompletionFn {
   const client: CopilotClientLike = options?.clientFactory ? options.clientFactory() : new CopilotClient();
   let startPromise: Promise<void> | undefined;
   let cachedModels: ModelInfo[] | undefined;
   const activeSessions = new Map<string, CopilotSessionLike>();
+  const seenUsageIdsBySession = new Map<string, Set<string>>();
 
   async function ensureStartedAndListModels(): Promise<ModelInfo[]> {
     if (!startPromise) {
@@ -411,6 +520,7 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
     reasoningEffort?: 'low' | 'medium' | 'high';
     systemContent: string;
     tools: ToolDefinition[];
+    meta?: CompletionMeta;
     onToolTokens: (tokens: number, toolName?: string) => void;
   }): Promise<{ session: CopilotSessionLike; isExisting: boolean }> {
     const existingSession = params.sessionKey ? activeSessions.get(params.sessionKey) : undefined;
@@ -418,8 +528,11 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
       return { session: existingSession, isExisting: true };
     }
 
+    const useHighFusion =
+      params.tier === 'reasoning' &&
+      (params.meta?.complexity === 'high' || params.meta?.routingDecision?.profile === 'max-quality');
     const fusionTier =
-      params.modelId === 'fusion' ? (params.tier === 'reasoning' ? 'high' : 'standard') : undefined;
+      params.modelId === 'fusion' ? (useHighFusion ? 'high' : 'standard') : undefined;
     const canSendReasoningEffort =
       Boolean(params.reasoningEffort) &&
       Boolean(params.modelId) &&
@@ -433,18 +546,26 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
         ...(fusionTier ? { fusionTier } : {}),
         ...(includeReasoningEffort && canSendReasoningEffort ? { reasoningEffort: params.reasoningEffort } : {}),
         ...(options?.workingDirectory ? { workingDirectory: options.workingDirectory } : {}),
-        ...(params.systemContent ? { systemMessage: { mode: 'append' as const, content: params.systemContent } } : {}),
+        ...buildSessionSystemMessage(params.systemContent, params.meta, params.tools.length),
         streaming: true,
         sandboxConfig,
         enableConfigDiscovery: false,
         enableOnDemandInstructionDiscovery: false,
         instructionDirectories: [],
+        ...(params.tools.length > 10 ? { toolSearch: { enabled: true, deferThreshold: 10 } } : {}),
         availableTools: params.tools.map((t) => t.name),
         infiniteSessions: { enabled: false },
         onPermissionRequest: approveAll,
-        tools: buildSdkTools(params.tools, params.onToolTokens, {
-          maxParallelToolCalls: options?.maxParallelToolCalls,
-        }),
+        tools: buildSdkTools(
+          params.tools,
+          params.onToolTokens,
+          { maxParallelToolCalls: options?.maxParallelToolCalls },
+          {
+            workspaceRoot: params.meta?.workspaceRoot ?? options?.workingDirectory,
+            sessionOrPackageId: params.sessionKey ?? params.meta?.packageId ?? params.meta?.role ?? 'copilot',
+            maxInlineChars: options?.maxInlineToolResultChars,
+          }
+        ),
       };
     };
 
@@ -506,6 +627,18 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
     let sawReasoningDelta = false;
     let finalContent: string | undefined;
     const idleWait = createSettledPromise();
+    const sessionSeenIds = sessionKey
+      ? (seenUsageIdsBySession.get(sessionKey) ??
+        (() => {
+          const s = new Set<string>();
+          seenUsageIdsBySession.set(sessionKey, s);
+          return s;
+        })())
+      : new Set<string>();
+    const turnState: UsageTurnState = {
+      seenUsageIds: sessionSeenIds,
+      billedFallbackCostInTurn: false,
+    };
 
     const failTurn = (err: Error, shouldAbortSession = true) => {
       abortReasonError = err;
@@ -535,6 +668,7 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
               toolResultsTokens: getToolResultsTokens(),
               toolResultsByTool: getToolResultsByTool?.(),
               options,
+              turnState,
             });
           } catch (err: unknown) {
             failTurn(err instanceof Error ? err : new Error(String(err)));
@@ -627,6 +761,7 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
       if (!sessionKey || effectiveSignal?.aborted) {
         if (sessionKey) {
           activeSessions.delete(sessionKey);
+          seenUsageIdsBySession.delete(sessionKey);
         }
         await Promise.race([
           session.disconnect().catch(() => {}),
@@ -672,6 +807,7 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
         reasoningEffort: meta?.reasoningEffort ?? meta?.routingDecision?.reasoningEffort,
         systemContent,
         tools,
+        meta,
         onToolTokens: (tokens, toolName) => {
           toolResultsTokens += tokens;
           if (toolName) {
@@ -710,6 +846,7 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
   };
 
   generateCompletion.closeSession = async (sessionKey: string) => {
+    seenUsageIdsBySession.delete(sessionKey);
     const session = activeSessions.get(sessionKey);
     if (!session) {
       return;
@@ -719,6 +856,7 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
   };
 
   generateCompletion.dispose = async () => {
+    seenUsageIdsBySession.clear();
     for (const [key, session] of activeSessions.entries()) {
       activeSessions.delete(key);
       await session.disconnect().catch(() => {});
