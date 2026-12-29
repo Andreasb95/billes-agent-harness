@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { RUST_BRIDGE_PROTOCOL_VERSION, startRustBridge } from '../src/adapters/rust/rustBridge';
 
@@ -83,4 +86,137 @@ test('startRustBridge emits bridge_ready, handles ping, api_request, invalid JSO
   assert.equal(ack.ok, true);
 
   await bridge.done;
+});
+
+test('startRustBridge supports command-center factory jobs, worker lifecycle, and /api/monitoring', async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-rust-bridge-cmd-'));
+  await fs.mkdir(path.join(tmpRoot, '.harness'), { recursive: true });
+  await fs.writeFile(
+    path.join(tmpRoot, '.harness', 'quality.json'),
+    JSON.stringify({ factory: { pollIntervalMs: 200, concurrency: 1 } }),
+    'utf8'
+  );
+
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const collector = createLineCollector(output);
+
+  const bridge = startRustBridge({
+    workspaceRoot: tmpRoot,
+    input,
+    output,
+    redirectConsoleToStderr: false,
+  });
+
+  try {
+    const ready = await collector.nextMessage();
+    assert.equal(ready.type, 'bridge_ready');
+
+    // Start & stop the factory worker pool while queue is empty
+    input.write(
+      `${JSON.stringify({
+        type: 'api_request',
+        requestId: 'w1',
+        method: 'POST',
+        endpoint: '/api/factory/worker',
+        body: { action: 'start', concurrency: 1 },
+      })}\n`
+    );
+    const startWorkerRes = await collector.nextMessage();
+    assert.equal(startWorkerRes.status, 200);
+    const startWorkerBody = startWorkerRes.body as { worker: { running: boolean; concurrency: number } };
+    assert.equal(startWorkerBody.worker.running, true);
+    assert.equal(startWorkerBody.worker.concurrency, 1);
+
+    input.write(
+      `${JSON.stringify({
+        type: 'api_request',
+        requestId: 'w2',
+        method: 'POST',
+        endpoint: '/api/factory/worker',
+        body: { action: 'stop' },
+      })}\n`
+    );
+    const stopWorkerRes = await collector.nextMessage();
+    assert.equal(stopWorkerRes.status, 200);
+    const stopWorkerBody = stopWorkerRes.body as { worker: { running: boolean } };
+    assert.equal(stopWorkerBody.worker.running, false);
+
+    // Enqueue a factory job
+    input.write(
+      `${JSON.stringify({
+        type: 'api_request',
+        requestId: 'j1',
+        method: 'POST',
+        endpoint: '/api/factory/jobs',
+        body: {
+          title: 'Monitor Test Job',
+          featureRequest: 'Create Account health monitor Apex service',
+          baseBranch: 'main',
+          priority: 2,
+          autoApproveSpec: true,
+        },
+      })}\n`
+    );
+    const enqueueRes = await collector.nextMessage();
+    assert.equal(enqueueRes.type, 'api_response');
+    assert.equal(enqueueRes.requestId, 'j1');
+    assert.equal(enqueueRes.status, 200);
+    const enqueueBody = enqueueRes.body as { job: { id: string; status: string } };
+    assert.ok(enqueueBody.job.id);
+    assert.equal(enqueueBody.job.status, 'queued');
+
+    // Fetch unified monitoring snapshot
+    input.write(
+      `${JSON.stringify({
+        type: 'api_request',
+        requestId: 'm1',
+        method: 'GET',
+        endpoint: '/api/monitoring',
+      })}\n`
+    );
+    const monRes = await collector.nextMessage();
+    assert.equal(monRes.type, 'api_response');
+    assert.equal(monRes.requestId, 'm1');
+    assert.equal(monRes.status, 200);
+    const monBody = monRes.body as {
+      workspaceRoot: string;
+      activeRun: unknown;
+      activeRuns: unknown[];
+      worker: { running: boolean };
+      factory: { counts: { total: number; queued: number }; recentJobs: Array<{ id: string }> };
+      specs: { total: number };
+      usage: { factoryCostUsd: number; activeRunInputTokens: number };
+    };
+    assert.equal(monBody.workspaceRoot, tmpRoot);
+    assert.equal(monBody.activeRun, null);
+    assert.deepEqual(monBody.activeRuns, []);
+    assert.equal(monBody.factory.counts.total, 1);
+    assert.equal(monBody.factory.counts.queued, 1);
+    assert.equal(monBody.factory.recentJobs[0].id, enqueueBody.job.id);
+    assert.equal(typeof monBody.usage.factoryCostUsd, 'number');
+    assert.equal(monBody.usage.activeRunInputTokens, 0);
+
+    // Cancel the queued job via command-center action
+    input.write(
+      `${JSON.stringify({
+        type: 'api_request',
+        requestId: 'j2',
+        method: 'POST',
+        endpoint: '/api/factory/jobs/action',
+        body: { jobId: enqueueBody.job.id, action: 'cancel' },
+      })}\n`
+    );
+    const cancelRes = await collector.nextMessage();
+    assert.equal(cancelRes.status, 200);
+    const cancelBody = cancelRes.body as { jobs: Array<{ id: string; status: string }> };
+    assert.equal(cancelBody.jobs[0].status, 'cancelled');
+
+    input.write(`${JSON.stringify({ type: 'shutdown', requestId: 's2' })}\n`);
+    const ack = await collector.nextMessage();
+    assert.equal(ack.type, 'ack');
+    await bridge.done;
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
 });

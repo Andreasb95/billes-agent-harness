@@ -69,12 +69,30 @@ export interface HarnessApiResult {
   body: Record<string, unknown>;
 }
 
+export interface ActiveRunSummary {
+  runId?: string;
+  specId?: string;
+  featureTitle?: string;
+  featureRequest?: string;
+  flowMode?: string;
+  currentStage?: string;
+  stageIndex?: number;
+  statusMessage?: string;
+  devOrg?: string;
+  baseBranch?: string;
+  startedAt: string;
+  updatedAt: string;
+  usageSummary?: Record<string, unknown>;
+  packageStatuses?: Record<string, string>;
+}
+
 export interface HarnessApiContext {
   getWorkspaceRoot: () => string;
   getModelOverride: () => string | undefined;
   setModelOverride: (next: string | undefined) => void;
   providerOverride?: string;
   broadcast?: (event: Record<string, unknown>) => void;
+  getActiveRunStatus?: () => ActiveRunSummary | null;
 }
 
 /**
@@ -123,6 +141,79 @@ export async function dispatchSharedHarnessApi(
   const urlPath = parsedUrl.pathname;
   const upperMethod = method.toUpperCase();
   const currentWorkspaceRoot = ctx.getWorkspaceRoot();
+
+  if (upperMethod === 'GET' && urlPath === '/api/monitoring') {
+    const [jobs, specs] = await Promise.all([
+      listJobs(currentWorkspaceRoot).catch(() => []),
+      listSpecSessions(currentWorkspaceRoot).catch(() => []),
+    ]);
+    const pool = factoryWorkerPools.get(currentWorkspaceRoot);
+    const worker = pool?.getStatus() ?? {
+      running: false,
+      workerPoolId: 'idle',
+      concurrency: 2,
+      activeJobIds: [],
+      processedCount: 0,
+    };
+    const counts = {
+      total: jobs.length,
+      queued: 0,
+      running: 0,
+      prOpened: 0,
+      draftPr: 0,
+      completed: 0,
+      failed: 0,
+      cancelled: 0,
+    };
+    let factoryCostUsd = 0;
+    for (const job of jobs) {
+      if (typeof job.costUsd === 'number' && Number.isFinite(job.costUsd)) {
+        factoryCostUsd += job.costUsd;
+      }
+      if (job.status === 'queued') counts.queued += 1;
+      else if (job.status === 'running') counts.running += 1;
+      else if (job.status === 'pr_opened') counts.prOpened += 1;
+      else if (job.status === 'draft_pr') counts.draftPr += 1;
+      else if (job.status === 'completed') counts.completed += 1;
+      else if (job.status === 'failed') counts.failed += 1;
+      else if (job.status === 'cancelled') counts.cancelled += 1;
+    }
+
+    const activeRun = ctx.getActiveRunStatus?.() ?? null;
+    const runUsage = (activeRun?.usageSummary ?? {}) as Record<string, unknown>;
+    return {
+      status: 200,
+      body: {
+        workspaceRoot: currentWorkspaceRoot,
+        generatedAt: new Date().toISOString(),
+        activeRun,
+        activeRuns: activeRun ? [activeRun] : [],
+        worker,
+        factory: {
+          counts,
+          activeJobs: jobs.filter((job) => job.status === 'running'),
+          recentJobs: jobs.slice(0, 20),
+        },
+        specs: {
+          total: specs.length,
+          openCount: specs.filter((spec) => spec.status === 'open').length,
+          completedCount: specs.filter((spec) => spec.status === 'completed').length,
+          failedCount: specs.filter((spec) => spec.status === 'failed' || spec.status === 'aborted').length,
+          recent: specs.slice(0, 15),
+        },
+        usage: {
+          factoryCostUsd: Number(factoryCostUsd.toFixed(6)),
+          activeRunInputTokens: Number(runUsage.totalInputTokens ?? 0),
+          activeRunCacheReadTokens: Number(runUsage.totalCacheReadTokens ?? 0),
+          activeRunCacheWriteTokens: Number(runUsage.totalCacheWriteTokens ?? 0),
+          activeRunOutputTokens: Number(runUsage.totalOutputTokens ?? 0),
+          activeRunAiCredits: Number(runUsage.totalAiCredits ?? 0),
+          activeRunCalls: Number(runUsage.totalCalls ?? 0),
+          activeRunToolCalls: Number(runUsage.totalToolCalls ?? 0),
+        },
+      },
+    };
+  }
 
   if (upperMethod === 'GET' && urlPath === '/api/specs') {
     const specs = await listSpecSessions(currentWorkspaceRoot).catch(() => []);

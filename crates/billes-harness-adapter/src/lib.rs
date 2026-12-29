@@ -3,6 +3,8 @@ pub mod protocol;
 
 pub use bridge::{BridgeConfig, BridgeError, HarnessBridge};
 pub use protocol::{
-    AttachedFile, BridgeCommand, BridgeEvent, GateKind, GateResponse, PackageKind, PackageStatus,
-    StartRunParams, ToolActivityStatus,
+    ActiveRunSummary, AttachedFile, BridgeCommand, BridgeEvent, FactoryEnqueueParams, FactoryJob,
+    FactoryJobAction, FactoryJobCounts, FactoryJobStatus, FactoryOverview, FactoryWorkerStatus,
+    GateKind, GateResponse, MonitoringSnapshot, MonitoringUsageStats, PackageKind, PackageStatus,
+    ReasoningStatus, SpecSummary, SpecsOverview, StartRunParams, ToolActivityStatus,
 };

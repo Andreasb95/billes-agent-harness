@@ -4,12 +4,12 @@ import { loadHarnessConfig } from '../../config/schemas/qualityConfig';
 import { createUnifiedLlmProvider, resolveProviderName } from '../../providers/providerFactory';
 import { hydrateOnePasswordSecrets } from '../../utils/onePassword';
 import { AttachedContextFile, normalizeAgentRole, normalizeFlowMode } from '../../core/specStore';
-import { dispatchSharedHarnessApi } from '../shared/harnessApiDispatcher';
+import { ActiveRunSummary, dispatchSharedHarnessApi } from '../shared/harnessApiDispatcher';
 import { createRunTelemetryWiring, launchCoordinatedRun } from '../shared/runSessionCoordinator';
 import { UiEvent } from '../ui/uiEvents';
 import { WebUiHostAdapter } from '../ui/webUiHostAdapter';
 
-export const RUST_BRIDGE_PROTOCOL_VERSION = '1.0';
+export const RUST_BRIDGE_PROTOCOL_VERSION = '1.1';
 
 export type BridgeCommand =
   | { type: 'ping'; requestId?: string }
@@ -25,6 +25,10 @@ export type BridgeCommand =
       devOrg?: string;
       baseBranch?: string;
       skipTests?: boolean;
+      routingProfile?: string;
+      useWorktrees?: boolean;
+      autoApproveSpec?: boolean;
+      forceSpecToPr?: boolean;
       workspaceRoot?: string;
       modelOverride?: string;
       providerOverride?: string;
@@ -108,6 +112,7 @@ export function startRustBridge(options: RustBridgeOptions): RustBridgeHandle {
   let activeRun: {
     abortController: AbortController;
     adapter: WebUiHostAdapter;
+    summary: ActiveRunSummary;
   } | null = null;
 
   let closed = false;
@@ -160,6 +165,7 @@ export function startRustBridge(options: RustBridgeOptions): RustBridgeHandle {
           },
           providerOverride,
           broadcast: (ev) => emit(ev as UiEvent),
+          getActiveRunStatus: () => activeRun?.summary ?? null,
         });
         if (!result) {
           emit({
@@ -228,6 +234,47 @@ export function startRustBridge(options: RustBridgeOptions): RustBridgeHandle {
         const agentRole = normalizeAgentRole(cmd.agentRole);
         const attachedFiles = parseAttachedFiles(cmd.attachedFiles);
 
+        const nowIso = new Date().toISOString();
+        const runSummary: ActiveRunSummary = {
+          specId: resumeSpecId,
+          featureRequest: featureRequest || undefined,
+          flowMode,
+          devOrg: cmd.devOrg?.trim() || undefined,
+          baseBranch: cmd.baseBranch?.trim() || undefined,
+          startedAt: nowIso,
+          updatedAt: nowIso,
+          packageStatuses: {},
+        };
+
+        const updateActiveRunFromEvent = (ev: UiEvent) => {
+          const eventRecord = ev as unknown as Record<string, unknown>;
+          runSummary.updatedAt = new Date().toISOString();
+          if (ev.type === 'run_started') {
+            if (typeof eventRecord.flowMode === 'string') {
+              runSummary.flowMode = eventRecord.flowMode;
+            }
+          } else if (ev.type === 'spec_loaded' || ev.type === 'spec_updated') {
+            const spec = (eventRecord.spec ?? {}) as Record<string, unknown>;
+            if (typeof spec.id === 'string') runSummary.specId = spec.id;
+            if (typeof spec.featureTitle === 'string') runSummary.featureTitle = spec.featureTitle;
+            if (typeof spec.currentStage === 'string') runSummary.currentStage = spec.currentStage;
+          } else if (ev.type === 'status') {
+            if (typeof eventRecord.message === 'string') runSummary.statusMessage = eventRecord.message;
+            if (typeof eventRecord.stageIndex === 'number') runSummary.stageIndex = eventRecord.stageIndex;
+          } else if (ev.type === 'workflow_usage') {
+            runSummary.usageSummary = (eventRecord.summary ?? undefined) as Record<string, unknown> | undefined;
+          } else if (ev.type === 'package_status') {
+            const pkgId = typeof eventRecord.packageId === 'string' ? eventRecord.packageId : '';
+            const pkgStatus = typeof eventRecord.status === 'string' ? eventRecord.status : '';
+            if (pkgId && pkgStatus) {
+              runSummary.packageStatuses = {
+                ...(runSummary.packageStatuses ?? {}),
+                [pkgId]: pkgStatus,
+              };
+            }
+          }
+        };
+
         const { adapter, done } = launchCoordinatedRun(
           {
             workspaceRoot: runWorkspace,
@@ -240,9 +287,16 @@ export function startRustBridge(options: RustBridgeOptions): RustBridgeHandle {
             devOrg: cmd.devOrg?.trim() || undefined,
             baseBranch: cmd.baseBranch?.trim() || undefined,
             skipTests: Boolean(cmd.skipTests),
+            routingProfile: cmd.routingProfile?.trim() || undefined,
+            useWorktrees: typeof cmd.useWorktrees === 'boolean' ? cmd.useWorktrees : undefined,
+            autoApproveSpec: typeof cmd.autoApproveSpec === 'boolean' ? cmd.autoApproveSpec : undefined,
+            forceSpecToPr: typeof cmd.forceSpecToPr === 'boolean' ? cmd.forceSpecToPr : undefined,
             harnessConfig,
             abortSignal: abortController.signal,
-            emitEvent: (ev) => emit(ev),
+            emitEvent: (ev) => {
+              updateActiveRunFromEvent(ev);
+              emit(ev);
+            },
             completionDriver,
             onFinished: () => {
               activeRun = null;
@@ -251,7 +305,7 @@ export function startRustBridge(options: RustBridgeOptions): RustBridgeHandle {
           usageTracker
         );
 
-        activeRun = { abortController, adapter };
+        activeRun = { abortController, adapter, summary: runSummary };
         emit({ type: 'ack', requestId: cmd.requestId, ok: true });
         void done.finally(() => {
           activeRun = null;

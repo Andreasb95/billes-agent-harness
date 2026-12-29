@@ -15,18 +15,41 @@ Connect from Rust:
 
 ```rust
 use std::time::Duration;
-use billes_harness_adapter::{BridgeConfig, BridgeEvent, GateResponse, HarnessBridge, StartRunParams};
+use billes_harness_adapter::{
+    BridgeConfig, BridgeEvent, FactoryEnqueueParams, GateResponse, HarnessBridge, StartRunParams,
+};
 
 let bridge = HarnessBridge::spawn(BridgeConfig::for_global_cli("/path/to/repo"))?;
 let events = bridge.take_event_receiver().unwrap();
 
-// Query existing specs or config
-let (_status, specs) = bridge.api_request("GET", "/api/specs", None, Duration::from_secs(5))?;
+// Command center: monitor active runs, factory worker, queue counts & token/credit usage
+let snapshot = bridge.get_monitoring(Duration::from_secs(5))?;
+println!(
+    "Factory running={} queued={} active_jobs={} specs_open={}",
+    snapshot.worker.running,
+    snapshot.factory.counts.queued,
+    snapshot.factory.counts.running,
+    snapshot.specs.open_count
+);
 
-// Start a pipeline run
+// Enqueue a factory job & start the autonomous worker pool
+let job = bridge.enqueue_factory_job(
+    FactoryEnqueueParams {
+        feature_request: "Add rate limiting to API routes".to_string(),
+        base_branch: Some("main".to_string()),
+        auto_approve_spec: Some(true),
+        ..Default::default()
+    },
+    Duration::from_secs(5),
+)?;
+let worker = bridge.start_factory_worker(Some(2), None, Duration::from_secs(5))?;
+println!("Queued {} and started worker {}", job.id, worker.worker_pool_id);
+
+// Or start an interactive SDD pipeline run
 bridge.start_run(StartRunParams {
     feature_request: Some("Add rate limiting to API routes".to_string()),
     base_branch: Some("main".to_string()),
+    use_worktrees: Some(true),
     ..Default::default()
 })?;
 

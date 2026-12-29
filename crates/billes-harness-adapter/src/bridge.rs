@@ -7,10 +7,14 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use serde_json::Value;
+use serde::de::DeserializeOwned;
+use serde_json::{json, Value};
 use thiserror::Error;
 
-use crate::protocol::{BridgeCommand, BridgeEvent, GateResponse, StartRunParams};
+use crate::protocol::{
+    BridgeCommand, BridgeEvent, FactoryEnqueueParams, FactoryJob, FactoryJobAction,
+    FactoryWorkerStatus, GateResponse, MonitoringSnapshot, SpecSummary, StartRunParams,
+};
 
 #[derive(Debug, Error)]
 pub enum BridgeError {
@@ -199,6 +203,31 @@ impl HarnessBridge {
         })
     }
 
+    /// Sends a synchronous-style `ping` command and waits for `Pong { timestamp }`.
+    pub fn ping(&self, timeout: Duration) -> Result<String, BridgeError> {
+        let request_id = self.next_request_id();
+        let (tx, rx) = mpsc::channel();
+        if let Ok(mut map) = self.pending.lock() {
+            map.insert(request_id.clone(), tx);
+        }
+
+        self.send_command(&BridgeCommand::Ping {
+            request_id: Some(request_id.clone()),
+        })?;
+
+        match rx.recv_timeout(timeout) {
+            Ok(BridgeEvent::Pong { timestamp, .. }) => Ok(timestamp),
+            Ok(BridgeEvent::BridgeError { message, .. }) => Err(BridgeError::Remote(message)),
+            Ok(_) => Err(BridgeError::Remote("Unexpected pong event".to_string())),
+            Err(_) => {
+                if let Ok(mut map) = self.pending.lock() {
+                    map.remove(&request_id);
+                }
+                Err(BridgeError::Timeout)
+            }
+        }
+    }
+
     /// Sends a synchronous-style `/api/*` request over the NDJSON bridge and waits for `ApiResponse`.
     pub fn api_request(
         &self,
@@ -233,6 +262,170 @@ impl HarnessBridge {
         }
     }
 
+    fn api_json<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        endpoint: &str,
+        body: Option<Value>,
+        timeout: Duration,
+    ) -> Result<T, BridgeError> {
+        let (status, payload) = self.api_request(method, endpoint, body, timeout)?;
+        if status >= 400 {
+            let err_msg = payload
+                .get("error")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| payload.to_string());
+            return Err(BridgeError::Remote(format!("HTTP {status}: {err_msg}")));
+        }
+        serde_json::from_value(payload).map_err(BridgeError::from)
+    }
+
+    /// Fetches unified command-center telemetry: active run, factory worker/jobs, specs, and usage.
+    pub fn get_monitoring(&self, timeout: Duration) -> Result<MonitoringSnapshot, BridgeError> {
+        self.api_json("GET", "/api/monitoring", None, timeout)
+    }
+
+    /// Fetches harness quality config and active model override.
+    pub fn get_config(&self, timeout: Duration) -> Result<Value, BridgeError> {
+        self.api_json("GET", "/api/config", None, timeout)
+    }
+
+    /// Lists recorded spec sessions in the active workspace.
+    pub fn list_specs(&self, timeout: Duration) -> Result<Vec<SpecSummary>, BridgeError> {
+        #[derive(serde::Deserialize)]
+        struct SpecsEnvelope {
+            #[serde(default)]
+            specs: Vec<SpecSummary>,
+        }
+        let env: SpecsEnvelope = self.api_json("GET", "/api/specs", None, timeout)?;
+        Ok(env.specs)
+    }
+
+    /// Loads full details for a single spec session by ID.
+    pub fn get_spec(&self, spec_id: &str, timeout: Duration) -> Result<Option<Value>, BridgeError> {
+        let endpoint = format!("/api/spec?id={}", encode_query_component(spec_id));
+        let payload: Value = self.api_json("GET", &endpoint, None, timeout)?;
+        Ok(payload.get("spec").cloned().filter(|v| !v.is_null()))
+    }
+
+    /// Deletes a persisted spec session by ID.
+    pub fn delete_spec(&self, spec_id: &str, timeout: Duration) -> Result<bool, BridgeError> {
+        let endpoint = format!("/api/spec?id={}", encode_query_component(spec_id));
+        let payload: Value = self.api_json("DELETE", &endpoint, None, timeout)?;
+        Ok(payload.get("deleted").and_then(|v| v.as_bool()).unwrap_or(false))
+    }
+
+    /// Lists all factory queue jobs along with current worker pool status.
+    pub fn list_factory_jobs(
+        &self,
+        timeout: Duration,
+    ) -> Result<(Vec<FactoryJob>, FactoryWorkerStatus), BridgeError> {
+        #[derive(serde::Deserialize)]
+        struct JobsEnvelope {
+            #[serde(default)]
+            jobs: Vec<FactoryJob>,
+            worker: FactoryWorkerStatus,
+        }
+        let env: JobsEnvelope = self.api_json("GET", "/api/factory/jobs", None, timeout)?;
+        Ok((env.jobs, env.worker))
+    }
+
+    /// Enqueues a new headless factory job into `.harness/jobs`.
+    pub fn enqueue_factory_job(
+        &self,
+        params: FactoryEnqueueParams,
+        timeout: Duration,
+    ) -> Result<FactoryJob, BridgeError> {
+        #[derive(serde::Deserialize)]
+        struct EnqueueEnvelope {
+            job: FactoryJob,
+        }
+        let body = serde_json::to_value(params)?;
+        let env: EnqueueEnvelope = self.api_json("POST", "/api/factory/jobs", Some(body), timeout)?;
+        Ok(env.job)
+    }
+
+    /// Ingests spec files from the factory inbox directory into the job queue.
+    pub fn ingest_factory_inbox(
+        &self,
+        dev_org: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Value, BridgeError> {
+        let body = json!({
+            "devOrg": dev_org,
+        });
+        self.api_json("POST", "/api/factory/jobs/ingest", Some(body), timeout)
+    }
+
+    /// Performs a lifecycle action (`retry`, `cancel`, `delete`) on a factory job.
+    pub fn factory_job_action(
+        &self,
+        job_id: &str,
+        action: FactoryJobAction,
+        timeout: Duration,
+    ) -> Result<Vec<FactoryJob>, BridgeError> {
+        #[derive(serde::Deserialize)]
+        struct ActionEnvelope {
+            #[serde(default)]
+            jobs: Vec<FactoryJob>,
+        }
+        let body = json!({
+            "jobId": job_id,
+            "action": action.as_str(),
+        });
+        let env: ActionEnvelope =
+            self.api_json("POST", "/api/factory/jobs/action", Some(body), timeout)?;
+        Ok(env.jobs)
+    }
+
+    /// Reads the log tail/content for a factory job.
+    pub fn get_factory_job_log(&self, job_id: &str, timeout: Duration) -> Result<String, BridgeError> {
+        let endpoint = format!("/api/factory/jobs/log?id={}", encode_query_component(job_id));
+        let payload: Value = self.api_json("GET", &endpoint, None, timeout)?;
+        Ok(payload
+            .get("log")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string())
+    }
+
+    /// Starts (or ensures running) the autonomous FactoryWorkerPool for the active workspace.
+    pub fn start_factory_worker(
+        &self,
+        concurrency: Option<usize>,
+        dev_org: Option<&str>,
+        timeout: Duration,
+    ) -> Result<FactoryWorkerStatus, BridgeError> {
+        #[derive(serde::Deserialize)]
+        struct WorkerEnvelope {
+            worker: FactoryWorkerStatus,
+        }
+        let body = json!({
+            "action": "start",
+            "concurrency": concurrency,
+            "devOrg": dev_org,
+        });
+        let env: WorkerEnvelope =
+            self.api_json("POST", "/api/factory/worker", Some(body), timeout)?;
+        Ok(env.worker)
+    }
+
+    /// Stops the active FactoryWorkerPool gracefully.
+    pub fn stop_factory_worker(&self, timeout: Duration) -> Result<FactoryWorkerStatus, BridgeError> {
+        #[derive(serde::Deserialize)]
+        struct WorkerEnvelope {
+            worker: FactoryWorkerStatus,
+        }
+        let env: WorkerEnvelope = self.api_json(
+            "POST",
+            "/api/factory/worker",
+            Some(json!({ "action": "stop" })),
+            timeout,
+        )?;
+        Ok(env.worker)
+    }
+
     pub fn shutdown(&self) -> Result<(), BridgeError> {
         let _ = self.send_command(&BridgeCommand::Shutdown {
             request_id: Some(self.next_request_id()),
@@ -261,4 +454,17 @@ fn extract_request_id(event: &BridgeEvent) -> Option<&str> {
         BridgeEvent::ApiResponse { request_id, .. } => Some(request_id.as_str()),
         _ => None,
     }
+}
+
+fn encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }

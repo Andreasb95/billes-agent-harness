@@ -25,6 +25,10 @@ export interface StartCoordinatedRunOptions {
   devOrg?: string;
   baseBranch?: string;
   skipTests?: boolean;
+  routingProfile?: string;
+  useWorktrees?: boolean;
+  autoApproveSpec?: boolean;
+  forceSpecToPr?: boolean;
   harnessConfig?: HarnessConfig;
   abortSignal: AbortSignal;
   emitEvent: (event: UiEvent) => void;
@@ -185,6 +189,10 @@ export function launchCoordinatedRun(
           resumeFrom: opts.resumeFrom,
           flowMode: opts.flowMode,
           agentRole: opts.agentRole,
+          routingProfile: opts.routingProfile,
+          useWorktrees: opts.useWorktrees,
+          autoApproveSpec: opts.autoApproveSpec,
+          forceSpecToPr: opts.forceSpecToPr,
         })
       )
     )
