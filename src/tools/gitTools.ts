@@ -704,6 +704,9 @@ export async function createGitWorktree(
   if (existingFeature.exitCode === 0) {
     const addExisting = await execGit(['-c', 'core.longpaths=true', 'worktree', 'add', absWorktree, featureBranch], workspaceRoot, WORKTREE_ADD_TIMEOUT_MS);
     if (addExisting.exitCode === 0) {
+      if (options.autoFetch !== false && normalizedBase !== 'HEAD') {
+        await syncFeatureBranchWithBase(absWorktree, normalizedBase, 'merge').catch(() => {});
+      }
       await linkWorkspaceNodeModules(workspaceRoot, absWorktree);
       return { worktreePath: absWorktree, branch: featureBranch };
     }
@@ -711,6 +714,9 @@ export async function createGitWorktree(
     const addDetached = await execGit(['-c', 'core.longpaths=true', 'worktree', 'add', '--detach', absWorktree, featureBranch], workspaceRoot, WORKTREE_ADD_TIMEOUT_MS);
     if (addDetached.exitCode !== 0) {
       throw new Error(`Failed to create git worktree for "${featureBranch}": ${addDetached.stderr || addDetached.stdout}`);
+    }
+    if (options.autoFetch !== false && normalizedBase !== 'HEAD') {
+      await syncFeatureBranchWithBase(absWorktree, normalizedBase, 'merge').catch(() => {});
     }
     await linkWorkspaceNodeModules(workspaceRoot, absWorktree);
     return { worktreePath: absWorktree, branch: featureBranch };
