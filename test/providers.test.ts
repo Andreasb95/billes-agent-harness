@@ -448,7 +448,7 @@ test('HarnessConfigSchema defaults sandbox to auto-enabled Copilot sandbox when 
   const sdkCopilotOn = buildCopilotSdkSandboxConfig(copilotOnCfg.sandbox);
   assert.equal(sdkCopilotOn.enabled, true);
   assert.equal(sdkCopilotOn.addCurrentWorkingDirectory, true);
-  assert.equal(sdkCopilotOn.userPolicy, undefined);
+  assert.deepEqual(sdkCopilotOn.userPolicy, { network: { allowLocalNetwork: true } });
 
   const customCfg = HarnessConfigSchema.parse({
     sandbox: {
@@ -465,7 +465,13 @@ test('HarnessConfigSchema defaults sandbox to auto-enabled Copilot sandbox when 
   assert.equal(sdkCustom.allowBypass, true);
   assert.deepEqual(sdkCustom.userPolicy?.filesystem?.readonlyPaths, ['/etc/ssl']);
   assert.deepEqual(sdkCustom.userPolicy?.filesystem?.readwritePaths, ['./force-app']);
-  assert.deepEqual(sdkCustom.userPolicy?.network?.allowedHosts, ['login.salesforce.com']);
+  assert.equal(sdkCustom.userPolicy?.network?.allowLocalNetwork, true);
+  assert.deepEqual(sdkCustom.userPolicy?.network?.allowedHosts, [
+    'login.salesforce.com',
+    '127.0.0.1',
+    'localhost',
+    '::1',
+  ]);
 
   const disabledSdk = buildCopilotSdkSandboxConfig({ ...copilotOnCfg.sandbox, enabled: false });
   assert.deepEqual(disabledSdk, { enabled: false });
@@ -866,4 +872,35 @@ test('copilotCliProvider offloads oversized tool output, deduplicates usage, cap
   } finally {
     await fs.rm(tmpWs, { recursive: true, force: true }).catch(() => {});
   }
+});
+
+test('buildCopilotSdkSandboxConfig enables allowLocalNetwork and includes loopback hosts for UI when allowedHosts is set', () => {
+  const defaultCfg = buildCopilotSdkSandboxConfig(undefined, { platform: 'win32', sandboxSupported: true });
+  assert.equal(defaultCfg.enabled, true);
+  assert.equal(defaultCfg.userPolicy?.network?.allowLocalNetwork, true);
+  assert.equal(defaultCfg.userPolicy?.network?.allowedHosts, undefined);
+
+  const customHostsCfg = buildCopilotSdkSandboxConfig(
+    {
+      mode: 'copilot',
+      enabled: true,
+      addCurrentWorkingDirectory: true,
+      sandboxMcpServers: true,
+      sandboxLspServers: true,
+      sandboxExtensions: true,
+      allowBypass: false,
+      allowDevToolAccess: true,
+      allowedHosts: ['api.github.com', 'login.salesforce.com'],
+    },
+    { platform: 'win32', sandboxSupported: true }
+  );
+  assert.equal(customHostsCfg.enabled, true);
+  assert.equal(customHostsCfg.userPolicy?.network?.allowLocalNetwork, true);
+  assert.deepEqual(customHostsCfg.userPolicy?.network?.allowedHosts, [
+    'api.github.com',
+    'login.salesforce.com',
+    '127.0.0.1',
+    'localhost',
+    '::1',
+  ]);
 });

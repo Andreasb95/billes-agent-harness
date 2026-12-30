@@ -96,7 +96,11 @@ export function buildCopilotSdkSandboxConfig(
 
   const hasFsPolicy =
     (resolved.readonlyPaths?.length ?? 0) > 0 || (resolved.readwritePaths?.length ?? 0) > 0;
-  const hasNetPolicy = (resolved.allowedHosts?.length ?? 0) > 0;
+  const configuredHosts = resolved.allowedHosts ?? [];
+  const hasNetPolicy = configuredHosts.length > 0;
+  const effectiveAllowedHosts = hasNetPolicy
+    ? Array.from(new Set([...configuredHosts, '127.0.0.1', 'localhost', '::1']))
+    : undefined;
 
   return {
     enabled: true,
@@ -106,27 +110,20 @@ export function buildCopilotSdkSandboxConfig(
     sandboxExtensions: resolved.sandboxExtensions,
     allowBypass: resolved.allowBypass,
     allowDevToolAccess: resolved.allowDevToolAccess,
-    ...(hasFsPolicy || hasNetPolicy
-      ? {
-          userPolicy: {
-            ...(hasFsPolicy
-              ? {
-                  filesystem: {
-                    ...(resolved.readonlyPaths?.length ? { readonlyPaths: resolved.readonlyPaths } : {}),
-                    ...(resolved.readwritePaths?.length ? { readwritePaths: resolved.readwritePaths } : {}),
-                  },
-                }
-              : {}),
-            ...(hasNetPolicy
-              ? {
-                  network: {
-                    allowedHosts: resolved.allowedHosts,
-                  },
-                }
-              : {}),
-          },
-        }
-      : {}),
+    userPolicy: {
+      ...(hasFsPolicy
+        ? {
+            filesystem: {
+              ...(resolved.readonlyPaths?.length ? { readonlyPaths: resolved.readonlyPaths } : {}),
+              ...(resolved.readwritePaths?.length ? { readwritePaths: resolved.readwritePaths } : {}),
+            },
+          }
+        : {}),
+      network: {
+        allowLocalNetwork: true,
+        ...(effectiveAllowedHosts ? { allowedHosts: effectiveAllowedHosts } : {}),
+      },
+    },
   };
 }
 
