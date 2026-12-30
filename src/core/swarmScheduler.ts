@@ -26,6 +26,10 @@ import { runLocalMetadataPreflightGate } from './gates/localMetadataPreflightGat
 import { runSalesforceValidationGate } from './gates/salesforceValidationGate';
 import { IdeHostAdapter, ToolDefinition } from './hostAdapter';
 import { createLoadReferenceTool, loadRoleReferences } from './referenceLoader';
+import {
+  buildSalesforceScopePromptInstruction,
+  type SalesforceScope,
+} from './salesforceScope';
 import { discoverSkills, indexRoleSkills } from './skillLoader';
 import { generateValidatedJson } from './stages/pipelineHelpers';
 import { PipelineAbortedError, assertNotAborted, wrapToolsWithTelemetry } from './telemetry';
@@ -57,6 +61,7 @@ export interface DeveloperSwarmOptions {
   workspaceCommands?: WorkspaceCommandsConfig;
   orgStrategy?: OrgEnvironmentMode;
   features?: { salesforce?: boolean; agentforce?: boolean };
+  salesforceScope?: SalesforceScope;
   /** Enable fast_apply_file LLM-merge tool (disabled by default to avoid extra LLM sessions). */
   fastApplyEnabled?: boolean;
   /** Run each developer package in its own isolated git worktree / temp workspace for Coordinator merge. */
@@ -92,6 +97,7 @@ export interface TesterSwarmOptions {
   workspaceCommands?: WorkspaceCommandsConfig;
   orgStrategy?: OrgEnvironmentMode;
   features?: { salesforce?: boolean; agentforce?: boolean };
+  salesforceScope?: SalesforceScope;
   /** Enable fast_apply_file LLM-merge tool (disabled by default to avoid extra LLM sessions). */
   fastApplyEnabled?: boolean;
   /** Optional Best-of-N candidate count (for complexity === 'high' WorkPackages). */
@@ -162,6 +168,7 @@ async function buildPackageTools(params: {
   workspaceCommands?: WorkspaceCommandsConfig;
   orgStrategy?: OrgEnvironmentMode;
   features?: { salesforce?: boolean; agentforce?: boolean };
+  salesforceScope?: SalesforceScope;
   fastApplyEnabled?: boolean;
 }): Promise<ToolDefinition[]> {
   const {
@@ -215,6 +222,7 @@ async function buildPackageTools(params: {
       writtenFiles,
       forbidTestClasses: role === 'developer',
       forbidDeprecatedTestPatterns: role === 'tester',
+      salesforceScope: params.salesforceScope,
       writePrerequisites: flowWritePrerequisites,
       fastApplyFn: Boolean(params.fastApplyEnabled) ? createFastApplyHandler(adapter) : undefined,
       quarantine: adapter.quarantineStore
@@ -753,6 +761,7 @@ async function runSingleDeveloperPackage(params: {
     features: options.features,
     workspaceCommands: options.workspaceCommands,
     fastApplyEnabled: options.fastApplyEnabled,
+    salesforceScope: options.salesforceScope,
   });
   const trackedTools = rawTools.map((t) =>
     t.name === 'write_project_file' || t.name === 'edit_project_file' || t.name === 'fast_apply_file'
@@ -966,10 +975,14 @@ export async function runDeveloperSwarm(
     [...(brief.openQuestions ?? []), ...(plan.openQuestions ?? [])]
   );
   const handoverSchemaJson = toCompactPromptSchemaJson(DeveloperHandoverSchema);
+  const scopeInstruction = options.salesforceScope
+    ? buildSalesforceScopePromptInstruction(options.salesforceScope)
+    : '';
   const sharedDeveloperSystemPrompt = [
     developerRoleMd,
     roleReferences,
     options.projectFingerprint,
+    scopeInstruction,
     `FEATURE: ${brief.featureTitle}`,
     `ACCEPTANCE CRITERIA:\n${brief.acceptanceCriteria.map((c) => `- ${c}`).join('\n')}`,
     `ARCHITECTURE SUMMARY: ${plan.architectureSummary}`,
@@ -1172,6 +1185,7 @@ async function runSingleTesterPackage(params: {
     features: options.features,
     workspaceCommands: options.workspaceCommands,
     fastApplyEnabled: options.fastApplyEnabled,
+    salesforceScope: options.salesforceScope,
   });
 
   const handoverSections = testPkg.targetDeveloperPackages.map((devId) => {
@@ -1357,10 +1371,14 @@ export async function runTesterSwarm(
     plan.designDecisions,
     [...(brief.openQuestions ?? []), ...(plan.openQuestions ?? [])]
   );
+  const scopeInstruction = options.salesforceScope
+    ? buildSalesforceScopePromptInstruction(options.salesforceScope)
+    : '';
   const sharedTesterSystemPrompt = [
     testerRoleMd,
     roleReferences,
     options.projectFingerprint,
+    scopeInstruction,
     '=== AUTHORITATIVE SPECIFICATION (FROM BUSINESS DEVELOPER — SOLE SOURCE OF TRUTH) ===',
     `FEATURE: ${brief.featureTitle}`,
     `BUSINESS SUMMARY: ${brief.businessSummary}`,

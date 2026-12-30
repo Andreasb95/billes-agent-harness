@@ -12,6 +12,10 @@ import { loadSfdxProjectInfo } from '../../utils/sfdxProject';
 import { analyzeFeatureBlastRadius, formatBlastRadiusForPrompt } from '../dependencyGraph';
 import { ChatMessage } from '../hostAdapter';
 import { loadRoleReferences } from '../referenceLoader';
+import {
+  buildSalesforceScopePromptInstruction,
+  classifySalesforceScope,
+} from '../salesforceScope';
 import { PipelineAbortedError, wrapToolsWithTelemetry } from '../telemetry';
 import { PipelineContext, persistSession, runInteractiveJsonStage } from './pipelineHelpers';
 
@@ -109,6 +113,9 @@ export async function runBusinessDeveloperStage(
     onGenerated: async (brief) => {
       session.brief = brief;
       session.featureTitle = brief.featureTitle;
+      const scope = classifySalesforceScope({ requestText: effectiveRequest, brief });
+      session.salesforceScope = scope;
+      ctx.salesforceScope = scope;
       await persistSession(adapter, session);
 
       emitText(
@@ -117,7 +124,8 @@ export async function runBusinessDeveloperStage(
           `${brief.businessSummary}\n\n`,
           `**User Story:** ${brief.userStory}\n\n`,
           `**Acceptance Criteria:**\n${brief.acceptanceCriteria.map((c) => `- ${c}`).join('\n')}\n\n`,
-          `**Affected Domains:** ${brief.affectedDomains.join(', ')}\n\n`,
+          `**Affected Domains:** ${brief.affectedDomains.join(', ')}\n`,
+          `**Salesforce Scope (Pre-Gate):** \`${scope}\`\n\n`,
         ].join('')
       );
     },
@@ -232,11 +240,15 @@ export async function runArchitectStage(
   ]
     .filter(Boolean)
     .join('\n');
+  const scopeInstruction = buildSalesforceScopePromptInstruction(
+    ctx.salesforceScope ?? session.salesforceScope ?? 'apex'
+  );
   const archSystemPrompt = [
     rolePrompts.architect,
     archReferences,
     projectFingerprint ?? sfdxDirsLine,
     featureConstraints,
+    scopeInstruction,
     `Available skills:\n${filteredSkillIndex}`,
   ]
     .filter(Boolean)
@@ -292,6 +304,13 @@ export async function runArchitectStage(
     },
     onGenerated: async (plan) => {
       session.plan = plan;
+      const scope = classifySalesforceScope({
+        requestText: session.featureRequest,
+        brief,
+        plan,
+      });
+      session.salesforceScope = scope;
+      ctx.salesforceScope = scope;
       await persistSession(adapter, session);
 
       const devPreview = plan.developerPackages

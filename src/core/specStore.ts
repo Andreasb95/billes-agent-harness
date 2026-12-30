@@ -13,6 +13,7 @@ import { TesterReport } from '../config/schemas/testerReport';
 import type { FlowType } from './improvementStore';
 import type { QuarantinedTestFailure } from './gates/testImpactQuarantine';
 import type { RoutingDecision } from './modelRouter';
+import type { SalesforceScope, TestStepStatus } from './salesforceScope';
 import { WorkflowUsageSummary } from './usageTracker';
 
 export interface ReviewOverrideRecord {
@@ -115,6 +116,8 @@ export interface SpecSession {
   designProposal?: SystemDesignProposal;
   designApproved?: boolean;
   prototypeIterations?: PrototypeIterationResult[];
+  salesforceScope?: SalesforceScope;
+  testStepStatus?: TestStepStatus;
   skipTests?: boolean;
   retrievedFiles?: string[];
   driftedFiles?: string[];

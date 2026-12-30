@@ -22,6 +22,10 @@ import {
   verifyFailuresOnBaseBranch,
 } from '../gates/testImpactQuarantine';
 import { SpecSession } from '../specStore';
+import {
+  buildSalesforceScopePromptInstruction,
+  requiresUnitTests,
+} from '../salesforceScope';
 import { assertNotAborted, wrapToolsWithTelemetry } from '../telemetry';
 import { BranchAndSyncResult } from './branchAndSyncStage';
 import { DevTestCycleState, collectWorkedOnFiles, computeFilesContentHash, runDevTestValidationCycle } from './devTestStage';
@@ -464,7 +468,15 @@ export async function runReviewerRoundLoop(
           ].join('\n')
         : '';
 
-    const reviewerSystemPrompt = [rolePrompts.reviewer, ctx.projectFingerprint].filter(Boolean).join('\n\n');
+    const scopeMode = session.salesforceScope ?? (requiresUnitTests(currentModifiedFiles) ? 'apex' : 'declarative');
+    const testsRequiredForReview = requiresUnitTests(currentModifiedFiles);
+    const scopeReviewNote = !testsRequiredForReview
+      ? `DECLARATIVE-ONLY CHANGE (testStepStatus=${session.testStepStatus ?? 'skipped'}): No Apex classes or triggers were modified. Do NOT request Apex unit tests or code coverage; focus strictly on metadata validity, security/FLS, and acceptance criteria.`
+      : buildSalesforceScopePromptInstruction(scopeMode);
+
+    const reviewerSystemPrompt = [rolePrompts.reviewer, ctx.projectFingerprint, scopeReviewNote]
+      .filter(Boolean)
+      .join('\n\n');
     const rawVerdict = await generateValidatedJson(
       adapter,
       [

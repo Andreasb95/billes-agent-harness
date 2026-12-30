@@ -25,6 +25,10 @@ import { ModelRouter, RoutingDecision } from '../modelRouter';
 import { getModelContextWindow } from '../../providers/providerFactory';
 import { compactSkillDescription, discoverSkills } from '../skillLoader';
 import {
+  classifySalesforceScope,
+  type SalesforceScope,
+} from '../salesforceScope';
+import {
   AttachedContextFile,
   FlowMode,
   SpecSession,
@@ -57,6 +61,7 @@ export interface PipelineContext {
   attachedSection: string;
   projectFingerprint?: string;
   resumeFailureContext?: string;
+  salesforceScope?: SalesforceScope;
   emitText: (markdown: string) => void;
 }
 
@@ -634,6 +639,15 @@ export async function initPipelineContext(
     harnessConfig.models?.roles
   );
 
+  const initialScope =
+    session.salesforceScope ??
+    classifySalesforceScope({
+      requestText: effectiveRequest,
+      brief: session.brief,
+      plan: session.plan,
+    });
+  session.salesforceScope = initialScope;
+
   const ctx: PipelineContext = {
     adapter: routedAdapter,
     session,
@@ -644,6 +658,7 @@ export async function initPipelineContext(
     attachedSection: formatAttachedFilesSection(attachedFiles),
     projectFingerprint: fingerprint?.promptSection || undefined,
     resumeFailureContext,
+    salesforceScope: initialScope,
     emitText,
   };
 

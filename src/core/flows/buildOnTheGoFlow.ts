@@ -23,6 +23,10 @@ import { loadSfdxProjectInfo } from '../../utils/sfdxProject';
 import { runLocalMetadataPreflightGate } from '../gates/localMetadataPreflightGate';
 import { ChatMessage, IdeHostAdapter } from '../hostAdapter';
 import { loadRoleReferences } from '../referenceLoader';
+import {
+  buildSalesforceScopePromptInstruction,
+  classifySalesforceScope,
+} from '../salesforceScope';
 import type { RunPipelineOptions } from '../harnessOrchestrator';
 import {
   PipelineContext,
@@ -170,6 +174,17 @@ async function runInteractiveCodingLoop(
   const sfdxInfo = await loadSfdxProjectInfo(adapter.workspaceRoot);
   const createdFiles = new Set<string>(session.createdFiles ?? []);
   const writtenFiles = new Set<string>(session.createdFiles ?? []);
+  const salesforceScope =
+    ctx.salesforceScope ??
+    session.salesforceScope ??
+    classifySalesforceScope({
+      requestText: effectiveRequest,
+      brief: session.brief,
+      plan: session.plan,
+    });
+  session.salesforceScope = salesforceScope;
+  ctx.salesforceScope = salesforceScope;
+  const scopeInstruction = buildSalesforceScopePromptInstruction(salesforceScope);
 
   const enabledQualityTools = (harnessConfig.reviewer?.qualityTools ?? []).filter((t) => t.enabled);
   const allowedSfOps = agentforceEnabled
@@ -186,6 +201,7 @@ async function runInteractiveCodingLoop(
           allowUnrestrictedWorkspaceWrites: true,
           createdFiles,
           writtenFiles,
+          salesforceScope,
           fastApplyFn:
             Boolean(harnessConfig.budgets?.fastApplyEnabled)
               ? createFastApplyHandler(adapter)
@@ -266,6 +282,7 @@ async function runInteractiveCodingLoop(
     ].join('\n'),
     devReferences,
     projectFingerprint ?? sfdxDirsLine,
+    scopeInstruction,
     opts.extraContextSection ?? '',
     filteredSkillIndex ? `Available skills:\n${filteredSkillIndex}` : '',
   ]

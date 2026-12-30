@@ -16,6 +16,7 @@ import { DevTestCycleState, computeFilesContentHash, resolveExistingApexTestClas
 import { resolveTargetedTestClasses } from '../dependencyGraph';
 import { buildPrHandoffPack, formatPrBodyWithinLimit, savePrHandoffPack } from '../prHandoffPack';
 import { checkSharedSandboxConflicts, createRollbackSnapshot } from '../rollbackSnapshot';
+import { resolveEffectiveDeployTestPlan } from '../salesforceScope';
 import { PipelineContext, askReviewGate, persistSession } from './pipelineHelpers';
 
 export async function pushAndOpenPullRequest(
@@ -268,26 +269,6 @@ export async function executeDeployManagerStage(
     );
   }
 
-  const orgTestLevelMap = ctx.harnessConfig.validation.defaultTestLevelByOrg ?? {};
-  const matchedTestLevel =
-    orgTestLevelMap[targetDeployOrg] ??
-    Object.entries(orgTestLevelMap).find(([k]) => k.toLowerCase() === targetDeployOrg.toLowerCase())?.[1] ??
-    'RunSpecifiedTests';
-
-  const testLevelChoice = await adapter.promptInput(
-    'Select Deployment Test Level',
-    'Choose the Apex test level for deployment:',
-    {
-      choices: ['RunSpecifiedTests', 'RunLocalTests', 'NoTestRun'],
-      defaultValue: matchedTestLevel,
-      requireHuman: true,
-    }
-  );
-
-  const deployPolicy = ROLE_POLICIES['deploy-manager'];
-  const sfDeployTool = createSfDeployTool(adapter.workspaceRoot, targetDeployOrg, {
-    allowedDeployFiles: allModifiedFiles,
-  });
   const plannedSpecTests = plan.testPackages.flatMap((tp) => tp.testClassNames);
   const { testClasses: resolvedSpecTests } = await resolveExistingApexTestClasses(
     adapter.workspaceRoot,
@@ -298,7 +279,47 @@ export async function executeDeployManagerStage(
     resolvedSpecTests.length === 0
       ? await resolveTargetedTestClasses(adapter.workspaceRoot, allModifiedFiles).catch(() => [])
       : [];
-  const allTestClasses = Array.from(new Set([...resolvedSpecTests, ...graphTestClasses]));
+  const additionalTestClasses = Array.from(new Set([...resolvedSpecTests, ...graphTestClasses]));
+  const deployTestPlan = resolveEffectiveDeployTestPlan({
+    changedFiles: allModifiedFiles,
+    additionalTestClasses,
+  });
+  const allTestClasses = deployTestPlan.testClasses;
+
+  const orgTestLevelMap = ctx.harnessConfig.validation.defaultTestLevelByOrg ?? {};
+  const matchedOrgDefault =
+    orgTestLevelMap[targetDeployOrg] ??
+    Object.entries(orgTestLevelMap).find(([k]) => k.toLowerCase() === targetDeployOrg.toLowerCase())?.[1];
+
+  let testLevelChoice: 'NoTestRun' | 'RunSpecifiedTests' | 'RunLocalTests';
+  if (!deployTestPlan.requiresTests) {
+    testLevelChoice = 'NoTestRun';
+    emitText('\n- **Deploy Test Level:** `NoTestRun` (rent deklarativ ændring — `requiresUnitTests = false`)\n');
+  } else {
+    const defaultLevel =
+      deployTestPlan.testLevel === 'RunLocalTests'
+        ? 'RunLocalTests'
+        : matchedOrgDefault ?? deployTestPlan.testLevel;
+    const prompted = await adapter.promptInput(
+      'Select Deployment Test Level',
+      'Choose the Apex test level for deployment:',
+      {
+        choices: ['RunSpecifiedTests', 'RunLocalTests', 'NoTestRun'],
+        defaultValue: defaultLevel,
+        requireHuman: true,
+      }
+    );
+    testLevelChoice =
+      prompted === 'RunLocalTests' || prompted === 'NoTestRun' ? prompted : 'RunSpecifiedTests';
+    if (testLevelChoice === 'RunSpecifiedTests' && allTestClasses.length === 0) {
+      testLevelChoice = 'RunLocalTests';
+    }
+  }
+
+  const deployPolicy = ROLE_POLICIES['deploy-manager'];
+  const sfDeployTool = createSfDeployTool(adapter.workspaceRoot, targetDeployOrg, {
+    allowedDeployFiles: allModifiedFiles,
+  });
 
   // Feature #4: Pre-deploy rollback snapshot & Shared Sandbox SHA-256 conflict re-check
   await createRollbackSnapshot(adapter.workspaceRoot, session.id, targetDeployOrg, allModifiedFiles).catch(() => {});

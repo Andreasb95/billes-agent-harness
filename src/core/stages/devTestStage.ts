@@ -26,6 +26,11 @@ import { assertNotAborted } from '../telemetry';
 import { resolveDeveloperBlockers } from './blockerResolutionStage';
 import { coordinateDeveloperWorktrees, synthesizeTestPackagesFromDeveloperOutput } from './coordinatorStage';
 import { SpecSession } from '../specStore';
+import {
+  requiresUnitTests,
+  resolveEffectiveDeployTestPlan,
+  type TestStepStatus,
+} from '../salesforceScope';
 import { PipelineContext, persistSession } from './pipelineHelpers';
 
 export interface DevTestCycleState {
@@ -42,6 +47,7 @@ export interface DevTestCycleState {
   testFeedbackByPackage: Map<string, string[]>;
   latestTesterReports: TesterReport[];
   latestValidationResult?: ValidationGateResult;
+  testStepStatus?: TestStepStatus;
 }
 
 export function shouldResumeDirectlyAtTester(
@@ -516,6 +522,7 @@ export async function runDevTestValidationCycle(
           workspaceCommands: harnessConfig.workspaceCommands,
           orgStrategy: harnessConfig.orgStrategy,
           features: harnessConfig.features,
+          salesforceScope: ctx.salesforceScope ?? session.salesforceScope,
           fastApplyEnabled: harnessConfig.budgets.fastApplyEnabled,
           usePackageWorktrees: true,
           worktreeResults,
@@ -805,102 +812,133 @@ export async function runDevTestValidationCycle(
       }
     }
 
+    const sfEnabled = harnessConfig.features?.salesforce ?? true;
     const skipTests = Boolean(adapter.skipTests || session.skipTests);
+    const trackedWorkedFiles = collectWorkedOnFiles(plan, state.createdFiles, state.developerWorkedFilesByPackage);
+    const gitChangedFiles = session.baseBranch
+      ? await getChangedFilesBetweenBranches(adapter.workspaceRoot, session.baseBranch).catch(() => [])
+      : [];
+    const changedFilesForGate = Array.from(new Set([...trackedWorkedFiles, ...gitChangedFiles]));
+    const needsUnitTests = sfEnabled ? requiresUnitTests(changedFilesForGate) : false;
+
+    const currentScope = ctx.salesforceScope ?? session.salesforceScope ?? 'apex';
+    if (currentScope === 'declarative' && needsUnitTests) {
+      session.salesforceScope = 'mixed';
+      ctx.salesforceScope = 'mixed';
+      await persistSession(adapter, session);
+      adapter.streamText(
+        '\n> **Post-Gate Override:** Opgaven startede som `declarative`, men mindst én `.cls`- eller `.trigger`-fil blev ændret — aktiverer unit test-fasen (`requiresUnitTests = true`).\n'
+      );
+    }
+
     if (skipTests) {
+      state.testStepStatus = 'skipped';
+      session.testStepStatus = 'skipped';
+      await persistSession(adapter, session);
       adapter.streamText('\n**skipTests enabled** — skipping Tester swarm and Apex test execution.\n');
       return;
     }
 
-    if (state.activeTestPackages.length === 0 && plan.testPackages.length === 0) {
-      const synthesized = synthesizeTestPackagesFromDeveloperOutput({
-        plan,
-        handovers: state.developerHandovers,
-        workedFilesByPackage: state.developerWorkedFilesByPackage,
-        packagePrefixes: sfdxInfo.packagePrefixes,
-        workspaceRoot: adapter.workspaceRoot,
-      });
-      if (synthesized.length > 0) {
-        plan.testPackages = synthesized;
-        session.plan = plan;
-        state.activeTestPackages = synthesized;
-        if (ctx.resumeFailureContext) {
-          const resumeBanner = `PREVIOUS RUN FAILURE CONTEXT (address this root cause on resume):\n${ctx.resumeFailureContext}`;
-          for (const tp of synthesized) {
-            if (!state.testFeedbackByPackage.has(tp.id)) {
-              state.testFeedbackByPackage.set(tp.id, [resumeBanner]);
+    if (!needsUnitTests) {
+      state.testStepStatus = 'skipped';
+      session.testStepStatus = 'skipped';
+      await persistSession(adapter, session);
+      adapter.streamText(
+        '\n**Rent deklarativ ændring (`requiresUnitTests = false`)** — springer Apex Tester-swarm over (`testStepStatus: skipped`, tæller som `passed` i Definition of Done).\n'
+      );
+    } else {
+      if (state.activeTestPackages.length === 0 && plan.testPackages.length === 0) {
+        const synthesized = synthesizeTestPackagesFromDeveloperOutput({
+          plan,
+          handovers: state.developerHandovers,
+          workedFilesByPackage: state.developerWorkedFilesByPackage,
+          packagePrefixes: sfdxInfo.packagePrefixes,
+          workspaceRoot: adapter.workspaceRoot,
+        });
+        if (synthesized.length > 0) {
+          plan.testPackages = synthesized;
+          session.plan = plan;
+          state.activeTestPackages = synthesized;
+          if (ctx.resumeFailureContext) {
+            const resumeBanner = `PREVIOUS RUN FAILURE CONTEXT (address this root cause on resume):\n${ctx.resumeFailureContext}`;
+            for (const tp of synthesized) {
+              if (!state.testFeedbackByPackage.has(tp.id)) {
+                state.testFeedbackByPackage.set(tp.id, [resumeBanner]);
+              }
             }
           }
+          await persistSession(adapter, session);
         }
-        await persistSession(adapter, session);
       }
-    }
 
-    if (state.activeTestPackages.length > 0) {
-      const reconciled = await reconcileTestPackagesWithExistingClasses(
-        adapter.workspaceRoot,
-        state.activeTestPackages
-      );
-      if (reconciled) {
-        await persistSession(adapter, session);
+      if (state.activeTestPackages.length > 0) {
+        const reconciled = await reconcileTestPackagesWithExistingClasses(
+          adapter.workspaceRoot,
+          state.activeTestPackages
+        );
+        if (reconciled) {
+          await persistSession(adapter, session);
+        }
       }
-    }
 
-    // Handover to Tester Swarm
-    if (state.activeTestPackages.length > 0) {
-      state.latestTesterReports = await runTesterSwarm(
-        state.activeTestPackages,
-        brief,
-        plan,
-        rolePrompts.tester,
-        adapter,
-        {
-          devOrg: state.devOrg,
-          retrievedFiles: state.retrievedFiles,
-          createdFiles: state.createdFiles,
-          developerWorkedFilesByPackage: state.developerWorkedFilesByPackage,
-          developerSummaries: state.developerSummaries,
-          feedbackByPackage: state.testFeedbackByPackage,
-          maxToolCallsPerAgent: harnessConfig.budgets.maxToolCallsPerAgent,
-          cycle,
-          maxJsonAttempts: harnessConfig.retries.jsonSchemaAttempts,
-          projectFingerprint: ctx.projectFingerprint,
-          attachedSection: ctx.attachedSection,
-          sandbox: harnessConfig.sandbox,
-          workspaceCommands: harnessConfig.workspaceCommands,
-          orgStrategy: harnessConfig.orgStrategy,
-          features: harnessConfig.features,
-          fastApplyEnabled: harnessConfig.budgets.fastApplyEnabled,
+      // Handover to Tester Swarm
+      if (state.activeTestPackages.length > 0) {
+        state.latestTesterReports = await runTesterSwarm(
+          state.activeTestPackages,
+          brief,
+          plan,
+          rolePrompts.tester,
+          adapter,
+          {
+            devOrg: state.devOrg,
+            retrievedFiles: state.retrievedFiles,
+            createdFiles: state.createdFiles,
+            developerWorkedFilesByPackage: state.developerWorkedFilesByPackage,
+            developerSummaries: state.developerSummaries,
+            feedbackByPackage: state.testFeedbackByPackage,
+            maxToolCallsPerAgent: harnessConfig.budgets.maxToolCallsPerAgent,
+            cycle,
+            maxJsonAttempts: harnessConfig.retries.jsonSchemaAttempts,
+            projectFingerprint: ctx.projectFingerprint,
+            attachedSection: ctx.attachedSection,
+            sandbox: harnessConfig.sandbox,
+            workspaceCommands: harnessConfig.workspaceCommands,
+            orgStrategy: harnessConfig.orgStrategy,
+            features: harnessConfig.features,
+            salesforceScope: ctx.salesforceScope ?? session.salesforceScope,
+            fastApplyEnabled: harnessConfig.budgets.fastApplyEnabled,
+          }
+        );
+        session.testerReports = state.latestTesterReports;
+        const testerFiles = Array.from(
+          new Set([
+            ...state.activeTestPackages.flatMap((p) => p.allowedFiles),
+            ...state.latestTesterReports.flatMap((r) => r.testClassesCreatedOrUpdated),
+          ])
+        );
+        await formatChangedFiles(adapter.workspaceRoot, testerFiles, {
+          autoFormat: harnessConfig.formatting?.autoFormat ?? true,
+          maxLineLength: harnessConfig.formatting?.maxLineLength ?? 120,
+        });
+        for (const tf of testerFiles) {
+          const exists = await fs
+            .stat(path.resolve(adapter.workspaceRoot, tf))
+            .then((s) => s.isFile())
+            .catch(() => false);
+          if (exists) {
+            state.createdFiles.add(tf);
+          }
         }
-      );
-      session.testerReports = state.latestTesterReports;
-      const testerFiles = Array.from(
-        new Set([
-          ...state.activeTestPackages.flatMap((p) => p.allowedFiles),
-          ...state.latestTesterReports.flatMap((r) => r.testClassesCreatedOrUpdated),
-        ])
-      );
-      await formatChangedFiles(adapter.workspaceRoot, testerFiles, {
-        autoFormat: harnessConfig.formatting?.autoFormat ?? true,
-        maxLineLength: harnessConfig.formatting?.maxLineLength ?? 120,
-      });
-      for (const tf of testerFiles) {
-        const exists = await fs
-          .stat(path.resolve(adapter.workspaceRoot, tf))
-          .then((s) => s.isFile())
-          .catch(() => false);
-        if (exists) {
-          state.createdFiles.add(tf);
+        syncCycleStateToSession(state, session);
+        await persistSession(adapter, session);
+        for (const tp of state.activeTestPackages) {
+          await saveStepCheckpoint(adapter.workspaceRoot, session, {
+            stage: 'development-and-test',
+            role: 'tester',
+            packageId: tp.id,
+            label: `Tester ${tp.id} (cycle ${cycle})`,
+          }).catch(() => {});
         }
-      }
-      syncCycleStateToSession(state, session);
-      await persistSession(adapter, session);
-      for (const tp of state.activeTestPackages) {
-        await saveStepCheckpoint(adapter.workspaceRoot, session, {
-          stage: 'development-and-test',
-          role: 'tester',
-          packageId: tp.id,
-          label: `Tester ${tp.id} (cycle ${cycle})`,
-        }).catch(() => {});
       }
     }
 
@@ -935,8 +973,6 @@ export async function runDevTestValidationCycle(
     });
 
     const allWorkedFiles = collectWorkedOnFiles(plan, state.createdFiles, state.developerWorkedFilesByPackage);
-
-    const sfEnabled = harnessConfig.features?.salesforce ?? true;
 
     // Local pre-flight gate on all Developer + Tester worked files
     let preflightFailures: ValidationGateResult['componentFailures'] = [];
@@ -1099,18 +1135,41 @@ export async function runDevTestValidationCycle(
           // Non-fatal: continue with resolvedTestClasses if dependency scan fails
         }
         const effectiveTestClasses = Array.from(combinedTestSet);
-
-        const testSummary = effectiveTestClasses.length > 0 ? effectiveTestClasses.join(', ') : 'metadata only';
-        adapter.reportProgress(
-          `Running deterministic Salesforce validation & Apex tests (${testSummary}) on "${state.devOrg}"...`
-        );
-        state.latestValidationResult = await runSalesforceValidationGate(adapter.workspaceRoot, state.devOrg, {
-          sourceDirs: existingWorkedFiles,
-          testClasses: effectiveTestClasses.length > 0 ? effectiveTestClasses : undefined,
-          minCoveragePct: harnessConfig.validation.minApexCoveragePct,
-          requiredApexClasses,
-          requiredTriggerNames,
+        const validationPlan = resolveEffectiveDeployTestPlan({
+          changedFiles: existingWorkedFiles,
+          additionalTestClasses: effectiveTestClasses,
         });
+
+        if (!validationPlan.requiresTests) {
+          adapter.reportProgress(
+            `Running deterministic Salesforce metadata validation (NoTestRun) on "${state.devOrg}"...`
+          );
+          state.latestValidationResult = await runSalesforceValidationGate(adapter.workspaceRoot, state.devOrg, {
+            sourceDirs: existingWorkedFiles,
+            testLevel: 'NoTestRun',
+            minCoveragePct: 0,
+            requiredApexClasses: [],
+            requiredTriggerNames: [],
+          });
+        } else {
+          const testSummary =
+            validationPlan.testLevel === 'RunSpecifiedTests'
+              ? validationPlan.testClasses.join(', ')
+              : 'RunLocalTests';
+          adapter.reportProgress(
+            `Running deterministic Salesforce validation & Apex tests (${testSummary}) on "${state.devOrg}"...`
+          );
+          state.latestValidationResult = await runSalesforceValidationGate(adapter.workspaceRoot, state.devOrg, {
+            sourceDirs: existingWorkedFiles,
+            testLevel: validationPlan.testLevel,
+            ...(validationPlan.testLevel === 'RunSpecifiedTests'
+              ? { testClasses: validationPlan.testClasses }
+              : {}),
+            minCoveragePct: harnessConfig.validation.minApexCoveragePct,
+            requiredApexClasses,
+            requiredTriggerNames,
+          });
+        }
 
         // Unified Diff-Aware Validation Impact Analysis & Pre-Existing Failure Quarantine
         const quarantineCfg = harnessConfig.validation.quarantine;
@@ -1308,7 +1367,16 @@ export async function runDevTestValidationCycle(
 
     const validationFailed = Boolean(state.latestValidationResult && !state.latestValidationResult.success);
     if (!validationFailed && testerDefects.length === 0) {
-      adapter.streamText('\n**Validation & Apex Tests Passed!**\n');
+      if (needsUnitTests) {
+        state.testStepStatus = 'passed';
+        session.testStepStatus = 'passed';
+        await persistSession(adapter, session);
+      }
+      adapter.streamText(
+        needsUnitTests
+          ? '\n**Validation & Apex Tests Passed!**\n'
+          : '\n**Metadata Validation Passed (Unit Tests: `skipped` -> `passed`)!**\n'
+      );
       return;
     }
 

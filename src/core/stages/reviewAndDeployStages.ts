@@ -2,6 +2,7 @@ import { ArchitectBrief } from '../../config/schemas/architectBrief';
 import { SwarmPlan } from '../../config/schemas/swarmPlan';
 import { runSalesforceValidationGate } from '../gates/salesforceValidationGate';
 import { isSpecToPrMode } from '../autonomy';
+import { requiresUnitTests } from '../salesforceScope';
 import { BranchAndSyncResult } from './branchAndSyncStage';
 import { executeDeployManagerStage, pushAndOpenPullRequest, waitForDeployGateOrRevision } from './deployStage';
 import { DevTestCycleState, collectWorkedOnFiles, runDevTestValidationCycle } from './devTestStage';
@@ -38,10 +39,12 @@ export async function runReviewAndDeployStages(
     const hasHighRiskMetadata = allModifiedFiles.some((f) =>
       /\.(trigger|validationRule-meta\.xml|flow-meta\.xml)$/i.test(f)
     );
+    const needsUnitTests = requiresUnitTests(allModifiedFiles);
     if (
       harnessConfig.validation.runLocalTestsOnMetadataChanges &&
       branchInfo.devOrg &&
       hasHighRiskMetadata &&
+      needsUnitTests &&
       allModifiedFiles.length > 0 &&
       !(adapter.skipTests || session.skipTests)
     ) {

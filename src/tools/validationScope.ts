@@ -1,6 +1,12 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { buildLocalDependencyGraph } from '../core/dependencyGraph';
+export {
+  extractApexTestClassNames,
+  requiresUnitTests,
+  resolveEffectiveDeployTestPlan,
+  type DeployTestPlan,
+} from '../core/salesforceScope';
 
 export interface ExpandedValidationScope {
   validationPaths: string[];

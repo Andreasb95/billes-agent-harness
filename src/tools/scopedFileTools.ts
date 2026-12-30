@@ -6,6 +6,12 @@ import type { IdeHostAdapter } from '../core/hostAdapter';
 import { loadSkillContent } from '../core/skillLoader';
 import type { HarnessLifecycleSink } from '../core/lifecycleEvents';
 import type { QuarantineStore } from '../core/quarantineStore';
+import {
+  DECLARATIVE_BLOCK_ERROR_MESSAGE,
+  isApexTestFilePath,
+  isNonTestApexPath,
+  type SalesforceScope,
+} from '../core/salesforceScope';
 import { analyzeApexAst } from '../utils/apexAst';
 import { execGit, execLocalCommand, toSchemaJson } from '../utils/processRunner';
 import { loadSfdxProjectInfo } from '../utils/sfdxProject';
@@ -91,6 +97,8 @@ export interface ScopedFileToolOptions {
     runId?: string;
     lifecycle?: HarnessLifecycleSink;
   };
+  /** Pre-gate Salesforce scope classification used to block Apex test classes on declarative-only tasks. */
+  salesforceScope?: SalesforceScope;
 }
 
 const fileWriteLockQueues = new Map<string, Promise<void>>();
@@ -486,6 +494,7 @@ export function createScopedTools(
   const writtenFiles = options?.writtenFiles;
   const forbidTestClasses = options?.forbidTestClasses ?? false;
   const forbidDeprecatedTestPatterns = options?.forbidDeprecatedTestPatterns ?? false;
+  const salesforceScope = options?.salesforceScope;
   const writePrerequisites = options?.writePrerequisites;
   const quarantineHook = options?.quarantine;
 
@@ -512,6 +521,14 @@ export function createScopedTools(
   }
 
   function validateContentGuards(cleanRel: string, content: string): void {
+    if (salesforceScope === 'declarative' && isApexTestFilePath(cleanRel)) {
+      const tracked = new Set<string>([...createdFiles, ...(writtenFiles ?? [])]);
+      const hasNonTestApex = Array.from(tracked).some((f) => isNonTestApexPath(f));
+      if (!hasNonTestApex) {
+        throw new Error(DECLARATIVE_BLOCK_ERROR_MESSAGE);
+      }
+    }
+
     const isApex = /\.(cls|trigger)$/i.test(cleanRel);
     const ast = isApex || forbidTestClasses ? analyzeApexAst(content) : undefined;
 

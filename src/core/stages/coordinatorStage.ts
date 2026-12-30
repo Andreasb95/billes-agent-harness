@@ -250,34 +250,8 @@ export function synthesizeTestPackagesFromDeveloperOutput(params: {
         }
       }
     } else if (lwcTests.length === 0) {
-      const fallbackBaseName = `${toPascalIdentifier(pkg.id.replace(/^wp-/, ''))}Test`;
-      const preferred = resolvePreferredTestClassName(
-        params.workspaceRoot,
-        classesDir,
-        '',
-        fallbackBaseName
-      );
-      const baseName = preferred.className;
-      let testClassName = baseName.slice(0, 40);
-      let suffix = 2;
-      while (usedTestClasses.has(testClassName)) {
-        testClassName = `${baseName.slice(0, 37)}_${suffix++}`;
-      }
-      usedTestClasses.add(testClassName);
-      const clsPath =
-        preferred.relPath && testClassName === baseName
-          ? preferred.relPath
-          : `${classesDir}${testClassName}.cls`;
-      const metaPath = `${clsPath}-meta.xml`;
-      if (!usedAllowedFiles.has(clsPath)) {
-        pkgTestClasses.push(testClassName);
-        candidateAllowed.push(clsPath);
-        usedAllowedFiles.add(clsPath);
-        if (!usedAllowedFiles.has(metaPath)) {
-          candidateAllowed.push(metaPath);
-          usedAllowedFiles.add(metaPath);
-        }
-      }
+      // Declarative-only packages (no Apex classes/triggers and no LWC components) do not need Apex test classes.
+      continue;
     }
 
     for (const lwcTest of lwcTests) {

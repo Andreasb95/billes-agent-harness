@@ -27,7 +27,7 @@ export interface ApexCoverageFailure {
 export interface ValidationGateOptions {
   sourceDirs?: string[];
   testClasses?: string[];
-  testLevel?: 'RunSpecifiedTests' | 'RunLocalTests';
+  testLevel?: 'NoTestRun' | 'RunSpecifiedTests' | 'RunLocalTests';
   minCoveragePct?: number;
   requiredApexClasses?: string[];
   requiredTriggerNames?: string[];
@@ -133,7 +133,9 @@ export async function runSalesforceValidationGate(
   const resolvedSourceArgs = await resolveSourceDirsOrManifestArgs(workspaceRoot, sourceDirs);
   const cliArgs = ['project', 'deploy', 'validate', ...resolvedSourceArgs.args, '--target-org', targetOrg];
 
-  if (options?.testLevel === 'RunLocalTests') {
+  if (options?.testLevel === 'NoTestRun') {
+    cliArgs.push('--test-level', 'NoTestRun');
+  } else if (options?.testLevel === 'RunLocalTests') {
     cliArgs.push('--test-level', 'RunLocalTests');
   } else if (options?.testClasses && options.testClasses.length > 0) {
     cliArgs.push('--test-level', 'RunSpecifiedTests', '--tests', ...options.testClasses);
