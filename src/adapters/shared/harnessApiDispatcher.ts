@@ -355,11 +355,11 @@ export async function dispatchSharedHarnessApi(
     if (action === 'start') {
       if (!pool || !pool.getStatus().running) {
         const cfg = await loadHarnessConfig(currentWorkspaceRoot).catch(() => undefined);
-        const autoScale = body.autoScale !== false;
-        const concurrency =
-          typeof body.concurrency === 'number' && body.concurrency > 0
-            ? body.concurrency
-            : cfg?.factory?.concurrency ?? 4;
+        const rawConcurrency =
+          typeof body.concurrency === 'number' && body.concurrency > 0 ? body.concurrency : undefined;
+        const autoScale =
+          typeof body.autoScale === 'boolean' ? body.autoScale : rawConcurrency === undefined;
+        const concurrency = rawConcurrency ?? cfg?.factory?.concurrency ?? 4;
         const defaultDevOrg =
           typeof body.devOrg === 'string' && body.devOrg.trim() ? body.devOrg.trim() : undefined;
         pool = new FactoryWorkerPool({
