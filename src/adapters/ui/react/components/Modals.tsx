@@ -460,6 +460,54 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [reviewRepairCycles, setReviewRepairCycles] = useState<number>(
     qualityConfig?.retries?.reviewRepairCycles ?? 2
   );
+  const [factoryConcurrency, setFactoryConcurrency] = useState<number>(
+    qualityConfig?.factory?.concurrency ?? 8
+  );
+  const [factoryMaxRunCostUsd, setFactoryMaxRunCostUsd] = useState<string>(
+    qualityConfig?.factory?.maxRunCostUsd !== undefined
+      ? String(qualityConfig.factory.maxRunCostUsd)
+      : ''
+  );
+  const [factoryMaxCredits, setFactoryMaxCredits] = useState<string>(
+    qualityConfig?.factory?.maxCreditsPerRun !== undefined
+      ? String(qualityConfig.factory.maxCreditsPerRun)
+      : ''
+  );
+  const [factoryMaxTokens, setFactoryMaxTokens] = useState<string>(
+    qualityConfig?.factory?.maxTokensPerRun !== undefined
+      ? String(qualityConfig.factory.maxTokensPerRun)
+      : ''
+  );
+  const [factoryMaxToolCalls, setFactoryMaxToolCalls] = useState<string>(
+    qualityConfig?.factory?.maxToolCallsPerAgent !== undefined
+      ? String(qualityConfig.factory.maxToolCallsPerAgent)
+      : ''
+  );
+  const [factoryMaxParallelToolCalls, setFactoryMaxParallelToolCalls] = useState<string>(
+    qualityConfig?.factory?.maxParallelToolCalls !== undefined
+      ? String(qualityConfig.factory.maxParallelToolCalls)
+      : ''
+  );
+  const [factoryMaxAgentTurns, setFactoryMaxAgentTurns] = useState<string>(
+    qualityConfig?.factory?.maxAgentTurns !== undefined
+      ? String(qualityConfig.factory.maxAgentTurns)
+      : ''
+  );
+  const [factoryDevTestCycles, setFactoryDevTestCycles] = useState<string>(
+    qualityConfig?.factory?.devTestCycles !== undefined
+      ? String(qualityConfig.factory.devTestCycles)
+      : ''
+  );
+  const [factoryReviewRounds, setFactoryReviewRounds] = useState<string>(
+    qualityConfig?.factory?.reviewRounds !== undefined
+      ? String(qualityConfig.factory.reviewRounds)
+      : ''
+  );
+  const [factoryReviewRepairCycles, setFactoryReviewRepairCycles] = useState<string>(
+    qualityConfig?.factory?.reviewRepairCycles !== undefined
+      ? String(qualityConfig.factory.reviewRepairCycles)
+      : ''
+  );
   const [qualityTools, setQualityTools] = useState(qualityConfig?.reviewer?.qualityTools || []);
   const [opEnabled, setOpEnabled] = useState(Boolean(qualityConfig?.onePassword?.enabled));
   const [opAccount, setOpAccount] = useState(qualityConfig?.onePassword?.account || '');
@@ -500,6 +548,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         Number(devTestCycles) !== (qualityConfig.retries?.devTestCycles ?? 3) ||
         Number(reviewRounds) !== (qualityConfig.retries?.reviewRounds ?? 2) ||
         Number(reviewRepairCycles) !== (qualityConfig.retries?.reviewRepairCycles ?? 2) ||
+        Number(factoryConcurrency) !== (qualityConfig.factory?.concurrency ?? 8) ||
+        (factoryMaxRunCostUsd.trim() ? Number(factoryMaxRunCostUsd) : undefined) !==
+          qualityConfig.factory?.maxRunCostUsd ||
+        (factoryMaxCredits.trim() ? Number(factoryMaxCredits) : undefined) !==
+          qualityConfig.factory?.maxCreditsPerRun ||
+        (factoryMaxTokens.trim() ? Number(factoryMaxTokens) : undefined) !==
+          qualityConfig.factory?.maxTokensPerRun ||
+        (factoryMaxToolCalls.trim() ? Number(factoryMaxToolCalls) : undefined) !==
+          qualityConfig.factory?.maxToolCallsPerAgent ||
+        (factoryMaxParallelToolCalls.trim() ? Number(factoryMaxParallelToolCalls) : undefined) !==
+          qualityConfig.factory?.maxParallelToolCalls ||
+        (factoryMaxAgentTurns.trim() ? Number(factoryMaxAgentTurns) : undefined) !==
+          qualityConfig.factory?.maxAgentTurns ||
+        (factoryDevTestCycles.trim() ? Number(factoryDevTestCycles) : undefined) !==
+          qualityConfig.factory?.devTestCycles ||
+        (factoryReviewRounds.trim() ? Number(factoryReviewRounds) : undefined) !==
+          qualityConfig.factory?.reviewRounds ||
+        (factoryReviewRepairCycles.trim() ? Number(factoryReviewRepairCycles) : undefined) !==
+          qualityConfig.factory?.reviewRepairCycles ||
         JSON.stringify(qualityTools) !== JSON.stringify(qualityConfig.reviewer?.qualityTools || []) ||
         opEnabled !== Boolean(qualityConfig.onePassword?.enabled) ||
         opAccount !== (qualityConfig.onePassword?.account || '') ||
@@ -545,6 +612,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setDevTestCycles(qualityConfig.retries?.devTestCycles ?? 3);
     setReviewRounds(qualityConfig.retries?.reviewRounds ?? 2);
     setReviewRepairCycles(qualityConfig.retries?.reviewRepairCycles ?? 2);
+    setFactoryConcurrency(qualityConfig.factory?.concurrency ?? 8);
+    setFactoryMaxRunCostUsd(
+      qualityConfig.factory?.maxRunCostUsd !== undefined ? String(qualityConfig.factory.maxRunCostUsd) : ''
+    );
+    setFactoryMaxCredits(
+      qualityConfig.factory?.maxCreditsPerRun !== undefined ? String(qualityConfig.factory.maxCreditsPerRun) : ''
+    );
+    setFactoryMaxTokens(
+      qualityConfig.factory?.maxTokensPerRun !== undefined ? String(qualityConfig.factory.maxTokensPerRun) : ''
+    );
+    setFactoryMaxToolCalls(
+      qualityConfig.factory?.maxToolCallsPerAgent !== undefined ? String(qualityConfig.factory.maxToolCallsPerAgent) : ''
+    );
+    setFactoryMaxParallelToolCalls(
+      qualityConfig.factory?.maxParallelToolCalls !== undefined ? String(qualityConfig.factory.maxParallelToolCalls) : ''
+    );
+    setFactoryMaxAgentTurns(
+      qualityConfig.factory?.maxAgentTurns !== undefined ? String(qualityConfig.factory.maxAgentTurns) : ''
+    );
+    setFactoryDevTestCycles(
+      qualityConfig.factory?.devTestCycles !== undefined ? String(qualityConfig.factory.devTestCycles) : ''
+    );
+    setFactoryReviewRounds(
+      qualityConfig.factory?.reviewRounds !== undefined ? String(qualityConfig.factory.reviewRounds) : ''
+    );
+    setFactoryReviewRepairCycles(
+      qualityConfig.factory?.reviewRepairCycles !== undefined ? String(qualityConfig.factory.reviewRepairCycles) : ''
+    );
     setQualityTools(qualityConfig.reviewer?.qualityTools || []);
     setOpEnabled(Boolean(qualityConfig.onePassword?.enabled));
     setOpAccount(qualityConfig.onePassword?.account || '');
@@ -659,6 +754,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           reviewRounds: Math.min(5, Math.max(1, Math.round(Number(reviewRounds) || 2))),
           reviewRepairCycles: Math.min(10, Math.max(1, Math.round(Number(reviewRepairCycles) || 2))),
         },
+        factory: {
+          ...(qualityConfig?.factory || {
+            concurrency: 8,
+            pollIntervalMs: 5000,
+            inboxDir: '.harness/inbox',
+            webhookType: 'generic' as const,
+            desktopNotifications: true,
+            autoStartWorker: false,
+          }),
+          concurrency: Math.min(64, Math.max(1, Math.round(Number(factoryConcurrency) || 8))),
+          maxRunCostUsd: factoryMaxRunCostUsd.trim() ? Math.min(1000, Math.max(0, Number(factoryMaxRunCostUsd))) : undefined,
+          maxCreditsPerRun: factoryMaxCredits.trim() ? Math.min(10_000, Math.max(0, Number(factoryMaxCredits))) : undefined,
+          maxTokensPerRun: factoryMaxTokens.trim() ? Math.min(10_000_000, Math.max(1000, Math.round(Number(factoryMaxTokens)))) : undefined,
+          maxToolCallsPerAgent: factoryMaxToolCalls.trim() ? Math.min(200, Math.max(1, Math.round(Number(factoryMaxToolCalls)))) : undefined,
+          maxParallelToolCalls: factoryMaxParallelToolCalls.trim() ? Math.min(32, Math.max(1, Math.round(Number(factoryMaxParallelToolCalls)))) : undefined,
+          maxAgentTurns: factoryMaxAgentTurns.trim() ? Math.min(100, Math.max(1, Math.round(Number(factoryMaxAgentTurns)))) : undefined,
+          devTestCycles: factoryDevTestCycles.trim() ? Math.min(10, Math.max(1, Math.round(Number(factoryDevTestCycles)))) : undefined,
+          reviewRounds: factoryReviewRounds.trim() ? Math.min(5, Math.max(1, Math.round(Number(factoryReviewRounds)))) : undefined,
+          reviewRepairCycles: factoryReviewRepairCycles.trim() ? Math.min(10, Math.max(1, Math.round(Number(factoryReviewRepairCycles)))) : undefined,
+        },
         reviewer: {
           qualityTools,
         },
@@ -711,7 +826,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
           <div className="app-modal-tabs">
             <div className="settings-tabs-bar" role="tablist" aria-label="Settings sections">
-              {(['capabilities', 'provider', 'budgets', 'quality', 'onepassword'] as const).map((t) => (
+              {(['capabilities', 'provider', 'budgets', 'factory', 'quality', 'onepassword'] as const).map((t) => (
                 <button
                   key={t}
                   type="button"
@@ -726,9 +841,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       ? 'Provider & Models'
                       : t === 'budgets'
                         ? 'Budgets & Cycles'
-                        : t === 'quality'
-                          ? 'Quality Tools'
-                          : '1Password'}
+                        : t === 'factory'
+                          ? 'Factory'
+                          : t === 'quality'
+                            ? 'Quality Tools'
+                            : '1Password'}
                 </button>
               ))}
             </div>
@@ -1179,6 +1296,162 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     max={10}
                     value={reviewRepairCycles}
                     onChange={(e) => setReviewRepairCycles(Number(e.target.value))}
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {tab === 'factory' && (
+          <div className="settings-tab-panel active">
+            <div className="subcard" style={{ marginBottom: 14 }}>
+              <div style={{ marginBottom: 8 }}>
+                <strong>Factory Workers &amp; Budget</strong>
+                <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                  Dedicated guardrails for autonomous Software Factory jobs. Leave optional overrides blank to inherit SDD defaults.
+                </div>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 10 }}>
+                <div>
+                  <label htmlFor="factoryConcurrencyInput">Max Parallel Workers (1–64)</label>
+                  <input
+                    id="factoryConcurrencyInput"
+                    type="number"
+                    min={1}
+                    max={64}
+                    value={factoryConcurrency}
+                    onChange={(e) => setFactoryConcurrency(Number(e.target.value))}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="factoryMaxCostInput">Max Run Cost (USD)</label>
+                  <input
+                    id="factoryMaxCostInput"
+                    type="number"
+                    step="0.5"
+                    min="0"
+                    placeholder={`Inherit ($${maxRunCostUsd || '5'})`}
+                    value={factoryMaxRunCostUsd}
+                    onChange={(e) => setFactoryMaxRunCostUsd(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="factoryMaxCreditsInput">Max Credits per Run</label>
+                  <input
+                    id="factoryMaxCreditsInput"
+                    type="number"
+                    step="0.5"
+                    min="0"
+                    placeholder={maxCredits ? `Inherit (${maxCredits})` : 'Unlimited'}
+                    value={factoryMaxCredits}
+                    onChange={(e) => setFactoryMaxCredits(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="factoryMaxTokensInput">Max Tokens per Run</label>
+                  <input
+                    id="factoryMaxTokensInput"
+                    type="number"
+                    step="10000"
+                    min="1000"
+                    placeholder={`Inherit (${qualityConfig?.budgets?.maxTokensPerRun ?? 250000})`}
+                    value={factoryMaxTokens}
+                    onChange={(e) => setFactoryMaxTokens(e.target.value)}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="subcard" style={{ marginBottom: 14 }}>
+              <div style={{ marginBottom: 8 }}>
+                <strong>Factory Tool Calls &amp; Turns</strong>
+                <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                  Control how many tool invocations and reasoning turns each Factory agent can use.
+                </div>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 10 }}>
+                <div>
+                  <label htmlFor="factoryToolCallsInput">Max Tool Calls / Agent</label>
+                  <input
+                    id="factoryToolCallsInput"
+                    type="number"
+                    min={1}
+                    max={200}
+                    placeholder={`Inherit (${maxToolCalls})`}
+                    value={factoryMaxToolCalls}
+                    onChange={(e) => setFactoryMaxToolCalls(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="factoryParallelToolsInput">Max Parallel Tool Calls</label>
+                  <input
+                    id="factoryParallelToolsInput"
+                    type="number"
+                    min={1}
+                    max={32}
+                    placeholder={`Inherit (${qualityConfig?.budgets?.maxParallelToolCalls ?? 8})`}
+                    value={factoryMaxParallelToolCalls}
+                    onChange={(e) => setFactoryMaxParallelToolCalls(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="factoryTurnsInput">Max Agent Turns</label>
+                  <input
+                    id="factoryTurnsInput"
+                    type="number"
+                    min={1}
+                    max={100}
+                    placeholder={`Inherit (${maxAgentTurns})`}
+                    value={factoryMaxAgentTurns}
+                    onChange={(e) => setFactoryMaxAgentTurns(e.target.value)}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="subcard">
+              <div style={{ marginBottom: 8 }}>
+                <strong>Factory Pipeline Cycles</strong>
+                <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                  Configure self-healing Dev/Test and Review retry cycles for Factory runs.
+                </div>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 10 }}>
+                <div>
+                  <label htmlFor="factoryDevTestCyclesInput">Dev &amp; Test Cycles (1–10)</label>
+                  <input
+                    id="factoryDevTestCyclesInput"
+                    type="number"
+                    min={1}
+                    max={10}
+                    placeholder={`Inherit (${devTestCycles})`}
+                    value={factoryDevTestCycles}
+                    onChange={(e) => setFactoryDevTestCycles(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="factoryReviewRoundsInput">Review Rounds (1–5)</label>
+                  <input
+                    id="factoryReviewRoundsInput"
+                    type="number"
+                    min={1}
+                    max={5}
+                    placeholder={`Inherit (${reviewRounds})`}
+                    value={factoryReviewRounds}
+                    onChange={(e) => setFactoryReviewRounds(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="factoryReviewRepairCyclesInput">Review Repair Cycles (1–10)</label>
+                  <input
+                    id="factoryReviewRepairCyclesInput"
+                    type="number"
+                    min={1}
+                    max={10}
+                    placeholder={`Inherit (${reviewRepairCycles})`}
+                    value={factoryReviewRepairCycles}
+                    onChange={(e) => setFactoryReviewRepairCycles(e.target.value)}
                   />
                 </div>
               </div>

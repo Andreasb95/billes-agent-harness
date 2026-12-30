@@ -32,7 +32,7 @@ export type NavKey =
   | 'writepaths'
   | 'improvements';
 export type RunTabKey = 'feed' | 'tools' | 'overview' | 'dag' | 'tests' | 'review' | 'context';
-export type SettingsTabKey = 'capabilities' | 'provider' | 'budgets' | 'quality' | 'onepassword';
+export type SettingsTabKey = 'capabilities' | 'provider' | 'budgets' | 'factory' | 'quality' | 'onepassword';
 
 export interface McpServerConfigItem {
   name: string;

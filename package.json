@@ -2,7 +2,7 @@
   "name": "billes-agent-harness",
   "displayName": "Bille's Agent Harness",
   "description": "Multi-Agent Salesforce Development Harness (SDD, System Design & Build on the Go)",
-  "version": "0.1.13",
+  "version": "0.1.14",
   "publisher": "andreasb95",
   "license": "Apache-2.0",
   "repository": {

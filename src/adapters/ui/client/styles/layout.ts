@@ -1082,6 +1082,7 @@ export function getLayoutStyles(): string {
     grid-template-columns: minmax(0, 1.45fr) minmax(290px, 0.95fr);
     gap: 20px;
     align-items: start;
+    padding-bottom: 84px;
   }
   @media (max-width: 1060px) {
     .launcher-split-grid {

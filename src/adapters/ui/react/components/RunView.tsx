@@ -12,6 +12,7 @@ import {
   FileJson,
   FileSpreadsheet,
   FileText,
+  FolderInput,
   Loader2,
   Paperclip,
   Play,
@@ -37,6 +38,7 @@ import {
 import { MarkdownView } from './MarkdownView';
 import { SwarmDagView } from './SwarmDagView';
 import { UnifiedChatComposer } from './UnifiedChatComposer';
+import { fetchFromHost } from '../transport';
 
 interface RunViewProps {
   activeRunTab: RunTabKey;
@@ -379,6 +381,34 @@ export const RunView: React.FC<RunViewProps> = ({
                 <ExternalLink size={13} strokeWidth={2} aria-hidden="true" />
                 <span>Open PR</span>
               </a>
+            )}
+            {!isRunning && activeSpec && (activeSpec.designApproved || activeSpec.briefApproved || activeSpec.status === 'completed') && (
+              <button
+                type="button"
+                id="saveToFactoryInboxBtn"
+                className="btn-secondary btn-sm btn-with-icon"
+                title="Save this approved spec as a .md file in .harness/inbox/ for Software Factory Ingest Inbox"
+                onClick={async () => {
+                  try {
+                    const res = await fetchFromHost<{ path: string; fileName: string }>(
+                      '/api/factory/inbox/save',
+                      {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ specId: activeSpec.id }),
+                      }
+                    );
+                    if (res) {
+                      onToast(`Saved to ${res.path} — ready for Factory Ingest Inbox`, 'success');
+                    }
+                  } catch (err: unknown) {
+                    onToast(err instanceof Error ? err.message : 'Failed to save to inbox', 'error');
+                  }
+                }}
+              >
+                <FolderInput size={13} strokeWidth={2} aria-hidden="true" />
+                <span>Save to Factory Inbox</span>
+              </button>
             )}
             {!isRunning && activeSpec && (
               <button

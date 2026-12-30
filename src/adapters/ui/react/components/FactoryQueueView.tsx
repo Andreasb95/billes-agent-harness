@@ -6,7 +6,6 @@ import {
   Copy,
   ExternalLink,
   FolderInput,
-  Play,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -202,10 +201,11 @@ export const FactoryQueueView: React.FC<FactoryQueueViewProps> = ({
     workerPoolId: 'idle',
     concurrency: 0,
     autoScale: true,
-    maxConcurrency: 4,
+    maxConcurrency: 8,
     activeJobIds: [],
     processedCount: 0,
   });
+  const [maxWorkers, setMaxWorkers] = useState(8);
   const [workerDevOrg, setWorkerDevOrg] = useState('');
   const [title, setTitle] = useState('');
   const [featureRequest, setFeatureRequest] = useState('');
@@ -482,6 +482,8 @@ export const FactoryQueueView: React.FC<FactoryQueueViewProps> = ({
             baseBranch: baseBranch.trim() || undefined,
             devOrg: (jobDevOrg || workerDevOrg).trim() || undefined,
             autoApproveSpec: true,
+            autoStart: true,
+            maxWorkers,
           }),
         }
       );
@@ -490,7 +492,8 @@ export const FactoryQueueView: React.FC<FactoryQueueViewProps> = ({
         setSelectedJobId(res.job.id);
         setTitle('');
         setFeatureRequest('');
-        onToast(`Enqueued "${res.job.title}"`, 'success');
+        void refresh();
+        onToast(`Enqueued "${res.job.title}" — worker started`, 'success');
       }
     } catch (err: unknown) {
       onToast(err instanceof Error ? err.message : 'Failed to enqueue spec', 'error');
@@ -506,11 +509,16 @@ export const FactoryQueueView: React.FC<FactoryQueueViewProps> = ({
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ devOrg: workerDevOrg.trim() || undefined }),
+          body: JSON.stringify({
+            devOrg: workerDevOrg.trim() || undefined,
+            autoStart: true,
+            maxWorkers,
+          }),
         }
       );
       if (res) {
         setJobs(res.jobs);
+        void refresh();
         onToast(`Ingested ${res.ingested.length} spec(s) from .harness/inbox/`, 'success');
       }
     } catch (err: unknown) {
@@ -527,6 +535,7 @@ export const FactoryQueueView: React.FC<FactoryQueueViewProps> = ({
         body: JSON.stringify({
           action,
           autoScale: true,
+          concurrency: maxWorkers,
           devOrg: workerDevOrg.trim() || undefined,
         }),
       });
@@ -534,7 +543,7 @@ export const FactoryQueueView: React.FC<FactoryQueueViewProps> = ({
         setWorker(res.worker);
         onToast(
           res.worker.running
-            ? `Factory Worker Pool started (auto-scale up to ${res.worker.maxConcurrency ?? 4})`
+            ? `Factory Worker Pool started (auto-scale up to ${res.worker.maxConcurrency ?? maxWorkers})`
             : 'Factory Worker Pool stopped',
           'info'
         );
@@ -549,7 +558,17 @@ export const FactoryQueueView: React.FC<FactoryQueueViewProps> = ({
       const res = await fetchFromHost<{ jobs: FactoryJob[] }>('/api/factory/jobs/action', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ jobId, action }),
+        body: JSON.stringify({
+          jobId,
+          action,
+          ...(action === 'retry'
+            ? {
+                autoStart: true,
+                maxWorkers,
+                devOrg: workerDevOrg.trim() || undefined,
+              }
+            : {}),
+        }),
       });
       if (res) {
         setJobs(res.jobs);
@@ -559,12 +578,8 @@ export const FactoryQueueView: React.FC<FactoryQueueViewProps> = ({
           void fetchJobDetail(jobId);
         }
         if (action === 'retry') {
-          onToast(
-            worker.running
-              ? 'Job re-queued — worker will pick it up now.'
-              : 'Job re-queued (click "Start Workers" to run it).',
-            'success'
-          );
+          void refresh();
+          onToast('Job re-queued — worker started.', 'success');
         } else if (action === 'cancel') {
           onToast('Job cancelled.', 'info');
         } else if (action === 'delete') {
@@ -627,13 +642,28 @@ export const FactoryQueueView: React.FC<FactoryQueueViewProps> = ({
               </span>
             </div>
             <p style={{ margin: '2px 0 0', fontSize: '11px', color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>
-              Auto-scale max {worker.maxConcurrency ?? 4} · Processed: {worker.processedCount}
+              Auto-scale max {worker.maxConcurrency ?? maxWorkers} · Processed: {worker.processedCount}
               {worker.defaultDevOrg ? ` · Sandbox: ${worker.defaultDevOrg}` : ''}
             </p>
           </div>
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+          <label
+            style={{ fontSize: '11px', display: 'flex', alignItems: 'center', gap: '6px', color: 'var(--text-muted)' }}
+            title="Maximum number of parallel auto-scaled workers (default: 8)"
+          >
+            MAX WORKERS
+            <input
+              type="number"
+              min={1}
+              max={64}
+              value={worker.running ? (worker.maxConcurrency ?? maxWorkers) : maxWorkers}
+              disabled={worker.running}
+              onChange={(e) => setMaxWorkers(Math.max(1, Math.min(64, Number(e.target.value) || 1)))}
+              style={{ width: '56px', padding: '4px 6px', borderRadius: '6px', fontSize: '12px' }}
+            />
+          </label>
           <label style={{ fontSize: '11px', display: 'flex', alignItems: 'center', gap: '6px', color: 'var(--text-muted)' }}>
             SANDBOX
             <select
@@ -672,15 +702,17 @@ export const FactoryQueueView: React.FC<FactoryQueueViewProps> = ({
           >
             <RefreshCw size={13} />
           </button>
-          <button
-            type="button"
-            className={worker.running ? 'btn-secondary' : 'btn-primary'}
-            onClick={handleWorkerToggle}
-            style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px' }}
-          >
-            {worker.running ? <Square size={13} /> : <Play size={13} />}
-            {worker.running ? 'Stop Workers' : 'Start Workers'}
-          </button>
+          {worker.running && (
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={handleWorkerToggle}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px' }}
+            >
+              <Square size={13} />
+              Stop Workers
+            </button>
+          )}
         </div>
       </div>
 
@@ -690,13 +722,13 @@ export const FactoryQueueView: React.FC<FactoryQueueViewProps> = ({
           <div className="card" style={{ padding: '10px 12px' }}>
             <div style={{ fontSize: '10px', color: 'var(--text-muted)', letterSpacing: '0.04em' }}>WORKER POOL</div>
             <div style={{ fontSize: '14px', fontWeight: 700, fontFamily: 'var(--font-mono)', marginTop: '2px', color: worker.running ? 'var(--status-success-text)' : 'inherit' }}>
-              {worker.running ? `${worker.activeJobIds.length} / ${worker.maxConcurrency ?? 4} Active` : 'Stopped'}
+              {worker.running ? `${worker.activeJobIds.length} / ${worker.maxConcurrency ?? maxWorkers} Active` : 'Stopped'}
             </div>
           </div>
-          <div className="card" style={{ padding: '10px 12px' }}>
+          <div className="card" style={{ padding: '10px 12px' }} title="Running · Queued · Done · Failed/Cancelled">
             <div style={{ fontSize: '10px', color: 'var(--text-muted)', letterSpacing: '0.04em' }}>QUEUE</div>
-            <div style={{ fontSize: '14px', fontWeight: 700, fontFamily: 'var(--font-mono)', marginTop: '2px' }}>
-              {summary.running}R · {summary.queued}Q · {summary.completed}D · {summary.failed}F
+            <div style={{ fontSize: '13px', fontWeight: 700, fontFamily: 'var(--font-mono)', marginTop: '2px' }}>
+              {summary.running} run · {summary.queued} queue · {summary.completed} done · {summary.failed} fail
             </div>
           </div>
           <div className="card" style={{ padding: '10px 12px' }}>

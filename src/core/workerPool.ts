@@ -91,7 +91,7 @@ export class FactoryWorkerPool {
     this.workspaceRoot = path.resolve(options.workspaceRoot);
     this.workerPoolId = `worker-${process.pid}-${crypto.randomBytes(2).toString('hex')}`;
     this.autoScale = options.autoScale ?? true;
-    this.concurrency = Math.max(1, options.concurrency ?? (this.autoScale ? 4 : 2));
+    this.concurrency = Math.max(1, options.concurrency ?? (this.autoScale ? 8 : 2));
     this.pollIntervalMs = Math.max(200, options.pollIntervalMs ?? 5000);
     this.defaultDevOrg = options.defaultDevOrg?.trim() || undefined;
     this.providerOverride = options.providerOverride;
@@ -349,8 +349,10 @@ export class FactoryWorkerPool {
     };
 
     const usageTracker = new UsageTracker({
-      maxCreditsPerRun: harnessConfig?.budgets?.maxCreditsPerRun,
-      maxTokensPerRun: harnessConfig?.budgets?.maxTokensPerRun,
+      maxCreditsPerRun:
+        harnessConfig?.factory?.maxCreditsPerRun ?? harnessConfig?.budgets?.maxCreditsPerRun,
+      maxTokensPerRun:
+        harnessConfig?.factory?.maxTokensPerRun ?? harnessConfig?.budgets?.maxTokensPerRun,
       otlpEndpoint: harnessConfig?.telemetry?.otlpEndpoint,
       otlpHeaders: harnessConfig?.telemetry?.otlpHeaders,
       serviceName: harnessConfig?.telemetry?.serviceName,

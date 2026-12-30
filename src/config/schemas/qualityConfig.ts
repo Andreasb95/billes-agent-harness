@@ -456,17 +456,26 @@ export const DEFAULT_AUTONOMY_CONFIG = {
 export const FactoryWebhookTypeSchema = z.enum(['generic', 'slack', 'discord', 'teams']);
 
 export const FactoryConfigSchema = z.object({
-  concurrency: z.number().int().min(1).max(16).default(2),
+  concurrency: z.number().int().min(1).max(64).default(8),
   pollIntervalMs: z.number().int().min(500).max(300_000).default(5000),
   inboxDir: z.string().min(1).default('.harness/inbox'),
   webhookUrl: z.string().url().optional(),
   webhookType: FactoryWebhookTypeSchema.default('generic'),
   desktopNotifications: z.boolean().default(true),
   autoStartWorker: z.boolean().default(false),
+  maxRunCostUsd: z.number().min(0).max(1000).optional(),
+  maxCreditsPerRun: z.number().min(0).max(10_000).optional(),
+  maxTokensPerRun: z.number().int().min(1000).max(10_000_000).optional(),
+  maxToolCallsPerAgent: z.number().int().min(1).max(200).optional(),
+  maxParallelToolCalls: z.number().int().min(1).max(32).optional(),
+  maxAgentTurns: z.number().int().min(1).max(100).optional(),
+  devTestCycles: z.number().int().min(1).max(10).optional(),
+  reviewRounds: z.number().int().min(1).max(5).optional(),
+  reviewRepairCycles: z.number().int().min(1).max(10).optional(),
 });
 
 export const DEFAULT_FACTORY_CONFIG = {
-  concurrency: 2,
+  concurrency: 8,
   pollIntervalMs: 5000,
   inboxDir: '.harness/inbox',
   webhookType: 'generic' as const,

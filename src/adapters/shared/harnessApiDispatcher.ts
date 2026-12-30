@@ -53,6 +53,7 @@ import {
   deleteJob,
   enqueueJob,
   type FactoryJob,
+  getInboxDir,
   getJob,
   ingestInboxSpecs,
   listJobs,
@@ -137,6 +138,41 @@ function getFactoryWorkerStatus(workspaceRoot: string, processedCountFallback = 
       processedCount: processedCountFallback,
     }
   );
+}
+
+async function ensureFactoryWorkerPoolRunning(
+  workspaceRoot: string,
+  ctx: HarnessApiContext,
+  options?: { devOrg?: string; maxWorkers?: number }
+): Promise<FactoryWorkerPool> {
+  let pool = factoryWorkerPools.get(workspaceRoot);
+  if (pool && pool.getStatus().running) {
+    pool.wakeUp();
+    return pool;
+  }
+  const cfg = await loadHarnessConfig(workspaceRoot).catch(() => undefined);
+  const concurrency =
+    typeof options?.maxWorkers === 'number' && options.maxWorkers > 0
+      ? options.maxWorkers
+      : cfg?.factory?.concurrency ?? 8;
+  pool = new FactoryWorkerPool({
+    workspaceRoot,
+    concurrency,
+    autoScale: true,
+    pollIntervalMs: cfg?.factory?.pollIntervalMs ?? 5000,
+    defaultDevOrg: options?.devOrg,
+    providerOverride: ctx.providerOverride,
+    modelOverride: ctx.getModelOverride(),
+    onJobUpdated: () => {
+      void broadcastFactoryUpdated(workspaceRoot, ctx);
+    },
+    onImprovementsUpdated: (proposals) => {
+      ctx.broadcast?.({ type: 'improvements_updated', proposals });
+    },
+  });
+  factoryWorkerPools.set(workspaceRoot, pool);
+  pool.start();
+  return pool;
 }
 
 async function broadcastFactoryUpdated(
@@ -287,7 +323,14 @@ export async function dispatchSharedHarnessApi(
       autoApproveSpec: body.autoApproveSpec !== false,
     });
     const jobs = await listJobs(currentWorkspaceRoot).catch(() => []);
-    factoryWorkerPools.get(currentWorkspaceRoot)?.wakeUp();
+    const devOrg = typeof body.devOrg === 'string' && body.devOrg.trim() ? body.devOrg.trim() : undefined;
+    const maxWorkers =
+      typeof body.maxWorkers === 'number' && body.maxWorkers > 0 ? body.maxWorkers : undefined;
+    if (body.autoStart === true) {
+      await ensureFactoryWorkerPoolRunning(currentWorkspaceRoot, ctx, { devOrg, maxWorkers });
+    } else {
+      factoryWorkerPools.get(currentWorkspaceRoot)?.wakeUp();
+    }
     await broadcastFactoryUpdated(currentWorkspaceRoot, ctx, jobs);
     return { status: 200, body: { job, jobs } };
   }
@@ -301,9 +344,68 @@ export async function dispatchSharedHarnessApi(
       devOrg,
     });
     const jobs = await listJobs(currentWorkspaceRoot).catch(() => []);
-    factoryWorkerPools.get(currentWorkspaceRoot)?.wakeUp();
+    const maxWorkers =
+      typeof body.maxWorkers === 'number' && body.maxWorkers > 0 ? body.maxWorkers : undefined;
+    if (body.autoStart === true && ingested.length > 0) {
+      await ensureFactoryWorkerPoolRunning(currentWorkspaceRoot, ctx, { devOrg, maxWorkers });
+    } else {
+      factoryWorkerPools.get(currentWorkspaceRoot)?.wakeUp();
+    }
     await broadcastFactoryUpdated(currentWorkspaceRoot, ctx, jobs);
     return { status: 200, body: { ingested, jobs } };
+  }
+
+  if (upperMethod === 'POST' && urlPath === '/api/factory/inbox/save') {
+    const specId = typeof body.specId === 'string' ? body.specId.trim() : '';
+    const rawTitle = typeof body.title === 'string' ? body.title.trim() : '';
+    const rawMarkdown = typeof body.markdown === 'string' ? body.markdown.trim() : '';
+    let finalTitle = rawTitle || 'Factory Spec';
+    let finalContent = rawMarkdown;
+    let fileSlug = 'spec';
+
+    if (specId) {
+      const spec = await loadSpecSession(currentWorkspaceRoot, specId).catch(() => undefined);
+      if (!spec) {
+        return { status: 404, body: { error: `Spec not found: ${specId}` } };
+      }
+      finalTitle = spec.featureTitle || finalTitle;
+      fileSlug =
+        (spec.featureTitle || spec.id)
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '')
+          .slice(0, 48) || 'spec';
+      if (!finalContent) {
+        const assistantReplies = (spec.chatMessages ?? [])
+          .filter((m) => m.role === 'assistant' && m.content.trim())
+          .map((m) => m.content.trim());
+        const latestSpecBody =
+          assistantReplies[assistantReplies.length - 1] ??
+          (spec.brief ? JSON.stringify(spec.brief, null, 2) : '') ??
+          spec.transcript?.trim() ??
+          '';
+        finalContent = [
+          `# ${finalTitle}`,
+          '',
+          `## Original Request`,
+          spec.featureRequest,
+          ...(latestSpecBody ? ['', `## Approved Specification`, latestSpecBody] : []),
+          '',
+        ].join('\n');
+      }
+    } else if (!finalContent) {
+      return { status: 400, body: { error: 'specId or markdown is required.' } };
+    }
+
+    const cfg = await loadHarnessConfig(currentWorkspaceRoot).catch(() => undefined);
+    const inboxDir = getInboxDir(currentWorkspaceRoot, cfg?.factory?.inboxDir);
+    await fs.mkdir(inboxDir, { recursive: true });
+    const suffix = specId ? `-${specId.replace(/[^a-zA-Z0-9_-]/g, '')}` : `-${Date.now()}`;
+    const fileName = `${fileSlug}${suffix}.md`;
+    const targetPath = path.join(inboxDir, fileName);
+    await fs.writeFile(targetPath, finalContent, 'utf-8');
+    const relPath = path.relative(currentWorkspaceRoot, targetPath).replace(/\\/g, '/');
+    return { status: 200, body: { path: relPath, fileName } };
   }
 
   if (upperMethod === 'POST' && urlPath === '/api/factory/jobs/action') {
@@ -312,7 +414,14 @@ export async function dispatchSharedHarnessApi(
     if (!jobId) return { status: 400, body: { error: 'jobId is required.' } };
     if (action === 'retry') {
       await retryJob(currentWorkspaceRoot, jobId);
-      factoryWorkerPools.get(currentWorkspaceRoot)?.wakeUp();
+      const devOrg = typeof body.devOrg === 'string' && body.devOrg.trim() ? body.devOrg.trim() : undefined;
+      const maxWorkers =
+        typeof body.maxWorkers === 'number' && body.maxWorkers > 0 ? body.maxWorkers : undefined;
+      if (body.autoStart === true) {
+        await ensureFactoryWorkerPoolRunning(currentWorkspaceRoot, ctx, { devOrg, maxWorkers });
+      } else {
+        factoryWorkerPools.get(currentWorkspaceRoot)?.wakeUp();
+      }
     } else if (action === 'cancel') {
       factoryWorkerPools.get(currentWorkspaceRoot)?.abortJob(jobId);
       await cancelJob(currentWorkspaceRoot, jobId);
@@ -359,7 +468,7 @@ export async function dispatchSharedHarnessApi(
           typeof body.concurrency === 'number' && body.concurrency > 0 ? body.concurrency : undefined;
         const autoScale =
           typeof body.autoScale === 'boolean' ? body.autoScale : rawConcurrency === undefined;
-        const concurrency = rawConcurrency ?? cfg?.factory?.concurrency ?? 4;
+        const concurrency = rawConcurrency ?? cfg?.factory?.concurrency ?? 8;
         const defaultDevOrg =
           typeof body.devOrg === 'string' && body.devOrg.trim() ? body.devOrg.trim() : undefined;
         pool = new FactoryWorkerPool({

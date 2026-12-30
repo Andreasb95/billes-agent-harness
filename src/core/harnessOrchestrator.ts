@@ -86,13 +86,29 @@ export async function runHarnessPipeline(
     routingProfile: options?.routingProfile,
   });
   if (options?.forceSpecToPr) {
+    const fCfg = ctx.harnessConfig.factory;
     ctx.harnessConfig = {
       ...ctx.harnessConfig,
+      budgets: {
+        ...ctx.harnessConfig.budgets,
+        ...(fCfg?.maxCreditsPerRun !== undefined ? { maxCreditsPerRun: fCfg.maxCreditsPerRun } : {}),
+        ...(fCfg?.maxTokensPerRun !== undefined ? { maxTokensPerRun: fCfg.maxTokensPerRun } : {}),
+        ...(fCfg?.maxToolCallsPerAgent !== undefined ? { maxToolCallsPerAgent: fCfg.maxToolCallsPerAgent } : {}),
+        ...(fCfg?.maxParallelToolCalls !== undefined ? { maxParallelToolCalls: fCfg.maxParallelToolCalls } : {}),
+        ...(fCfg?.maxAgentTurns !== undefined ? { maxAgentTurns: fCfg.maxAgentTurns } : {}),
+      },
+      retries: {
+        ...ctx.harnessConfig.retries,
+        ...(fCfg?.devTestCycles !== undefined ? { devTestCycles: fCfg.devTestCycles } : {}),
+        ...(fCfg?.reviewRounds !== undefined ? { reviewRounds: fCfg.reviewRounds } : {}),
+        ...(fCfg?.reviewRepairCycles !== undefined ? { reviewRepairCycles: fCfg.reviewRepairCycles } : {}),
+      },
       autonomy: {
         ...ctx.harnessConfig.autonomy,
         mode: 'spec-to-pr',
         autoCreatePr: true,
         skipDeployGate: true,
+        ...(fCfg?.maxRunCostUsd !== undefined ? { maxRunCostUsd: fCfg.maxRunCostUsd } : {}),
         ...(options.autoApproveSpec !== undefined
           ? { autoApproveSpec: options.autoApproveSpec }
           : {}),

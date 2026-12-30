@@ -237,6 +237,7 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
         <textarea
           ref={promptRef}
           id="featureInput"
+          style={{ maxHeight: '260px', overflowY: 'auto' }}
           placeholder={
             !sfEnabled && cfg.id === 'sdd'
               ? 'Example: Add a new API endpoint with input validation, error handling, and unit tests.'
