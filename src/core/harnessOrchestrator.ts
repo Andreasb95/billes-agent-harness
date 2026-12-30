@@ -91,6 +91,8 @@ export async function runHarnessPipeline(
       autonomy: {
         ...ctx.harnessConfig.autonomy,
         mode: 'spec-to-pr',
+        autoCreatePr: true,
+        skipDeployGate: true,
         ...(options.autoApproveSpec !== undefined
           ? { autoApproveSpec: options.autoApproveSpec }
           : {}),

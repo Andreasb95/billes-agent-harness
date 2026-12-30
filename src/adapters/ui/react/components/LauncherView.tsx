@@ -82,7 +82,13 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
   const cfg = FLOW_MODES[selectedFlowMode] || FLOW_MODES.sdd;
   const nonProdOrgs = orgs.filter((o) => {
     const typeLower = (o.type || '').toLowerCase();
-    return o.isSandbox || o.isScratch || typeLower.includes('sandbox') || typeLower.includes('scratch');
+    return (
+      o.isSandbox ||
+      o.isScratch ||
+      typeLower.includes('sandbox') ||
+      typeLower.includes('scratch') ||
+      typeLower.includes('developer')
+    );
   });
 
   const handleAddFiles = async (fileList: FileList | null) => {

@@ -1,10 +1,13 @@
+import type { ContextWindowBreakdown } from './contextWindow';
 import type {
   ApprovalOptions,
   ChatMessage,
   CompletionMeta,
   IdeHostAdapter,
+  ModelUsageUpdate,
   PromptInputOptions,
   ReviewGateResult,
+  ToolActivityUpdate,
   ToolDefinition,
 } from './hostAdapter';
 import type { WorkflowUsageSummary } from './usageTracker';
@@ -23,6 +26,10 @@ export interface HeadlessHostAdapterOptions {
     meta?: CompletionMeta
   ) => Promise<string>;
   onLog?: (line: string) => void;
+  onProgress?: (status: string) => void;
+  onToolActivity?: (activity: ToolActivityUpdate) => void;
+  onModelUsed?: (usage: ModelUsageUpdate) => void;
+  onContextWindow?: (breakdown: ContextWindowBreakdown) => void;
   onSpecUpdated?: (spec: unknown) => void;
   onUsageUpdated?: (usage: WorkflowUsageSummary) => void;
   externalToolsProvider?: () => ToolDefinition[];
@@ -38,10 +45,15 @@ export class HeadlessHostAdapter implements IdeHostAdapter {
   public baseBranch?: string;
   public skipTests?: boolean;
   public useWorktrees?: boolean;
+  public readonly isHeadless = true;
   public signal?: AbortSignal;
 
   private readonly completionDriver: HeadlessHostAdapterOptions['completionDriver'];
   private readonly onLog?: (line: string) => void;
+  private readonly onProgressCb?: (status: string) => void;
+  private readonly onToolActivityCb?: (activity: ToolActivityUpdate) => void;
+  private readonly onModelUsedCb?: (usage: ModelUsageUpdate) => void;
+  private readonly onContextWindowCb?: (breakdown: ContextWindowBreakdown) => void;
   private readonly onSpecUpdatedCb?: (spec: unknown) => void;
   private readonly onUsageUpdatedCb?: (usage: WorkflowUsageSummary) => void;
   private readonly externalToolsProvider?: () => ToolDefinition[];
@@ -55,6 +67,10 @@ export class HeadlessHostAdapter implements IdeHostAdapter {
     this.signal = options.signal;
     this.completionDriver = options.completionDriver;
     this.onLog = options.onLog;
+    this.onProgressCb = options.onProgress;
+    this.onToolActivityCb = options.onToolActivity;
+    this.onModelUsedCb = options.onModelUsed;
+    this.onContextWindowCb = options.onContextWindow;
     this.onSpecUpdatedCb = options.onSpecUpdated;
     this.onUsageUpdatedCb = options.onUsageUpdated;
     this.externalToolsProvider = options.externalToolsProvider;
@@ -66,10 +82,23 @@ export class HeadlessHostAdapter implements IdeHostAdapter {
 
   reportProgress(status: string): void {
     this.onLog?.(`[progress] ${status}\n`);
+    this.onProgressCb?.(status);
   }
 
   onSpecUpdated(spec: unknown): void {
     this.onSpecUpdatedCb?.(spec);
+  }
+
+  onToolActivity(activity: ToolActivityUpdate): void {
+    this.onToolActivityCb?.(activity);
+  }
+
+  onModelUsed(usage: ModelUsageUpdate): void {
+    this.onModelUsedCb?.(usage);
+  }
+
+  onContextWindow(breakdown: ContextWindowBreakdown): void {
+    this.onContextWindowCb?.(breakdown);
   }
 
   onUsageUpdated(usage: WorkflowUsageSummary): void {

@@ -1,7 +1,8 @@
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import type { AttachedContextFile } from './specStore';
+import type { AttachedContextFile, SpecStage } from './specStore';
+import type { WorkflowUsageSummary } from './usageTracker';
 
 export type FactoryJobStatus =
   | 'queued'
@@ -11,6 +12,31 @@ export type FactoryJobStatus =
   | 'completed'
   | 'failed'
   | 'cancelled';
+
+export interface FactoryJobToolEntry {
+  id: string;
+  toolName: string;
+  role: string;
+  summary: string;
+  status: 'running' | 'done' | 'error';
+  durationMs?: number;
+  timestamp: string;
+}
+
+export interface FactoryJobTelemetry {
+  activeModel?: string;
+  activeTier?: 'fast' | 'standard' | 'reasoning';
+  activeRole?: string;
+  routingReason?: string;
+  contextWindow?: {
+    usedTokens: number;
+    maxTokens?: number;
+    usagePct?: number;
+    role?: string;
+    model?: string;
+  };
+  recentTools?: FactoryJobToolEntry[];
+}
 
 export interface FactoryJob {
   id: string;
@@ -32,9 +58,14 @@ export interface FactoryJob {
   workerId?: string;
   leaseExpiresAt?: string;
   specId?: string;
+  currentStage?: SpecStage;
+  stageTimingsMs?: Partial<Record<SpecStage, number>>;
+  progressMessage?: string;
   prUrl?: string;
   branchName?: string;
   costUsd?: number;
+  usageSummary?: WorkflowUsageSummary;
+  telemetry?: FactoryJobTelemetry;
   error?: string;
   logsPath?: string;
 }
@@ -327,7 +358,17 @@ export async function retryJob(workspaceRoot: string, jobId: string): Promise<Fa
     status: 'queued',
     workerId: undefined,
     leaseExpiresAt: undefined,
+    startedAt: undefined,
     finishedAt: undefined,
+    specId: undefined,
+    currentStage: undefined,
+    stageTimingsMs: undefined,
+    progressMessage: undefined,
+    prUrl: undefined,
+    branchName: undefined,
+    usageSummary: undefined,
+    telemetry: undefined,
+    costUsd: undefined,
     error: undefined,
   });
 }

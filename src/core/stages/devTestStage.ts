@@ -981,23 +981,35 @@ export async function runDevTestValidationCycle(
         coverage: false,
       })) as {
         passed: boolean;
+        summary?: { numTotalTests: number; numPassedTests: number; numFailedTests: number };
         output: string;
         failedTests?: Array<{ testFilePath: string; fullName: string; failureMessages: string[] }>;
       };
 
       if (!jestRes.passed) {
-        const failedPath = jestRes.failedTests?.[0]?.testFilePath?.replace(/\\/g, '/');
-        const matchedLwc = failedPath
-          ? touchedLwcFiles.find((f) => {
-              const comp = f.match(/\/lwc\/([A-Za-z0-9_]+)\//)?.[1];
-              return Boolean(comp && failedPath.includes(`/lwc/${comp}/`));
-            })
-          : undefined;
-        testerDefects.push({
-          filePath: matchedLwc ?? touchedLwcFiles[0],
-          testName: jestRes.failedTests?.[0]?.fullName ?? 'sfdx-lwc-jest',
-          reason: `LWC Jest suite failed:\n${jestRes.output.slice(0, 1500)}`,
-        });
+        const isRunnerUnavailable =
+          !jestRes.summary &&
+          /\b(not found|enoent|is not recognized|could not determine executable|cannot find module|command not found|enotfound|eai_again)\b/i.test(
+            jestRes.output
+          );
+        if (isRunnerUnavailable) {
+          adapter.streamText(
+            `\n> **Deterministic LWC Jest Gate Skipped:** \`sfdx-lwc-jest\` is unavailable in this workspace (\`${jestRes.output.split(/\r?\n/)[0]?.slice(0, 140) || 'missing runner'}\`).\n`
+          );
+        } else {
+          const failedPath = jestRes.failedTests?.[0]?.testFilePath?.replace(/\\/g, '/');
+          const matchedLwc = failedPath
+            ? touchedLwcFiles.find((f) => {
+                const comp = f.match(/\/lwc\/([A-Za-z0-9_]+)\//)?.[1];
+                return Boolean(comp && failedPath.includes(`/lwc/${comp}/`));
+              })
+            : undefined;
+          testerDefects.push({
+            filePath: matchedLwc ?? touchedLwcFiles[0],
+            testName: jestRes.failedTests?.[0]?.fullName ?? 'sfdx-lwc-jest',
+            reason: `LWC Jest suite failed:\n${jestRes.output.slice(0, 1500)}`,
+          });
+        }
       } else {
         adapter.streamText('Deterministic LWC Jest gate passed.\n');
       }

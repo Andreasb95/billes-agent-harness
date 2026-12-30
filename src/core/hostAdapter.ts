@@ -121,6 +121,7 @@ export interface IdeHostAdapter {
   baseBranch?: string;
   skipTests?: boolean;
   useWorktrees?: boolean;
+  isHeadless?: boolean;
   signal?: AbortSignal;
   lifecycle?: HarnessLifecycleSink;
   quarantineStore?: QuarantineStore;

@@ -575,7 +575,12 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
         session = await client.createSession(buildCreateSessionConfig(true));
       } catch (innerErr: unknown) {
         const innerMsg = innerErr instanceof Error ? innerErr.message : String(innerErr);
-        if (canSendReasoningEffort && /reasoning effort is not supported/i.test(innerMsg)) {
+        if (
+          canSendReasoningEffort &&
+          /reasoning\s+effort\s+is\s+not\s+supported|does\s+not\s+support\s+reasoning\s+effort/i.test(
+            innerMsg
+          )
+        ) {
           session = await client.createSession(buildCreateSessionConfig(false));
         } else {
           throw innerErr;

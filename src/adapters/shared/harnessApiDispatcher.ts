@@ -53,6 +53,7 @@ import {
   deleteJob,
   enqueueJob,
   type FactoryJob,
+  getJob,
   ingestInboxSpecs,
   listJobs,
   readJobLog,
@@ -286,6 +287,7 @@ export async function dispatchSharedHarnessApi(
       autoApproveSpec: body.autoApproveSpec !== false,
     });
     const jobs = await listJobs(currentWorkspaceRoot).catch(() => []);
+    factoryWorkerPools.get(currentWorkspaceRoot)?.wakeUp();
     await broadcastFactoryUpdated(currentWorkspaceRoot, ctx, jobs);
     return { status: 200, body: { job, jobs } };
   }
@@ -299,6 +301,7 @@ export async function dispatchSharedHarnessApi(
       devOrg,
     });
     const jobs = await listJobs(currentWorkspaceRoot).catch(() => []);
+    factoryWorkerPools.get(currentWorkspaceRoot)?.wakeUp();
     await broadcastFactoryUpdated(currentWorkspaceRoot, ctx, jobs);
     return { status: 200, body: { ingested, jobs } };
   }
@@ -309,9 +312,12 @@ export async function dispatchSharedHarnessApi(
     if (!jobId) return { status: 400, body: { error: 'jobId is required.' } };
     if (action === 'retry') {
       await retryJob(currentWorkspaceRoot, jobId);
+      factoryWorkerPools.get(currentWorkspaceRoot)?.wakeUp();
     } else if (action === 'cancel') {
+      factoryWorkerPools.get(currentWorkspaceRoot)?.abortJob(jobId);
       await cancelJob(currentWorkspaceRoot, jobId);
     } else if (action === 'delete') {
+      factoryWorkerPools.get(currentWorkspaceRoot)?.abortJob(jobId);
       await deleteJob(currentWorkspaceRoot, jobId);
     } else {
       return { status: 400, body: { error: `Unknown job action: "${action}"` } };
@@ -327,27 +333,48 @@ export async function dispatchSharedHarnessApi(
     return { status: 200, body: { log } };
   }
 
+  if (upperMethod === 'GET' && urlPath === '/api/factory/jobs/detail') {
+    const jobId = parsedUrl.searchParams.get('id') ?? '';
+    if (!jobId) {
+      return { status: 400, body: { error: 'id is required.' } };
+    }
+    const job = await getJob(currentWorkspaceRoot, jobId);
+    if (!job) {
+      return { status: 404, body: { error: `Factory job not found: ${jobId}` } };
+    }
+    const [spec, log] = await Promise.all([
+      job.specId ? loadSpecSession(currentWorkspaceRoot, job.specId).catch(() => undefined) : Promise.resolve(undefined),
+      readJobLog(currentWorkspaceRoot, jobId).catch(() => ''),
+    ]);
+    return { status: 200, body: { job, spec, log } };
+  }
+
   if (upperMethod === 'POST' && urlPath === '/api/factory/worker') {
     const action = typeof body.action === 'string' ? body.action : '';
     let pool = factoryWorkerPools.get(currentWorkspaceRoot);
     if (action === 'start') {
       if (!pool || !pool.getStatus().running) {
         const cfg = await loadHarnessConfig(currentWorkspaceRoot).catch(() => undefined);
+        const autoScale = body.autoScale !== false;
         const concurrency =
           typeof body.concurrency === 'number' && body.concurrency > 0
             ? body.concurrency
-            : cfg?.factory?.concurrency ?? 2;
+            : cfg?.factory?.concurrency ?? 4;
         const defaultDevOrg =
           typeof body.devOrg === 'string' && body.devOrg.trim() ? body.devOrg.trim() : undefined;
         pool = new FactoryWorkerPool({
           workspaceRoot: currentWorkspaceRoot,
           concurrency,
+          autoScale,
           pollIntervalMs: cfg?.factory?.pollIntervalMs ?? 5000,
           defaultDevOrg,
           providerOverride: ctx.providerOverride,
           modelOverride: ctx.getModelOverride(),
           onJobUpdated: () => {
             void broadcastFactoryUpdated(currentWorkspaceRoot, ctx);
+          },
+          onImprovementsUpdated: (proposals) => {
+            ctx.broadcast?.({ type: 'improvements_updated', proposals });
           },
         });
         factoryWorkerPools.set(currentWorkspaceRoot, pool);

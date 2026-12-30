@@ -63,7 +63,46 @@ for event in events {
             bridge.respond_gate(gate_id, GateResponse::approve())?;
         }
         BridgeEvent::RunFinished { success, .. } => break,
+        BridgeEvent::HealProgress { message } => { /* stream self-healing progress */ }
         _ => {}
     }
 }
+```
+
+## Eval, Self-Healing & Skill Improvements APIs
+
+```rust
+use billes_harness_adapter::{EvalReplayParams, EvalRunParams, SelfHealingParams};
+
+// List benchmark scenarios & run evals
+let scenarios = bridge.list_eval_scenarios(Duration::from_secs(5))?;
+let report = bridge.run_eval(
+    EvalRunParams {
+        scenario_ids: Some(vec!["trigger-handler-one-per-object".to_string()]),
+        trials: Some(3),
+        ..Default::default()
+    },
+    Duration::from_secs(120),
+)?;
+
+// Replay a recorded run against evals
+let replay = bridge.replay_eval(
+    EvalReplayParams {
+        recording_path: ".harness/recordings/run-123.json".to_string(),
+        offline_replay: Some(true),
+        ..Default::default()
+    },
+    Duration::from_secs(30),
+)?;
+
+// Run evidence-gated self-healing & manage skill/role improvement proposals
+let heal = bridge.run_self_healing(
+    SelfHealingParams {
+        recording_path: ".harness/recordings/run-123.json".to_string(),
+        min_occurrences: Some(2),
+        dry_run: Some(true),
+    },
+    Duration::from_secs(30),
+)?;
+let improvements = bridge.list_improvements(Duration::from_secs(5))?;
 ```

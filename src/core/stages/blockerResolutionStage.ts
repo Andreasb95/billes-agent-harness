@@ -585,10 +585,14 @@ export async function resolveDeveloperBlockers(
 
   adapter.streamText(`\n#### Blocker Resolution (Architect Analysis)\n${architectResponse}\n`);
 
+  const architectDeclinedReplan =
+    /\bno\s+workpackage\s+changes\s+(?:are\s+)?needed\b|\bkeep\s+all\s+planned\s+files\b/i.test(
+      architectResponse
+    );
   const choices = structuralBlocker
     ? ['replan', 'apply', 'guidance', 'continue', 'stop']
     : ['apply', 'guidance', 'continue', 'stop'];
-  const defaultChoice = structuralBlocker ? 'replan' : 'apply';
+  const defaultChoice = structuralBlocker && !architectDeclinedReplan ? 'replan' : 'apply';
   const promptDesc = [
     architectResponse,
     '',
@@ -601,11 +605,12 @@ export async function resolveDeveloperBlockers(
     '- **stop** — Abort workflow',
   ].join('\n');
 
+  const isFactoryHeadless = Boolean(adapter.isHeadless);
   const choice = await adapter.promptInput('Developer Blockers Detected', promptDesc, {
     defaultValue: defaultChoice,
     choices,
     allowCustom: true,
-    requireHuman: true,
+    requireHuman: !isFactoryHeadless,
   });
 
   const normalized = choice.trim().toLowerCase();

@@ -905,7 +905,12 @@ export const App: React.FC = () => {
             )}
 
             {state.activeNav === 'factory' && (
-              <FactoryQueueView orgs={state.orgs} onToast={showToast} />
+              <FactoryQueueView
+                orgs={state.orgs}
+                branches={state.branches}
+                currentBranch={state.currentBranch}
+                onToast={showToast}
+              />
             )}
 
             {(state.activeNav === 'history' ||

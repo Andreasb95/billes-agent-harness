@@ -479,10 +479,30 @@ export async function listGitWorktrees(workspaceRoot: string): Promise<GitWorktr
 
 export async function removeGitWorktree(workspaceRoot: string, worktreePath: string): Promise<void> {
   const absTarget = path.isAbsolute(worktreePath) ? worktreePath : path.resolve(workspaceRoot, worktreePath);
+  // Unlink symlinked/junctioned node_modules before removing the worktree
+  const nmPath = path.join(absTarget, 'node_modules');
+  const nmStat = await fs.lstat(nmPath).catch(() => undefined);
+  if (nmStat?.isSymbolicLink()) {
+    await fs.unlink(nmPath).catch(() => {});
+  }
   await execGit(['worktree', 'prune'], workspaceRoot, 120_000).catch(() => {});
   await execGit(['worktree', 'remove', '--force', absTarget], workspaceRoot, 120_000).catch(() => {});
   await fs.rm(absTarget, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 }).catch(() => {});
   await execGit(['worktree', 'prune'], workspaceRoot, 120_000).catch(() => {});
+}
+
+async function linkWorkspaceNodeModules(workspaceRoot: string, worktreePath: string): Promise<void> {
+  const srcNm = path.join(workspaceRoot, 'node_modules');
+  const dstNm = path.join(worktreePath, 'node_modules');
+  const srcExists = await fs.stat(srcNm).then((s) => s.isDirectory()).catch(() => false);
+  if (!srcExists) return;
+  const dstExists = await fs.lstat(dstNm).then(() => true).catch(() => false);
+  if (dstExists) return;
+  // Only link when node_modules is gitignored so it never pollutes git status/commits
+  const ignored = await execGit(['check-ignore', '-q', 'node_modules'], workspaceRoot).catch(() => ({ exitCode: 1 }));
+  if (ignored.exitCode !== 0) return;
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+  await fs.symlink(srcNm, dstNm, linkType).catch(() => {});
 }
 
 export interface WorktreeFileMergeResult {
@@ -676,6 +696,7 @@ export async function createGitWorktree(
     if (res.exitCode !== 0) {
       throw new Error(`Failed to create detached git worktree at "${absWorktree}": ${res.stderr || res.stdout}`);
     }
+    await linkWorkspaceNodeModules(workspaceRoot, absWorktree);
     return { worktreePath: absWorktree };
   }
 
@@ -683,6 +704,7 @@ export async function createGitWorktree(
   if (existingFeature.exitCode === 0) {
     const addExisting = await execGit(['-c', 'core.longpaths=true', 'worktree', 'add', absWorktree, featureBranch], workspaceRoot, WORKTREE_ADD_TIMEOUT_MS);
     if (addExisting.exitCode === 0) {
+      await linkWorkspaceNodeModules(workspaceRoot, absWorktree);
       return { worktreePath: absWorktree, branch: featureBranch };
     }
     // If featureBranch is already checked out in the primary workspace, fall back to detached HEAD at featureBranch
@@ -690,6 +712,7 @@ export async function createGitWorktree(
     if (addDetached.exitCode !== 0) {
       throw new Error(`Failed to create git worktree for "${featureBranch}": ${addDetached.stderr || addDetached.stdout}`);
     }
+    await linkWorkspaceNodeModules(workspaceRoot, absWorktree);
     return { worktreePath: absWorktree, branch: featureBranch };
   }
 
@@ -697,6 +720,7 @@ export async function createGitWorktree(
   if (createRes.exitCode !== 0) {
     throw new Error(`Failed to create git worktree "${featureBranch}" at "${absWorktree}": ${createRes.stderr || createRes.stdout}`);
   }
+  await linkWorkspaceNodeModules(workspaceRoot, absWorktree);
   return { worktreePath: absWorktree, branch: featureBranch };
 }
 

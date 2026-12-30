@@ -3,24 +3,32 @@ import * as path from 'node:path';
 import { loadHarnessConfig, type HarnessConfig } from '../config/schemas/qualityConfig';
 import { createUnifiedLlmProvider, resolveProviderName } from '../providers/providerFactory';
 import { estimateRunCostUsd } from './autonomy';
+import { evaluateRunFriction } from './evaluationAgent';
+import { collectFrictionFromSession, createLiveFrictionTracker } from './frictionCollector';
 import { runFlowPipeline } from './harnessOrchestrator';
 import { HeadlessHostAdapter } from './headlessHostAdapter';
+import { listImprovementProposals, type ImprovementProposal } from './improvementStore';
 import {
   appendJobLog,
   claimNextJob,
   ingestInboxSpecs,
+  listJobs,
   renewJobLease,
   updateJobStatus,
   type FactoryJob,
+  type FactoryJobTelemetry,
+  type FactoryJobToolEntry,
 } from './jobQueue';
 import { notifyJobFinished } from './notifier';
-import type { SpecSession } from './specStore';
+import { loadSpecSession, type SpecSession, type SpecStage } from './specStore';
 import { UsageTracker, type WorkflowUsageSummary } from './usageTracker';
 
 export interface WorkerPoolStatus {
   running: boolean;
   workerPoolId: string;
   concurrency: number;
+  autoScale?: boolean;
+  maxConcurrency?: number;
   defaultDevOrg?: string;
   activeJobIds: string[];
   processedCount: number;
@@ -30,15 +38,19 @@ export interface WorkerPoolStatus {
 export interface JobExecutionResult {
   status: 'pr_opened' | 'draft_pr' | 'completed' | 'failed';
   specId?: string;
+  currentStage?: SpecStage;
+  stageTimingsMs?: Partial<Record<SpecStage, number>>;
   prUrl?: string;
   branchName?: string;
   costUsd?: number;
+  usageSummary?: WorkflowUsageSummary;
   error?: string;
 }
 
 export interface FactoryWorkerPoolOptions {
   workspaceRoot: string;
   concurrency?: number;
+  autoScale?: boolean;
   pollIntervalMs?: number;
   defaultDevOrg?: string;
   providerOverride?: string;
@@ -46,6 +58,7 @@ export interface FactoryWorkerPoolOptions {
   once?: boolean;
   onLog?: (message: string) => void;
   onJobUpdated?: (job: FactoryJob) => void;
+  onImprovementsUpdated?: (proposals: ImprovementProposal[]) => void;
   /** Optional custom runner for testing without live LLM/Git calls. */
   jobRunner?: (job: FactoryJob, signal: AbortSignal) => Promise<JobExecutionResult>;
 }
@@ -54,6 +67,8 @@ export class FactoryWorkerPool {
   private readonly workspaceRoot: string;
   private readonly workerPoolId: string;
   private readonly concurrency: number;
+  private readonly autoScale: boolean;
+  private currentQueuedCount = 0;
   private readonly pollIntervalMs: number;
   private readonly defaultDevOrg?: string;
   private readonly providerOverride?: string;
@@ -61,6 +76,7 @@ export class FactoryWorkerPool {
   private readonly once: boolean;
   private readonly onLog?: (message: string) => void;
   private readonly onJobUpdated?: (job: FactoryJob) => void;
+  private readonly onImprovementsUpdated?: (proposals: ImprovementProposal[]) => void;
   private readonly jobRunner?: FactoryWorkerPoolOptions['jobRunner'];
 
   private running = false;
@@ -68,11 +84,14 @@ export class FactoryWorkerPool {
   private processedCount = 0;
   private readonly activeJobs = new Map<string, AbortController>();
   private loopPromise?: Promise<void>;
+  private sleepResolve?: () => void;
+  private sleepTimer?: ReturnType<typeof setTimeout>;
 
   constructor(options: FactoryWorkerPoolOptions) {
     this.workspaceRoot = path.resolve(options.workspaceRoot);
     this.workerPoolId = `worker-${process.pid}-${crypto.randomBytes(2).toString('hex')}`;
-    this.concurrency = Math.max(1, options.concurrency ?? 2);
+    this.autoScale = options.autoScale ?? true;
+    this.concurrency = Math.max(1, options.concurrency ?? (this.autoScale ? 4 : 2));
     this.pollIntervalMs = Math.max(200, options.pollIntervalMs ?? 5000);
     this.defaultDevOrg = options.defaultDevOrg?.trim() || undefined;
     this.providerOverride = options.providerOverride;
@@ -80,14 +99,20 @@ export class FactoryWorkerPool {
     this.once = Boolean(options.once);
     this.onLog = options.onLog;
     this.onJobUpdated = options.onJobUpdated;
+    this.onImprovementsUpdated = options.onImprovementsUpdated;
     this.jobRunner = options.jobRunner;
   }
 
   getStatus(): WorkerPoolStatus {
+    const effectiveConcurrency = this.autoScale
+      ? Math.min(this.concurrency, this.activeJobs.size + this.currentQueuedCount)
+      : this.concurrency;
     return {
       running: this.running,
       workerPoolId: this.workerPoolId,
-      concurrency: this.concurrency,
+      concurrency: effectiveConcurrency,
+      autoScale: this.autoScale,
+      maxConcurrency: this.concurrency,
       ...(this.defaultDevOrg ? { defaultDevOrg: this.defaultDevOrg } : {}),
       activeJobIds: Array.from(this.activeJobs.keys()),
       processedCount: this.processedCount,
@@ -105,6 +130,7 @@ export class FactoryWorkerPool {
 
   async stop(): Promise<void> {
     this.running = false;
+    this.wakeUp();
     for (const controller of this.activeJobs.values()) {
       controller.abort();
     }
@@ -112,6 +138,25 @@ export class FactoryWorkerPool {
       await this.loopPromise.catch(() => {});
     }
     this.log(`Factory Worker Pool "${this.workerPoolId}" stopped.`);
+  }
+
+  wakeUp(): void {
+    if (this.sleepTimer) {
+      clearTimeout(this.sleepTimer);
+      this.sleepTimer = undefined;
+    }
+    if (this.sleepResolve) {
+      const resolve = this.sleepResolve;
+      this.sleepResolve = undefined;
+      resolve();
+    }
+  }
+
+  abortJob(jobId: string): boolean {
+    const controller = this.activeJobs.get(jobId);
+    if (!controller) return false;
+    controller.abort();
+    return true;
   }
 
   async waitForCompletion(): Promise<void> {
@@ -144,6 +189,11 @@ export class FactoryWorkerPool {
           this.launchJob(claimed, cfg);
         }
 
+        if (this.autoScale) {
+          const remaining = await listJobs(this.workspaceRoot, { status: 'queued' }).catch(() => []);
+          this.currentQueuedCount = remaining.length;
+        }
+
         if (this.once && this.activeJobs.size === 0) {
           this.running = false;
           break;
@@ -154,7 +204,14 @@ export class FactoryWorkerPool {
       }
 
       if (!this.running) break;
-      await new Promise((resolve) => setTimeout(resolve, this.pollIntervalMs));
+      await new Promise<void>((resolve) => {
+        this.sleepResolve = resolve;
+        this.sleepTimer = setTimeout(() => {
+          this.sleepTimer = undefined;
+          this.sleepResolve = undefined;
+          resolve();
+        }, this.pollIntervalMs);
+      });
     }
 
     // Wait for any in-flight jobs if stopping gracefully
@@ -181,9 +238,12 @@ export class FactoryWorkerPool {
         const updated = await updateJobStatus(this.workspaceRoot, job.id, {
           status: result.status,
           specId: result.specId,
+          currentStage: result.currentStage,
+          stageTimingsMs: result.stageTimingsMs,
           prUrl: result.prUrl,
           branchName: result.branchName,
           costUsd: result.costUsd,
+          usageSummary: result.usageSummary,
           error: result.error,
           finishedAt: new Date().toISOString(),
           leaseExpiresAt: undefined,
@@ -229,9 +289,64 @@ export class FactoryWorkerPool {
     const baseBranch = job.baseBranch ?? harnessConfig?.autonomy?.defaultBaseBranch ?? 'main';
 
     let capturedSpecId: string | undefined;
+    let capturedStage: SpecStage | undefined;
+    let stageEnteredAtMs = Date.now();
+    const stageTimingsMs: Partial<Record<SpecStage, number>> = {};
     let capturedPrUrl: string | undefined;
     let capturedBranch: string | undefined;
     let latestUsage: WorkflowUsageSummary | undefined;
+    let latestTelemetry: FactoryJobTelemetry = {};
+
+    let liveClosed = false;
+    let pendingPatch: Partial<Omit<FactoryJob, 'id' | 'createdAt'>> = {};
+    let livePatchTimer: ReturnType<typeof setTimeout> | undefined;
+    let inFlightLiveWrite: Promise<void> | undefined;
+
+    const flushLivePatch = () => {
+      if (liveClosed || inFlightLiveWrite) return;
+      const keys = Object.keys(pendingPatch);
+      if (keys.length === 0) return;
+      const patch = pendingPatch;
+      pendingPatch = {};
+      inFlightLiveWrite = updateJobStatus(this.workspaceRoot, job.id, patch)
+        .then((updated) => {
+          if (updated && !liveClosed) {
+            this.onJobUpdated?.(updated);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          inFlightLiveWrite = undefined;
+          if (!liveClosed && Object.keys(pendingPatch).length > 0 && !livePatchTimer) {
+            livePatchTimer = setTimeout(() => {
+              livePatchTimer = undefined;
+              flushLivePatch();
+            }, 1000);
+          }
+        });
+    };
+
+    const scheduleLivePatch = (
+      patch: Partial<Omit<FactoryJob, 'id' | 'createdAt'>>,
+      immediate = false
+    ) => {
+      if (liveClosed) return;
+      pendingPatch = { ...pendingPatch, ...patch };
+      if (immediate) {
+        if (livePatchTimer) {
+          clearTimeout(livePatchTimer);
+          livePatchTimer = undefined;
+        }
+        flushLivePatch();
+        return;
+      }
+      if (!livePatchTimer && !inFlightLiveWrite) {
+        livePatchTimer = setTimeout(() => {
+          livePatchTimer = undefined;
+          flushLivePatch();
+        }, 1000);
+      }
+    };
 
     const usageTracker = new UsageTracker({
       maxCreditsPerRun: harnessConfig?.budgets?.maxCreditsPerRun,
@@ -241,6 +356,8 @@ export class FactoryWorkerPool {
       serviceName: harnessConfig?.telemetry?.serviceName,
     });
 
+    const liveFriction = createLiveFrictionTracker();
+    let adapter: HeadlessHostAdapter | undefined;
     const activeProvider = resolveProviderName(providerName, harnessConfig?.provider);
     const provider = createUnifiedLlmProvider({
       provider: activeProvider,
@@ -248,7 +365,10 @@ export class FactoryWorkerPool {
       modelOverride,
       tierModels: harnessConfig?.models,
       sandbox: harnessConfig?.sandbox,
-      onUsage: (u) => usageTracker.recordUsage({ ...u, provider: activeProvider }),
+      onUsage: (u) => {
+        const summary = usageTracker.recordUsage({ ...u, provider: activeProvider });
+        adapter?.onUsageUpdated(summary);
+      },
     });
 
     const logBuffer: string[] = [];
@@ -259,7 +379,7 @@ export class FactoryWorkerPool {
       void appendJobLog(this.workspaceRoot, job.id, chunk).catch(() => {});
     };
 
-    const adapter = new HeadlessHostAdapter({
+    adapter = new HeadlessHostAdapter({
       workspaceRoot: this.workspaceRoot,
       devOrg: job.devOrg ?? this.defaultDevOrg,
       baseBranch,
@@ -276,19 +396,106 @@ export class FactoryWorkerPool {
           }, 500);
         }
       },
+      onProgress: (status) => {
+        scheduleLivePatch({ progressMessage: status });
+      },
+      onToolActivity: (activity) => {
+        liveFriction.recordToolActivity(activity);
+        if (activity.status === 'running') {
+          const summary = usageTracker.recordToolCall(activity.role, activity.packageId);
+          adapter?.onUsageUpdated(summary);
+        }
+        const entry: FactoryJobToolEntry = {
+          id: activity.id,
+          toolName: activity.toolName,
+          role: activity.role,
+          summary: activity.summary,
+          status: activity.status,
+          ...(typeof activity.durationMs === 'number' ? { durationMs: activity.durationMs } : {}),
+          timestamp: activity.timestamp,
+        };
+        const existingTools = latestTelemetry.recentTools ?? [];
+        const idx = existingTools.findIndex((t) => t.id === entry.id);
+        const nextTools =
+          idx >= 0
+            ? existingTools.map((t, i) => (i === idx ? entry : t))
+            : [entry, ...existingTools].slice(0, 10);
+        latestTelemetry = { ...latestTelemetry, recentTools: nextTools };
+        scheduleLivePatch({ telemetry: latestTelemetry });
+      },
+      onModelUsed: (usage) => {
+        latestTelemetry = {
+          ...latestTelemetry,
+          activeModel: usage.model,
+          activeTier: usage.tier,
+          activeRole: usage.role,
+          routingReason:
+            usage.routingDecision?.escalationReason ?? usage.routingDecision?.matchedRule,
+        };
+        scheduleLivePatch({ telemetry: latestTelemetry });
+      },
+      onContextWindow: (breakdown) => {
+        const maxTokens = breakdown.maxPromptTokens;
+        const usagePct =
+          maxTokens && maxTokens > 0
+            ? Math.min(100, Math.round((breakdown.totalTokens / maxTokens) * 100))
+            : undefined;
+        latestTelemetry = {
+          ...latestTelemetry,
+          contextWindow: {
+            usedTokens: breakdown.totalTokens,
+            ...(maxTokens ? { maxTokens } : {}),
+            ...(typeof usagePct === 'number' ? { usagePct } : {}),
+            role: breakdown.role,
+            ...(breakdown.model ? { model: breakdown.model } : {}),
+          },
+        };
+        scheduleLivePatch({ telemetry: latestTelemetry });
+      },
       onSpecUpdated: (spec) => {
         const s = spec as Partial<SpecSession> | undefined;
-        if (s?.id) capturedSpecId = s.id;
-        if (s?.prUrl) capturedPrUrl = s.prUrl;
-        if (s?.featureBranch) capturedBranch = s.featureBranch;
+        const patch: Partial<Omit<FactoryJob, 'id' | 'createdAt'>> = {};
+        let stageChanged = false;
+        if (s?.id && s.id !== capturedSpecId) {
+          capturedSpecId = s.id;
+          patch.specId = s.id;
+        }
+        if (s?.currentStage && s.currentStage !== capturedStage) {
+          const nowStageMs = Date.now();
+          if (capturedStage) {
+            stageTimingsMs[capturedStage] =
+              (stageTimingsMs[capturedStage] ?? 0) + Math.max(0, nowStageMs - stageEnteredAtMs);
+          }
+          capturedStage = s.currentStage;
+          stageEnteredAtMs = nowStageMs;
+          patch.currentStage = s.currentStage;
+          patch.stageTimingsMs = { ...stageTimingsMs };
+          stageChanged = true;
+        }
+        if (s?.prUrl && s.prUrl !== capturedPrUrl) {
+          capturedPrUrl = s.prUrl;
+          patch.prUrl = s.prUrl;
+        }
+        if (s?.featureBranch && s.featureBranch !== capturedBranch) {
+          capturedBranch = s.featureBranch;
+          patch.branchName = s.featureBranch;
+        }
+        if (Object.keys(patch).length > 0) {
+          scheduleLivePatch(patch, stageChanged);
+        }
       },
       onUsageUpdated: (summary) => {
         latestUsage = summary;
+        scheduleLivePatch({
+          usageSummary: summary,
+          costUsd: estimateRunCostUsd(summary),
+        });
       },
     });
 
+    const wrappedAdapter = liveFriction.wrapAdapter(adapter);
     try {
-      await runFlowPipeline(job.featureRequest, adapter, {
+      await runFlowPipeline(job.featureRequest, wrappedAdapter, {
         flowMode: 'sdd',
         attachedFiles: job.attachedFiles,
         useWorktrees: true,
@@ -296,35 +503,82 @@ export class FactoryWorkerPool {
         forceSpecToPr: true,
       });
 
+      const endMs = Date.now();
+      if (capturedStage && capturedStage !== 'completed') {
+        stageTimingsMs[capturedStage] =
+          (stageTimingsMs[capturedStage] ?? 0) + Math.max(0, endMs - stageEnteredAtMs);
+      }
       const costUsd = latestUsage ? estimateRunCostUsd(latestUsage) : undefined;
       return {
         status: capturedPrUrl ? 'pr_opened' : 'completed',
         specId: capturedSpecId,
+        currentStage: capturedStage ?? 'completed',
+        stageTimingsMs: Object.keys(stageTimingsMs).length > 0 ? { ...stageTimingsMs } : undefined,
         prUrl: capturedPrUrl,
         branchName: capturedBranch,
         costUsd,
+        usageSummary: latestUsage,
       };
     } catch (err: unknown) {
+      const endMs = Date.now();
+      if (capturedStage) {
+        stageTimingsMs[capturedStage] =
+          (stageTimingsMs[capturedStage] ?? 0) + Math.max(0, endMs - stageEnteredAtMs);
+      }
       const costUsd = latestUsage ? estimateRunCostUsd(latestUsage) : undefined;
       const msg = err instanceof Error ? err.message : String(err);
       if (capturedPrUrl) {
         return {
           status: 'draft_pr',
           specId: capturedSpecId,
+          currentStage: capturedStage,
+          stageTimingsMs: Object.keys(stageTimingsMs).length > 0 ? { ...stageTimingsMs } : undefined,
           prUrl: capturedPrUrl,
           branchName: capturedBranch,
           costUsd,
+          usageSummary: latestUsage,
           error: msg,
         };
       }
       return {
         status: 'failed',
         specId: capturedSpecId,
+        currentStage: capturedStage,
+        stageTimingsMs: Object.keys(stageTimingsMs).length > 0 ? { ...stageTimingsMs } : undefined,
         branchName: capturedBranch,
         costUsd,
+        usageSummary: latestUsage,
         error: msg,
       };
     } finally {
+      if (capturedSpecId && harnessConfig?.selfHealing?.enabled !== false && !signal.aborted) {
+        try {
+          const session = await loadSpecSession(this.workspaceRoot, capturedSpecId).catch(() => undefined);
+          if (session) {
+            const report = collectFrictionFromSession(session, liveFriction.getMoments(), 'SDD');
+            if (report.moments.length > 0) {
+              const evalResult = await evaluateRunFriction(
+                this.workspaceRoot,
+                report,
+                (messages, tools, _tier, meta) => provider(messages, tools, 'fast', meta)
+              );
+              if (evalResult.createdProposals.length > 0) {
+                logBuffer.push(
+                  `[improvements] Generated ${evalResult.createdProposals.length} improvement proposal(s).\n`
+                );
+                const all = await listImprovementProposals(this.workspaceRoot).catch(() => []);
+                this.onImprovementsUpdated?.(all);
+              }
+            }
+          }
+        } catch {
+          // Never fail a factory job due to post-run evaluation
+        }
+      }
+      liveClosed = true;
+      if (livePatchTimer) clearTimeout(livePatchTimer);
+      pendingPatch = {};
+      await inFlightLiveWrite;
       if (flushTimer) clearTimeout(flushTimer);
       flushLogs();
       await provider.dispose().catch(() => {});

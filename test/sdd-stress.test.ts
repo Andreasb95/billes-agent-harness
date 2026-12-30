@@ -926,7 +926,10 @@ describe('SDD Flow End-to-End Stress Suite', () => {
         requestApproval: async (title) => !title.toLowerCase().includes('deploy'),
         requestReviewGate: async (title) =>
           title.toLowerCase().includes('deployment') ? { action: 'cancel' } : { action: 'approve' },
-        promptInput: async (_t, _d, opts) => opts?.defaultValue ?? 'feat/SF-606-replan',
+        promptInput: async (t, _d, opts) => {
+          if (t.includes('Development Org')) return 'Skip org validation (offline workspace mode)';
+          return opts?.defaultValue ?? 'feat/SF-606-replan';
+        },
         generateCompletion: async (messages, tools, _tier, meta) => {
           if (meta?.role === 'business-developer') {
             return JSON.stringify({

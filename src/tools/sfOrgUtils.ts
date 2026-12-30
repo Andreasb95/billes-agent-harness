@@ -20,7 +20,14 @@ export interface SfOrgInfo {
  */
 export function isProductionOrg(org: SfOrgInfo | undefined, orgIdentifier?: string): boolean {
   if (org) {
-    if (org.isScratch || org.type === 'Scratch Org' || org.type === 'Sandbox' || org.isSandbox === true) {
+    if (
+      org.isScratch ||
+      org.type === 'Scratch Org' ||
+      org.type === 'Sandbox' ||
+      org.type === 'Developer Edition' ||
+      org.isSandbox === true ||
+      (org.instanceUrl ?? '').toLowerCase().includes('.develop.')
+    ) {
       return false;
     }
     if (org.type === 'Dev Hub' || org.isSandbox === false) {
@@ -125,6 +132,7 @@ export async function listAuthenticatedOrgs(workspaceRoot: string): Promise<SfOr
           isDefaultUsername?: boolean;
           isSandbox?: boolean;
           isScratch?: boolean;
+          orgEdition?: string;
           instanceUrl?: string;
         }>
       >;
@@ -152,10 +160,17 @@ export async function listAuthenticatedOrgs(workspaceRoot: string): Promise<SfOr
         const isScratch = key === 'scratchOrgs' || Boolean(item.isScratch);
         const isSandbox =
           key === 'sandboxes' || isScratch ? true : typeof item.isSandbox === 'boolean' ? item.isSandbox : undefined;
+        const isDeveloperEdition =
+          (item.orgEdition ?? '').toLowerCase() === 'developer edition' ||
+          (item.instanceUrl ?? '').toLowerCase().includes('.develop.');
+        const effectiveType =
+          !isScratch && !isSandbox && key !== 'devHubs' && isDeveloperEdition
+            ? 'Developer Edition'
+            : label;
         orgs.push({
           alias: item.alias,
           username: item.username,
-          type: label,
+          type: effectiveType,
           isDefault: Boolean(item.isDefaultUsername),
           isSandbox,
           isScratch,

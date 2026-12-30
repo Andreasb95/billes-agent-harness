@@ -60,10 +60,13 @@ When a shared development sandbox is active:
 - **Automated PR / Copado-Ready Handoff & Review Pack**: Generates `.harness/handoffs/<specId>.md` and populates the GitHub/GitLab PR body with checked Acceptance Criteria from `TesterReport`, `0Af` Validation ID, Org Drift SHA-256 report, Quality Tool Scorecard, and auto-detected Pre-/Post-Deploy & Destructive flags (Permission Sets, Custom Metadata, Flows, Triggers/Validation Rules, deleted components).
 - **Append-Only KV-Cache & Off-Context Scratchpad (`.harness/scratch/`)**: Preserves prefix KV-caches 100% intact across turns (rolling Anthropic `cache_control` breakpoints & OpenAI `prompt_cache_key`), deterministically offloading oversized tool outputs (>12,000 chars) to `.harness/scratch/<session>/<toolCallId>.txt` with head/tail excerpts and triggering discrete history resets only at 65% of `maxPromptTokens`.
 - **Parallel `Promise.all` Tooling, Reasoning Budgets & Native Structured Outputs**: Executes independent tool calls concurrently while serializing writes to identical files via a per-file async write mutex. Supports configurable `reasoningEffort` / `thinkingBudgetTokens` across Anthropic Extended Thinking, OpenAI `/v1/responses` (with automatic `/chat/completions` fallback), and Gemini `thinkingConfig` (`thoughtSignature` preserved), plus grammar-constrained JSON Schema Structured Outputs.
-- **Git Worktree Isolation (`--worktree`), Per-Package Dev Worktrees & Coordinator Merge**: Runs concurrent feature pipelines inside `.harness/worktrees/<specId>/` without switching branches in your primary workspace, isolates each Developer `WorkPackage` in its own worktree, merges them via a deterministic **Coordinator** (3-way `git merge-file` + dynamic `TestPackage` synthesis from delivered files), evaluates `N` speculative candidates for `high`-complexity packages (`swarm.bestOfN`), and triggers Solution Architect `SwarmPlan` re-planning on structural blockers.
+- **Git Worktree Isolation (`--worktree`), Per-Package Dev Worktrees, Auto-Sync & Coordinator Merge**: Runs concurrent feature pipelines inside `.harness/worktrees/<specId>/` without switching branches in your primary workspace, auto-fetches/syncs feature branches and worktrees with `origin/<baseBranch>` (`git.syncBaseBranch`), isolates each Developer `WorkPackage` in its own worktree, merges them via a deterministic **Coordinator** (3-way `git merge-file` + dynamic `TestPackage` synthesis from delivered files), evaluates `N` speculative candidates for `high`-complexity packages (`swarm.bestOfN`), and triggers Solution Architect `SwarmPlan` re-planning on structural blockers.
 - **MCP 2.0 Outbound Client (`.mcp.json`) & `2025-06-18` Inbound Server**: Dependency-free `stdio` + Streamable HTTP outbound client loading `.mcp.json` / `.vscode/mcp.json` (including `salesforce-ai-atlas`) with role/sandbox policy filtering, plus an inbound `2025-06-18` MCP server (`billes-harness mcp [--http --port 3333]`) exposing Tool Annotations, `resources/*` (`SpecSession`s, `ArchitectBrief`s, handoffs, eval scorecards), and `prompts/*` for all 6 SDD roles.
 - **Fast `ripgrep` Search, Structural Apex AST Lexer & LWC Browser-QA Gate**: Accelerates `search_project_files` with `rg --json` (falling back to Node.js), eliminates comment/string false positives via `apexAst.ts` + `.vscode/sf-intelligence-index.json`, and optionally runs visual/functional LWC Browser-QA (`validation.enforceLwcBrowserQa` / `verify_lwc_browser`) for DOM runtime, SLDS, LWS, and ARIA checks.
 - **Statistical `pass^k` Evals, OpenTelemetry GenAI & Prompt-Injection Security**: Supports `--trials <k>` reporting both `pass@k` and `pass^k` consistency, exports dependency-free OTLP/HTTP JSON `gen_ai.*` spans (`OTEL_EXPORTER_OTLP_ENDPOINT` / `telemetry.otlpEndpoint`), wraps untrusted PR comments, SOQL records, and attached files in `<untrusted_external_data>` boundaries, and auto-enables the Copilot OS sandbox when supported.
+- **Software Factory Worker Queue & Autonomous Spec-to-PR (`autonomy` / `factory`)**: Enqueue specs from markdown files (`.harness/inbox/`), CLI (`billes-harness enqueue`), or the Visual UI (**Factory Queue**), and process them concurrently in isolated worktrees via `billes-harness worker` with plan guardrails (`maxPackages`, `maxFilesChanged`, `protectedPaths`, `blockDestructiveChanges`), cost caps (`maxRunCostUsd`), automatic PR creation, and Slack/Discord/Teams/generic webhook + desktop notifications.
+- **Validation Quarantine & Evidence-Gated Self-Healing (`billes-harness heal`)**: Isolates pre-existing base-branch failures (`unit_test`, `class_validation`, `quality_gate`) via `validation.quarantine` (verifying against the base branch and failing closed on ambiguity), and distills recurring friction from `--record` runs into human-gated `.agent/skills/` or `.agent/rules/` proposals (`proposal_file` or `pull_request` delivery) while enforcing immutable core paths (`src/`, `test/`, `.harness/`).
+- **NDJSON RPC Sidecar (`--mode=rpc`) & Rust IDE Adapter (`crates/billes-harness-adapter`)**: Stream typed `HarnessEvent` / `HarnessCommand` NDJSON over stdin/stdout (`--mode=rpc` / `--json-stream`) or connect native IDEs via `billes-harness bridge` and the [billes-harness-adapter](crates/billes-harness-adapter/README.md) Rust crate.
 - **Native Salesforce Agentforce DX (`agentforce-ai`)**: First-class `agentforce-ai` developer specialty, bundled `agentforce-dx` skill, millisecond pre-flight XML validation for `GenAiPlanner*`, `GenAiPlugin`, `GenAiFunction`, `GenAiPromptTemplate`, and `@InvocableMethod(label=... description=...)`, plus `sf agent test run --result-format json` (`run_agent_tests`) and a dedicated Agentforce SDD benchmark scenario.
 
 ## Included Salesforce Skills (`.agent/skills/`)
@@ -98,9 +101,10 @@ Synced via `npm run sync:skills` ([scripts/sync-sf-skills.mjs](scripts/sync-sf-s
 
 Project-scoped configuration files live in `.harness/` in your project root (safe to commit to Git; runtime state in `.harness/specs/`, `.harness/evals/`, `.harness/improvements/`, `.harness/scratch/`, and `.harness/worktrees/` is gitignored):
 
-- **`.harness/harness.config.json`** (copy from [harness.config.example.json](harness.config.example.json)): Main harness settings — `features` (`salesforce` and `agentforce` toggles; disabling `salesforce` runs the harness in general local Git repository mode without Salesforce orgs, SFDX gates, or Deploy Manager), LLM provider, **Tier & Per-Agent Model Routing** (`fast`, `standard`, `reasoning`, `reasoningEffort`, and `thinkingBudgetTokens`; defaults to Copilot Fusion), budgets, KV-cache scratchpad (`context`), Git worktrees (`git.useWorktrees`), Best-of-N swarm (`swarm.bestOfN`), OpenTelemetry OTLP export (`telemetry.otlpEndpoint`), sandbox mode (`auto` by default, `copilot`, `docker`, or `none`), quality tools, and 1Password CLI (`account`, `vault`, and `secrets` supporting `Item/field` shorthand when `vault` is set).
+- **`.harness/harness.config.json`** (copy from [harness.config.example.json](harness.config.example.json)): Main harness settings — `features` (`salesforce` and `agentforce` toggles; disabling `salesforce` runs the harness in general local Git repository mode without Salesforce orgs, SFDX gates, or Deploy Manager), `orgStrategy` (`shared-sandbox`, `scratch-org`, `individual-sandbox`) & `scratchOrg`, LLM `provider`, **Tier & Per-Agent Model Routing** (`models`, `routingProfile`, `modelRoutingConfigPath`, plus [model-routing.config.json](model-routing.config.json)), `retries`, `budgets`, `formatting`, KV-cache scratchpad (`context`), Git worktrees & base-branch sync (`git.useWorktrees`, `git.autoFetchBaseBranch`, `git.syncBaseBranch`), Best-of-N swarm (`swarm.bestOfN`), OpenTelemetry OTLP export (`telemetry.otlpEndpoint`), `validation` (including `quarantine`), `autonomy` (`spec-to-pr`, `planGuardrails`, `maxRunCostUsd`, `onFailure`), `factory` (`concurrency`, `pollIntervalMs`, `inboxDir`, `webhookUrl`, `webhookType`, `desktopNotifications`), `selfHealing` (`minOccurrences`, `delivery`, `mutablePathPrefixes`, `immutablePathPrefixes`), sandbox mode (`auto` by default, `copilot`, `docker`, or `none`), `workspaceCommands`, `agents` (skill/instruction overrides), `reviewer.qualityTools`, and 1Password CLI (`account`, `vault`, and `secrets` supporting `Item/field` shorthand when `vault` is set).
 - **`.harness/allowed-hosts.json`**: Outbound network domain allowlist for the Copilot OS Sandbox.
 - **`.harness/allowed-paths.json`**: Extra read/write filesystem paths for Copilot OS Sandbox and extra `:rw` mounts in Docker Container mode.
+- **`.harness/inbox/`**: Drop `.md` feature specs here for automatic ingestion via `billes-harness jobs ingest` or the Factory Queue.
 
 ### Configurable Code Quality Tools (Reviewer)
 
@@ -134,32 +138,47 @@ npm link
 Then run `billes-harness` from inside any Git or Salesforce DX project (either interactively, via the Visual Browser UI, or with a feature prompt):
 
 ```bash
+# Interactive terminal AI CLI (/ commands, @/# mentions, MCP tools)
+billes-harness
+billes-harness chat "Explain the Account trigger architecture" --ask
+
 # Visual Browser UI widget (non-technical friendly)
 billes-harness ui
 
-# Interactive terminal mode
-billes-harness
-
-# Direct prompt (General Git repo or Salesforce DX with --dev-org)
-billes-harness "Add rate-limiting middleware and unit tests for the REST API" --base-branch main
+# Direct SDD pipeline prompt (General Git repo or Salesforce DX with --dev-org)
+billes-harness sdd "Add rate-limiting middleware and unit tests for the REST API" --base-branch main
 billes-harness "Add an Account tier calculation service and trigger with validation rule" --dev-org dev-sandbox --base-branch main
 ```
 
 Optional flags & commands:
+- `--project <path>`: Target Git/Salesforce DX project folder.
+- `--file <path>`: Attach a CSV/JSON/MD/TXT context file for Business Developer (repeatable).
 - `--provider <copilot|anthropic|openai|gemini>`: Select LLM backend (defaults to `copilot`; direct providers use `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY` with prompt caching).
+- `--model <id>`: Override model ID for all agent tiers.
 - `--dev-org <alias>` (or `--org <alias>`): Shared development sandbox alias/username.
 - `--base-branch <branch>`: Base Git branch to create the new feature branch from (if omitted, the CLI prompts the human).
 - `--worktree`: Execute the pipeline inside an isolated `.harness/worktrees/<specId>/` Git worktree without switching branches in your primary workspace.
+- `--no-salesforce` / `--no-agentforce`: Disable Salesforce or Agentforce skills, org prompts, and Deploy Manager for this run.
+- `--skip-tests` / `--record`: Skip Tester swarm and Apex tests, or record LLM responses and file writes to `.harness/recordings/`.
 - `--resume <specId>` & `--resume-from <stage|role|wp-id>`: Time-travel resume from a saved checkpoint.
 - `--yes` / `-y`: Auto-approve intermediate specification/plan gates (never bypasses human branch choice when unset, human deployment confirmation, or target deployment org selection).
-- `billes-harness mcp [--http --port 3333]`: Start the MCP `2025-06-18` server over stdio or Streamable HTTP.
+- `--mode=rpc` / `--json-stream`: Start NDJSON RPC sidecar mode on stdin/stdout.
+- `billes-harness config [get|set <key> <value>]`: View or update `.harness/harness.config.json` (e.g. `set features.salesforce false`).
+- `billes-harness specs`: List open and completed specs in the workspace.
+- `billes-harness mcp [list|test|remove <name>|--http --port 3333]`: List/test/remove outbound MCP servers, or start the MCP `2025-06-18` server over stdio or Streamable HTTP.
 - `billes-harness blast-radius <query> [--dev-org <alias>]`: Inspect local + Tooling API metadata blast radius.
 - `billes-harness rollback [<run-id>] [--dry-run] [--org <alias>]`: List or reverse-deploy pre-deploy rollback snapshots.
+- `billes-harness enqueue <spec.md | "request"> [--title <t>] [--priority <n>]`: Enqueue a spec or prompt for background factory workers.
+- `billes-harness jobs [ingest|retry <id>|cancel <id>|logs <id>]`: List, ingest `.harness/inbox/`, retry, cancel, or inspect factory jobs.
+- `billes-harness worker [--concurrency <n>] [--once]`: Start the background Software Factory worker pool.
+- `billes-harness heal --recording <path> [--min-occurrences <n>] [--dry-run]`: Run an evidence-gated self-healing pass on a recorded run.
+- `billes-harness bridge`: Start the Rust IDE adapter JSON-RPC bridge over stdin/stdout.
+- `billes-harness update [--check]`: Check for and install the latest GitHub Release.
 
 ### Benchmark Evaluation Suite (`billes-harness eval`)
 
 ```bash
-# List the 7 built-in Salesforce SDD benchmark scenarios (including Agentforce)
+# List the 8 built-in Salesforce SDD benchmark scenarios (including Agentforce & HTTP Callout)
 billes-harness eval --list
 
 # Run evaluation suite with statistical consistency trials (computes pass@k and pass^k)
@@ -174,8 +193,9 @@ billes-harness eval --replay .harness/recordings/run-....json --offline
 Launch the React-based Visual UI (`billes-harness ui`) for a full interactive workspace:
 - **3 Themes**: Switch between **Dark**, **Aurora** (multi-color gradient dark mode), and **Light** (`Theme: ...` in the sidebar).
 - **`Ctrl+K` Command Palette**: Quick-jump across views, actions, themes, and recent specs.
-- **Per-Agent & Tier Model Routing**: Configure global override, tier routing, or per-role models in **Settings → Provider & Models** (only shows configured providers).
-- **Sandboxes, Allowed Hosts & Allowed Paths**: Dedicated management views with one-click presets saved directly to `.harness/`.
+- **3 Workflow Modes + Factory Queue**: Launch **SDD Flow**, **System Design** (Architect Sparring), or **Build on the Go** (Rapid Prototyping) from **Start Flow**, monitor **Factory Queue** (enqueue jobs, ingest `.harness/inbox/`, start/stop workers, inspect job logs), and browse **Spec History**, **Architect History**, and **Prototype History**.
+- **Per-Agent & Tier Model Routing**: Configure global override, tier routing, or per-role models in **Configuration → Model Routing** (only shows configured providers) with live simulator and JSON config editor.
+- **Sandboxes, Allowed Hosts & Write Paths**: Dedicated management views with one-click presets saved directly to `.harness/`.
 - **1Password Default Vault**: Set a default vault in **Settings → 1Password** and add/remove secret mappings (`Item/field` or `op://Vault/Item/field`).
 - **Capabilities Toggles (`Settings → Capabilities`)**: Independently enable or disable **Salesforce Development** (switches **Start Flow**, **Active Run** stepper, and pipeline stages to general Git repository mode without org prompts, SFDX gates, or Deploy Manager), **Agentforce AI**, **Local Metadata Pre-flight**, **LWC Browser QA**, and **Git Worktree Isolation**.
 - **MCP Servers (`Governance → MCP Servers`)**: Register, enable/pause, edit, and test outbound `stdio` and Streamable `http` MCP servers in `.mcp.json` (gitignored), configure `env`/HTTP `headers` using **1Password**, `Env / .env` (`${env:VAR_NAME}`), or direct values, set **Tool Permissions** (`Auto-allow` / `Require approval`), and scope servers by SDD agent role.
