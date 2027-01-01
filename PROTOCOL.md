@@ -17,11 +17,30 @@ Two NDJSON-over-stdio contracts exist. **IDE hosts written in Rust should use th
 - Bump `RUST_BRIDGE_PROTOCOL_VERSION` (TS) and `BRIDGE_PROTOCOL_VERSION` (Rust) together. `test/bridge-contract.test.ts` fails if they differ.
 
 ## Commands (host → harness)
-`ping`, `start_run`, `cancel_run`, `respond_gate { gateId, value }`, `set_workspace`, `api_request { requestId, method, endpoint, body }`, `shutdown`.
+`ping`, `start_run`, `cancel_run`, `respond_gate { gateId, value }`, `set_workspace`, `api_request { requestId, method, endpoint, body }`, `host_response`, `shutdown`.
 Every command accepts an optional `requestId`. The reply is `ack`, `pong`, `api_response` or `bridge_error` carrying the same id.
 
+### `start_run` optional flags
+In addition to `featureRequest`, `flowMode`, `agentRole`, `resumeSpecId`, `resumeFrom`, `attachedFiles`, `devOrg`, `baseBranch`, `skipTests`, `routingProfile`, `useWorktrees`, `autoApproveSpec`, `forceSpecToPr`, `workspaceRoot`, `modelOverride`, and `providerOverride`, `start_run` accepts:
+- `useHostFs?: boolean` — routes agent workspace file reads/writes through Host API (`fs/read`, `fs/write`).
+- `useHostTerminal?: boolean` — routes allowlisted workspace commands through Host API (`permission/request`, `terminal/run`).
+- `recordRun?: boolean` — records LLM completions and file writes/edits to `.harness/recordings/` for offline eval replay.
+
+### `api_request` routes (shared headless API parity)
+All standalone harness endpoints are dispatched via `api_request { requestId, method, endpoint, body }`:
+- **Workspace & Context**: `GET /api/context` (`?includeOrgs=true`), `GET /api/config`, `POST /api/config`, `GET /api/flows`, `GET /api/models`, `GET /api/monitoring`
+- **Salesforce Orgs & Blast Radius**: `GET /api/orgs` (`?refresh=true`), `GET /api/orgs/limits?targetOrg=<alias>`, `POST /api/blast-radius` (`{ hints, devOrg? }`)
+- **Skills & Agent Policies**: `GET /api/skills`, `GET /api/skills/content?name=<skill>&file=<subfile>`, `GET /api/agents`
+- **Git & Worktrees**: `GET /api/git/branches`, `GET /api/git/worktrees`, `DELETE /api/git/worktrees` (`?path=<path>` or `{ path }`)
+- **Specs, Checkpoints & Rollback**: `GET /api/specs`, `GET /api/spec?id=<id>`, `DELETE /api/spec?id=<id>`, `GET /api/checkpoints?specId=<id>`, `GET /api/rollback`, `POST /api/rollback`, `POST /api/sandbox/conflicts`
+- **Quarantine**: `GET /api/quarantine` (`?status=pending|all`), `POST /api/quarantine/release` (`{ quarantineId, action: 'discard'|'patch'|'force', patchedContent? }`)
+- **Factory Queue & Worker**: `GET /api/factory/jobs`, `POST /api/factory/jobs`, `POST /api/factory/jobs/ingest`, `POST /api/factory/inbox/save`, `POST /api/factory/jobs/action`, `GET /api/factory/jobs/log?id=<id>`, `GET /api/factory/jobs/detail?id=<id>`, `POST /api/factory/worker`
+- **Self-Healing, Improvements & Evals**: `GET /api/improvements`, `PATCH /api/improvements`, `POST /api/improvements/evaluate`, `POST /api/improvements/eval-gate`, `GET /api/eval/scenarios`, `GET /api/eval/latest`, `POST /api/eval/run`, `POST /api/eval/replay`, `POST /api/heal`
+- **Routing, MCP, Sandbox, 1Password & Chat**: `GET/PUT /api/routing/config`, `POST /api/routing/simulate`, `GET/PUT/DELETE /api/mcp`, `POST /api/mcp/test`, `GET /api/sandbox/docker-check`, `POST /api/sandbox/allowed-hosts`, `POST /api/sandbox/write-paths`, `GET /api/onepassword/status`, `POST /api/onepassword/test`, `GET /api/chat/commands`, `GET /api/chat/files`, `POST /api/chat/compact`, `POST /api/chat`
+- **Self-Updater**: `GET /api/update/check`, `POST /api/update/apply`
+
 ## Events (harness → host)
-Bridge-level: `bridge_ready`, `pong`, `ack`, `api_response`, `bridge_error`. All UI events (`run_started`, `status`, `gate_request`, `gate_resolved`, `package_status`, `tool_activity`, `run_finished`, …) follow. The full list is the `BridgeEvent` enum in `protocol.rs`.
+Bridge-level: `bridge_ready`, `pong`, `ack`, `api_response`, `bridge_error`. All UI and lifecycle events (`run_started`, `status`, `gate_request`, `gate_resolved`, `package_status`, `tool_activity`, `workflow_usage`, `heal_progress`, `quarantine_triggered`, `run_finished`, …) follow. The full list is the `BridgeEvent` enum in `protocol.rs`.
 
 ## Contract test
 `test/bridge-contract.test.ts` (run by `npm test`) checks that:
@@ -45,8 +64,8 @@ A hunk is `{ id, oldStart, oldLines, newStart, newLines, patch }`. The IDE shoul
 
 TS: `bridge.hostApi` (`src/adapters/rust/hostApi.ts`). Rust: `BridgeEvent::HostRequest` and `HarnessBridge::respond_host`.
 
-> **Status:** the transport and API exist and are tested, but the agent tools (file writes, shell, validators) do not yet route through `hostApi`. Until they do, agents still read and write the disk directly.
+> **Status:** `useHostFs` (`fs/read`, `fs/write`) and `useHostTerminal` (`permission/request`, `terminal/run`) host API routing is active when enabled on `start_run`. Diagnostics and interactive diff hunk proposals (`diagnostics/get`, `change/propose`) are defined in the transport and ready for IDE adoption.
 
 ## Not yet in the protocol (planned)
-- Routing the agent tools through the Host API when a host is connected.
+- Routing validator diagnostics and interactive hunk proposals (`diagnostics/get`, `change/propose`) automatically during review/edit cycles.
 - Mapping to the Agent Client Protocol (ACP).

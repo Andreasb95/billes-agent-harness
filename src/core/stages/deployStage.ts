@@ -1,3 +1,5 @@
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
 import { ROLE_POLICIES, isToolAllowed } from '../../config/agentPolicies';
 import { ArchitectBrief } from '../../config/schemas/architectBrief';
 import { SwarmPlan } from '../../config/schemas/swarmPlan';
@@ -14,7 +16,14 @@ import { wrapToolsWithTelemetry } from '../telemetry';
 import { BranchAndSyncResult } from './branchAndSyncStage';
 import { DevTestCycleState, computeFilesContentHash, resolveExistingApexTestClasses } from './devTestStage';
 import { resolveTargetedTestClasses } from '../dependencyGraph';
-import { buildPrHandoffPack, formatPrBodyWithinLimit, savePrHandoffPack } from '../prHandoffPack';
+import {
+  buildPrHandoffPack,
+  formatPrBodyWithinLimit,
+  getHandoffManifestDir,
+  savePrHandoffPack,
+  writeHandoffManifestArtifacts,
+  type HandoffManifestArtifacts,
+} from '../prHandoffPack';
 import { checkSharedSandboxConflicts, createRollbackSnapshot } from '../rollbackSnapshot';
 import { resolveEffectiveDeployTestPlan } from '../salesforceScope';
 import { PipelineContext, askReviewGate, persistSession } from './pipelineHelpers';
@@ -56,10 +65,22 @@ export async function pushAndOpenPullRequest(
     getDeletedFilesBetweenBranches(adapter.workspaceRoot, branchInfo.baseBranch),
   ]);
   const prFiles = gitChangedFiles.length > 0 ? gitChangedFiles : allModifiedFiles;
-  const handoffPack = buildPrHandoffPack(ctx.session, brief, prFiles, gitDeletedFiles);
+  const manifestArtifacts = await writeHandoffManifestArtifacts(adapter.workspaceRoot, ctx.session.id, {
+    changedFiles: prFiles,
+    deletedFiles: gitDeletedFiles,
+  }).catch((): HandoffManifestArtifacts => ({ deletedComponentCount: 0 }));
+  const handoffPack = buildPrHandoffPack(ctx.session, brief, prFiles, gitDeletedFiles, manifestArtifacts);
   const handoffPath = await savePrHandoffPack(adapter.workspaceRoot, ctx.session.id, handoffPack).catch(() => undefined);
   if (handoffPath) {
     emitText(`- **PR / Copado Handoff Pack:** Saved to \`${handoffPath}\`\n`);
+  }
+  if (manifestArtifacts.packageXmlPath) {
+    emitText(`- **Deployment Manifest (\`package.xml\`):** Saved to \`${manifestArtifacts.packageXmlPath}\`\n`);
+  }
+  if (manifestArtifacts.destructiveChangesPostPath) {
+    emitText(
+      `- **Destructive Manifest (\`destructiveChangesPost.xml\`):** Saved to \`${manifestArtifacts.destructiveChangesPostPath}\` (${manifestArtifacts.deletedComponentCount} component(s))\n`
+    );
   }
   if (handoffPack.postDeployFlags.length > 0) {
     emitText(
@@ -316,9 +337,51 @@ export async function executeDeployManagerStage(
     }
   }
 
+  let destructiveManifestPath: string | undefined;
+  const candidateDestructivePath = path.join(
+    getHandoffManifestDir(adapter.workspaceRoot, session.id),
+    'destructiveChangesPost.xml'
+  );
+  const hasExistingDestructiveManifest = await fs
+    .access(candidateDestructivePath)
+    .then(() => true)
+    .catch(() => false);
+  if (hasExistingDestructiveManifest) {
+    destructiveManifestPath = candidateDestructivePath;
+  } else if (session.baseBranch) {
+    const deletedFiles = await getDeletedFilesBetweenBranches(adapter.workspaceRoot, session.baseBranch).catch(() => []);
+    if (deletedFiles.length > 0) {
+      const generated = await writeHandoffManifestArtifacts(adapter.workspaceRoot, session.id, {
+        changedFiles: allModifiedFiles,
+        deletedFiles,
+      }).catch((): HandoffManifestArtifacts => ({ deletedComponentCount: 0 }));
+      destructiveManifestPath = generated.destructiveChangesPostPath;
+    }
+  }
+
+  let allowDestructiveChanges = false;
+  let approvedDestructiveManifestPath: string | undefined;
+  if (destructiveManifestPath) {
+    allowDestructiveChanges = await adapter.requestApproval(
+      'Confirm Destructive Metadata Changes',
+      `Deleted Salesforce metadata components were detected and written to:\n\n\`${destructiveManifestPath}\`\n\nDo you explicitly authorize applying \`--post-destructive-changes\` during deployment to "${targetDeployOrg}"? (Declining proceeds safely without destructive deletions.)`
+    );
+    if (allowDestructiveChanges) {
+      approvedDestructiveManifestPath = destructiveManifestPath;
+      emitText(
+        `\n- **Destructive Changes Authorized:** Applying \`${destructiveManifestPath}\` via \`--post-destructive-changes\`.\n`
+      );
+    } else {
+      emitText(
+        `\n- **Destructive Changes Declined:** Proceeding with non-destructive deployment (\`${destructiveManifestPath}\` will NOT be applied).\n`
+      );
+    }
+  }
+
   const deployPolicy = ROLE_POLICIES['deploy-manager'];
   const sfDeployTool = createSfDeployTool(adapter.workspaceRoot, targetDeployOrg, {
     allowedDeployFiles: allModifiedFiles,
+    allowDestructiveChanges,
   });
 
   // Feature #4: Pre-deploy rollback snapshot & Shared Sandbox SHA-256 conflict re-check
@@ -363,6 +426,7 @@ export async function executeDeployManagerStage(
     let usedQuickDeploy = false;
 
     if (
+      !approvedDestructiveManifestPath &&
       session.validatedDeployJob &&
       session.validatedDeployJob.targetOrg === targetDeployOrg &&
       testLevelChoice === 'RunSpecifiedTests'
@@ -395,6 +459,7 @@ export async function executeDeployManagerStage(
         sourceDirs: allModifiedFiles,
         testLevel: testLevelChoice,
         ...(testLevelChoice === 'RunSpecifiedTests' ? { testClasses: allTestClasses } : {}),
+        ...(approvedDestructiveManifestPath ? { destructiveManifestPath: approvedDestructiveManifestPath } : {}),
       })) as RawDeployPayload;
     }
 
@@ -437,6 +502,9 @@ export async function executeDeployManagerStage(
             `Test level: ${testLevelChoice}`,
             testLevelChoice === 'RunSpecifiedTests' ? `Test classes: ${allTestClasses.join(', ')}` : '',
             `Source paths to deploy: ${allModifiedFiles.join(', ')}.`,
+            approvedDestructiveManifestPath
+              ? `Approved post-destructive manifest: ${approvedDestructiveManifestPath}`
+              : '',
             `Direct deterministic sf_deploy failed with:\n${errMsg}`,
             'Diagnose the failure, retry sf_deploy if appropriate, or report the Deploy ID, status, and errors.',
           ]

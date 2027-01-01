@@ -1,6 +1,12 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import type { ArchitectBrief } from '../config/schemas/architectBrief';
+import {
+  buildPackageXmlFromFiles,
+  buildPackageXmlFromSpecs,
+  inferMetadataComponentSpec,
+  loadSfdxProjectInfo,
+} from '../utils/sfdxProject';
 import { getSpecsDir, type SpecSession } from './specStore';
 
 export interface PostDeployChecklistItem {
@@ -18,9 +24,92 @@ export interface PostDeployChecklistItem {
   actionRequired: string;
 }
 
+export interface HandoffManifestArtifacts {
+  packageXmlPath?: string;
+  destructiveChangesPostPath?: string;
+  deletedComponentCount: number;
+}
+
 export interface PrHandoffPack {
   markdown: string;
   postDeployFlags: PostDeployChecklistItem[];
+  manifestArtifacts?: HandoffManifestArtifacts;
+}
+
+export function getHandoffManifestDir(workspaceRoot: string, specId: string): string {
+  const safeId = specId.replace(/[^a-zA-Z0-9._-]/g, '_');
+  return path.join(getSpecsDir(workspaceRoot), 'handoffs', safeId);
+}
+
+/**
+ * Auto-generates `package.xml` and `destructiveChangesPost.xml` artifacts for PR handoff and Deploy Manager.
+ */
+export async function writeHandoffManifestArtifacts(
+  workspaceRoot: string,
+  specId: string,
+  options: {
+    changedFiles: string[];
+    deletedFiles?: string[];
+    apiVersion?: string;
+  }
+): Promise<HandoffManifestArtifacts> {
+  const resolvedApiVersion =
+    options.apiVersion ?? (await loadSfdxProjectInfo(workspaceRoot).catch(() => ({ sourceApiVersion: '62.0' }))).sourceApiVersion;
+
+  const sfChangedFiles = options.changedFiles
+    .map((f) => f.replace(/\\/g, '/').replace(/^\/+/, '').trim())
+    .filter((norm) => {
+      if (!norm) return false;
+      if (/\.(cls|trigger|resource|page|component)-meta\.xml$/i.test(norm)) {
+        return false;
+      }
+      return Boolean(inferMetadataComponentSpec(norm));
+    });
+
+  const packageXml =
+    sfChangedFiles.length > 0 ? buildPackageXmlFromFiles(sfChangedFiles, resolvedApiVersion) : undefined;
+
+  const deletedSpecs = new Set<string>();
+  for (const raw of options.deletedFiles ?? []) {
+    const norm = raw.replace(/\\/g, '/').replace(/^\/+/, '').trim();
+    if (!norm || /\.(cls|trigger|resource|page|component)-meta\.xml$/i.test(norm)) {
+      continue;
+    }
+    const spec = inferMetadataComponentSpec(norm);
+    if (spec) {
+      deletedSpecs.add(spec);
+    }
+  }
+
+  const destructiveXml =
+    deletedSpecs.size > 0
+      ? buildPackageXmlFromSpecs(Array.from(deletedSpecs), resolvedApiVersion, { omitVersion: true })
+      : undefined;
+
+  if (!packageXml && !destructiveXml) {
+    return { deletedComponentCount: 0 };
+  }
+
+  const manifestDir = getHandoffManifestDir(workspaceRoot, specId);
+  await fs.mkdir(manifestDir, { recursive: true });
+
+  let packageXmlPath: string | undefined;
+  if (packageXml) {
+    packageXmlPath = path.join(manifestDir, 'package.xml');
+    await fs.writeFile(packageXmlPath, packageXml, 'utf-8');
+  }
+
+  let destructiveChangesPostPath: string | undefined;
+  if (destructiveXml) {
+    destructiveChangesPostPath = path.join(manifestDir, 'destructiveChangesPost.xml');
+    await fs.writeFile(destructiveChangesPostPath, destructiveXml, 'utf-8');
+  }
+
+  return {
+    ...(packageXmlPath ? { packageXmlPath } : {}),
+    ...(destructiveChangesPostPath ? { destructiveChangesPostPath } : {}),
+    deletedComponentCount: deletedSpecs.size,
+  };
 }
 
 /**
@@ -112,7 +201,8 @@ export function buildPrHandoffPack(
   session: SpecSession,
   brief: ArchitectBrief,
   modifiedFiles: string[],
-  deletedFiles: string[] = []
+  deletedFiles: string[] = [],
+  manifestArtifacts?: HandoffManifestArtifacts
 ): PrHandoffPack {
   const coverageEntries = (session.testerReports ?? []).flatMap((r) => r.acceptanceCriteriaCoverage ?? []);
   const acChecklist = brief.acceptanceCriteria.map((ac) => {
@@ -168,6 +258,16 @@ export function buildPrHandoffPack(
       ? postDeployFlags.map((fl) => `- **[${fl.category}]** \`${fl.filePath}\` — ${fl.actionRequired}`)
       : ['- None (standard Apex/LWC/metadata deploy only).'];
 
+  const manifestLines: string[] = [];
+  if (manifestArtifacts?.packageXmlPath) {
+    manifestLines.push(`- **\`package.xml\`:** \`${manifestArtifacts.packageXmlPath}\``);
+  }
+  if (manifestArtifacts?.destructiveChangesPostPath) {
+    manifestLines.push(
+      `- **\`destructiveChangesPost.xml\` (${manifestArtifacts.deletedComponentCount} component(s)):** \`${manifestArtifacts.destructiveChangesPostPath}\``
+    );
+  }
+
   const markdown = [
     `## ${brief.featureTitle}`,
     '',
@@ -194,12 +294,17 @@ export function buildPrHandoffPack(
     '',
     '### Destructive / Pre- & Post-Deploy Flags',
     ...flagLines,
+    ...(manifestLines.length > 0 ? ['', '### Deployment Manifests', ...manifestLines] : []),
     '',
     '### Changed Files',
     ...(modifiedFiles.length > 0 ? modifiedFiles.map((f) => `- \`${f}\``) : ['- See branch diff']),
   ].join('\n');
 
-  return { markdown, postDeployFlags };
+  return {
+    markdown,
+    postDeployFlags,
+    ...(manifestArtifacts ? { manifestArtifacts } : {}),
+  };
 }
 
 /**

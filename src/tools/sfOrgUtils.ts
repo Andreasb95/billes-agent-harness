@@ -14,6 +14,110 @@ export interface SfOrgInfo {
   instanceUrl?: string;
 }
 
+export interface SfOrgLimit {
+  name: string;
+  max: number;
+  remaining: number;
+  usedPct: number;
+}
+
+export interface OrgHealthAssessment {
+  ok: boolean;
+  warnings: string[];
+  critical: string[];
+  limits: SfOrgLimit[];
+}
+
+const KEY_ORG_LIMIT_NAMES = new Set<string>([
+  'DailyApiRequests',
+  'DataStorageMB',
+  'FileStorageMB',
+  'DailyAsyncApexExecutions',
+  'DailyBulkApiRequests',
+]);
+
+/**
+ * Pure, testable evaluator for Salesforce org governor & storage limits.
+ * Flags key limits at >=85% used (warning) and >=95% used or remaining === 0 when max > 0 (critical).
+ */
+export function evaluateOrgHealthLimits(
+  rawLimits: Array<{ name: string; max: number; remaining: number }>
+): OrgHealthAssessment {
+  const warnings: string[] = [];
+  const critical: string[] = [];
+  const limits: SfOrgLimit[] = [];
+
+  for (const item of rawLimits) {
+    if (!item || typeof item.name !== 'string' || !item.name.trim()) continue;
+    const max = typeof item.max === 'number' && Number.isFinite(item.max) ? item.max : 0;
+    const remaining = typeof item.remaining === 'number' && Number.isFinite(item.remaining) ? item.remaining : 0;
+
+    let usedPct = 0;
+    if (max > 0) {
+      const clampedRemaining = Math.max(0, Math.min(max, remaining));
+      usedPct = Number((((max - clampedRemaining) / max) * 100).toFixed(1));
+    }
+
+    const normalized: SfOrgLimit = {
+      name: item.name,
+      max,
+      remaining,
+      usedPct,
+    };
+    limits.push(normalized);
+
+    if (max > 0 && KEY_ORG_LIMIT_NAMES.has(item.name)) {
+      const summary = `${item.name}: ${usedPct.toFixed(1)}% used (${remaining} / ${max} remaining)`;
+      if (remaining <= 0 || usedPct >= 95) {
+        critical.push(summary);
+      } else if (usedPct >= 85) {
+        warnings.push(summary);
+      }
+    }
+  }
+
+  return {
+    ok: critical.length === 0,
+    warnings,
+    critical,
+    limits,
+  };
+}
+
+/**
+ * Fetches org limits via `sf org list limits --target-org <targetOrg> --json` with a 15s timeout.
+ * Gracefully degrades to an empty healthy assessment if the org is unreachable or offline.
+ */
+export async function fetchOrgLimits(targetOrg: string, workspaceRoot?: string): Promise<OrgHealthAssessment> {
+  if (!targetOrg || !ORG_ALIAS_REGEX.test(targetOrg)) {
+    return { ok: true, warnings: [], critical: [], limits: [] };
+  }
+  try {
+    const res = await execSf(
+      ['org', 'list', 'limits', '--target-org', targetOrg, '--json'],
+      workspaceRoot ?? process.cwd(),
+      15_000
+    );
+    if (res.exitCode !== 0 || !res.stdout.trim()) {
+      return { ok: true, warnings: [], critical: [], limits: [] };
+    }
+    const parsed = JSON.parse(res.stdout) as {
+      result?: Array<{ name?: string; max?: number; remaining?: number }>;
+    };
+    if (!Array.isArray(parsed.result)) {
+      return { ok: true, warnings: [], critical: [], limits: [] };
+    }
+    const rawLimits = parsed.result
+      .filter(
+        (entry): entry is { name: string; max: number; remaining: number } =>
+          typeof entry?.name === 'string' && typeof entry?.max === 'number' && typeof entry?.remaining === 'number'
+      );
+    return evaluateOrgHealthLimits(rawLimits);
+  } catch {
+    return { ok: true, warnings: [], critical: [], limits: [] };
+  }
+}
+
 /**
  * Returns true if the org metadata or identifier indicates a Production / Dev Hub org.
  * Production deployments are strictly prohibited by the harness.

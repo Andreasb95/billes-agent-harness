@@ -4,12 +4,14 @@ import * as path from 'node:path';
 import { z } from 'zod';
 import { SfCliOperation } from '../config/agentPolicies';
 import { ToolDefinition } from '../core/hostAdapter';
+import { getSpecsDir } from '../core/specStore';
 import { execSf, execSfDeploy, toSchemaJson } from '../utils/processRunner';
 import { loadSfdxProjectInfo, resolveSourceDirsOrManifestArgs } from '../utils/sfdxProject';
 import { wrapUntrustedExternalContent } from '../utils/untrustedContent';
 import {
   ORG_ALIAS_REGEX,
   assertNotProductionOrg,
+  fetchOrgLimits,
   isProductionOrg,
 } from './sfOrgUtils';
 import {
@@ -28,9 +30,13 @@ export {
   createEphemeralScratchOrg,
   createSfOrgListTool,
   deleteEphemeralScratchOrg,
+  evaluateOrgHealthLimits,
+  fetchOrgLimits,
   isProductionOrg,
   listAuthenticatedOrgs,
+  type OrgHealthAssessment,
   type SfOrgInfo,
+  type SfOrgLimit,
 } from './sfOrgUtils';
 export {
   compressApexTestResult,
@@ -62,6 +68,7 @@ const SfCliInputSchema = z.object({
     'validate_with_tests',
     'run_apex_tests',
     'run_agent_tests',
+    'org_limits',
   ]),
   targetOrg: z.string().regex(ORG_ALIAS_REGEX).optional(),
   sourceDir: z.string().optional(),
@@ -409,23 +416,48 @@ export async function describeSObjectWithCache(
   return formatSObjectDescribeResult(parsed, sobject, opts);
 }
 
+function sanitizeDestructiveManifestPath(workspaceRoot: string, manifestPath: string): string {
+  const trimmed = manifestPath.trim();
+  if (!trimmed || trimmed.includes('..')) {
+    throw new Error(`Invalid destructiveManifestPath "${manifestPath}": path traversal is not allowed.`);
+  }
+  if (path.isAbsolute(trimmed)) {
+    const resolved = path.resolve(trimmed);
+    const resolvedRoot = path.resolve(workspaceRoot);
+    const resolvedSpecsDir = path.resolve(getSpecsDir(workspaceRoot));
+    const inWorkspace = resolved === resolvedRoot || resolved.startsWith(resolvedRoot + path.sep);
+    const inSpecsDir = resolved === resolvedSpecsDir || resolved.startsWith(resolvedSpecsDir + path.sep);
+    if (!inWorkspace && !inSpecsDir) {
+      throw new Error(`destructiveManifestPath "${manifestPath}" escapes workspace and handoff storage.`);
+    }
+    return resolved;
+  }
+  return sanitizeRelativeSourceDir(workspaceRoot, trimmed);
+}
+
 export function createSfCliTool(
   workspaceRoot: string,
-  allowedOperations: SfCliOperation[],
+  allowedOperations: Array<SfCliOperation | 'org_limits'>,
   options?: SfCliToolOptions
 ): ToolDefinition {
-  const allowedSet = new Set(allowedOperations);
+  const allowedSet = new Set<string>(allowedOperations);
   const describeCache = new Map<string, RawSObjectDescribePayload>();
+  const effectiveOperations =
+    allowedOperations.length > 0 && !allowedSet.has('org_limits')
+      ? [...allowedOperations, 'org_limits']
+      : allowedOperations;
 
   return {
     name: 'sf_cli',
-    description: `Execute permitted Salesforce CLI operations (${allowedOperations.join(', ')}) without performing actual deployments. Retrieve and validation operations are strictly scoped to specific files/components (broad "force-app" root retrieves are blocked; omit sourceDir/sourceDirs to target scoped worked-on files).`,
+    description: `Execute permitted Salesforce CLI operations (${effectiveOperations.join(', ')}) without performing actual deployments. Retrieve and validation operations are strictly scoped to specific files/components (broad "force-app" root retrieves are blocked; omit sourceDir/sourceDirs to target scoped worked-on files).`,
     inputSchema: toSchemaJson(SfCliInputSchema),
     execute: async (rawArgs) => {
       const args = SfCliInputSchema.parse(rawArgs);
-      if (!allowedSet.has(args.operation)) {
+      const isPermitted =
+        allowedSet.has(args.operation) || (args.operation === 'org_limits' && allowedOperations.length > 0);
+      if (!isPermitted) {
         throw new Error(
-          `OPERATION DENIED: "${args.operation}" is not permitted for this role. Allowed: ${allowedOperations.join(', ')}`
+          `OPERATION DENIED: "${args.operation}" is not permitted for this role. Allowed: ${effectiveOperations.join(', ')}`
         );
       }
 
@@ -695,6 +727,31 @@ export function createSfCliTool(
           const res = await execSf(cliArgs, workspaceRoot, 240_000);
           return parseJsonOrText(res.stdout, res.stderr, res.exitCode);
         }
+
+        case 'org_limits': {
+          const health = await fetchOrgLimits(targetOrg, workspaceRoot);
+          const keyLimitNames = new Set([
+            'DailyApiRequests',
+            'DataStorageMB',
+            'FileStorageMB',
+            'DailyAsyncApexExecutions',
+            'DailyBulkApiRequests',
+          ]);
+          const keyLimits = health.limits.filter((l) => keyLimitNames.has(l.name));
+          const topUsedLimits = [...health.limits]
+            .filter((l) => !keyLimitNames.has(l.name) && l.max > 0 && l.usedPct > 0)
+            .sort((a, b) => b.usedPct - a.usedPct)
+            .slice(0, 10);
+          return {
+            targetOrg,
+            ok: health.ok,
+            critical: health.critical,
+            warnings: health.warnings,
+            keyLimits,
+            topUsedLimits,
+            totalLimitsChecked: health.limits.length,
+          };
+        }
       }
     },
   };
@@ -759,7 +816,7 @@ export function createSfDeployTool(
             'DESTRUCTIVE DEPLOY BLOCKED: destructiveManifestPath requires explicit human approval (allowDestructiveChanges).'
           );
         }
-        const safeManifest = sanitizeRelativeSourceDir(workspaceRoot, args.destructiveManifestPath);
+        const safeManifest = sanitizeDestructiveManifestPath(workspaceRoot, args.destructiveManifestPath);
         cliArgs.push('--post-destructive-changes', safeManifest);
       }
 

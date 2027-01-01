@@ -14,6 +14,7 @@ import {
 } from '../../tools/gitTools';
 import {
   createEphemeralScratchOrg,
+  fetchOrgLimits,
   isProductionOrg,
   listAuthenticatedOrgs,
 } from '../../tools/sfCliTool';
@@ -349,6 +350,26 @@ export async function runBranchAndSandboxSyncStage(
     }
   } else if (sfEnabled) {
     adapter.streamText('\n### 3. Offline Mode\nNo Salesforce org selected; skipping shared sandbox retrieve and CLI validation.\n');
+  }
+
+  if (sfEnabled && devOrg) {
+    adapter.reportProgress(`Checking org health & governor/storage limits for "${devOrg}"...`);
+    const orgHealth = await fetchOrgLimits(devOrg, adapter.workspaceRoot).catch(() => ({
+      ok: true,
+      warnings: [] as string[],
+      critical: [] as string[],
+      limits: [],
+    }));
+    if (orgHealth.critical.length > 0 || orgHealth.warnings.length > 0) {
+      const lines: string[] = [`\n> [!WARNING]\n> **Org Health & Limits Pre-Check (${devOrg}):**`];
+      for (const c of orgHealth.critical) {
+        lines.push(`> - **CRITICAL:** ${c}`);
+      }
+      for (const w of orgHealth.warnings) {
+        lines.push(`> - **WARNING:** ${w}`);
+      }
+      adapter.streamText(`${lines.join('\n')}\n`);
+    }
   }
 
   if (!resumedPastBranchSync) {

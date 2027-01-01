@@ -76,6 +76,7 @@
     "watch": "node esbuild.config.mjs --watch",
     "typecheck": "tsc --noEmit",
     "test": "node esbuild.config.mjs && esbuild test/*.test.ts test/self-healing/*.test.ts test/autonomy/*.test.ts --bundle --platform=node --target=node26 --format=cjs --outdir=dist/tests --outbase=test --out-extension:.js=.cjs && node --test dist/tests/*.test.cjs dist/tests/self-healing/*.test.cjs dist/tests/autonomy/*.test.cjs",
+    "test:rust": "cargo test --manifest-path crates/billes-harness-adapter/Cargo.toml",
     "sync:skills": "node scripts/sync-sf-skills.mjs",
     "vscode:prepublish": "npm run build:prod",
     "package:vsix": "npx @vscode/vsce package --no-dependencies",

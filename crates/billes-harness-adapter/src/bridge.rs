@@ -12,9 +12,14 @@ use serde_json::{json, Value};
 use thiserror::Error;
 
 use crate::protocol::{
-    BridgeCommand, BridgeEvent, EvalReplayParams, EvalRunParams, EvalScenarioMeta,
-    FactoryEnqueueParams, FactoryJob, FactoryJobAction, FactoryWorkerStatus, GateResponse,
-    MonitoringSnapshot, SelfHealingParams, SelfHealingResult, SpecSummary, StartRunParams,
+    BlastRadiusParams, BlastRadiusReport, BridgeCommand, BridgeEvent, ChatCommandsResponse,
+    ChatMessage, ChatRequestParams, ChatResponse, EvalReplayParams, EvalRunParams,
+    EvalScenarioMeta, FactoryEnqueueParams, FactoryInboxSaveParams, FactoryJob, FactoryJobAction,
+    FactoryWorkerStatus, GateResponse, McpServerConfig, McpServerTestParams, McpTestResult,
+    MonitoringSnapshot, QuarantineRecord, ReleaseQuarantineParams, ReleaseQuarantineResult,
+    RollbackExecuteParams, RollbackExecuteResult, RollbackSnapshotManifest, RoutingDecision,
+    RoutingSimulateParams, SandboxConflictParams, SandboxConflictResult, SelfHealingParams,
+    SelfHealingResult, SpecSummary, StartRunParams, StepCheckpoint,
 };
 
 #[derive(Debug, Error)]
@@ -46,7 +51,10 @@ pub struct BridgeConfig {
 }
 
 impl BridgeConfig {
-    pub fn for_node_cli(cli_js_path: impl Into<PathBuf>, workspace_root: impl Into<PathBuf>) -> Self {
+    pub fn for_node_cli(
+        cli_js_path: impl Into<PathBuf>,
+        workspace_root: impl Into<PathBuf>,
+    ) -> Self {
         Self {
             program: "node".to_string(),
             base_args: vec![cli_js_path.into().to_string_lossy().into_owned()],
@@ -149,7 +157,10 @@ impl HarnessBridge {
 
     /// Takes ownership of the event receiver channel (can be called once).
     pub fn take_event_receiver(&self) -> Option<mpsc::Receiver<BridgeEvent>> {
-        self.events_rx.lock().ok().and_then(|mut guard| guard.take())
+        self.events_rx
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
     }
 
     fn next_request_id(&self) -> String {
@@ -332,7 +343,10 @@ impl HarnessBridge {
     pub fn delete_spec(&self, spec_id: &str, timeout: Duration) -> Result<bool, BridgeError> {
         let endpoint = format!("/api/spec?id={}", encode_query_component(spec_id));
         let payload: Value = self.api_json("DELETE", &endpoint, None, timeout)?;
-        Ok(payload.get("deleted").and_then(|v| v.as_bool()).unwrap_or(false))
+        Ok(payload
+            .get("deleted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false))
     }
 
     /// Lists all factory queue jobs along with current worker pool status.
@@ -361,7 +375,8 @@ impl HarnessBridge {
             job: FactoryJob,
         }
         let body = serde_json::to_value(params)?;
-        let env: EnqueueEnvelope = self.api_json("POST", "/api/factory/jobs", Some(body), timeout)?;
+        let env: EnqueueEnvelope =
+            self.api_json("POST", "/api/factory/jobs", Some(body), timeout)?;
         Ok(env.job)
     }
 
@@ -369,12 +384,26 @@ impl HarnessBridge {
     pub fn ingest_factory_inbox(
         &self,
         dev_org: Option<&str>,
+        auto_start: Option<bool>,
+        max_workers: Option<u32>,
         timeout: Duration,
     ) -> Result<Value, BridgeError> {
         let body = json!({
             "devOrg": dev_org,
+            "autoStart": auto_start,
+            "maxWorkers": max_workers,
         });
         self.api_json("POST", "/api/factory/jobs/ingest", Some(body), timeout)
+    }
+
+    /// Saves a spec or markdown document into the factory inbox directory.
+    pub fn save_factory_inbox(
+        &self,
+        params: &FactoryInboxSaveParams,
+        timeout: Duration,
+    ) -> Result<Value, BridgeError> {
+        let body = serde_json::to_value(params)?;
+        self.api_json("POST", "/api/factory/inbox/save", Some(body), timeout)
     }
 
     /// Performs a lifecycle action (`retry`, `cancel`, `delete`) on a factory job.
@@ -399,8 +428,15 @@ impl HarnessBridge {
     }
 
     /// Reads the log tail/content for a factory job.
-    pub fn get_factory_job_log(&self, job_id: &str, timeout: Duration) -> Result<String, BridgeError> {
-        let endpoint = format!("/api/factory/jobs/log?id={}", encode_query_component(job_id));
+    pub fn get_factory_job_log(
+        &self,
+        job_id: &str,
+        timeout: Duration,
+    ) -> Result<String, BridgeError> {
+        let endpoint = format!(
+            "/api/factory/jobs/log?id={}",
+            encode_query_component(job_id)
+        );
         let payload: Value = self.api_json("GET", &endpoint, None, timeout)?;
         Ok(payload
             .get("log")
@@ -409,11 +445,25 @@ impl HarnessBridge {
             .to_string())
     }
 
+    /// Fetches full detail for a factory job (`{ job, spec, log }`).
+    pub fn get_factory_job_detail(
+        &self,
+        job_id: &str,
+        timeout: Duration,
+    ) -> Result<Value, BridgeError> {
+        let endpoint = format!(
+            "/api/factory/jobs/detail?id={}",
+            encode_query_component(job_id)
+        );
+        self.api_json("GET", &endpoint, None, timeout)
+    }
+
     /// Starts (or ensures running) the autonomous FactoryWorkerPool for the active workspace.
     pub fn start_factory_worker(
         &self,
         concurrency: Option<usize>,
         dev_org: Option<&str>,
+        auto_scale: Option<bool>,
         timeout: Duration,
     ) -> Result<FactoryWorkerStatus, BridgeError> {
         #[derive(serde::Deserialize)]
@@ -424,6 +474,7 @@ impl HarnessBridge {
             "action": "start",
             "concurrency": concurrency,
             "devOrg": dev_org,
+            "autoScale": auto_scale,
         });
         let env: WorkerEnvelope =
             self.api_json("POST", "/api/factory/worker", Some(body), timeout)?;
@@ -431,7 +482,10 @@ impl HarnessBridge {
     }
 
     /// Stops the active FactoryWorkerPool gracefully.
-    pub fn stop_factory_worker(&self, timeout: Duration) -> Result<FactoryWorkerStatus, BridgeError> {
+    pub fn stop_factory_worker(
+        &self,
+        timeout: Duration,
+    ) -> Result<FactoryWorkerStatus, BridgeError> {
         #[derive(serde::Deserialize)]
         struct WorkerEnvelope {
             worker: FactoryWorkerStatus,
@@ -516,6 +570,482 @@ impl HarnessBridge {
             "rejectionNote": rejection_note,
         });
         self.api_json("PATCH", "/api/improvements", Some(body), timeout)
+    }
+
+    /// Triggers post-run improvement evaluation for a completed run ID.
+    pub fn evaluate_run_improvements(
+        &self,
+        run_id: &str,
+        timeout: Duration,
+    ) -> Result<Value, BridgeError> {
+        self.api_json(
+            "POST",
+            "/api/improvements/evaluate",
+            Some(json!({ "runId": run_id })),
+            timeout,
+        )
+    }
+
+    /// Runs the eval-gate verification for a skill improvement proposal.
+    pub fn run_improvement_eval_gate(
+        &self,
+        id: &str,
+        scenario_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Value, BridgeError> {
+        self.api_json(
+            "POST",
+            "/api/improvements/eval-gate",
+            Some(json!({ "id": id, "scenarioId": scenario_id })),
+            timeout,
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // General AI Chat
+    // -------------------------------------------------------------------------
+
+    /// Sends a general AI chat turn (`agent` or `ask` mode) with optional `#context` tags & files.
+    pub fn chat(
+        &self,
+        params: &ChatRequestParams,
+        timeout: Duration,
+    ) -> Result<ChatResponse, BridgeError> {
+        let body = serde_json::to_value(params)?;
+        self.api_json("POST", "/api/chat", Some(body), timeout)
+    }
+
+    /// Summarizes and compacts a chat transcript to reclaim context window space.
+    pub fn compact_chat(
+        &self,
+        messages: &[ChatMessage],
+        model_override: Option<&str>,
+        timeout: Duration,
+    ) -> Result<String, BridgeError> {
+        #[derive(serde::Deserialize)]
+        struct CompactEnvelope {
+            #[serde(default)]
+            summary: String,
+        }
+        let body = json!({
+            "messages": messages,
+            "modelOverride": model_override,
+        });
+        let env: CompactEnvelope =
+            self.api_json("POST", "/api/chat/compact", Some(body), timeout)?;
+        Ok(env.summary)
+    }
+
+    /// Lists available chat slash commands (core, provider-specific, and discovered skills).
+    pub fn list_chat_commands(
+        &self,
+        provider: Option<&str>,
+        timeout: Duration,
+    ) -> Result<ChatCommandsResponse, BridgeError> {
+        let endpoint = match provider {
+            Some(p) if !p.is_empty() => {
+                format!("/api/chat/commands?provider={}", encode_query_component(p))
+            }
+            _ => "/api/chat/commands".to_string(),
+        };
+        self.api_json("GET", &endpoint, None, timeout)
+    }
+
+    /// Searches workspace files for `#file` chat mentions.
+    pub fn search_chat_files(
+        &self,
+        query: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Vec<String>, BridgeError> {
+        #[derive(serde::Deserialize)]
+        struct FilesEnvelope {
+            #[serde(default)]
+            files: Vec<String>,
+        }
+        let endpoint = match query {
+            Some(q) if !q.is_empty() => format!("/api/chat/files?q={}", encode_query_component(q)),
+            _ => "/api/chat/files".to_string(),
+        };
+        let env: FilesEnvelope = self.api_json("GET", &endpoint, None, timeout)?;
+        Ok(env.files)
+    }
+
+    // -------------------------------------------------------------------------
+    // Workspace Context, Orgs, Skills, Agents, Flows & Git
+    // -------------------------------------------------------------------------
+
+    /// Fetches the full workspace context payload (orgs, branches, specs, config, skills, policies).
+    pub fn get_context(&self, timeout: Duration) -> Result<Value, BridgeError> {
+        self.api_json("GET", "/api/context", None, timeout)
+    }
+
+    /// Lists authenticated Salesforce orgs (optionally forcing a live refresh).
+    pub fn list_orgs(&self, refresh: bool, timeout: Duration) -> Result<Value, BridgeError> {
+        let endpoint = if refresh {
+            "/api/orgs?refresh=true"
+        } else {
+            "/api/orgs"
+        };
+        self.api_json("GET", endpoint, None, timeout)
+    }
+
+    /// Fetches Salesforce governor/API limits for a target org alias or username.
+    pub fn get_org_limits(
+        &self,
+        target_org: &str,
+        timeout: Duration,
+    ) -> Result<Value, BridgeError> {
+        let endpoint = format!(
+            "/api/orgs/limits?targetOrg={}",
+            encode_query_component(target_org)
+        );
+        self.api_json("GET", &endpoint, None, timeout)
+    }
+
+    /// Lists discovered workspace and bundled skills.
+    pub fn list_skills(&self, timeout: Duration) -> Result<Value, BridgeError> {
+        self.api_json("GET", "/api/skills", None, timeout)
+    }
+
+    /// Reads a skill's `SKILL.md` (or a named resource file within that skill).
+    pub fn get_skill_content(
+        &self,
+        name: &str,
+        file: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Value, BridgeError> {
+        let endpoint = match file {
+            Some(f) if !f.is_empty() => format!(
+                "/api/skills/content?name={}&file={}",
+                encode_query_component(name),
+                encode_query_component(f)
+            ),
+            _ => format!("/api/skills/content?name={}", encode_query_component(name)),
+        };
+        self.api_json("GET", &endpoint, None, timeout)
+    }
+
+    /// Lists agent role policies (required skills, allowed tools, SF operations, tiers).
+    pub fn list_agent_policies(&self, timeout: Duration) -> Result<Value, BridgeError> {
+        self.api_json("GET", "/api/agents", None, timeout)
+    }
+
+    /// Lists built-in and workspace workflow definitions.
+    pub fn list_flows(
+        &self,
+        include_hidden: bool,
+        timeout: Duration,
+    ) -> Result<Value, BridgeError> {
+        let endpoint = if include_hidden {
+            "/api/flows?includeHidden=true"
+        } else {
+            "/api/flows"
+        };
+        self.api_json("GET", endpoint, None, timeout)
+    }
+
+    /// Lists Git branches in the active workspace.
+    pub fn list_git_branches(&self, timeout: Duration) -> Result<Value, BridgeError> {
+        self.api_json("GET", "/api/git/branches", None, timeout)
+    }
+
+    /// Lists active Git worktrees for the workspace repository.
+    pub fn list_git_worktrees(&self, timeout: Duration) -> Result<Value, BridgeError> {
+        self.api_json("GET", "/api/git/worktrees", None, timeout)
+    }
+
+    /// Removes a Git worktree at `path`.
+    pub fn remove_git_worktree(&self, path: &str, timeout: Duration) -> Result<Value, BridgeError> {
+        let endpoint = format!("/api/git/worktrees?path={}", encode_query_component(path));
+        self.api_json("DELETE", &endpoint, Some(json!({ "path": path })), timeout)
+    }
+
+    // -------------------------------------------------------------------------
+    // Salesforce Enterprise Safety & Analysis
+    // -------------------------------------------------------------------------
+
+    /// Computes a static + Tooling API blast-radius impact report for modified files.
+    pub fn analyze_blast_radius(
+        &self,
+        params: &BlastRadiusParams,
+        timeout: Duration,
+    ) -> Result<BlastRadiusReport, BridgeError> {
+        let body = serde_json::to_value(params)?;
+        self.api_json("POST", "/api/blast-radius", Some(body), timeout)
+    }
+
+    /// Lists persisted step checkpoints for a spec session.
+    pub fn list_checkpoints(
+        &self,
+        spec_id: &str,
+        timeout: Duration,
+    ) -> Result<Vec<StepCheckpoint>, BridgeError> {
+        #[derive(serde::Deserialize)]
+        struct CheckpointsEnvelope {
+            #[serde(default)]
+            checkpoints: Vec<StepCheckpoint>,
+        }
+        let endpoint = format!(
+            "/api/checkpoints?specId={}",
+            encode_query_component(spec_id)
+        );
+        let env: CheckpointsEnvelope = self.api_json("GET", &endpoint, None, timeout)?;
+        Ok(env.checkpoints)
+    }
+
+    /// Lists saved pre-deploy rollback snapshot manifests.
+    pub fn list_rollback_snapshots(
+        &self,
+        timeout: Duration,
+    ) -> Result<Vec<RollbackSnapshotManifest>, BridgeError> {
+        #[derive(serde::Deserialize)]
+        struct RollbackEnvelope {
+            #[serde(default)]
+            snapshots: Vec<RollbackSnapshotManifest>,
+        }
+        let env: RollbackEnvelope = self.api_json("GET", "/api/rollback", None, timeout)?;
+        Ok(env.snapshots)
+    }
+
+    /// Executes (or dry-runs) a reverse-deploy rollback from a saved snapshot.
+    pub fn execute_rollback(
+        &self,
+        params: &RollbackExecuteParams,
+        timeout: Duration,
+    ) -> Result<RollbackExecuteResult, BridgeError> {
+        let body = serde_json::to_value(params)?;
+        self.api_json("POST", "/api/rollback", Some(body), timeout)
+    }
+
+    /// Checks a shared sandbox org for conflicting remote edits since initial sync.
+    pub fn check_sandbox_conflicts(
+        &self,
+        params: &SandboxConflictParams,
+        timeout: Duration,
+    ) -> Result<SandboxConflictResult, BridgeError> {
+        let body = serde_json::to_value(params)?;
+        self.api_json("POST", "/api/sandbox/conflicts", Some(body), timeout)
+    }
+
+    // -------------------------------------------------------------------------
+    // Quarantine Overrides
+    // -------------------------------------------------------------------------
+
+    /// Lists quarantined file writes awaiting review (`discard`, `patch`, or `force`).
+    pub fn list_quarantine(&self, timeout: Duration) -> Result<Vec<QuarantineRecord>, BridgeError> {
+        #[derive(serde::Deserialize)]
+        struct QuarantineEnvelope {
+            #[serde(default, alias = "quarantine", alias = "items")]
+            records: Vec<QuarantineRecord>,
+        }
+        let env: QuarantineEnvelope = self.api_json("GET", "/api/quarantine", None, timeout)?;
+        Ok(env.records)
+    }
+
+    /// Releases a quarantined file write via `discard`, `patch`, or `force`.
+    pub fn release_quarantine(
+        &self,
+        params: &ReleaseQuarantineParams,
+        timeout: Duration,
+    ) -> Result<ReleaseQuarantineResult, BridgeError> {
+        let body = serde_json::to_value(params)?;
+        self.api_json("POST", "/api/quarantine/release", Some(body), timeout)
+    }
+
+    // -------------------------------------------------------------------------
+    // Settings, Sandbox, 1Password & Models
+    // -------------------------------------------------------------------------
+
+    /// Persists harness configuration and optional active model override.
+    pub fn save_config(
+        &self,
+        config: &Value,
+        model_override: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Value, BridgeError> {
+        let body = json!({
+            "config": config,
+            "modelOverride": model_override,
+        });
+        self.api_json("POST", "/api/config", Some(body), timeout)
+    }
+
+    /// Lists available models for the configured or requested provider.
+    pub fn list_models(
+        &self,
+        provider: Option<&str>,
+        live: bool,
+        timeout: Duration,
+    ) -> Result<Value, BridgeError> {
+        let mut query_parts = Vec::new();
+        if let Some(p) = provider {
+            if !p.is_empty() {
+                query_parts.push(format!("provider={}", encode_query_component(p)));
+            }
+        }
+        if live {
+            query_parts.push("live=true".to_string());
+        }
+        let endpoint = if query_parts.is_empty() {
+            "/api/models".to_string()
+        } else {
+            format!("/api/models?{}", query_parts.join("&"))
+        };
+        self.api_json("GET", &endpoint, None, timeout)
+    }
+
+    /// Checks whether Docker is installed and reachable for sandboxed execution.
+    pub fn check_docker(&self, timeout: Duration) -> Result<Value, BridgeError> {
+        self.api_json("GET", "/api/sandbox/docker-check", None, timeout)
+    }
+
+    /// Updates the sandbox network allowlist (`allowedHosts`).
+    pub fn save_allowed_hosts(
+        &self,
+        allowed_hosts: &[String],
+        timeout: Duration,
+    ) -> Result<Value, BridgeError> {
+        self.api_json(
+            "POST",
+            "/api/sandbox/allowed-hosts",
+            Some(json!({ "allowedHosts": allowed_hosts })),
+            timeout,
+        )
+    }
+
+    /// Updates the sandbox read-write path allowlist (`readwritePaths`).
+    pub fn save_write_paths(
+        &self,
+        readwrite_paths: &[String],
+        timeout: Duration,
+    ) -> Result<Value, BridgeError> {
+        self.api_json(
+            "POST",
+            "/api/sandbox/write-paths",
+            Some(json!({ "readwritePaths": readwrite_paths })),
+            timeout,
+        )
+    }
+
+    /// Checks 1Password CLI availability and sign-in status.
+    pub fn get_onepassword_status(&self, timeout: Duration) -> Result<Value, BridgeError> {
+        self.api_json("GET", "/api/onepassword/status", None, timeout)
+    }
+
+    /// Tests resolving a `op://...` 1Password secret reference.
+    pub fn test_onepassword_ref(
+        &self,
+        reference: &str,
+        account: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Value, BridgeError> {
+        self.api_json(
+            "POST",
+            "/api/onepassword/test",
+            Some(json!({ "ref": reference, "account": account })),
+            timeout,
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // Model Routing
+    // -------------------------------------------------------------------------
+
+    /// Fetches the active model routing configuration and available model metadata.
+    pub fn get_routing_config(&self, live: bool, timeout: Duration) -> Result<Value, BridgeError> {
+        let endpoint = format!("/api/routing/config?live={live}");
+        self.api_json("GET", &endpoint, None, timeout)
+    }
+
+    /// Validates and saves a model routing configuration.
+    pub fn save_routing_config(
+        &self,
+        config: &Value,
+        timeout: Duration,
+    ) -> Result<Value, BridgeError> {
+        self.api_json(
+            "PUT",
+            "/api/routing/config",
+            Some(json!({ "config": config })),
+            timeout,
+        )
+    }
+
+    /// Simulates a deterministic model routing decision for a given role/context.
+    pub fn simulate_routing(
+        &self,
+        params: &RoutingSimulateParams,
+        timeout: Duration,
+    ) -> Result<RoutingDecision, BridgeError> {
+        #[derive(serde::Deserialize)]
+        struct DecisionEnvelope {
+            decision: RoutingDecision,
+        }
+        let body = serde_json::to_value(params)?;
+        let env: DecisionEnvelope =
+            self.api_json("POST", "/api/routing/simulate", Some(body), timeout)?;
+        Ok(env.decision)
+    }
+
+    // -------------------------------------------------------------------------
+    // MCP Servers
+    // -------------------------------------------------------------------------
+
+    /// Lists configured outbound MCP servers from `.mcp.json` and `.vscode/mcp.json`.
+    pub fn list_mcp_servers(&self, timeout: Duration) -> Result<Vec<McpServerConfig>, BridgeError> {
+        #[derive(serde::Deserialize)]
+        struct McpEnvelope {
+            #[serde(default)]
+            servers: Vec<McpServerConfig>,
+        }
+        let env: McpEnvelope = self.api_json("GET", "/api/mcp", None, timeout)?;
+        Ok(env.servers)
+    }
+
+    /// Adds or updates an outbound MCP server configuration.
+    pub fn upsert_mcp_server(
+        &self,
+        server: &McpServerConfig,
+        timeout: Duration,
+    ) -> Result<Vec<McpServerConfig>, BridgeError> {
+        #[derive(serde::Deserialize)]
+        struct McpEnvelope {
+            #[serde(default)]
+            servers: Vec<McpServerConfig>,
+        }
+        let body = serde_json::to_value(server)?;
+        let env: McpEnvelope = self.api_json("PUT", "/api/mcp", Some(body), timeout)?;
+        Ok(env.servers)
+    }
+
+    /// Deletes a configured MCP server by name.
+    pub fn delete_mcp_server(&self, name: &str, timeout: Duration) -> Result<Value, BridgeError> {
+        let endpoint = format!("/api/mcp?name={}", encode_query_component(name));
+        self.api_json("DELETE", &endpoint, None, timeout)
+    }
+
+    /// Tests connecting to an MCP server (by saved name or inline config) and lists its tools.
+    pub fn test_mcp_server(
+        &self,
+        params: &McpServerTestParams,
+        timeout: Duration,
+    ) -> Result<McpTestResult, BridgeError> {
+        let body = serde_json::to_value(params)?;
+        self.api_json("POST", "/api/mcp/test", Some(body), timeout)
+    }
+
+    // -------------------------------------------------------------------------
+    // Self-Update
+    // -------------------------------------------------------------------------
+
+    /// Checks GitHub Releases for a newer harness version.
+    pub fn check_update(&self, timeout: Duration) -> Result<Value, BridgeError> {
+        self.api_json("GET", "/api/update/check", None, timeout)
+    }
+
+    /// Applies an available GitHub Release self-update.
+    pub fn apply_update(&self, timeout: Duration) -> Result<Value, BridgeError> {
+        self.api_json("POST", "/api/update/apply", Some(json!({})), timeout)
     }
 
     pub fn shutdown(&self) -> Result<(), BridgeError> {

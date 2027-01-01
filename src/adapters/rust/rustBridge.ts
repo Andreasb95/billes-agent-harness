@@ -1,9 +1,19 @@
-﻿import * as path from 'node:path';
+﻿import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
 import * as readline from 'node:readline';
 import { loadHarnessConfig } from '../../config/schemas/qualityConfig';
 import { createUnifiedLlmProvider, resolveProviderName } from '../../providers/providerFactory';
 import { hydrateOnePasswordSecrets } from '../../utils/onePassword';
-import { AttachedContextFile, normalizeAgentRole, normalizeFlowMode } from '../../core/specStore';
+import { ChatMessage, CompletionMeta, IdeHostAdapter, ToolDefinition } from '../../core/hostAdapter';
+import { HarnessLifecycleEmitter, QuarantineTriggeredPayload } from '../../core/lifecycleEvents';
+import { QuarantineStore } from '../../core/quarantineStore';
+import {
+  RecordedCompletion,
+  RecordedFileEdit,
+  RecordedFileWrite,
+  RunRecording,
+} from '../../core/runRecorder';
+import { AttachedContextFile, getSpecsDir, normalizeAgentRole, normalizeFlowMode } from '../../core/specStore';
 import { ActiveRunSummary, dispatchSharedHarnessApi, stopFactoryWorker } from '../shared/harnessApiDispatcher';
 import { createRunTelemetryWiring, launchCoordinatedRun } from '../shared/runSessionCoordinator';
 import { UiEvent } from '../ui/uiEvents';
@@ -39,6 +49,8 @@ export type BridgeCommand =
       useHostFs?: boolean;
       /** Run allowlisted workspace commands in the IDE terminal, asking permission first. */
       useHostTerminal?: boolean;
+      /** Record LLM completions and file edits to `.harness/recordings/` for offline eval replay. */
+      recordRun?: boolean;
     }
   | { type: 'cancel_run'; requestId?: string }
   | { type: 'respond_gate'; requestId?: string; gateId: string; value: unknown }
@@ -53,6 +65,10 @@ export type BridgeCommand =
   | { type: 'host_response'; requestId: string; ok: boolean; result?: unknown; error?: string }
   | { type: 'shutdown'; requestId?: string };
 
+export type QuarantineTriggeredBridgeEvent = { type: 'quarantine_triggered' } & QuarantineTriggeredPayload;
+
+export type HealProgressBridgeEvent = { type: 'heal_progress'; message: string };
+
 export type BridgeOutboundMessage =
   | { type: 'bridge_ready'; protocolVersion: string; workspaceRoot: string }
   | { type: 'pong'; requestId?: string; timestamp: string }
@@ -60,6 +76,8 @@ export type BridgeOutboundMessage =
   | { type: 'api_response'; requestId: string; status: number; body: Record<string, unknown> }
   | { type: 'bridge_error'; requestId?: string; message: string }
   | HostRequestFrame
+  | QuarantineTriggeredBridgeEvent
+  | HealProgressBridgeEvent
   | UiEvent;
 
 export interface RustBridgeOptions {
@@ -88,6 +106,135 @@ function parseAttachedFiles(raw: unknown): AttachedContextFile[] {
         Boolean(f && typeof f === 'object' && typeof (f as any).name === 'string' && typeof (f as any).content === 'string')
     )
     .map((f) => ({ name: f.name, content: f.content }));
+}
+
+/**
+ * Updates an `ActiveRunSummary` snapshot from a streamed UI / telemetry event.
+ * Supports both canonical `workflow_usage.usage` and legacy `workflow_usage.summary`.
+ */
+export function applyUiEventToActiveRunSummary(
+  runSummary: ActiveRunSummary,
+  ev: UiEvent | Record<string, unknown>
+): void {
+  const eventRecord = ev as unknown as Record<string, unknown>;
+  const type = typeof eventRecord.type === 'string' ? eventRecord.type : '';
+  runSummary.updatedAt = new Date().toISOString();
+
+  if (type === 'run_started') {
+    if (typeof eventRecord.flowMode === 'string') {
+      runSummary.flowMode = eventRecord.flowMode;
+    }
+  } else if (type === 'spec_loaded' || type === 'spec_updated') {
+    const spec = (eventRecord.spec ?? {}) as Record<string, unknown>;
+    if (typeof spec.id === 'string') runSummary.specId = spec.id;
+    if (typeof spec.featureTitle === 'string') runSummary.featureTitle = spec.featureTitle;
+    if (typeof spec.currentStage === 'string') runSummary.currentStage = spec.currentStage;
+  } else if (type === 'status') {
+    if (typeof eventRecord.message === 'string') runSummary.statusMessage = eventRecord.message;
+    if (typeof eventRecord.stageIndex === 'number') runSummary.stageIndex = eventRecord.stageIndex;
+  } else if (type === 'workflow_usage') {
+    runSummary.usageSummary = (eventRecord.usage ?? eventRecord.summary ?? undefined) as
+      | Record<string, unknown>
+      | undefined;
+  } else if (type === 'package_status') {
+    const pkgId = typeof eventRecord.packageId === 'string' ? eventRecord.packageId : '';
+    const pkgStatus = typeof eventRecord.status === 'string' ? eventRecord.status : '';
+    if (pkgId && pkgStatus) {
+      runSummary.packageStatuses = {
+        ...(runSummary.packageStatuses ?? {}),
+        [pkgId]: pkgStatus,
+      };
+    }
+  }
+}
+
+function createRecordingCompletionDriver(
+  baseDriver: ReturnType<typeof createUnifiedLlmProvider>,
+  workspaceRoot: string,
+  featureRequest: string
+): {
+  driver: (
+    messages: ChatMessage[],
+    tools: ToolDefinition[],
+    tier: 'fast' | 'standard' | 'reasoning',
+    meta?: CompletionMeta
+  ) => Promise<string>;
+  save: () => Promise<string | undefined>;
+} {
+  const completions: RecordedCompletion[] = [];
+  const startedAt = new Date().toISOString();
+
+  const driver = async (
+    messages: ChatMessage[],
+    tools: ToolDefinition[],
+    tier: 'fast' | 'standard' | 'reasoning',
+    meta?: CompletionMeta
+  ): Promise<string> => {
+    const writes: RecordedFileWrite[] = [];
+    const edits: RecordedFileEdit[] = [];
+    const instrumentedTools = tools.map((t) => {
+      if (t.name === 'write_project_file') {
+        return {
+          ...t,
+          execute: async (args: unknown) => {
+            const res = await t.execute(args);
+            const parsed = args as { filePath?: string; content?: string } | undefined;
+            if (parsed?.filePath && typeof parsed.content === 'string') {
+              writes.push({ filePath: parsed.filePath, content: parsed.content });
+            }
+            return res;
+          },
+        };
+      }
+      if (t.name === 'edit_project_file' || t.name === 'fast_apply_file') {
+        return {
+          ...t,
+          execute: async (args: unknown) => {
+            const res = await t.execute(args);
+            const parsed = args as RecordedFileEdit | undefined;
+            if (parsed?.filePath) {
+              edits.push(parsed);
+            }
+            return res;
+          },
+        };
+      }
+      return t;
+    });
+
+    const response = await baseDriver(messages, instrumentedTools, tier, meta);
+    completions.push({
+      index: completions.length,
+      role: meta?.role ?? 'unknown',
+      ...(meta?.packageId ? { packageId: meta.packageId } : {}),
+      tier,
+      response,
+      ...(meta?.routingDecision ? { routingDecision: meta.routingDecision } : {}),
+      writes,
+      ...(edits.length > 0 ? { edits } : {}),
+    });
+    return response;
+  };
+
+  const save = async (): Promise<string | undefined> => {
+    if (completions.length === 0) {
+      return undefined;
+    }
+    const recordingsDir = path.join(getSpecsDir(workspaceRoot), 'recordings');
+    await fs.mkdir(recordingsDir, { recursive: true });
+    const stamp = startedAt.replace(/[:.]/g, '-').slice(0, 19);
+    const outPath = path.join(recordingsDir, `run-${stamp}.json`);
+    const payload: RunRecording = {
+      version: 1,
+      recordedAt: startedAt,
+      featureRequest,
+      completions: [...completions],
+    };
+    await fs.writeFile(outPath, JSON.stringify(payload, null, 2), 'utf-8');
+    return outPath;
+  };
+
+  return { driver, save };
 }
 
 /**
@@ -176,7 +323,7 @@ export function startRustBridge(options: RustBridgeOptions): RustBridgeHandle {
             modelOverride = next;
           },
           providerOverride,
-          broadcast: (ev) => emit(ev as UiEvent),
+          broadcast: (ev) => emit(ev as BridgeOutboundMessage),
           getActiveRunStatus: () => activeRun?.summary ?? null,
         });
         if (!result) {
@@ -228,20 +375,6 @@ export function startRustBridge(options: RustBridgeOptions): RustBridgeHandle {
           await hydrateOnePasswordSecrets(harnessConfig.onePassword, runWorkspace).catch(() => {});
         }
 
-        const providerName = resolveProviderName(effectiveProviderOverride, harnessConfig?.provider);
-        const { usageTracker, providerCallbacks } = createRunTelemetryWiring(harnessConfig, (ev) => emit(ev));
-        const abortController = new AbortController();
-        const completionDriver = createUnifiedLlmProvider({
-          provider: providerName,
-          modelOverride: effectiveModelOverride,
-          tierModels: harnessConfig?.models,
-          maxAgentTurns: harnessConfig?.budgets?.maxAgentTurns,
-          sandbox: harnessConfig?.sandbox,
-          workingDirectory: runWorkspace,
-          signal: abortController.signal,
-          ...providerCallbacks,
-        });
-
         const flowMode = normalizeFlowMode(cmd.flowMode);
         const agentRole = normalizeAgentRole(cmd.agentRole);
         const attachedFiles = parseAttachedFiles(cmd.attachedFiles);
@@ -258,34 +391,29 @@ export function startRustBridge(options: RustBridgeOptions): RustBridgeHandle {
           packageStatuses: {},
         };
 
-        const updateActiveRunFromEvent = (ev: UiEvent) => {
-          const eventRecord = ev as unknown as Record<string, unknown>;
-          runSummary.updatedAt = new Date().toISOString();
-          if (ev.type === 'run_started') {
-            if (typeof eventRecord.flowMode === 'string') {
-              runSummary.flowMode = eventRecord.flowMode;
-            }
-          } else if (ev.type === 'spec_loaded' || ev.type === 'spec_updated') {
-            const spec = (eventRecord.spec ?? {}) as Record<string, unknown>;
-            if (typeof spec.id === 'string') runSummary.specId = spec.id;
-            if (typeof spec.featureTitle === 'string') runSummary.featureTitle = spec.featureTitle;
-            if (typeof spec.currentStage === 'string') runSummary.currentStage = spec.currentStage;
-          } else if (ev.type === 'status') {
-            if (typeof eventRecord.message === 'string') runSummary.statusMessage = eventRecord.message;
-            if (typeof eventRecord.stageIndex === 'number') runSummary.stageIndex = eventRecord.stageIndex;
-          } else if (ev.type === 'workflow_usage') {
-            runSummary.usageSummary = (eventRecord.summary ?? undefined) as Record<string, unknown> | undefined;
-          } else if (ev.type === 'package_status') {
-            const pkgId = typeof eventRecord.packageId === 'string' ? eventRecord.packageId : '';
-            const pkgStatus = typeof eventRecord.status === 'string' ? eventRecord.status : '';
-            if (pkgId && pkgStatus) {
-              runSummary.packageStatuses = {
-                ...(runSummary.packageStatuses ?? {}),
-                [pkgId]: pkgStatus,
-              };
-            }
-          }
+        const emitWithSummary = (ev: UiEvent) => {
+          applyUiEventToActiveRunSummary(runSummary, ev);
+          emit(ev);
         };
+
+        const providerName = resolveProviderName(effectiveProviderOverride, harnessConfig?.provider);
+        const { usageTracker, providerCallbacks } = createRunTelemetryWiring(harnessConfig, emitWithSummary);
+        const abortController = new AbortController();
+        const baseCompletionDriver = createUnifiedLlmProvider({
+          provider: providerName,
+          modelOverride: effectiveModelOverride,
+          tierModels: harnessConfig?.models,
+          maxAgentTurns: harnessConfig?.budgets?.maxAgentTurns,
+          sandbox: harnessConfig?.sandbox,
+          workingDirectory: runWorkspace,
+          signal: abortController.signal,
+          ...providerCallbacks,
+        });
+
+        const recordingHandle = cmd.recordRun
+          ? createRecordingCompletionDriver(baseCompletionDriver, runWorkspace, featureRequest || `Resuming ${resumeSpecId}`)
+          : undefined;
+        const effectiveCompletionDriver = recordingHandle ? recordingHandle.driver : baseCompletionDriver;
 
         const { adapter, done } = launchCoordinatedRun(
           {
@@ -305,17 +433,23 @@ export function startRustBridge(options: RustBridgeOptions): RustBridgeHandle {
             forceSpecToPr: typeof cmd.forceSpecToPr === 'boolean' ? cmd.forceSpecToPr : undefined,
             harnessConfig,
             abortSignal: abortController.signal,
-            emitEvent: (ev) => {
-              updateActiveRunFromEvent(ev);
-              emit(ev);
-            },
-            completionDriver,
+            emitEvent: emitWithSummary,
+            completionDriver: effectiveCompletionDriver,
             onFinished: () => {
               activeRun = null;
             },
           },
           usageTracker
         );
+
+        const quarantineStore = new QuarantineStore();
+        const lifecycle = new HarnessLifecycleEmitter();
+        lifecycle.on('quarantine_triggered', (payload: QuarantineTriggeredPayload) => {
+          emit({ type: 'quarantine_triggered', ...payload });
+        });
+        const hostAdapter: IdeHostAdapter = adapter;
+        hostAdapter.quarantineStore = quarantineStore;
+        hostAdapter.lifecycle = lifecycle;
 
         if (cmd.useHostFs) {
           adapter.fileBackend = createHostFileBackend(hostApi, runWorkspace);
@@ -325,9 +459,16 @@ export function startRustBridge(options: RustBridgeOptions): RustBridgeHandle {
         }
         activeRun = { abortController, adapter, summary: runSummary };
         emit({ type: 'ack', requestId: cmd.requestId, ok: true });
-        void done.finally(() => {
+        void done.finally(async () => {
           activeRun = null;
-          void completionDriver.dispose().catch(() => {});
+          if (recordingHandle) {
+            const savedPath = await recordingHandle.save().catch(() => undefined);
+            if (savedPath) {
+              emit({ type: 'status', message: `Saved run recording to ${savedPath}`, stageIndex: -1 });
+            }
+          }
+          lifecycle.removeAllListeners();
+          void baseCompletionDriver.dispose().catch(() => {});
         });
         return;
       }

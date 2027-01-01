@@ -1,5 +1,6 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { ROLE_POLICIES } from '../../config/agentPolicies';
 import {
   McpClientManager,
   deleteMcpServerConfig,
@@ -30,20 +31,28 @@ import { runSelfHealingPass } from '../../self-healing';
 import { ModelRouter } from '../../core/modelRouter';
 import { checkDockerAvailability } from '../../core/dockerSandbox';
 import { listStepCheckpoints } from '../../core/checkpointStore';
+import { analyzeFeatureBlastRadius, formatBlastRadiusForPrompt } from '../../core/dependencyGraph';
+import { evaluateRunFriction } from '../../core/evaluationAgent';
+import { collectFrictionFromSession } from '../../core/frictionCollector';
 import {
   ProposalStatus,
   listImprovementProposals,
+  updateImprovementProposalEvalGate,
   updateImprovementProposalStatus,
 } from '../../core/improvementStore';
+import { QuarantineRecord, QuarantineStore } from '../../core/quarantineStore';
 import {
   checkSharedSandboxConflicts,
   executeRollbackSnapshot,
   listRollbackSnapshots,
 } from '../../core/rollbackSnapshot';
+import { applyGitHubReleaseUpdate, checkForGitHubReleaseUpdate } from '../../core/selfUpdater';
+import { runSkillEvalGate } from '../../core/skillEvalGate';
 import { discoverSkills, listSkillResources, loadSkillContent } from '../../core/skillLoader';
 import { ApplySkillResult, applyImprovementProposal } from '../../core/skillApplier';
 import {
   deleteSpecSession,
+  flowModeToFlowType,
   listSpecSessions,
   loadSpecSession,
   normalizeAgentRole,
@@ -68,9 +77,23 @@ import {
   createUnifiedLlmProvider,
   fetchAllAvailableModelsWithMetadata,
   listAvailableModelsForProvider,
+  listConfiguredProviders,
   resolveProviderName,
 } from '../../providers/providerFactory';
+import {
+  getCurrentBranch,
+  isGitRepo,
+  listGitBranches,
+  listGitWorktrees,
+  removeGitWorktree,
+} from '../../tools/gitTools';
 import { createScopedTools } from '../../tools/scopedFileTools';
+import {
+  ORG_ALIAS_REGEX,
+  SfOrgInfo,
+  fetchOrgLimits,
+  listAuthenticatedOrgs,
+} from '../../tools/sfOrgUtils';
 import { execLocalCommand } from '../../utils/processRunner';
 import {
   checkOnePasswordStatus,
@@ -129,6 +152,7 @@ interface WarmChatSessionEntry {
 const WARM_CHAT_TTL_MS = 10 * 60 * 1000;
 const warmChatSessions = new Map<string, WarmChatSessionEntry>();
 const factoryWorkerPools = new Map<string, FactoryProcessController>();
+const cachedOrgsByWorkspace = new Map<string, SfOrgInfo[]>();
 
 export async function stopFactoryWorker(workspaceRoot: string): Promise<void> {
   const pool = factoryWorkerPools.get(workspaceRoot);
@@ -225,6 +249,269 @@ export async function dispatchSharedHarnessApi(
   const urlPath = parsedUrl.pathname;
   const upperMethod = method.toUpperCase();
   const currentWorkspaceRoot = ctx.getWorkspaceRoot();
+
+  if (upperMethod === 'GET' && urlPath === '/api/context') {
+    const includeOrgs =
+      parsedUrl.searchParams.get('includeOrgs') === 'true' ||
+      parsedUrl.searchParams.get('refresh') === 'true';
+    const [orgs, gitRepo, specs, hasSfdxProject, qualityConfig, latestEvalReport, improvements, availableSkills] =
+      await Promise.all([
+        includeOrgs
+          ? listAuthenticatedOrgs(currentWorkspaceRoot)
+              .then((fresh) => {
+                cachedOrgsByWorkspace.set(currentWorkspaceRoot, fresh);
+                return fresh;
+              })
+              .catch(() => cachedOrgsByWorkspace.get(currentWorkspaceRoot) ?? [])
+          : Promise.resolve(cachedOrgsByWorkspace.get(currentWorkspaceRoot) ?? []),
+        isGitRepo(currentWorkspaceRoot).catch(() => false),
+        listSpecSessions(currentWorkspaceRoot).catch(() => []),
+        fs
+          .access(path.join(currentWorkspaceRoot, 'sfdx-project.json'))
+          .then(() => true)
+          .catch(() => false),
+        loadHarnessConfig(currentWorkspaceRoot).catch(() => ({ reviewer: { qualityTools: [] } })),
+        loadLatestEvalReport(currentWorkspaceRoot).catch(() => undefined),
+        listImprovementProposals(currentWorkspaceRoot).catch(() => []),
+        discoverSkills(currentWorkspaceRoot).catch(() => []),
+      ]);
+
+    const [branches, currentBranch] = gitRepo
+      ? await Promise.all([
+          listGitBranches(currentWorkspaceRoot).catch(() => []),
+          getCurrentBranch(currentWorkspaceRoot).catch(() => undefined),
+        ])
+      : [[], undefined];
+
+    const activeProvider = resolveProviderName(
+      ctx.providerOverride,
+      (qualityConfig as { provider?: LlmProviderName })?.provider
+    );
+    const availableProviders = listConfiguredProviders(
+      qualityConfig as Parameters<typeof listConfiguredProviders>[0]
+    );
+    const availableModels = await listAvailableModelsForProvider(
+      activeProvider,
+      (qualityConfig as { models?: Parameters<typeof listAvailableModelsForProvider>[1] })?.models
+    );
+
+    const features =
+      (qualityConfig as { features?: { salesforce?: boolean; agentforce?: boolean } })?.features ?? {
+        salesforce: true,
+        agentforce: true,
+      };
+
+    return {
+      status: 200,
+      body: {
+        workspaceRoot: currentWorkspaceRoot,
+        isSalesforceProject: hasSfdxProject,
+        config: qualityConfig,
+        qualityConfig,
+        features,
+        modelOverride: ctx.getModelOverride(),
+        orgs,
+        branches,
+        currentBranch: currentBranch ?? null,
+        specs,
+        specsCount: specs.length,
+        skills: availableSkills.map((s) => ({ name: s.name, description: s.description })),
+        availableSkills,
+        rolePolicies: ROLE_POLICIES,
+        availableProviders,
+        availableModels,
+        evalScenarios: getEvalScenariosMeta(),
+        latestEvalReport: latestEvalReport ?? null,
+        improvements,
+      },
+    };
+  }
+
+  if (upperMethod === 'GET' && urlPath === '/api/orgs') {
+    const refresh = parsedUrl.searchParams.get('refresh') === 'true';
+    if (!refresh && cachedOrgsByWorkspace.has(currentWorkspaceRoot)) {
+      return {
+        status: 200,
+        body: { orgs: cachedOrgsByWorkspace.get(currentWorkspaceRoot)!, cached: true },
+      };
+    }
+    const orgs = await listAuthenticatedOrgs(currentWorkspaceRoot).catch(() => []);
+    cachedOrgsByWorkspace.set(currentWorkspaceRoot, orgs);
+    return { status: 200, body: { orgs, cached: false } };
+  }
+
+  if (upperMethod === 'GET' && urlPath === '/api/orgs/limits') {
+    const targetOrg = (parsedUrl.searchParams.get('targetOrg') ?? '').trim();
+    if (!targetOrg || !ORG_ALIAS_REGEX.test(targetOrg)) {
+      return { status: 400, body: { error: 'Valid targetOrg query parameter is required.' } };
+    }
+    const assessment = await fetchOrgLimits(targetOrg, currentWorkspaceRoot);
+    return {
+      status: 200,
+      body: {
+        targetOrg,
+        limits: assessment.limits,
+        warnings: assessment.warnings,
+        critical: assessment.critical,
+        ok: assessment.ok,
+      },
+    };
+  }
+
+  if (upperMethod === 'POST' && urlPath === '/api/blast-radius') {
+    const rawHints = Array.isArray(body.hints)
+      ? body.hints.filter((h): h is string => typeof h === 'string' && h.trim().length > 0)
+      : typeof body.hints === 'string' && body.hints.trim()
+        ? [body.hints.trim()]
+        : [];
+    if (rawHints.length === 0) {
+      return { status: 400, body: { error: 'hints (non-empty string array) is required.' } };
+    }
+    const devOrg =
+      typeof body.devOrg === 'string' && body.devOrg.trim() ? body.devOrg.trim() : undefined;
+    const blastRadius = await analyzeFeatureBlastRadius(currentWorkspaceRoot, rawHints, devOrg);
+    const formatted = formatBlastRadiusForPrompt(blastRadius);
+    return {
+      status: 200,
+      body: {
+        ...blastRadius,
+        blastRadius,
+        formatted,
+      },
+    };
+  }
+
+  if (upperMethod === 'GET' && urlPath === '/api/skills') {
+    const skills = await discoverSkills(currentWorkspaceRoot).catch(() => []);
+    return { status: 200, body: { skills } };
+  }
+
+  if (upperMethod === 'GET' && urlPath === '/api/agents') {
+    return { status: 200, body: { agents: ROLE_POLICIES, rolePolicies: ROLE_POLICIES } };
+  }
+
+  if (upperMethod === 'GET' && urlPath === '/api/git/branches') {
+    const repo = await isGitRepo(currentWorkspaceRoot).catch(() => false);
+    const [currentBranch, branches] = repo
+      ? await Promise.all([
+          getCurrentBranch(currentWorkspaceRoot).catch(() => undefined),
+          listGitBranches(currentWorkspaceRoot).catch(() => []),
+        ])
+      : [undefined, []];
+    return {
+      status: 200,
+      body: {
+        isGitRepo: repo,
+        currentBranch: currentBranch ?? null,
+        branches,
+      },
+    };
+  }
+
+  if (upperMethod === 'GET' && urlPath === '/api/git/worktrees') {
+    const worktrees = await listGitWorktrees(currentWorkspaceRoot).catch(() => []);
+    return { status: 200, body: { worktrees } };
+  }
+
+  if (upperMethod === 'DELETE' && urlPath === '/api/git/worktrees') {
+    const targetPath = (
+      parsedUrl.searchParams.get('path') ??
+      (typeof body.path === 'string' ? body.path : '')
+    ).trim();
+    if (!targetPath) {
+      return { status: 400, body: { error: 'path is required.' } };
+    }
+    const resolvedTarget = path.isAbsolute(targetPath)
+      ? path.resolve(targetPath)
+      : path.resolve(currentWorkspaceRoot, targetPath);
+    if (resolvedTarget === path.resolve(currentWorkspaceRoot)) {
+      return { status: 400, body: { error: 'Cannot remove the primary workspace root worktree.' } };
+    }
+    await removeGitWorktree(currentWorkspaceRoot, targetPath);
+    const worktrees = await listGitWorktrees(currentWorkspaceRoot).catch(() => []);
+    return { status: 200, body: { removed: true, path: targetPath, worktrees } };
+  }
+
+  if (upperMethod === 'GET' && urlPath === '/api/quarantine') {
+    const statusFilter = (parsedUrl.searchParams.get('status') ?? 'pending').trim().toLowerCase();
+    const quarantineDir = getProjectDataDir(currentWorkspaceRoot, 'quarantine');
+    const entries = await fs.readdir(quarantineDir).catch(() => [] as string[]);
+    const allItems: QuarantineRecord[] = [];
+    for (const file of entries) {
+      if (!file.endsWith('.json')) continue;
+      try {
+        const raw = await fs.readFile(path.join(quarantineDir, file), 'utf-8');
+        const parsed = JSON.parse(raw) as QuarantineRecord;
+        if (parsed && typeof parsed.quarantine_id === 'string') {
+          allItems.push(parsed);
+        }
+      } catch {
+        // Ignore corrupt quarantine files
+      }
+    }
+    allItems.sort((a, b) => String(b.created_at ?? '').localeCompare(String(a.created_at ?? '')));
+    const pendingCount = allItems.filter((item) => item.status === 'pending').length;
+    const items =
+      statusFilter === 'all'
+        ? allItems
+        : allItems.filter((item) => item.status === statusFilter);
+    return { status: 200, body: { items, pendingCount } };
+  }
+
+  if (upperMethod === 'POST' && urlPath === '/api/quarantine/release') {
+    const quarantineId = (
+      typeof body.quarantineId === 'string'
+        ? body.quarantineId
+        : typeof body.quarantine_id === 'string'
+          ? body.quarantine_id
+          : ''
+    ).trim();
+    const action = typeof body.action === 'string' ? body.action.trim() : '';
+    const patchedContent =
+      typeof body.patchedContent === 'string'
+        ? body.patchedContent
+        : typeof body.patched_content === 'string'
+          ? body.patched_content
+          : undefined;
+    if (!quarantineId) {
+      return { status: 400, body: { error: 'quarantineId is required.' } };
+    }
+    if (action !== 'discard' && action !== 'patch' && action !== 'force') {
+      return { status: 400, body: { error: 'action must be "discard", "patch", or "force".' } };
+    }
+    try {
+      const store = new QuarantineStore();
+      const result = await store.releaseQuarantine({
+        workspaceRoot: currentWorkspaceRoot,
+        quarantineId,
+        action,
+        patchedContent,
+      });
+      return { status: 200, body: result as unknown as Record<string, unknown> };
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      const status = /not found/i.test(message) ? 404 : 400;
+      return { status, body: { error: message } };
+    }
+  }
+
+  if (upperMethod === 'GET' && urlPath === '/api/update/check') {
+    try {
+      const status = await checkForGitHubReleaseUpdate();
+      return { status: 200, body: status as unknown as Record<string, unknown> };
+    } catch (err: unknown) {
+      return { status: 500, body: { error: err instanceof Error ? err.message : String(err) } };
+    }
+  }
+
+  if (upperMethod === 'POST' && urlPath === '/api/update/apply') {
+    try {
+      const result = await applyGitHubReleaseUpdate();
+      return { status: 200, body: result as unknown as Record<string, unknown> };
+    } catch (err: unknown) {
+      return { status: 500, body: { error: err instanceof Error ? err.message : String(err) } };
+    }
+  }
 
   if (upperMethod === 'GET' && urlPath === '/api/monitoring') {
     const [jobs, specs] = await Promise.all([
@@ -788,6 +1075,108 @@ export async function dispatchSharedHarnessApi(
     const proposals = await listImprovementProposals(currentWorkspaceRoot);
     ctx.broadcast?.({ type: 'improvements_updated', proposals });
     return { status: 200, body: { updated, appliedSkill, proposals } };
+  }
+
+  if (upperMethod === 'POST' && urlPath === '/api/improvements/evaluate') {
+    const runId = typeof body.runId === 'string' ? body.runId.trim() : '';
+    if (!runId) {
+      return { status: 400, body: { error: 'runId is required.' } };
+    }
+    const harnessConfig = await loadHarnessConfig(currentWorkspaceRoot).catch(() => undefined);
+    const providerName = resolveProviderName(ctx.providerOverride, harnessConfig?.provider);
+    ctx.broadcast?.({ type: 'evaluation_started', runId });
+    let evalProvider: ReturnType<typeof createUnifiedLlmProvider> | undefined;
+    try {
+      const session = await loadSpecSession(currentWorkspaceRoot, runId);
+      if (!session) {
+        const skippedReason = `Spec session "${runId}" was not found.`;
+        ctx.broadcast?.({ type: 'evaluation_finished', runId, createdCount: 0, skippedReason });
+        return { status: 404, body: { error: skippedReason, runId, createdCount: 0, skippedReason } };
+      }
+      if (harnessConfig?.selfHealing?.enabled === false || session.status === 'aborted') {
+        const skippedReason =
+          harnessConfig?.selfHealing?.enabled === false
+            ? 'Self-healing is disabled.'
+            : 'Run was aborted.';
+        ctx.broadcast?.({ type: 'evaluation_finished', runId, createdCount: 0, skippedReason });
+        return { status: 200, body: { runId, createdCount: 0, skippedReason } };
+      }
+      const report = collectFrictionFromSession(session, [], flowModeToFlowType(session.flowMode));
+      if (report.moments.length === 0) {
+        await evaluateRunFriction(currentWorkspaceRoot, report, async () => '{"proposals":[]}');
+        const skippedReason = 'No friction or instruction gaps recorded in this run.';
+        ctx.broadcast?.({ type: 'evaluation_finished', runId, createdCount: 0, skippedReason });
+        return { status: 200, body: { runId, createdCount: 0, skippedReason } };
+      }
+      const fastEvalModel =
+        harnessConfig?.models?.fast?.trim() ||
+        (providerName === 'copilot' ? 'gpt-4.1-mini' : undefined);
+      evalProvider = createUnifiedLlmProvider({
+        provider: providerName,
+        modelOverride: fastEvalModel,
+        tierModels: harnessConfig?.models,
+        maxAgentTurns: 1,
+        maxInlineToolResultChars: harnessConfig?.context?.maxInlineToolResultChars,
+        sandbox: harnessConfig?.sandbox,
+        workingDirectory: currentWorkspaceRoot,
+      });
+
+      const result = await evaluateRunFriction(currentWorkspaceRoot, report, evalProvider);
+      const proposals = await listImprovementProposals(currentWorkspaceRoot);
+      if (result.createdProposals.length > 0) {
+        ctx.broadcast?.({ type: 'improvements_updated', proposals });
+      }
+      ctx.broadcast?.({
+        type: 'evaluation_finished',
+        runId,
+        createdCount: result.createdProposals.length,
+        ...(result.skippedReason ? { skippedReason: result.skippedReason } : {}),
+      });
+      return {
+        status: 200,
+        body: {
+          runId,
+          createdCount: result.createdProposals.length,
+          proposals,
+          ...(result.skippedReason ? { skippedReason: result.skippedReason } : {}),
+        },
+      };
+    } catch (err: unknown) {
+      const error = err instanceof Error ? err.message : String(err);
+      ctx.broadcast?.({ type: 'evaluation_finished', runId, createdCount: 0, error });
+      return { status: 500, body: { error, runId, createdCount: 0 } };
+    } finally {
+      await evalProvider?.dispose().catch(() => {});
+    }
+  }
+
+  if (upperMethod === 'POST' && urlPath === '/api/improvements/eval-gate') {
+    const id = typeof body.id === 'string' ? body.id.trim() : '';
+    if (!id) {
+      return { status: 400, body: { error: 'id is required.' } };
+    }
+    const scenarioId =
+      typeof body.scenarioId === 'string' && body.scenarioId.trim() ? body.scenarioId.trim() : undefined;
+    const proposalsList = await listImprovementProposals(currentWorkspaceRoot);
+    const proposal = proposalsList.find((p) => p.id === id);
+    if (!proposal) {
+      return { status: 404, body: { error: `Proposal "${id}" not found.` } };
+    }
+    const harnessConfig = await loadHarnessConfig(currentWorkspaceRoot).catch(() => undefined);
+    const resolvedProvider = resolveProviderName(ctx.providerOverride, harnessConfig?.provider);
+    try {
+      const evalGateResult = await runSkillEvalGate(currentWorkspaceRoot, proposal, {
+        scenarioId,
+        provider: resolvedProvider,
+        modelOverride: ctx.getModelOverride(),
+      });
+      const updated = await updateImprovementProposalEvalGate(currentWorkspaceRoot, id, evalGateResult);
+      const proposals = await listImprovementProposals(currentWorkspaceRoot);
+      ctx.broadcast?.({ type: 'improvements_updated', proposals });
+      return { status: 200, body: { updated, evalGateResult, proposals } };
+    } catch (err: unknown) {
+      return { status: 500, body: { error: err instanceof Error ? err.message : String(err) } };
+    }
   }
 
   if (upperMethod === 'GET' && urlPath === '/api/eval/scenarios') {

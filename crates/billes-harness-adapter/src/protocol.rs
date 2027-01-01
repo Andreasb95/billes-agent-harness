@@ -1,6 +1,6 @@
-﻿use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 
 /// Bridge protocol version this client was written against.
 /// Must equal `RUST_BRIDGE_PROTOCOL_VERSION` in `src/adapters/rust/rustBridge.ts`
@@ -62,6 +62,9 @@ pub struct StartRunParams {
     /// Run allowlisted commands in the IDE terminal with a permission prompt (protocol >= 1.2).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub use_host_terminal: Option<bool>,
+    /// Record run trace/telemetry for replay and self-healing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record_run: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,6 +116,7 @@ impl GateResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum BridgeCommand {
     Ping {
         #[serde(rename = "requestId", skip_serializing_if = "Option::is_none")]
@@ -243,6 +247,21 @@ pub struct FactoryEnqueueParams {
     pub priority: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_approve_spec: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_start: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_workers: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryInboxSaveParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spec_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub markdown: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -491,6 +510,429 @@ pub enum ReasoningStatus {
     Done,
 }
 
+/// Typed Host API methods sent in `BridgeEvent::HostRequest` (protocol >= 1.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HostMethod {
+    #[serde(rename = "fs/read")]
+    FsRead,
+    #[serde(rename = "fs/write")]
+    FsWrite,
+    #[serde(rename = "diagnostics/get")]
+    DiagnosticsGet,
+    #[serde(rename = "terminal/run")]
+    TerminalRun,
+    #[serde(rename = "permission/request")]
+    PermissionRequest,
+    #[serde(rename = "change/propose")]
+    ChangePropose,
+}
+
+impl HostMethod {
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::FsRead => "fs/read",
+            Self::FsWrite => "fs/write",
+            Self::DiagnosticsGet => "diagnostics/get",
+            Self::TerminalRun => "terminal/run",
+            Self::PermissionRequest => "permission/request",
+            Self::ChangePropose => "change/propose",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(method: &str) -> Option<Self> {
+        match method {
+            "fs/read" => Some(Self::FsRead),
+            "fs/write" => Some(Self::FsWrite),
+            "diagnostics/get" => Some(Self::DiagnosticsGet),
+            "terminal/run" => Some(Self::TerminalRun),
+            "permission/request" => Some(Self::PermissionRequest),
+            "change/propose" => Some(Self::ChangePropose),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatMode {
+    #[default]
+    Agent,
+    Ask,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatRequestParams {
+    pub messages: Vec<ChatMessage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ChatMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_tags: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attached_files: Option<Vec<AttachedFile>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_override: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatToolUsed {
+    pub name: String,
+    pub ok: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatUsage {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub ai_credits: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatResponse {
+    pub reply: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub tools_used: Vec<ChatToolUsed>,
+    #[serde(default)]
+    pub usage: ChatUsage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatSlashCommand {
+    pub command: String,
+    pub description: String,
+    pub template: String,
+    pub category: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatCommandsResponse {
+    pub provider: String,
+    #[serde(default)]
+    pub commands: Vec<ChatSlashCommand>,
+}
+
+fn default_schema_version() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlastRadiusParams {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_org: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_depth: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlastRadiusReport {
+    #[serde(default)]
+    pub seed_components: Vec<String>,
+    #[serde(default)]
+    pub impacted_files: Vec<String>,
+    #[serde(default)]
+    pub callers: Vec<String>,
+    #[serde(default)]
+    pub callees: Vec<String>,
+    #[serde(default)]
+    pub impacted_triggers: Vec<String>,
+    #[serde(default)]
+    pub impacted_flows: Vec<String>,
+    #[serde(default)]
+    pub impacted_validation_rules: Vec<String>,
+    #[serde(default)]
+    pub impacted_permission_sets: Vec<String>,
+    #[serde(default)]
+    pub impacted_test_classes: Vec<String>,
+    #[serde(default)]
+    pub tooling_edges_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepCheckpoint {
+    #[serde(default = "default_schema_version")]
+    pub version: u32,
+    pub checkpoint_id: String,
+    pub spec_id: String,
+    pub stage: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package_id: Option<String>,
+    pub label: String,
+    pub created_at: String,
+    #[serde(default)]
+    pub session_snapshot: Value,
+    #[serde(default)]
+    pub file_snapshots: HashMap<String, Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_blob_hashes: Option<HashMap<String, Option<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_summary: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RollbackFileEntry {
+    pub rel_path: String,
+    pub sha256: Option<String>,
+    pub existed_before: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RollbackSnapshotManifest {
+    #[serde(default = "default_schema_version")]
+    pub version: u32,
+    pub run_id: String,
+    pub target_org: String,
+    pub created_at: String,
+    #[serde(default)]
+    pub files: Vec<RollbackFileEntry>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RollbackExecuteParams {
+    pub run_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_org: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RollbackExecuteResult {
+    pub success: bool,
+    pub target_org: String,
+    #[serde(default)]
+    pub restored_files: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deleted_components: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deploy_id: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxConflictParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spec_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_org: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxConflictResult {
+    pub has_conflicts: bool,
+    #[serde(default)]
+    pub conflicted_files: Vec<String>,
+    #[serde(default)]
+    pub checked_files: Vec<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QuarantineAction {
+    Discard,
+    Patch,
+    Force,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QuarantineStatus {
+    Pending,
+    Discarded,
+    Patched,
+    Forced,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantineRecord {
+    pub quarantine_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    pub file_path: String,
+    pub guard_rule: String,
+    pub reason: String,
+    pub proposed_content: String,
+    pub unified_diff: String,
+    pub status: QuarantineStatus,
+    pub created_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseQuarantineParams {
+    pub quarantine_id: String,
+    pub action: QuarantineAction,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub patched_content: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseQuarantineResult {
+    pub ok: bool,
+    pub status: QuarantineStatus,
+    pub file_path: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutingSimulateParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt_number: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flow_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub complexity: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_count: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutingDecision {
+    pub selected_model: String,
+    pub profile: String,
+    pub matched_rule: String,
+    pub attempt_number: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub escalation_reason: Option<String>,
+    #[serde(default)]
+    pub fallback_used: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_budget_tokens: Option<u64>,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpTransport {
+    #[default]
+    Stdio,
+    Http,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerConfig {
+    pub name: String,
+    #[serde(default)]
+    pub transport: McpTransport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env: Option<HashMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headers: Option<HashMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_permissions: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_scope: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_file: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerTestParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport: Option<McpTransport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env: Option<HashMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headers: Option<HashMap<String, String>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpTestResult {
+    pub ok: bool,
+    #[serde(default)]
+    pub tool_count: usize,
+    #[serde(default)]
+    pub tools: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BridgeEvent {
@@ -511,6 +953,20 @@ pub enum BridgeEvent {
     },
     HealProgress {
         message: String,
+    },
+    QuarantineTriggered {
+        #[serde(default)]
+        run_id: Option<String>,
+        quarantine_id: String,
+        file_path: String,
+        guard_rule: String,
+        reason: String,
+        #[serde(default)]
+        unified_diff: String,
+        #[serde(default)]
+        proposed_content: String,
+        #[serde(default)]
+        timestamp: String,
     },
     Pong {
         #[serde(rename = "requestId")]
@@ -755,7 +1211,10 @@ mod tests {
         let raw_status = r#"{"type":"status","message":"Architect planning","stageIndex":1}"#;
         let ev: BridgeEvent = serde_json::from_str(raw_status).expect("valid status json");
         match ev {
-            BridgeEvent::Status { message, stage_index } => {
+            BridgeEvent::Status {
+                message,
+                stage_index,
+            } => {
                 assert_eq!(message, "Architect planning");
                 assert_eq!(stage_index, 1);
             }
@@ -765,7 +1224,12 @@ mod tests {
         let raw_gate = r#"{"type":"gate_request","gateId":"gate-1","kind":"approval","title":"Approve Spec","description":"Proceed?"}"#;
         let gate: BridgeEvent = serde_json::from_str(raw_gate).expect("valid gate json");
         match gate {
-            BridgeEvent::GateRequest { gate_id, kind, title, .. } => {
+            BridgeEvent::GateRequest {
+                gate_id,
+                kind,
+                title,
+                ..
+            } => {
                 assert_eq!(gate_id, "gate-1");
                 assert_eq!(kind, GateKind::Approval);
                 assert_eq!(title, "Approve Spec");
@@ -810,7 +1274,8 @@ mod tests {
             }
         ));
 
-        let eval_raw = r#"{"type":"eval_finished","success":true,"markdownPath":"reports/eval.md"}"#;
+        let eval_raw =
+            r#"{"type":"eval_finished","success":true,"markdownPath":"reports/eval.md"}"#;
         let eval_ev: BridgeEvent = serde_json::from_str(eval_raw).expect("eval");
         assert!(matches!(
             eval_ev,
@@ -879,7 +1344,10 @@ mod tests {
             serde_json::from_str(monitoring_raw).expect("monitoring snapshot");
         assert!(monitoring.worker.running);
         assert_eq!(monitoring.factory.counts.running, 1);
-        assert_eq!(monitoring.factory.active_jobs[0].status, FactoryJobStatus::Running);
+        assert_eq!(
+            monitoring.factory.active_jobs[0].status,
+            FactoryJobStatus::Running
+        );
         assert_eq!(monitoring.specs.completed_count, 2);
         assert_eq!(monitoring.usage.active_run_input_tokens, 12000);
 
@@ -914,5 +1382,217 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn round_trips_chat_types() {
+        let req = ChatRequestParams {
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: "Explain AccountTrigger #git-diff".to_string(),
+            }],
+            mode: Some(ChatMode::Ask),
+            agent_role: Some("architect".to_string()),
+            context_tags: Some(vec!["git-diff".to_string()]),
+            attached_files: None,
+            model_override: Some("claude-sonnet-4".to_string()),
+        };
+        let req_json = serde_json::to_string(&req).expect("serialize chat request");
+        assert!(req_json.contains(r#""mode":"ask""#));
+        assert!(req_json.contains(r#""agentRole":"architect""#));
+        let req_back: ChatRequestParams = serde_json::from_str(&req_json).expect("deserialize");
+        assert_eq!(req_back.mode, Some(ChatMode::Ask));
+        assert_eq!(req_back.messages.len(), 1);
+
+        let resp_raw = r#"{
+            "reply": "AccountTrigger delegates to AccountTriggerHandler.",
+            "model": "claude-sonnet-4",
+            "provider": "anthropic",
+            "toolsUsed": [{"name": "read_project_file", "ok": true}],
+            "usage": {"inputTokens": 500, "cacheReadTokens": 100, "cacheWriteTokens": 0, "outputTokens": 120, "aiCredits": 0.05}
+        }"#;
+        let resp: ChatResponse = serde_json::from_str(resp_raw).expect("chat response");
+        assert_eq!(resp.tools_used.len(), 1);
+        assert!(resp.tools_used[0].ok);
+        assert_eq!(resp.usage.input_tokens, 500);
+
+        let cmds_raw = r#"{
+            "provider": "copilot",
+            "commands": [{"command": "/plan", "description": "Plan first", "template": "/plan ", "category": "core"}]
+        }"#;
+        let cmds: ChatCommandsResponse = serde_json::from_str(cmds_raw).expect("chat commands");
+        assert_eq!(cmds.provider, "copilot");
+        assert_eq!(cmds.commands[0].command, "/plan");
+    }
+
+    #[test]
+    fn round_trips_safety_quarantine_routing_mcp_and_host_types() {
+        let blast_req = BlastRadiusParams {
+            files: vec!["force-app/main/default/classes/AccountService.cls".to_string()],
+            target_org: Some("dev-sandbox".to_string()),
+            max_depth: Some(3),
+        };
+        let blast_json = serde_json::to_string(&blast_req).expect("serialize blast radius");
+        assert!(blast_json.contains(r#""targetOrg":"dev-sandbox""#));
+        let blast_report: BlastRadiusReport = serde_json::from_str(
+            r#"{
+                "seedComponents": ["AccountService"],
+                "impactedFiles": ["force-app/main/default/classes/AccountService.cls"],
+                "callers": ["AccountTriggerHandler"],
+                "callees": [],
+                "impactedTriggers": ["AccountTrigger"],
+                "impactedFlows": [],
+                "impactedValidationRules": [],
+                "impactedPermissionSets": [],
+                "impactedTestClasses": ["AccountServiceTest"],
+                "toolingEdgesCount": 2
+            }"#,
+        )
+        .expect("blast report");
+        assert_eq!(blast_report.tooling_edges_count, 2);
+        assert_eq!(
+            blast_report.impacted_test_classes,
+            vec!["AccountServiceTest"]
+        );
+
+        let cp: StepCheckpoint = serde_json::from_str(
+            r#"{
+                "version": 1,
+                "checkpointId": "001-architect",
+                "specId": "spec-42",
+                "stage": "architecture",
+                "role": "architect",
+                "label": "Stage architecture (architect)",
+                "createdAt": "2027-01-01T00:00:00Z",
+                "sessionSnapshot": {},
+                "fileSnapshots": {"a.cls": "public class A {}"}
+            }"#,
+        )
+        .expect("checkpoint");
+        assert_eq!(cp.checkpoint_id, "001-architect");
+
+        let manifest: RollbackSnapshotManifest = serde_json::from_str(
+            r#"{
+                "version": 1,
+                "runId": "run-9",
+                "targetOrg": "dev-sb",
+                "createdAt": "2027-01-01T00:00:00Z",
+                "files": [{"relPath": "a.cls", "sha256": "abc", "existedBefore": true}]
+            }"#,
+        )
+        .expect("rollback manifest");
+        assert_eq!(manifest.files.len(), 1);
+
+        let rb_exec = RollbackExecuteParams {
+            run_id: "run-9".to_string(),
+            target_org: Some("dev-sb".to_string()),
+            dry_run: Some(true),
+        };
+        let rb_exec_back: RollbackExecuteParams =
+            serde_json::from_str(&serde_json::to_string(&rb_exec).expect("ser")).expect("de");
+        assert_eq!(rb_exec, rb_exec_back);
+
+        let rb_res: RollbackExecuteResult = serde_json::from_str(
+            r#"{"success":true,"targetOrg":"dev-sb","restoredFiles":["a.cls"],"deployId":"0Af000","message":"ok"}"#,
+        )
+        .expect("rollback result");
+        assert!(rb_res.success);
+
+        let conflict: SandboxConflictResult = serde_json::from_str(
+            r#"{"hasConflicts":true,"conflictedFiles":["a.cls"],"checkedFiles":["a.cls"],"warnings":[]}"#,
+        )
+        .expect("sandbox conflict");
+        assert!(conflict.has_conflicts);
+
+        let quar_ev: BridgeEvent = serde_json::from_str(
+            r#"{
+                "type": "quarantine_triggered",
+                "run_id": "run-1",
+                "quarantine_id": "quar_123",
+                "file_path": "force-app/main/default/classes/Bad.cls",
+                "guard_rule": "no-soql-in-loop",
+                "reason": "SOQL inside loop",
+                "unified_diff": "--- a/Bad.cls\n+++ b/Bad.cls",
+                "proposed_content": "class Bad {}",
+                "timestamp": "2027-01-01T00:00:00Z"
+            }"#,
+        )
+        .expect("quarantine_triggered");
+        assert!(matches!(
+            quar_ev,
+            BridgeEvent::QuarantineTriggered { ref quarantine_id, .. } if quarantine_id == "quar_123"
+        ));
+
+        let release = ReleaseQuarantineParams {
+            quarantine_id: "quar_123".to_string(),
+            action: QuarantineAction::Patch,
+            patched_content: Some("class Good {}".to_string()),
+        };
+        let release_json = serde_json::to_string(&release).expect("serialize release");
+        assert!(release_json.contains(r#""action":"patch""#));
+        assert!(release_json.contains(r#""quarantineId":"quar_123""#));
+
+        let release_res: ReleaseQuarantineResult = serde_json::from_str(
+            r#"{"ok":true,"status":"patched","file_path":"Bad.cls","message":"Patched"}"#,
+        )
+        .expect("release result");
+        assert_eq!(release_res.status, QuarantineStatus::Patched);
+
+        let decision: RoutingDecision = serde_json::from_str(
+            r#"{
+                "selectedModel": "claude-opus-4",
+                "profile": "salesforce-enterprise",
+                "matchedRule": "role_default:architect",
+                "attemptNumber": 1,
+                "fallbackUsed": false,
+                "role": "architect",
+                "timestamp": "2027-01-01T00:00:00Z"
+            }"#,
+        )
+        .expect("routing decision");
+        assert_eq!(decision.selected_model, "claude-opus-4");
+
+        let mcp = McpServerConfig {
+            name: "salesforce-dx".to_string(),
+            transport: McpTransport::Stdio,
+            command: Some("npx".to_string()),
+            args: Some(vec!["-y".to_string(), "@salesforce/mcp".to_string()]),
+            ..Default::default()
+        };
+        let mcp_json = serde_json::to_string(&mcp).expect("serialize mcp");
+        assert!(mcp_json.contains(r#""transport":"stdio""#));
+        let mcp_back: McpServerConfig = serde_json::from_str(&mcp_json).expect("deserialize mcp");
+        assert_eq!(mcp, mcp_back);
+
+        let mcp_test: McpTestResult = serde_json::from_str(
+            r#"{"ok":true,"toolCount":2,"tools":["run_soql","deploy_metadata"]}"#,
+        )
+        .expect("mcp test");
+        assert!(mcp_test.ok);
+        assert_eq!(mcp_test.tool_count, 2);
+
+        for (variant, expected) in [
+            (HostMethod::FsRead, r#""fs/read""#),
+            (HostMethod::FsWrite, r#""fs/write""#),
+            (HostMethod::DiagnosticsGet, r#""diagnostics/get""#),
+            (HostMethod::TerminalRun, r#""terminal/run""#),
+            (HostMethod::PermissionRequest, r#""permission/request""#),
+            (HostMethod::ChangePropose, r#""change/propose""#),
+        ] {
+            let encoded = serde_json::to_string(&variant).expect("serialize HostMethod");
+            assert_eq!(encoded, expected);
+            let decoded: HostMethod =
+                serde_json::from_str(&encoded).expect("deserialize HostMethod");
+            assert_eq!(decoded, variant);
+            assert_eq!(HostMethod::parse(variant.as_str()), Some(variant));
+        }
+
+        let start = StartRunParams {
+            feature_request: Some("Record run test".to_string()),
+            record_run: Some(true),
+            ..Default::default()
+        };
+        let start_json = serde_json::to_string(&start).expect("serialize start");
+        assert!(start_json.contains(r#""recordRun":true"#));
     }
 }
