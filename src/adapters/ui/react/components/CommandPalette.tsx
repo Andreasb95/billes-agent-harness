@@ -1,16 +1,21 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import {
+  Award,
   Box,
+  Factory,
   Folder,
   Globe,
   History,
   Lightbulb,
   Moon,
   PanelLeft,
+  Plug,
   Plus,
+  Route,
   Search,
   Settings,
+  Sparkles,
   Sun,
   Terminal,
   Zap,
@@ -31,11 +36,12 @@ interface CommandPaletteProps {
   onOpenChange: (open: boolean) => void;
   theme: 'light' | 'dark' | 'cyberpunk';
   specs: SpecSummary[];
-  onNavigate: (nav: NavKey) => void;
+  onNavigate: (nav: NavKey | 'evals') => void;
   onNewFlow: () => void;
   onOpenSettings: () => void;
   onToggleTheme: () => void;
   onToggleSidebar: () => void;
+  onToggleAiChat?: () => void;
   onViewSpec: (id: string) => void;
 }
 
@@ -49,6 +55,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onOpenSettings,
   onToggleTheme,
   onToggleSidebar,
+  onToggleAiChat,
   onViewSpec,
 }) => {
   const [query, setQuery] = useState('');
@@ -64,11 +71,15 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const allItems = useMemo<CommandItem[]>(() => {
     const navItems: CommandItem[] = [
       { id: 'nav-launcher', group: 'Navigation', label: 'Start Flow', hint: 'Launcher', icon: <Zap size={15} />, onSelect: () => onNavigate('launcher') },
+      { id: 'nav-factory', group: 'Navigation', label: 'Factory Queue', hint: 'Autonomous queue', icon: <Factory size={15} />, onSelect: () => onNavigate('factory') },
       { id: 'nav-run', group: 'Navigation', label: 'Active Run', hint: 'Live monitor', icon: <Terminal size={15} />, onSelect: () => onNavigate('run') },
       { id: 'nav-history', group: 'Navigation', label: 'Spec History', hint: `${specs.filter((s) => (s.flowMode || 'sdd') === 'sdd').length} specs`, icon: <History size={15} />, onSelect: () => onNavigate('history') },
       { id: 'nav-history-design', group: 'Navigation', label: 'Architect History', hint: `${specs.filter((s) => s.flowMode === 'system-design').length} sessions`, icon: <History size={15} />, onSelect: () => onNavigate('history-design') },
       { id: 'nav-history-proto', group: 'Navigation', label: 'Prototype History', hint: `${specs.filter((s) => s.flowMode === 'build-on-the-go').length} prototypes`, icon: <History size={15} />, onSelect: () => onNavigate('history-prototype') },
       { id: 'nav-improvements', group: 'Navigation', label: 'Improvements', icon: <Lightbulb size={15} />, onSelect: () => onNavigate('improvements') },
+      { id: 'nav-evals', group: 'Navigation', label: 'Evals', hint: 'Benchmarks', icon: <Award size={15} />, onSelect: () => onNavigate('evals') },
+      { id: 'nav-routing', group: 'Navigation', label: 'Model Routing', hint: 'Tier & role models', icon: <Route size={15} />, onSelect: () => onNavigate('routing') },
+      { id: 'nav-mcp', group: 'Navigation', label: 'MCP Servers', hint: 'Tool servers', icon: <Plug size={15} />, onSelect: () => onNavigate('mcp') },
       { id: 'nav-sandbox', group: 'Navigation', label: 'Sandboxes', icon: <Box size={15} />, onSelect: () => onNavigate('sandbox') },
       { id: 'nav-allowlist', group: 'Navigation', label: 'Allowed Hosts', hint: '.harness/allowed-hosts.json', icon: <Globe size={15} />, onSelect: () => onNavigate('allowlist') },
       { id: 'nav-writepaths', group: 'Navigation', label: 'Allowed Paths', hint: '.harness/allowed-paths.json', icon: <Folder size={15} />, onSelect: () => onNavigate('writepaths') },
@@ -81,7 +92,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       { id: 'act-new', group: 'Actions', label: 'Start New Flow', icon: <Plus size={15} />, onSelect: onNewFlow },
       { id: 'act-settings', group: 'Actions', label: 'Open Harness Settings', icon: <Settings size={15} />, onSelect: onOpenSettings },
       { id: 'act-theme', group: 'Actions', label: `Switch Theme to ${nextThemeLabel}`, icon: themeIcon, onSelect: onToggleTheme },
-      { id: 'act-sidebar', group: 'Actions', label: 'Toggle Sidebar', icon: <PanelLeft size={15} />, onSelect: onToggleSidebar },
+      ...(onToggleAiChat
+        ? [{ id: 'act-aichat', group: 'Actions' as const, label: 'Toggle AI Chat', hint: 'Ctrl+/', icon: <Sparkles size={15} />, onSelect: onToggleAiChat }]
+        : []),
+      { id: 'act-sidebar', group: 'Actions', label: 'Toggle Sidebar', hint: 'Ctrl+B', icon: <PanelLeft size={15} />, onSelect: onToggleSidebar },
     ];
 
     const specItems: CommandItem[] = specs.slice(0, 8).map((s) => ({
@@ -94,7 +108,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     }));
 
     return [...navItems, ...actionItems, ...specItems];
-  }, [specs, theme, onNavigate, onNewFlow, onOpenSettings, onToggleTheme, onToggleSidebar, onViewSpec]);
+  }, [specs, theme, onNavigate, onNewFlow, onOpenSettings, onToggleTheme, onToggleAiChat, onToggleSidebar, onViewSpec]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();

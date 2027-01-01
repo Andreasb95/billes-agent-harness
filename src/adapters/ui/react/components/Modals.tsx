@@ -1,6 +1,19 @@
 import React, { useEffect, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
-import { Check, ExternalLink, MessageSquare, Minimize2, Plus, Trash2, X, XCircle } from 'lucide-react';
+import {
+  AlertTriangle,
+  Check,
+  ExternalLink,
+  Loader2,
+  MessageSquare,
+  Minimize2,
+  Plus,
+  ShieldAlert,
+  ShieldCheck,
+  Trash2,
+  X,
+  XCircle,
+} from 'lucide-react';
 import {
   ConfiguredProviderOption,
   GateRequestEvent,
@@ -9,6 +22,7 @@ import {
   SettingsTabKey,
   SpecSession,
 } from '../types';
+import { fetchFromHost } from '../transport';
 import { MarkdownView } from './MarkdownView';
 import { Select } from './Select';
 import { ToggleSwitch } from './ToggleSwitch';
@@ -21,10 +35,20 @@ interface GateModalProps {
   onResolve: (gateId: string, value: unknown) => void;
 }
 
+interface GateConflictResult {
+  hasConflicts: boolean;
+  conflictedFiles: string[];
+  checkedFiles: string[];
+  warnings?: string[];
+}
+
 export const GateModal: React.FC<GateModalProps> = ({ gate, activeSpec, minimized, onMinimize, onResolve }) => {
   const [feedback, setFeedback] = useState('');
   const [customInput, setCustomInput] = useState('');
   const [selectedChoice, setSelectedChoice] = useState('');
+  const [conflictChecking, setConflictChecking] = useState(false);
+  const [conflictResult, setConflictResult] = useState<GateConflictResult | null>(null);
+  const [conflictError, setConflictError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!gate) {
@@ -34,12 +58,56 @@ export const GateModal: React.FC<GateModalProps> = ({ gate, activeSpec, minimize
     const def = gate.defaultValue || gate.choices?.[0] || '';
     setSelectedChoice(def);
     setCustomInput(def);
+    setConflictResult(null);
+    setConflictError(null);
   }, [gate?.gateId]);
 
   const isOpen = Boolean(gate && !gate.isInteractiveChat && !minimized);
   if (!gate || gate.isInteractiveChat) {
     return null;
   }
+
+  const deployTargetOrg =
+    (gate.kind === 'input' ? customInput.trim() || selectedChoice : '') ||
+    activeSpec?.validatedDeployJob?.targetOrg ||
+    activeSpec?.devOrg ||
+    '';
+
+  const deployFiles = Array.from(
+    new Set([
+      ...(activeSpec?.retrievedFiles || []),
+      ...(activeSpec?.driftedFiles || []),
+      ...(activeSpec?.createdFiles || []),
+      ...(activeSpec?.plan?.developerPackages?.flatMap((wp) => wp.allowedFiles || []) || []),
+    ])
+  );
+
+  const handlePreDeployConflictCheck = async () => {
+    if (!deployTargetOrg) {
+      setConflictError('No target org selected or configured for this spec.');
+      return;
+    }
+    setConflictChecking(true);
+    setConflictError(null);
+    try {
+      const res = await fetchFromHost<GateConflictResult>('/api/sandbox/conflicts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          specId: activeSpec?.id,
+          targetOrg: deployTargetOrg,
+          files: deployFiles,
+        }),
+      });
+      if (res) {
+        setConflictResult(res);
+      }
+    } catch (err: unknown) {
+      setConflictError(err instanceof Error ? err.message : 'Failed to check sandbox conflicts');
+    } finally {
+      setConflictChecking(false);
+    }
+  };
 
   return (
     <Dialog.Root
@@ -256,6 +324,91 @@ export const GateModal: React.FC<GateModalProps> = ({ gate, activeSpec, minimize
               }
               return null;
             })()}
+
+            {gate.isDeployGate && (
+              <div
+                className="gate-artifact-preview"
+                style={{ marginTop: 10 }}
+                data-testid="gate-predeploy-conflict-check"
+              >
+                <div className="gate-artifact-head" style={{ alignItems: 'center' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <strong>Pre-Deploy Sandbox Conflict Check</strong>
+                    {deployTargetOrg && (
+                      <span style={{ fontSize: '0.78rem', color: 'var(--muted)' }}>
+                        Org: <code>{deployTargetOrg}</code>
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-secondary btn-xs btn-with-icon"
+                    disabled={conflictChecking || !deployTargetOrg}
+                    onClick={handlePreDeployConflictCheck}
+                  >
+                    {conflictChecking ? (
+                      <Loader2 size={12} className="spin-icon" aria-hidden="true" />
+                    ) : (
+                      <ShieldAlert size={12} strokeWidth={2} aria-hidden="true" />
+                    )}
+                    <span>{conflictChecking ? 'Checking...' : 'Check Sandbox Conflicts'}</span>
+                  </button>
+                </div>
+
+                {conflictError && (
+                  <div style={{ marginTop: 6, fontSize: '0.8rem', color: 'var(--danger, #ef4444)' }}>
+                    {conflictError}
+                  </div>
+                )}
+
+                {conflictResult && (
+                  <div
+                    style={{
+                      marginTop: 8,
+                      padding: '8px 10px',
+                      borderRadius: 6,
+                      border: `1px solid ${conflictResult.hasConflicts ? 'var(--danger, #ef4444)' : 'var(--success, #22c55e)'}`,
+                      background: conflictResult.hasConflicts
+                        ? 'rgba(239, 68, 68, 0.08)'
+                        : 'rgba(34, 197, 94, 0.08)',
+                      fontSize: '0.8rem',
+                    }}
+                  >
+                    {conflictResult.hasConflicts ? (
+                      <>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, marginBottom: 4 }}>
+                          <AlertTriangle size={13} aria-hidden="true" />
+                          <span>
+                            {conflictResult.conflictedFiles.length} Conflict
+                            {conflictResult.conflictedFiles.length === 1 ? '' : 's'} Detected — Verify Before Deploying
+                          </span>
+                        </div>
+                        <div className="gate-wp-files">
+                          {conflictResult.conflictedFiles.map((f) => (
+                            <span key={f} className="file-tag">{f}</span>
+                          ))}
+                        </div>
+                      </>
+                    ) : (
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
+                        <ShieldCheck size={14} aria-hidden="true" />
+                        <span>
+                          No conflicts detected ({conflictResult.checkedFiles.length} file
+                          {conflictResult.checkedFiles.length === 1 ? '' : 's'} checked)
+                        </span>
+                      </div>
+                    )}
+                    {conflictResult.warnings && conflictResult.warnings.length > 0 && (
+                      <ul style={{ margin: '6px 0 0 18px', padding: 0, color: 'var(--muted)' }}>
+                        {conflictResult.warnings.map((w, idx) => (
+                          <li key={idx}>{w}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
 
             {gate.kind === 'review' && (
               <div id="gateFeedbackWrap">

@@ -27,6 +27,9 @@ interface FactoryQueueViewProps {
   branches?: string[];
   currentBranch?: string;
   initialWorker?: WorkerPoolStatus & { pid?: number; memoryMb?: number };
+  factoryJobs?: FactoryJob[];
+  factoryWorker?: WorkerPoolStatus;
+  factoryUpdateSeq?: number;
   onToast: (message: string, variant?: 'info' | 'success' | 'error') => void;
 }
 
@@ -195,19 +198,23 @@ export const FactoryQueueView: React.FC<FactoryQueueViewProps> = ({
   branches = [],
   currentBranch,
   initialWorker,
+  factoryJobs,
+  factoryWorker,
+  factoryUpdateSeq,
   onToast,
 }) => {
-  const [jobs, setJobs] = useState<FactoryJob[]>([]);
+  const [jobs, setJobs] = useState<FactoryJob[]>(factoryJobs ?? []);
   const [worker, setWorker] = useState<WorkerPoolStatus>(
-    initialWorker ?? {
-      running: false,
-      workerPoolId: 'idle',
-      concurrency: 0,
-      autoScale: true,
-      maxConcurrency: 8,
-      activeJobIds: [],
-      processedCount: 0,
-    }
+    factoryWorker ??
+      initialWorker ?? {
+        running: false,
+        workerPoolId: 'idle',
+        concurrency: 0,
+        autoScale: true,
+        maxConcurrency: 8,
+        activeJobIds: [],
+        processedCount: 0,
+      }
   );
   const [restartingWorker, setRestartingWorker] = useState(false);
   const [maxWorkers, setMaxWorkers] = useState(8);
@@ -228,6 +235,7 @@ export const FactoryQueueView: React.FC<FactoryQueueViewProps> = ({
   const [logFilter, setLogFilter] = useState<'all' | 'events' | 'errors'>('all');
   const logContainerRef = useRef<HTMLDivElement | null>(null);
   const shouldAutoScrollRef = useRef(true);
+  const lastSseUpdateMsRef = useRef<number>(0);
 
   const nonProdOrgs = orgs.filter((o) => {
     const typeLower = (o.type || '').toLowerCase();
@@ -256,11 +264,35 @@ export const FactoryQueueView: React.FC<FactoryQueueViewProps> = ({
     }
   }, []);
 
+  // Consume SSE factory_updated snapshots immediately
+  useEffect(() => {
+    if (!factoryUpdateSeq) return;
+    lastSseUpdateMsRef.current = Date.now();
+    if (factoryJobs !== undefined) {
+      setJobs(factoryJobs);
+    }
+    if (factoryWorker !== undefined) {
+      setWorker(factoryWorker);
+    }
+  }, [factoryUpdateSeq, factoryJobs, factoryWorker]);
+
+  // Initial fetch on mount
   useEffect(() => {
     void refresh();
-    const timer = setInterval(() => void refresh(), 2000);
-    return () => clearInterval(timer);
   }, [refresh]);
+
+  const hasRunningJobs = jobs.some((j) => j.status === 'running');
+
+  // Slow 15s fallback reconciliation timer ONLY when SSE is stale or actively running
+  useEffect(() => {
+    const timer = setInterval(() => {
+      const sseStale = Date.now() - lastSseUpdateMsRef.current >= 15_000;
+      if (sseStale || hasRunningJobs || worker.running) {
+        void refresh();
+      }
+    }, 15_000);
+    return () => clearInterval(timer);
+  }, [refresh, hasRunningJobs, worker.running]);
 
   // Auto-select the first running or most recent job in the master-detail view
   useEffect(() => {
@@ -274,12 +306,12 @@ export const FactoryQueueView: React.FC<FactoryQueueViewProps> = ({
     }
   }, [jobs, selectedJobId]);
 
-  const hasRunningJobs = jobs.some((j) => j.status === 'running');
+  // 1s live duration/burn-rate tick ONLY while at least one job is running
   useEffect(() => {
-    if (!hasRunningJobs && !selectedJobId) return;
+    if (!hasRunningJobs) return;
     const tick = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(tick);
-  }, [hasRunningJobs, selectedJobId]);
+  }, [hasRunningJobs]);
 
   const fetchJobDetail = useCallback(async (jobId: string) => {
     try {
@@ -294,18 +326,37 @@ export const FactoryQueueView: React.FC<FactoryQueueViewProps> = ({
     }
   }, []);
 
+  const selectedJob = useMemo(
+    () => (selectedJobId ? jobs.find((j) => j.id === selectedJobId) : undefined),
+    [jobs, selectedJobId]
+  );
+  const selectedJobStatus = selectedJob?.status;
+  const selectedJobUpdatedAt = selectedJob?.updatedAt;
+  const isSelectedJobActive = selectedJobStatus === 'running' || selectedJobStatus === 'queued';
+
+  useEffect(() => {
+    shouldAutoScrollRef.current = true;
+  }, [selectedJobId]);
+
+  // Fetch job detail once when selectedJobId changes or when SSE updates its status/updatedAt
   useEffect(() => {
     if (!selectedJobId) {
       setSelectedDetail(null);
       return;
     }
-    shouldAutoScrollRef.current = true;
     void fetchJobDetail(selectedJobId);
+  }, [selectedJobId, selectedJobStatus, selectedJobUpdatedAt, fetchJobDetail]);
+
+  // Only poll detail logs every 3000ms while the selected job is actively running or queued
+  useEffect(() => {
+    if (!selectedJobId || !isSelectedJobActive) {
+      return;
+    }
     const timer = setInterval(() => {
       void fetchJobDetail(selectedJobId);
-    }, 1500);
+    }, 3000);
     return () => clearInterval(timer);
-  }, [selectedJobId, fetchJobDetail]);
+  }, [selectedJobId, isSelectedJobActive, fetchJobDetail]);
 
   useEffect(() => {
     const el = logContainerRef.current;

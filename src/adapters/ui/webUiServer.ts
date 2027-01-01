@@ -56,7 +56,7 @@ import { SfOrgInfo, listAuthenticatedOrgs } from '../../tools/sfCliTool';
 import { openBrowserUrl, pickFolderNative } from '../../utils/nativeDesktop';
 import { hydrateOnePasswordSecrets } from '../../utils/onePassword';
 import { AgentActivityItem, GateRequestEvent, ModelUsageInfo, PackageStatusInfo, ToolActivityInfo, UiEvent } from './uiEvents';
-import { getUiHtml } from './uiHtml';
+import { getUiHtmlAsset } from './uiHtml';
 import { WebUiHostAdapter } from './webUiHostAdapter';
 
 export {
@@ -166,7 +166,7 @@ async function buildWorkspaceContext(
   };
 }
 
-class UiSnapshotState {
+export class UiSnapshotState {
   rawFeed = '';
   stageIndex = -1;
   liveStatus = 'Waiting to start...';
@@ -307,13 +307,18 @@ class UiSnapshotState {
   }
 
   toSnapshotEvent(isRunning: boolean): UiEvent {
+    let snapshotActiveSpec = this.activeSpec;
+    if (this.activeSpec && this.rawFeed) {
+      const { transcript: _omitted, ...rest } = this.activeSpec;
+      snapshotActiveSpec = rest as SpecSession;
+    }
     return {
       type: 'snapshot',
       isRunning,
       rawFeed: this.rawFeed,
       stageIndex: this.stageIndex,
       liveStatus: this.liveStatus,
-      activeSpec: this.activeSpec,
+      activeSpec: snapshotActiveSpec,
       activeGate: this.activeGate,
       packageStatuses: Array.from(this.packageStatuses.values()),
       toolActivities: this.toolActivities.slice(-30),
@@ -356,10 +361,30 @@ export async function startWebUiServer(
   const broadcast = (event: UiEvent | Record<string, unknown>) => {
     snapshot.applyEvent(event as UiEvent);
     const payload = `data: ${JSON.stringify(event)}\n\n`;
-    for (const client of sseClients) {
-      client.write(payload);
+    for (const client of Array.from(sseClients)) {
+      if (client.writableEnded || client.destroyed) {
+        sseClients.delete(client);
+        continue;
+      }
+      try {
+        client.write(payload);
+        if (client.writableEnded || client.destroyed) {
+          sseClients.delete(client);
+        }
+      } catch {
+        sseClients.delete(client);
+      }
     }
   };
+
+  const makeOrgsRefreshedHandler = (targetRoot: string) =>
+    options?.skipOrgLookup
+      ? undefined
+      : (orgs: SfOrgInfo[]) => {
+          if (currentWorkspaceRoot === targetRoot) {
+            broadcast({ type: 'orgs_updated', orgs });
+          }
+        };
 
   const switchWorkspace = async (nextRoot: string) => {
     currentWorkspaceRoot = path.resolve(nextRoot);
@@ -369,13 +394,7 @@ export async function startWebUiServer(
     const ctx = await buildWorkspaceContext(
       currentWorkspaceRoot,
       activeModelOverride,
-      options?.skipOrgLookup
-        ? undefined
-        : () => {
-            void buildWorkspaceContext(currentWorkspaceRoot, activeModelOverride).then((freshCtx) => {
-              broadcast({ type: 'context', ...freshCtx });
-            });
-          }
+      makeOrgsRefreshedHandler(currentWorkspaceRoot)
     );
     broadcast({ type: 'context', ...ctx });
     return ctx;
@@ -482,8 +501,28 @@ export async function startWebUiServer(
       }
 
       if (method === 'GET' && urlPath === '/') {
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(getUiHtml('http', activeTheme, authToken));
+        const { html, etag } = getUiHtmlAsset('http', activeTheme, authToken);
+        const ifNoneMatch = req.headers['if-none-match'];
+        const matchesEtag =
+          typeof ifNoneMatch === 'string' &&
+          ifNoneMatch
+            .split(',')
+            .map((part) => part.trim())
+            .some((tag) => tag === etag || tag === `W/${etag}` || tag === '*');
+        if (matchesEtag) {
+          res.writeHead(304, {
+            'Cache-Control': 'no-cache',
+            ETag: etag,
+          });
+          res.end();
+          return;
+        }
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          ETag: etag,
+        });
+        res.end(html);
         return;
       }
 
@@ -552,16 +591,13 @@ export async function startWebUiServer(
       }
 
       if (method === 'GET' && urlPath === '/api/context') {
+        if (parsedUrl.searchParams.get('refreshOrgs') === 'true') {
+          cachedOrgsByWorkspace.delete(currentWorkspaceRoot);
+        }
         const ctx = await buildWorkspaceContext(
           currentWorkspaceRoot,
           activeModelOverride,
-          options?.skipOrgLookup
-            ? undefined
-            : () => {
-                void buildWorkspaceContext(currentWorkspaceRoot, activeModelOverride).then((freshCtx) => {
-                  broadcast({ type: 'context', ...freshCtx });
-                });
-              }
+          makeOrgsRefreshedHandler(currentWorkspaceRoot)
         );
         return sendJson(res, 200, ctx);
       }
@@ -602,12 +638,19 @@ export async function startWebUiServer(
           'Cache-Control': 'no-cache',
           Connection: 'keep-alive',
         });
-        res.write('\n');
+        const cleanupClient = () => sseClients.delete(res);
+        req.on('close', cleanupClient);
+        res.on('close', cleanupClient);
+        res.on('error', cleanupClient);
         sseClients.add(res);
-        if (snapshot.hasContent(isRunning)) {
-          res.write(`data: ${JSON.stringify(snapshot.toSnapshotEvent(isRunning))}\n\n`);
+        try {
+          res.write('\n');
+          if (snapshot.hasContent(isRunning)) {
+            res.write(`data: ${JSON.stringify(snapshot.toSnapshotEvent(isRunning))}\n\n`);
+          }
+        } catch {
+          sseClients.delete(res);
         }
-        req.on('close', () => sseClients.delete(res));
         return;
       }
 

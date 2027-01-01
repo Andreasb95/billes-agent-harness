@@ -1129,6 +1129,10 @@ pub enum BridgeEvent {
     SpecsUpdated {
         specs: Value,
     },
+    OrgsUpdated {
+        #[serde(default)]
+        orgs: Vec<Value>,
+    },
     FactoryUpdated {
         jobs: Vec<FactoryJob>,
         worker: FactoryWorkerStatus,

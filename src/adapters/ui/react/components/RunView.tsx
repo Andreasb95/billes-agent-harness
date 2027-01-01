@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowUp,
   Bot,
   Check,
@@ -13,9 +14,12 @@ import {
   FileSpreadsheet,
   FileText,
   FolderInput,
+  Layers,
   Loader2,
   Paperclip,
   Play,
+  ShieldAlert,
+  ShieldCheck,
   Square,
   User,
   Wrench,
@@ -91,6 +95,28 @@ interface ChatTurn {
   content: string;
 }
 
+interface SandboxConflictResponse {
+  hasConflicts: boolean;
+  conflictedFiles: string[];
+  checkedFiles: string[];
+  warnings?: string[];
+  error?: string;
+}
+
+interface BlastRadiusResponse {
+  seedComponents?: string[];
+  impactedFiles?: string[];
+  callers?: string[];
+  callees?: string[];
+  impactedTriggers?: string[];
+  impactedFlows?: string[];
+  impactedValidationRules?: string[];
+  impactedPermissionSets?: string[];
+  impactedTestClasses?: string[];
+  toolingEdgesCount?: number;
+  error?: string;
+}
+
 function parseChatTurns(md: string): ChatTurn[] {
   const text = String(md || '');
   if (!text.trim()) {
@@ -154,6 +180,19 @@ export const RunView: React.FC<RunViewProps> = ({
   const [selectedDagPkgId, setSelectedDagPkgId] = useState<string | null>(null);
   const [collapsedContextKeys, setCollapsedContextKeys] = useState<Record<string, boolean>>({});
   const [showAllToolsKeys, setShowAllToolsKeys] = useState<Record<string, boolean>>({});
+  const [conflictChecking, setConflictChecking] = useState(false);
+  const [conflictResult, setConflictResult] = useState<SandboxConflictResponse | null>(null);
+  const [conflictError, setConflictError] = useState<string | null>(null);
+  const [blastLoading, setBlastLoading] = useState(false);
+  const [blastResult, setBlastResult] = useState<BlastRadiusResponse | null>(null);
+  const [blastError, setBlastError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setConflictResult(null);
+    setConflictError(null);
+    setBlastResult(null);
+    setBlastError(null);
+  }, [activeSpec?.id]);
 
   const feedRef = useRef<HTMLDivElement>(null);
   const streamRef = useRef<HTMLDivElement>(null);
@@ -310,8 +349,88 @@ export const RunView: React.FC<RunViewProps> = ({
   const brief = activeSpec?.brief;
   const dagCount = (plan?.developerPackages?.length || 0) + (plan?.testPackages?.length || 0);
   const testReports = activeSpec?.testerReports || [];
+  const quarantinedFailures = activeSpec?.quarantinedFailures || [];
+  const qualityResults = activeSpec?.qualityResults || [];
   const reviewIssues = activeSpec?.reviewVerdict?.issues || [];
   const hasNoActiveRun = !isRunning && !activeSpec && !rawFeed.trim() && agentActivities.length === 0;
+
+  const sfTrackedFiles = useMemo(() => {
+    const set = new Set<string>();
+    for (const f of activeSpec?.retrievedFiles || []) set.add(f);
+    for (const f of activeSpec?.driftedFiles || []) set.add(f);
+    for (const f of activeSpec?.createdFiles || []) set.add(f);
+    for (const wp of activeSpec?.plan?.developerPackages || []) {
+      for (const f of wp.allowedFiles || []) set.add(f);
+    }
+    for (const tp of activeSpec?.plan?.testPackages || []) {
+      for (const f of tp.allowedFiles || []) set.add(f);
+    }
+    return Array.from(set);
+  }, [activeSpec]);
+
+  const handleCheckSandboxConflicts = async () => {
+    if (!activeSpec) return;
+    const targetOrg = activeSpec.validatedDeployJob?.targetOrg || activeSpec.devOrg;
+    if (!targetOrg) {
+      setConflictError('No target dev org configured on this spec session.');
+      return;
+    }
+    setConflictChecking(true);
+    setConflictError(null);
+    try {
+      const res = await fetchFromHost<SandboxConflictResponse>('/api/sandbox/conflicts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          specId: activeSpec.id,
+          targetOrg,
+          files: sfTrackedFiles,
+        }),
+      });
+      if (res) {
+        setConflictResult(res);
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to check sandbox conflicts';
+      setConflictError(msg);
+      onToast(msg, 'error');
+    } finally {
+      setConflictChecking(false);
+    }
+  };
+
+  const handleAnalyzeBlastRadius = async () => {
+    if (!activeSpec) return;
+    const hints =
+      sfTrackedFiles.length > 0
+        ? sfTrackedFiles
+        : [activeSpec.featureTitle || activeSpec.featureRequest].filter(Boolean);
+    if (hints.length === 0) {
+      setBlastError('No changed or planned files available to analyze.');
+      return;
+    }
+    setBlastLoading(true);
+    setBlastError(null);
+    try {
+      const res = await fetchFromHost<BlastRadiusResponse>('/api/blast-radius', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          hints,
+          devOrg: activeSpec.devOrg,
+        }),
+      });
+      if (res) {
+        setBlastResult(res);
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to analyze blast radius';
+      setBlastError(msg);
+      onToast(msg, 'error');
+    } finally {
+      setBlastLoading(false);
+    }
+  };
 
   if (hasNoActiveRun && activeRunTab === 'feed') {
     return (
@@ -1007,60 +1126,276 @@ export const RunView: React.FC<RunViewProps> = ({
                   )}
                 </div>
               ) : (
-                <div className="grid-2">
-                  <div className="subcard">
-                    <h3>Business Specification <span className={`pill pill-${activeSpec.status}`}>{activeSpec.status}</span></h3>
-                    {brief ? (
-                      <>
-                        <p><strong>{brief.featureTitle}</strong></p>
-                        <p style={{ color: 'var(--muted)', fontSize: '0.84rem' }}>{brief.businessSummary}</p>
-                        <p style={{ fontSize: '0.84rem' }}><strong>User Story:</strong> {brief.userStory}</p>
-                        <ul>{(brief.acceptanceCriteria || []).map((c, i) => <li key={i}>{c}</li>)}</ul>
-                      </>
-                    ) : (
-                      <p className="empty-feed">Waiting for Business Developer...</p>
-                    )}
-                  </div>
-                  <div className="subcard">
-                    <h3>Solution Architecture</h3>
-                    {plan ? (
-                      <>
-                        <p style={{ fontSize: '0.84rem' }}>{plan.architectureSummary}</p>
-                        <p style={{ fontSize: '0.82rem' }}><strong>Complexity:</strong> {plan.complexity} &mdash; {plan.complexityRationale}</p>
-                        <p style={{ fontSize: '0.82rem' }}><strong>Branch:</strong> <code>{activeSpec.featureBranch || plan.suggestedBranchName}</code></p>
-                        {plan.developerPackages.length > 0 && (
-                          <div className="gate-artifact-section" style={{ marginTop: 10 }}>
-                            <span className="gate-artifact-label">Developer WorkPackages ({plan.developerPackages.length})</span>
-                            <div className="gate-wp-list">
-                              {plan.developerPackages.map((wp) => (
-                                <div key={wp.id} className="gate-wp-card">
-                                  <div className="gate-wp-head">
-                                    <span>
-                                      <code>{wp.id}</code> &mdash; <strong>{wp.title}</strong>
-                                    </span>
-                                    <span className="pill pill-open">{wp.specialty}</span>
-                                  </div>
-                                  {wp.instructions && (
-                                    <p className="gate-wp-instructions">{wp.instructions}</p>
-                                  )}
-                                  {wp.allowedFiles && wp.allowedFiles.length > 0 && (
+                <>
+                  {(activeSpec.salesforceScope ||
+                    (activeSpec.driftedFiles && activeSpec.driftedFiles.length > 0) ||
+                    (activeSpec.retrievedFiles && activeSpec.retrievedFiles.length > 0) ||
+                    activeSpec.validatedDeployJob ||
+                    (salesforceEnabled && activeSpec.devOrg)) && (
+                    <div className="subcard" style={{ marginBottom: 12 }} data-testid="sf-sandbox-sync-card">
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <h3 style={{ margin: 0 }}>Salesforce Sandbox Sync &amp; Scope</h3>
+                          {activeSpec.salesforceScope && (
+                            <span className="pill pill-open" title="Detected Salesforce metadata scope">
+                              {activeSpec.salesforceScope}
+                            </span>
+                          )}
+                          {activeSpec.devOrg && (
+                            <span style={{ fontSize: '0.78rem', color: 'var(--muted)' }}>
+                              Org: <code>{activeSpec.devOrg}</code>
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            className="btn-secondary btn-xs btn-with-icon"
+                            disabled={conflictChecking || !(activeSpec.validatedDeployJob?.targetOrg || activeSpec.devOrg)}
+                            onClick={handleCheckSandboxConflicts}
+                            title="Check whether teammates modified any tracked files in the shared sandbox"
+                          >
+                            {conflictChecking ? (
+                              <Loader2 size={12} className="spin-icon" aria-hidden="true" />
+                            ) : (
+                              <ShieldAlert size={12} strokeWidth={2} aria-hidden="true" />
+                            )}
+                            <span>{conflictChecking ? 'Checking...' : 'Check Sandbox Conflicts'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-secondary btn-xs btn-with-icon"
+                            disabled={blastLoading}
+                            onClick={handleAnalyzeBlastRadius}
+                            title="Analyze impacted Apex callers, triggers, flows, and test classes"
+                          >
+                            {blastLoading ? (
+                              <Loader2 size={12} className="spin-icon" aria-hidden="true" />
+                            ) : (
+                              <Layers size={12} strokeWidth={2} aria-hidden="true" />
+                            )}
+                            <span>{blastLoading ? 'Analyzing...' : 'Blast Radius'}</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 14, fontSize: '0.82rem', alignItems: 'center' }}>
+                        <span>
+                          <strong>Retrieved files:</strong> {activeSpec.retrievedFiles?.length ?? 0}
+                        </span>
+                        <span>
+                          <strong>Drifted files:</strong>{' '}
+                          <span
+                            className={`pill ${
+                              (activeSpec.driftedFiles?.length ?? 0) > 0 ? 'pill-failed' : 'pill-completed'
+                            }`}
+                          >
+                            {activeSpec.driftedFiles?.length ?? 0}
+                          </span>
+                        </span>
+                        {activeSpec.validatedDeployJob && (
+                          <span>
+                            <strong>Validated Deploy Job:</strong>{' '}
+                            <code>{activeSpec.validatedDeployJob.jobId}</code> &rarr;{' '}
+                            <code>{activeSpec.validatedDeployJob.targetOrg}</code>{' '}
+                            <span style={{ color: 'var(--muted)' }}>
+                              ({new Date(activeSpec.validatedDeployJob.validatedAt).toLocaleString()})
+                            </span>
+                          </span>
+                        )}
+                      </div>
+
+                      {activeSpec.driftedFiles && activeSpec.driftedFiles.length > 0 && (
+                        <div
+                          style={{
+                            marginTop: 8,
+                            padding: '8px 10px',
+                            borderRadius: 6,
+                            border: '1px solid var(--warning, #f59e0b)',
+                            background: 'rgba(245, 158, 11, 0.08)',
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.8rem', fontWeight: 600, marginBottom: 4 }}>
+                            <AlertTriangle size={13} aria-hidden="true" />
+                            <span>Org Drift Detected ({activeSpec.driftedFiles.length} file{activeSpec.driftedFiles.length === 1 ? '' : 's'})</span>
+                          </div>
+                          <div className="gate-wp-files">
+                            {activeSpec.driftedFiles.map((f) => (
+                              <span key={f} className="file-tag">{f}</span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {conflictError && (
+                        <div style={{ marginTop: 8, fontSize: '0.8rem', color: 'var(--danger, #ef4444)' }}>
+                          Conflict check error: {conflictError}
+                        </div>
+                      )}
+
+                      {conflictResult && (
+                        <div
+                          style={{
+                            marginTop: 8,
+                            padding: '8px 10px',
+                            borderRadius: 6,
+                            border: `1px solid ${conflictResult.hasConflicts ? 'var(--danger, #ef4444)' : 'var(--success, #22c55e)'}`,
+                            background: conflictResult.hasConflicts
+                              ? 'rgba(239, 68, 68, 0.08)'
+                              : 'rgba(34, 197, 94, 0.08)',
+                            fontSize: '0.8rem',
+                          }}
+                        >
+                          {conflictResult.hasConflicts ? (
+                            <>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, marginBottom: 4 }}>
+                                <AlertTriangle size={13} aria-hidden="true" />
+                                <span>
+                                  {conflictResult.conflictedFiles.length} Sandbox Conflict
+                                  {conflictResult.conflictedFiles.length === 1 ? '' : 's'} Detected
+                                </span>
+                              </div>
+                              <div className="gate-wp-files">
+                                {conflictResult.conflictedFiles.map((f) => (
+                                  <span key={f} className="file-tag">{f}</span>
+                                ))}
+                              </div>
+                            </>
+                          ) : (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
+                              <ShieldCheck size={14} aria-hidden="true" />
+                              <span>
+                                No conflicts detected ({conflictResult.checkedFiles.length} file
+                                {conflictResult.checkedFiles.length === 1 ? '' : 's'} checked)
+                              </span>
+                            </div>
+                          )}
+                          {conflictResult.warnings && conflictResult.warnings.length > 0 && (
+                            <ul style={{ margin: '6px 0 0 18px', padding: 0, color: 'var(--muted)' }}>
+                              {conflictResult.warnings.map((w, idx) => (
+                                <li key={idx}>{w}</li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      )}
+
+                      {blastError && (
+                        <div style={{ marginTop: 8, fontSize: '0.8rem', color: 'var(--danger, #ef4444)' }}>
+                          Blast radius error: {blastError}
+                        </div>
+                      )}
+
+                      {blastResult && (
+                        <div
+                          style={{
+                            marginTop: 8,
+                            padding: '8px 10px',
+                            borderRadius: 6,
+                            border: '1px solid var(--border)',
+                            fontSize: '0.8rem',
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
+                            <strong>Blast Radius Summary</strong>
+                            {typeof blastResult.toolingEdgesCount === 'number' && blastResult.toolingEdgesCount > 0 && (
+                              <span style={{ color: 'var(--muted)', fontSize: '0.75rem' }}>
+                                +{blastResult.toolingEdgesCount} Tooling API edges
+                              </span>
+                            )}
+                          </div>
+                          {(() => {
+                            const sections: { label: string; items: string[] }[] = [
+                              { label: 'Callers', items: blastResult.callers || [] },
+                              { label: 'Triggers', items: blastResult.impactedTriggers || [] },
+                              { label: 'Flows', items: blastResult.impactedFlows || [] },
+                              { label: 'Test Classes', items: blastResult.impactedTestClasses || [] },
+                              { label: 'Validation Rules', items: blastResult.impactedValidationRules || [] },
+                            ].filter((s) => s.items.length > 0);
+                            if (sections.length === 0) {
+                              return (
+                                <span style={{ color: 'var(--muted)' }}>
+                                  No impacted callers, triggers, flows, or test classes found for tracked files.
+                                </span>
+                              );
+                            }
+                            return (
+                              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 8 }}>
+                                {sections.map((sec) => (
+                                  <div key={sec.label}>
+                                    <div style={{ fontWeight: 600, marginBottom: 4, fontSize: '0.76rem', color: 'var(--muted)' }}>
+                                      {sec.label} ({sec.items.length})
+                                    </div>
                                     <div className="gate-wp-files">
-                                      {wp.allowedFiles.map((f) => (
-                                        <span key={f} className="file-tag">{f}</span>
+                                      {sec.items.map((item) => (
+                                        <span key={item} className="file-tag">{item}</span>
                                       ))}
                                     </div>
-                                  )}
-                                </div>
-                              ))}
+                                  </div>
+                                ))}
+                              </div>
+                            );
+                          })()}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="grid-2">
+                    <div className="subcard">
+                      <h3>Business Specification <span className={`pill pill-${activeSpec.status}`}>{activeSpec.status}</span></h3>
+                      {brief ? (
+                        <>
+                          <p><strong>{brief.featureTitle}</strong></p>
+                          <p style={{ color: 'var(--muted)', fontSize: '0.84rem' }}>{brief.businessSummary}</p>
+                          <p style={{ fontSize: '0.84rem' }}><strong>User Story:</strong> {brief.userStory}</p>
+                          <ul>{(brief.acceptanceCriteria || []).map((c, i) => <li key={i}>{c}</li>)}</ul>
+                        </>
+                      ) : (
+                        <p className="empty-feed">Waiting for Business Developer...</p>
+                      )}
+                    </div>
+                    <div className="subcard">
+                      <h3>Solution Architecture</h3>
+                      {plan ? (
+                        <>
+                          <p style={{ fontSize: '0.84rem' }}>{plan.architectureSummary}</p>
+                          <p style={{ fontSize: '0.82rem' }}><strong>Complexity:</strong> {plan.complexity} &mdash; {plan.complexityRationale}</p>
+                          <p style={{ fontSize: '0.82rem' }}><strong>Branch:</strong> <code>{activeSpec.featureBranch || plan.suggestedBranchName}</code></p>
+                          {plan.developerPackages.length > 0 && (
+                            <div className="gate-artifact-section" style={{ marginTop: 10 }}>
+                              <span className="gate-artifact-label">Developer WorkPackages ({plan.developerPackages.length})</span>
+                              <div className="gate-wp-list">
+                                {plan.developerPackages.map((wp) => (
+                                  <div key={wp.id} className="gate-wp-card">
+                                    <div className="gate-wp-head">
+                                      <span>
+                                        <code>{wp.id}</code> &mdash; <strong>{wp.title}</strong>
+                                      </span>
+                                      <span className="pill pill-open">{wp.specialty}</span>
+                                    </div>
+                                    {wp.instructions && (
+                                      <p className="gate-wp-instructions">{wp.instructions}</p>
+                                    )}
+                                    {wp.allowedFiles && wp.allowedFiles.length > 0 && (
+                                      <div className="gate-wp-files">
+                                        {wp.allowedFiles.map((f) => (
+                                          <span key={f} className="file-tag">{f}</span>
+                                        ))}
+                                      </div>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
                             </div>
-                          </div>
-                        )}
-                      </>
-                    ) : (
-                      <p className="empty-feed">Waiting for Solution Architect...</p>
-                    )}
+                          )}
+                        </>
+                      ) : (
+                        <p className="empty-feed">Waiting for Solution Architect...</p>
+                      )}
+                    </div>
                   </div>
-                </div>
+                </>
               )}
             </div>
           </div>
@@ -1089,20 +1424,184 @@ export const RunView: React.FC<RunViewProps> = ({
         {activeRunTab === 'tests' && (
           <div id="tab-tests" className="tab-panel active">
             <div id="testsPanel">
-              {testReports.length === 0 ? (
+              {testReports.length === 0 && quarantinedFailures.length === 0 ? (
                 <span className="empty-feed">No test execution results yet.</span>
               ) : (
-                testReports.map((tr) => (
-                  <div key={tr.packageId} className="subcard" style={{ marginBottom: 10 }}>
-                    <h4>
-                      {tr.packageId}{' '}
-                      <span className={`pill ${tr.passed ? 'pill-completed' : 'pill-failed'}`}>
-                        {tr.passed ? 'PASSED' : 'FAILED'}
-                      </span>
-                    </h4>
-                    <p style={{ fontSize: '0.84rem' }}>{tr.testsSummary}</p>
-                  </div>
-                ))
+                <>
+                  {testReports.map((tr) => (
+                    <div key={tr.packageId} className="subcard" style={{ marginBottom: 12 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, marginBottom: 6 }}>
+                        <h4 style={{ margin: 0 }}>
+                          <code>{tr.packageId}</code>{' '}
+                          <span className={`pill ${tr.passed ? 'pill-completed' : 'pill-failed'}`}>
+                            {tr.passed ? 'PASSED' : 'FAILED'}
+                          </span>
+                        </h4>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: '0.78rem' }}>
+                          {tr.mockingPatternUsed && (
+                            <span className="pill pill-open" title="Mocking pattern used">
+                              Mocking: {tr.mockingPatternUsed}
+                            </span>
+                          )}
+                          <span
+                            className={`pill ${tr.cliValidationExecuted ? 'pill-completed' : 'pill-open'}`}
+                            title="Whether Salesforce CLI validation / test execution ran"
+                          >
+                            {tr.cliValidationExecuted ? 'CLI Validation Executed' : 'CLI Validation Skipped'}
+                          </span>
+                        </div>
+                      </div>
+
+                      <p style={{ fontSize: '0.84rem', marginTop: 4 }}>{tr.testsSummary}</p>
+
+                      {tr.testClassesCreatedOrUpdated && tr.testClassesCreatedOrUpdated.length > 0 && (
+                        <div style={{ marginTop: 8 }}>
+                          <span className="gate-artifact-label">
+                            Test Classes Created / Updated ({tr.testClassesCreatedOrUpdated.length})
+                          </span>
+                          <div className="gate-wp-files" style={{ marginTop: 4 }}>
+                            {tr.testClassesCreatedOrUpdated.map((cls) => (
+                              <span key={cls} className="file-tag">{cls}</span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {tr.acceptanceCriteriaCoverage && tr.acceptanceCriteriaCoverage.length > 0 && (
+                        <div style={{ marginTop: 10 }}>
+                          <span className="gate-artifact-label">
+                            Acceptance Criteria Traceability ({tr.acceptanceCriteriaCoverage.length})
+                          </span>
+                          <div className="routing-table-wrap" style={{ marginTop: 4 }}>
+                            <table className="routing-table">
+                              <thead>
+                                <tr>
+                                  <th>Acceptance Criterion</th>
+                                  <th>Status</th>
+                                  <th>Covering Tests</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {tr.acceptanceCriteriaCoverage.map((ac, idx) => {
+                                  const statusStr = String(ac.status);
+                                  const statusCls =
+                                    statusStr === 'covered'
+                                      ? 'pill-completed'
+                                      : statusStr === 'failed' || statusStr === 'missing'
+                                        ? 'pill-failed'
+                                        : 'pill-open';
+                                  return (
+                                    <tr key={idx}>
+                                      <td>{ac.criterion}</td>
+                                      <td>
+                                        <span className={`pill ${statusCls}`}>{statusStr}</span>
+                                      </td>
+                                      <td>
+                                        {ac.coveredByTests && ac.coveredByTests.length > 0 ? (
+                                          <div className="gate-wp-files">
+                                            {ac.coveredByTests.map((t) => (
+                                              <span key={t} className="file-tag">{t}</span>
+                                            ))}
+                                          </div>
+                                        ) : (
+                                          <span style={{ color: 'var(--muted)' }}>&mdash;</span>
+                                        )}
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+                      )}
+
+                      {tr.defectsForDeveloper && tr.defectsForDeveloper.length > 0 && (
+                        <div
+                          style={{
+                            marginTop: 10,
+                            padding: '8px 10px',
+                            borderRadius: 6,
+                            border: '1px solid var(--danger, #ef4444)',
+                            background: 'rgba(239, 68, 68, 0.06)',
+                          }}
+                        >
+                          <span className="gate-artifact-label" style={{ color: 'var(--danger, #ef4444)' }}>
+                            Defects for Developer ({tr.defectsForDeveloper.length})
+                          </span>
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 4 }}>
+                            {tr.defectsForDeveloper.map((d, idx) => (
+                              <div key={idx} className="issue-row" style={{ fontSize: '0.82rem' }}>
+                                <strong>
+                                  <code>{d.filePath}</code>
+                                  {d.testName ? ` (${d.testName})` : ''}
+                                  {d.targetPackageId ? ` [${d.targetPackageId}]` : ''}
+                                </strong>
+                                : {d.reason}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+
+                  {quarantinedFailures.length > 0 && (
+                    <details
+                      className="subcard"
+                      open
+                      style={{
+                        marginBottom: 12,
+                        borderLeft: '3px solid var(--warning, #f59e0b)',
+                      }}
+                      data-testid="quarantined-failures-section"
+                    >
+                      <summary
+                        style={{
+                          cursor: 'pointer',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          fontWeight: 600,
+                          fontSize: '0.9rem',
+                        }}
+                      >
+                        <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <AlertTriangle size={14} aria-hidden="true" />
+                          <span>Quarantined Pre-Existing Org Failures ({quarantinedFailures.length})</span>
+                        </span>
+                        <span className="pill pill-open">Isolated</span>
+                      </summary>
+                      <p style={{ fontSize: '0.78rem', color: 'var(--muted)', margin: '6px 0 8px' }}>
+                        These failures were verified as unrelated to the current diff or pre-existing on the base branch and were isolated from blocking this run.
+                      </p>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                        {quarantinedFailures.map((qf, idx) => (
+                          <div
+                            key={`${qf.identifier}-${idx}`}
+                            className="issue-row"
+                            style={{ fontSize: '0.82rem', padding: '8px 10px', border: '1px solid var(--border)', borderRadius: 6 }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginBottom: 4 }}>
+                              <span className="pill pill-open">{qf.category}</span>
+                              <strong><code>{qf.testName || qf.identifier}</code></strong>
+                              {qf.filePath && <span className="file-tag">{qf.filePath}</span>}
+                              <span className="pill pill-open" style={{ marginLeft: 'auto' }}>
+                                {qf.reason === 'pre_existing_on_base_branch' ? 'Pre-existing on base branch' : 'Unrelated to diff'}
+                              </span>
+                            </div>
+                            <div style={{ color: 'var(--muted)' }}>{qf.message}</div>
+                            {qf.evidence && (
+                              <div style={{ fontSize: '0.76rem', color: 'var(--muted)', marginTop: 3 }}>
+                                <strong>Evidence:</strong> {qf.evidence}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </details>
+                  )}
+                </>
               )}
             </div>
           </div>
@@ -1112,37 +1611,157 @@ export const RunView: React.FC<RunViewProps> = ({
         {activeRunTab === 'review' && (
           <div id="tab-review" className="tab-panel active">
             <div id="reviewPanel">
-              {!activeSpec?.reviewVerdict ? (
+              {!activeSpec?.reviewVerdict && qualityResults.length === 0 ? (
                 <span className="empty-feed">Waiting for Critical Code Reviewer...</span>
               ) : (
-                <div className="subcard">
-                  <h3>
-                    Critical Code Review{' '}
-                    <span className={`pill ${activeSpec.reviewVerdict.approved ? 'pill-completed' : 'pill-failed'}`}>
-                      {activeSpec.reviewVerdict.approved ? 'APPROVED' : 'CHANGES REQUESTED'}
-                    </span>
-                  </h3>
-                  <p style={{ fontSize: '0.84rem' }}>{activeSpec.reviewVerdict.summary}</p>
-                  <div style={{ display: 'flex', gap: 6, margin: '8px 0' }}>
-                    {(['all', 'critical', 'major', 'minor'] as const).map((sev) => (
-                      <button
-                        key={sev}
-                        type="button"
-                        className={`btn-secondary btn-xs${reviewFilter === sev ? ' active' : ''}`}
-                        onClick={() => setReviewFilter(sev)}
-                      >
-                        {sev}
-                      </button>
-                    ))}
-                  </div>
-                  {reviewIssues
-                    .filter((i) => reviewFilter === 'all' || i.severity === reviewFilter)
-                    .map((i, idx) => (
-                      <div key={idx} className="issue-row">
-                        <strong>[{i.severity.toUpperCase()}] {i.filePath}</strong>: {i.description}
+                <>
+                  {activeSpec?.reviewVerdict && (
+                    <div className="subcard" style={{ marginBottom: 12 }}>
+                      <h3>
+                        Critical Code Review{' '}
+                        <span className={`pill ${activeSpec.reviewVerdict.approved ? 'pill-completed' : 'pill-failed'}`}>
+                          {activeSpec.reviewVerdict.approved ? 'APPROVED' : 'CHANGES REQUESTED'}
+                        </span>
+                      </h3>
+                      <p style={{ fontSize: '0.84rem' }}>{activeSpec.reviewVerdict.summary}</p>
+
+                      {(activeSpec.reviewVerdict.simplicityAssessment ||
+                        activeSpec.reviewVerdict.securityAndBulkificationAssessment ||
+                        activeSpec.reviewVerdict.testAndMockingAssessment) && (
+                        <div
+                          style={{
+                            display: 'grid',
+                            gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+                            gap: 10,
+                            margin: '10px 0 12px',
+                          }}
+                        >
+                          {activeSpec.reviewVerdict.simplicityAssessment && (
+                            <div style={{ padding: '8px 10px', border: '1px solid var(--border)', borderRadius: 6, fontSize: '0.8rem' }}>
+                              <div style={{ fontWeight: 600, marginBottom: 4 }}>Simplicity Assessment</div>
+                              <div style={{ color: 'var(--muted)' }}>{activeSpec.reviewVerdict.simplicityAssessment}</div>
+                            </div>
+                          )}
+                          {activeSpec.reviewVerdict.securityAndBulkificationAssessment && (
+                            <div style={{ padding: '8px 10px', border: '1px solid var(--border)', borderRadius: 6, fontSize: '0.8rem' }}>
+                              <div style={{ fontWeight: 600, marginBottom: 4 }}>Security &amp; Bulkification</div>
+                              <div style={{ color: 'var(--muted)' }}>{activeSpec.reviewVerdict.securityAndBulkificationAssessment}</div>
+                            </div>
+                          )}
+                          {activeSpec.reviewVerdict.testAndMockingAssessment && (
+                            <div style={{ padding: '8px 10px', border: '1px solid var(--border)', borderRadius: 6, fontSize: '0.8rem' }}>
+                              <div style={{ fontWeight: 600, marginBottom: 4 }}>Test &amp; Mocking Assessment</div>
+                              <div style={{ color: 'var(--muted)' }}>{activeSpec.reviewVerdict.testAndMockingAssessment}</div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      <div style={{ display: 'flex', gap: 6, margin: '8px 0' }}>
+                        {(['all', 'critical', 'major', 'minor'] as const).map((sev) => (
+                          <button
+                            key={sev}
+                            type="button"
+                            className={`btn-secondary btn-xs${reviewFilter === sev ? ' active' : ''}`}
+                            onClick={() => setReviewFilter(sev)}
+                          >
+                            {sev}
+                          </button>
+                        ))}
                       </div>
-                    ))}
-                </div>
+                      {reviewIssues
+                        .filter((i) => reviewFilter === 'all' || i.severity === reviewFilter)
+                        .map((i, idx) => (
+                          <div key={idx} className="issue-row" style={{ marginBottom: 8 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginBottom: 3 }}>
+                              <span
+                                className={`pill ${
+                                  i.severity === 'critical'
+                                    ? 'pill-failed'
+                                    : i.severity === 'major'
+                                      ? 'pill-open'
+                                      : 'pill-completed'
+                                }`}
+                              >
+                                {i.severity.toUpperCase()}
+                              </span>
+                              {i.ownerRole && (
+                                <span className="pill pill-open" title="Responsible role">
+                                  {i.ownerRole}
+                                </span>
+                              )}
+                              {i.packageId && (
+                                <code style={{ fontSize: '0.75rem', color: 'var(--muted)' }}>{i.packageId}</code>
+                              )}
+                              <strong><code>{i.filePath}</code></strong>
+                            </div>
+                            <div style={{ fontSize: '0.83rem' }}>{i.description}</div>
+                            {i.recommendation && (
+                              <div style={{ fontSize: '0.8rem', color: 'var(--muted)', marginTop: 4 }}>
+                                <strong>Recommendation:</strong> {i.recommendation}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                    </div>
+                  )}
+
+                  {qualityResults.length > 0 && (
+                    <div className="subcard" data-testid="quality-results-section">
+                      <h3 style={{ marginBottom: 8 }}>
+                        Static Analysis &amp; Quality Gates ({qualityResults.length})
+                      </h3>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                        {qualityResults.map((qr) => {
+                          const statusCls =
+                            qr.status === 'passed'
+                              ? 'pill-completed'
+                              : qr.status === 'findings' || qr.status === 'error'
+                                ? 'pill-failed'
+                                : 'pill-open';
+                          return (
+                            <div
+                              key={qr.id}
+                              style={{
+                                padding: '8px 10px',
+                                border: '1px solid var(--border)',
+                                borderRadius: 6,
+                                fontSize: '0.82rem',
+                              }}
+                            >
+                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                  <strong>{qr.name}</strong>
+                                  <code style={{ fontSize: '0.75rem', color: 'var(--muted)' }}>{qr.preset}</code>
+                                </div>
+                                <span className={`pill ${statusCls}`}>{qr.status.toUpperCase()}</span>
+                              </div>
+                              <div style={{ marginTop: 4, color: 'var(--muted)' }}>{qr.summary}</div>
+                              {qr.details && (
+                                <details style={{ marginTop: 6 }}>
+                                  <summary style={{ cursor: 'pointer', fontSize: '0.76rem', color: 'var(--muted)' }}>
+                                    View tool output
+                                  </summary>
+                                  <pre
+                                    style={{
+                                      marginTop: 4,
+                                      whiteSpace: 'pre-wrap',
+                                      fontSize: '0.75rem',
+                                      maxHeight: 220,
+                                      overflowY: 'auto',
+                                    }}
+                                  >
+                                    {qr.details}
+                                  </pre>
+                                </details>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </>
               )}
             </div>
           </div>

@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Award,
   Bot,
   Box,
   ChevronRight,
@@ -25,7 +26,7 @@ import {
 import { NavKey } from '../types';
 
 interface SidebarProps {
-  activeNav: NavKey;
+  activeNav: NavKey | 'evals';
   theme: 'light' | 'dark' | 'cyberpunk';
   sidebarCollapsed: boolean;
   sandboxMode: 'auto' | 'copilot' | 'docker' | 'none';
@@ -39,7 +40,7 @@ interface SidebarProps {
   newImprovementsCount: number;
   isRunning: boolean;
   liveStatus: string;
-  onNavigate: (nav: NavKey) => void;
+  onNavigate: (nav: NavKey | 'evals') => void;
   onNewFlow: () => void;
   onToggleCollapse: () => void;
   onToggleTheme: () => void;
@@ -176,6 +177,10 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             <span id="navCountImprovements" className={`nav-badge${newImprovementsCount === 0 ? ' hidden' : ''}`}>
               {newImprovementsCount}
             </span>
+          </button>
+          <button type="button" className={`nav-item${activeNav === 'evals' ? ' active' : ''}`} data-nav="evals" title="Evals & Benchmarks" onClick={() => onNavigate('evals')}>
+            <Award size={16} strokeWidth={1.8} aria-hidden="true" />
+            <span className="nav-label">Evals</span>
           </button>
         </div>
 

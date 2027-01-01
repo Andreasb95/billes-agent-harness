@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { FileCode2, FileJson, FileSpreadsheet, FileText, Layers, LayoutGrid, Play, UploadCloud, X, Zap } from 'lucide-react';
+import { FileCode2, FileJson, FileSpreadsheet, FileText, Layers, LayoutGrid, Play, RefreshCw, UploadCloud, X, Zap } from 'lucide-react';
 import { fetchFromHost } from '../transport';
 import { AttachedFileItem, FLOW_MODES, FlowMetadataUi, FlowMode, FlowModeConfig, HarnessConfig, ProviderModelOption, SddRole, SfOrgInfo } from '../types';
 import { Select } from './Select';
@@ -9,6 +9,8 @@ const BUILTIN_FLOW_IDS = new Set<string>(['sdd', 'system-design', 'build-on-the-
 interface LauncherViewProps {
   selectedFlowMode: FlowMode | string;
   orgs: SfOrgInfo[];
+  orgsLoading?: boolean;
+  onRefreshOrgs?: () => void;
   branches: string[];
   currentBranch?: string;
   availableModels: ProviderModelOption[];
@@ -44,6 +46,8 @@ const PROVIDER_DISPLAY: Record<string, string> = {
 export const LauncherView: React.FC<LauncherViewProps> = ({
   selectedFlowMode,
   orgs,
+  orgsLoading = false,
+  onRefreshOrgs,
   branches,
   currentBranch,
   availableModels,
@@ -323,13 +327,39 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
           <div className="row" id="flowOrgBranchRow">
             {sfEnabled && (
               <div>
-                <label htmlFor="orgSelect">Development Sandbox (optional)</label>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 6 }}>
+                  <label htmlFor="orgSelect" style={{ margin: 0 }}>Development Sandbox (optional)</label>
+                  {onRefreshOrgs && (
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      title="Refresh Salesforce orgs"
+                      aria-label="Refresh Salesforce orgs"
+                      disabled={orgsLoading}
+                      onClick={onRefreshOrgs}
+                      style={{ padding: '2px 6px' }}
+                    >
+                      <RefreshCw
+                        size={12}
+                        strokeWidth={2}
+                        className={orgsLoading ? 'spin-icon' : undefined}
+                        aria-hidden="true"
+                      />
+                    </button>
+                  )}
+                </div>
                 <Select
                   id="orgSelect"
                   value={selectedOrg}
                   onValueChange={setSelectedOrg}
                   options={[
-                    { value: '', label: 'Ask during workflow / Offline mode' },
+                    {
+                      value: '',
+                      label:
+                        orgsLoading && orgs.length === 0
+                          ? 'Loading Salesforce orgs…'
+                          : 'Ask during workflow / Offline mode',
+                    },
                     ...nonProdOrgs.map((o) => {
                       const key = o.alias || o.username;
                       return {
@@ -547,7 +577,12 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
               <div className="preflight-row">
                 <span className="preflight-key">Target Org</span>
                 <span className={`preflight-val${selectedOrg ? ' ok' : ''}`}>
-                  {selectedOrg || (nonProdOrgs.length > 0 ? `${nonProdOrgs.length} sandbox(es) available` : 'Offline / Ask')}
+                  {selectedOrg ||
+                    (orgsLoading && orgs.length === 0
+                      ? 'Loading Salesforce orgs…'
+                      : nonProdOrgs.length > 0
+                        ? `${nonProdOrgs.length} sandbox(es) available`
+                        : 'Offline / Ask')}
                 </span>
               </div>
               <div className="preflight-row">

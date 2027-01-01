@@ -10,7 +10,10 @@ import {
   Search,
   Square,
 } from 'lucide-react';
+import type { FactoryJob } from '../../../core/jobQueue';
+import type { WorkerPoolStatus } from '../../../core/workerPool';
 import { CommandPalette } from './components/CommandPalette';
+import { EvalsView } from './components/EvalsView';
 import { FloatingAiChat } from './components/FloatingAiChat';
 import { GateModal, SettingsModal } from './components/Modals';
 import { AgentsSkillsView } from './components/AgentsSkillsView';
@@ -34,10 +37,20 @@ import {
   NavKey,
   RunTabKey,
   AgentActivityItem,
+  SfOrgInfo,
   SpecSession,
   ToastItem,
   UiEvent,
 } from './types';
+
+type AppNavKey = NavKey | 'evals';
+type AppViewState = Omit<AppState, 'activeNav'> & { activeNav: AppNavKey };
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName.toLowerCase();
+  return tag === 'input' || tag === 'textarea' || tag === 'select' || target.isContentEditable;
+}
 
 function upsertAgentActivity(list: AgentActivityItem[], item: AgentActivityItem): AgentActivityItem[] {
   const idx = list.findIndex((a) => a.id === item.id);
@@ -49,7 +62,7 @@ function upsertAgentActivity(list: AgentActivityItem[], item: AgentActivityItem)
   return [...list.slice(-999), item];
 }
 
-function createInitialState(): AppState {
+function createInitialState(): AppViewState {
   const attrTheme = typeof document !== 'undefined' ? document.documentElement.getAttribute('data-theme') : null;
   const initialTheme: 'light' | 'dark' | 'cyberpunk' =
     attrTheme === 'light' || attrTheme === 'cyberpunk' ? attrTheme : 'dark';
@@ -105,12 +118,19 @@ function createInitialState(): AppState {
 }
 
 export const App: React.FC = () => {
-  const [state, setState] = useState<AppState>(createInitialState);
+  const [state, setState] = useState<AppViewState>(createInitialState);
   const [projectBarOpen, setProjectBarOpen] = useState(false);
   const [isStopping, setIsStopping] = useState(false);
   const [cmdkOpen, setCmdkOpen] = useState(false);
   const [updateAvailableVersion, setUpdateAvailableVersion] = useState<string | undefined>(undefined);
   const [isUpdating, setIsUpdating] = useState(false);
+  const [orgsLoading, setOrgsLoading] = useState(true);
+  const [refreshingContext, setRefreshingContext] = useState(false);
+  const [factorySnapshot, setFactorySnapshot] = useState<{
+    jobs: FactoryJob[];
+    worker: WorkerPoolStatus;
+    seq: number;
+  } | null>(null);
 
   const showToast = useCallback((message: string, variant: ToastItem['variant'] = 'info') => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -216,20 +236,34 @@ export const App: React.FC = () => {
       }
     };
     document.addEventListener('click', handleCopyClick);
-    const handleCmdK = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        setCmdkOpen((v) => !v);
-      }
-    };
-    window.addEventListener('keydown', handleCmdK);
     return () => {
       document.removeEventListener('click', handleCopyClick);
-      window.removeEventListener('keydown', handleCmdK);
     };
   }, []);
 
   const handleHostEvent = useCallback((raw: UiEvent | Record<string, unknown>) => {
+    const rawType = (raw as { type?: string }).type;
+    if (rawType === 'orgs_updated') {
+      const nextOrgs = (raw as { orgs?: SfOrgInfo[] }).orgs;
+      if (Array.isArray(nextOrgs)) {
+        setState((prev) => ({ ...prev, orgs: nextOrgs }));
+      }
+      setOrgsLoading(false);
+      return;
+    }
+    if (rawType === 'factory_updated') {
+      const fEv = raw as Extract<UiEvent, { type: 'factory_updated' }>;
+      setFactorySnapshot((prev) => ({
+        jobs: Array.isArray(fEv.jobs) ? fEv.jobs : prev?.jobs ?? [],
+        worker: fEv.worker,
+        seq: (prev?.seq ?? 0) + 1,
+      }));
+      return;
+    }
+    if (rawType === 'context') {
+      const loadingFlag = (raw as { orgsLoading?: boolean }).orgsLoading;
+      setOrgsLoading(loadingFlag === true);
+    }
     const ev = raw as UiEvent;
     setState((prev) => {
       switch (ev.type) {
@@ -541,7 +575,74 @@ export const App: React.FC = () => {
     });
   }, []);
 
-  const navigateTo = useCallback((nav: NavKey, tab?: RunTabKey) => {
+  const toggleAiChat = useCallback(() => {
+    const fab = document.getElementById('floatingAiChatFab');
+    if (fab) {
+      fab.click();
+      return;
+    }
+    const minimizeBtn = document.querySelector<HTMLButtonElement>(
+      '#floatingAiChatPanel button[title="Minimize chat"]'
+    );
+    minimizeBtn?.click();
+  }, []);
+
+  useEffect(() => {
+    const handleGlobalKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setProjectBarOpen(false);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCmdkOpen((v) => !v);
+        return;
+      }
+      if (isEditableTarget(e.target)) {
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'b') {
+        e.preventDefault();
+        toggleSidebarCollapse();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === '/' || e.code === 'Slash')) {
+        e.preventDefault();
+        toggleAiChat();
+      }
+    };
+    window.addEventListener('keydown', handleGlobalKeyDown);
+    return () => window.removeEventListener('keydown', handleGlobalKeyDown);
+  }, [toggleSidebarCollapse, toggleAiChat]);
+
+  const handleRefreshContext = useCallback(async (refreshOrgs = true) => {
+    if (getTransport() !== 'http') {
+      return;
+    }
+    setRefreshingContext(true);
+    if (refreshOrgs) {
+      setOrgsLoading(true);
+    }
+    try {
+      const endpoint = refreshOrgs ? '/api/context?refreshOrgs=true' : '/api/context';
+      const ctx = await fetchFromHost<Record<string, unknown>>(endpoint);
+      if (ctx) {
+        handleHostEvent({ type: 'context', ...ctx });
+        if (ctx.orgsLoading !== true) {
+          setOrgsLoading(false);
+        }
+      } else {
+        setOrgsLoading(false);
+      }
+    } catch (err) {
+      setOrgsLoading(false);
+      showToast(err instanceof Error ? err.message : 'Failed to refresh workspace context.', 'error');
+    } finally {
+      setRefreshingContext(false);
+    }
+  }, [handleHostEvent, showToast]);
+
+  const navigateTo = useCallback((nav: AppNavKey, tab?: RunTabKey) => {
     setState((prev) => ({
       ...prev,
       activeNav: nav,
@@ -704,6 +805,8 @@ export const App: React.FC = () => {
           ? 'Allowed Paths'
         : state.activeNav === 'improvements'
           ? 'Improvements'
+        : state.activeNav === 'evals'
+          ? 'Evals & Benchmarks'
           : 'Active Run';
 
   return (
@@ -805,17 +908,17 @@ export const App: React.FC = () => {
                 id="refreshContextBtn"
                 className="btn-secondary btn-sm btn-with-icon"
                 type="button"
-                title="Refresh workspace context"
-                onClick={() => {
-                  if (getTransport() === 'http') {
-                    void fetchFromHost<Record<string, unknown>>('/api/context').then((ctx) => {
-                      if (ctx) handleHostEvent({ type: 'context', ...ctx });
-                    });
-                  }
-                }}
+                title="Refresh workspace context and Salesforce orgs"
+                disabled={refreshingContext}
+                onClick={() => void handleRefreshContext(true)}
               >
-                <RefreshCw size={13} strokeWidth={2} aria-hidden="true" />
-                <span>Refresh</span>
+                <RefreshCw
+                  size={13}
+                  strokeWidth={2}
+                  className={refreshingContext ? 'spin-icon' : undefined}
+                  aria-hidden="true"
+                />
+                <span>{refreshingContext ? 'Refreshing...' : 'Refresh'}</span>
               </button>
               {state.isRunning && (
                 <button
@@ -888,6 +991,8 @@ export const App: React.FC = () => {
               <LauncherView
                 selectedFlowMode={state.selectedFlowMode}
                 orgs={state.orgs}
+                orgsLoading={orgsLoading}
+                onRefreshOrgs={() => void handleRefreshContext(true)}
                 branches={state.branches}
                 currentBranch={state.currentBranch}
                 availableModels={state.availableModels}
@@ -909,6 +1014,9 @@ export const App: React.FC = () => {
                 orgs={state.orgs}
                 branches={state.branches}
                 currentBranch={state.currentBranch}
+                factoryJobs={factorySnapshot?.jobs}
+                factoryWorker={factorySnapshot?.worker}
+                factoryUpdateSeq={factorySnapshot?.seq}
                 onToast={showToast}
               />
             )}
@@ -1076,6 +1184,17 @@ export const App: React.FC = () => {
               />
             )}
 
+            {state.activeNav === 'evals' && (
+              <EvalsView
+                evalScenarios={state.evalScenarios}
+                latestEvalReport={state.latestEvalReport}
+                isEvalRunning={state.isEvalRunning}
+                isRunning={state.isRunning}
+                evalProgressMsg={state.evalProgressMsg}
+                onRunEval={(scenarioIds) => runActionSafe('run_eval', { scenarioIds })}
+              />
+            )}
+
             {state.activeNav === 'routing' && (
               <ModelRoutingSettingsPage
                 onNotify={(msg, variant) => showToast(msg, variant)}
@@ -1129,6 +1248,7 @@ export const App: React.FC = () => {
         onOpenSettings={handleOpenSettings}
         onToggleTheme={toggleTheme}
         onToggleSidebar={toggleSidebarCollapse}
+        onToggleAiChat={toggleAiChat}
         onViewSpec={(id) => void handleViewSpec(id)}
       />
     </>

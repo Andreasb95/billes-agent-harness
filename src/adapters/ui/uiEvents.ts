@@ -104,6 +104,7 @@ export type UiEvent =
       improvements?: ImprovementProposal[];
     }
   | { type: 'specs_updated'; specs: SpecSummary[] }
+  | { type: 'orgs_updated'; orgs: SfOrgInfo[] }
   | { type: 'factory_updated'; jobs: FactoryJob[]; worker: WorkerPoolStatus }
   | { type: 'improvements_updated'; proposals: ImprovementProposal[] }
   | { type: 'evaluation_started'; runId: string }
