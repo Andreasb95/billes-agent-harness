@@ -1,4 +1,4 @@
-import * as fs from 'node:fs';
+import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { DeveloperHandover } from '../../config/schemas/developerHandover';
 import { SwarmPlan, TestPackage, WorkPackage } from '../../config/schemas/swarmPlan';
@@ -80,25 +80,135 @@ interface ClsFileEntry {
   relToClassesDir: string;
 }
 
-function collectClsFilesRecursive(absDir: string, prefix = '', acc: ClsFileEntry[] = [], limit = 20_000): ClsFileEntry[] {
+interface ClassesDirIndex {
+  absClassesDir: string;
+  entries: ClsFileEntry[];
+  byLowerName: Map<string, ClsFileEntry>;
+  preferUnderscoreSuffix: boolean;
+  /** Lazily populated once per index: token -> ordered list of `@IsTest` entries referencing that token. */
+  testRefIndex?: Map<string, ClsFileEntry[]>;
+  /** Ordered `@IsTest` entries with raw content (fallback for non-identifier target names). */
+  testFileContents?: Array<{ entry: ClsFileEntry; content: string }>;
+}
+
+const CLS_DIR_BATCH_SIZE = 16;
+const CLS_READ_BATCH_SIZE = 32;
+const IDENTIFIER_TOKEN_REGEX = /[A-Za-z0-9_]+/g;
+
+async function collectClsFilesRecursiveAsync(
+  absDir: string,
+  prefix = '',
+  acc: ClsFileEntry[] = [],
+  limit = 20_000
+): Promise<ClsFileEntry[]> {
   if (acc.length >= limit) return acc;
-  let entries: fs.Dirent[];
+  let entries;
   try {
-    entries = fs.readdirSync(absDir, { withFileTypes: true });
+    entries = await fs.readdir(absDir, { withFileTypes: true });
   } catch {
     return acc;
   }
+  const subdirs: Array<{ absPath: string; relPrefix: string }> = [];
   for (const entry of entries) {
     if (acc.length >= limit) break;
     if (entry.name.startsWith('.')) continue;
     const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
     if (entry.isDirectory()) {
-      collectClsFilesRecursive(path.join(absDir, entry.name), rel, acc, limit);
+      subdirs.push({ absPath: path.join(absDir, entry.name), relPrefix: rel });
     } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.cls')) {
       acc.push({ className: entry.name.slice(0, -4), relToClassesDir: rel });
     }
   }
+  for (let i = 0; i < subdirs.length && acc.length < limit; i += CLS_DIR_BATCH_SIZE) {
+    const batch = subdirs.slice(i, i + CLS_DIR_BATCH_SIZE);
+    const remaining = limit - acc.length;
+    const nestedLists = await Promise.all(
+      batch.map((sub) => collectClsFilesRecursiveAsync(sub.absPath, sub.relPrefix, [], remaining))
+    );
+    for (const list of nestedLists) {
+      for (const item of list) {
+        if (acc.length >= limit) break;
+        acc.push(item);
+      }
+    }
+  }
   return acc;
+}
+
+async function loadClassesDirIndex(absClassesDir: string): Promise<ClassesDirIndex | null> {
+  const entries = await collectClsFilesRecursiveAsync(absClassesDir);
+  if (entries.length === 0) {
+    try {
+      await fs.access(absClassesDir);
+    } catch {
+      return null;
+    }
+  }
+  const byLowerName = new Map<string, ClsFileEntry>();
+  let underscoreCount = 0;
+  let camelCount = 0;
+  for (const entry of entries) {
+    const lower = entry.className.toLowerCase();
+    if (!byLowerName.has(lower)) {
+      byLowerName.set(lower, entry);
+    }
+    if (/_tests?$/i.test(entry.className)) {
+      underscoreCount++;
+    } else if (/[A-Za-z0-9]tests?$/i.test(entry.className)) {
+      camelCount++;
+    }
+  }
+  return {
+    absClassesDir,
+    entries,
+    byLowerName,
+    preferUnderscoreSuffix: underscoreCount > camelCount,
+  };
+}
+
+async function ensureTestContentIndex(index: ClassesDirIndex): Promise<void> {
+  if (index.testRefIndex) return;
+  const testRefIndex = new Map<string, ClsFileEntry[]>();
+  const testFileContents: Array<{ entry: ClsFileEntry; content: string }> = [];
+
+  const testNamedFirst = [
+    ...index.entries.filter((e) => /test/i.test(e.className)),
+    ...index.entries.filter((e) => !/test/i.test(e.className)),
+  ].slice(0, 1000);
+
+  for (let i = 0; i < testNamedFirst.length; i += CLS_READ_BATCH_SIZE) {
+    const batch = testNamedFirst.slice(i, i + CLS_READ_BATCH_SIZE);
+    const loaded = await Promise.all(
+      batch.map(async (entry) => {
+        try {
+          const content = await fs.readFile(path.join(index.absClassesDir, entry.relToClassesDir), 'utf-8');
+          return { entry, content };
+        } catch {
+          return null;
+        }
+      })
+    );
+    for (const item of loaded) {
+      if (!item) continue;
+      if (!/@isTest\b|\btestMethod\b/i.test(item.content)) continue;
+      testFileContents.push(item);
+      const seenTokens = new Set<string>();
+      for (const m of item.content.matchAll(IDENTIFIER_TOKEN_REGEX)) {
+        const token = m[0];
+        if (seenTokens.has(token)) continue;
+        seenTokens.add(token);
+        let list = testRefIndex.get(token);
+        if (!list) {
+          list = [];
+          testRefIndex.set(token, list);
+        }
+        list.push(item.entry);
+      }
+    }
+  }
+
+  index.testRefIndex = testRefIndex;
+  index.testFileContents = testFileContents;
 }
 
 /**
@@ -106,16 +216,21 @@ function collectClsFilesRecursive(absDir: string, prefix = '', acc: ClsFileEntry
  * actual delivered files, and DeveloperHandover metadata when the Architect
  * deferred test planning (`plan.testPackages.length === 0`).
  */
-function resolvePreferredTestClassName(
+async function resolvePreferredTestClassName(
   workspaceRoot: string | undefined,
   classesDir: string,
   baseTargetName: string,
-  fallbackBaseName: string
-): { className: string; relPath?: string } {
+  fallbackBaseName: string,
+  dirIndexCache: Map<string, ClassesDirIndex | null>
+): Promise<{ className: string; relPath?: string }> {
   if (workspaceRoot) {
     const absClassesDir = path.resolve(workspaceRoot, classesDir);
-    try {
-      const clsEntries = collectClsFilesRecursive(absClassesDir);
+    let index = dirIndexCache.get(absClassesDir);
+    if (index === undefined) {
+      index = await loadClassesDirIndex(absClassesDir);
+      dirIndexCache.set(absClassesDir, index);
+    }
+    if (index) {
       if (baseTargetName) {
         const lowerBase = baseTargetName.toLowerCase();
         const candidates = [
@@ -126,7 +241,7 @@ function resolvePreferredTestClassName(
           `test_${lowerBase}`,
         ];
         for (const cand of candidates) {
-          const hit = clsEntries.find((e) => e.className.toLowerCase() === cand);
+          const hit = index.byLowerName.get(cand);
           if (hit) {
             return { className: hit.className, relPath: `${classesDir}${hit.relToClassesDir}` };
           }
@@ -134,7 +249,7 @@ function resolvePreferredTestClassName(
 
         // General match for arbitrary prefixes/suffixes (e.g. API_ConsentService_Test.cls, Test_ConsentService.cls)
         const compactBase = lowerBase.replace(/_/g, '');
-        const fuzzyHit = clsEntries.find((e) => {
+        const fuzzyHit = index.entries.find((e) => {
           const lower = e.className.toLowerCase();
           if (lower === lowerBase) return false;
           const compact = lower.replace(/_/g, '');
@@ -145,53 +260,49 @@ function resolvePreferredTestClassName(
         }
 
         // Content fallback: any @IsTest class in classesDir (including subfolders) referencing the target class name
-        const targetRefRegex = new RegExp(`\\b${baseTargetName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
-        const testNamedFirst = [
-          ...clsEntries.filter((e) => /test/i.test(e.className)),
-          ...clsEntries.filter((e) => !/test/i.test(e.className)),
-        ].slice(0, 1000);
-        for (const e of testNamedFirst) {
-          if (e.className.toLowerCase() === lowerBase) continue;
-          try {
-            const content = fs.readFileSync(path.join(absClassesDir, e.relToClassesDir), 'utf-8');
-            if (/@isTest\b|\btestMethod\b/i.test(content) && targetRefRegex.test(content)) {
-              return { className: e.className, relPath: `${classesDir}${e.relToClassesDir}` };
+        await ensureTestContentIndex(index);
+        if (/^[A-Za-z0-9_]+$/.test(baseTargetName)) {
+          const matches = index.testRefIndex?.get(baseTargetName);
+          if (matches) {
+            const hit = matches.find((e) => e.className.toLowerCase() !== lowerBase);
+            if (hit) {
+              return { className: hit.className, relPath: `${classesDir}${hit.relToClassesDir}` };
             }
-          } catch {
-            // Ignore unreadable files
+          }
+        } else if (index.testFileContents) {
+          const targetRefRegex = new RegExp(`\\b${baseTargetName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
+          for (const { entry, content } of index.testFileContents) {
+            if (entry.className.toLowerCase() === lowerBase) continue;
+            if (targetRefRegex.test(content)) {
+              return { className: entry.className, relPath: `${classesDir}${entry.relToClassesDir}` };
+            }
           }
         }
       }
 
       // If no existing test file matches this target, respect the directory's dominant suffix convention (_Test vs Test)
-      const underscoreCount = clsEntries.filter((e) => /_tests?$/i.test(e.className)).length;
-      const camelCount = clsEntries.filter(
-        (e) => /[A-Za-z0-9]tests?$/i.test(e.className) && !/_tests?$/i.test(e.className)
-      ).length;
-      if (underscoreCount > camelCount && baseTargetName) {
+      if (index.preferUnderscoreSuffix && baseTargetName) {
         return { className: `${baseTargetName}_Test` };
       }
-    } catch {
-      // Directory may not exist yet; fall back to default naming
     }
   }
   return { className: fallbackBaseName };
 }
 
-export function synthesizeTestPackagesFromDeveloperOutput(params: {
+export async function synthesizeTestPackagesFromDeveloperOutput(params: {
   plan: SwarmPlan;
   handovers: DeveloperHandover[];
   workedFilesByPackage: Map<string, Set<string>>;
   packagePrefixes?: string[];
   workspaceRoot?: string;
-}): TestPackage[] {
+}): Promise<TestPackage[]> {
   const { plan, handovers, workedFilesByPackage, packagePrefixes = ['force-app/'] } = params;
-  const defaultPrefix = packagePrefixes[0] ?? 'force-app/';
   const handoverByPkg = new Map(handovers.map((h) => [h.packageId, h]));
   const usedTestClasses = new Set<string>();
   const usedAllowedFiles = new Set<string>(
     plan.developerPackages.flatMap((p) => p.allowedFiles.map((f) => f.replace(/\\/g, '/')))
   );
+  const dirIndexCache = new Map<string, ClassesDirIndex | null>();
 
   const testPackages: TestPackage[] = [];
 
@@ -215,11 +326,12 @@ export function synthesizeTestPackagesFromDeveloperOutput(params: {
 
     if (apexNames.length > 0) {
       for (const apexName of apexNames) {
-        const preferred = resolvePreferredTestClassName(
+        const preferred = await resolvePreferredTestClassName(
           params.workspaceRoot,
           classesDir,
           apexName,
-          `${apexName}Test`
+          `${apexName}Test`,
+          dirIndexCache
         );
         // Include all existing matching test classes in the repo, plus a new test class
         // for the primary target if no existing test class was found for any class in the package.
@@ -340,7 +452,7 @@ export async function coordinateDeveloperWorktrees(params: {
   let synthesizedTestPackages = false;
 
   if (testPackages.length === 0) {
-    testPackages = synthesizeTestPackagesFromDeveloperOutput({
+    testPackages = await synthesizeTestPackagesFromDeveloperOutput({
       plan,
       handovers,
       workedFilesByPackage: state.developerWorkedFilesByPackage,

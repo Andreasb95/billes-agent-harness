@@ -224,13 +224,13 @@ test('requiresUnitTests and resolveEffectiveDeployTestPlan enforce truth-source 
   });
 });
 
-test('synthesizeTestPackagesFromDeveloperOutput skips declarative-only packages and does not fail coverage with NoTestRun', () => {
+test('synthesizeTestPackagesFromDeveloperOutput skips declarative-only packages and does not fail coverage with NoTestRun', async () => {
   const plan = makePlan();
   const worked = new Map<string, Set<string>>([
     ['wp-meta', new Set(plan.developerPackages[0].allowedFiles)],
   ]);
 
-  const synthesized = synthesizeTestPackagesFromDeveloperOutput({
+  const synthesized = await synthesizeTestPackagesFromDeveloperOutput({
     plan,
     handovers: [],
     workedFilesByPackage: worked,

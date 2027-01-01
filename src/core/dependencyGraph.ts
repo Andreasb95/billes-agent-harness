@@ -10,6 +10,8 @@ export type MetadataNodeKind =
   | 'Flow'
   | 'ValidationRule'
   | 'PermissionSet'
+  | 'Profile'
+  | 'CustomField'
   | 'LightningComponentBundle'
   | 'GenAiPlanner'
   | 'GenAiPlugin'
@@ -22,6 +24,8 @@ export interface DependencyEdge {
   to: string;
   kind: 'calls' | 'tests' | 'triggers-on' | 'references-object' | 'invokes-apex' | 'imports-apex';
 }
+
+export type MetadataEdge = DependencyEdge;
 
 export interface MetadataNode {
   id: string;
@@ -79,6 +83,53 @@ function addNode(graph: MetadataDependencyGraph, node: MetadataNode): void {
 
 const edgeKeySets = new WeakMap<MetadataDependencyGraph, Set<string>>();
 
+interface AdjacencyIndex {
+  edgeCount: number;
+  outgoing: Map<string, DependencyEdge[]>;
+  incoming: Map<string, DependencyEdge[]>;
+}
+
+const adjacencyCache = new WeakMap<MetadataDependencyGraph, AdjacencyIndex>();
+
+function appendToAdjacency(index: AdjacencyIndex, edge: DependencyEdge): void {
+  let outList = index.outgoing.get(edge.from);
+  if (!outList) {
+    outList = [];
+    index.outgoing.set(edge.from, outList);
+  }
+  outList.push(edge);
+
+  let inList = index.incoming.get(edge.to);
+  if (!inList) {
+    inList = [];
+    index.incoming.set(edge.to, inList);
+  }
+  inList.push(edge);
+}
+
+/**
+ * Returns lazily-built, WeakMap-cached outgoing and incoming adjacency maps
+ * for O(1) edge neighborhood lookups per node. Automatically rebuilds if
+ * `graph.edges` was mutated externally.
+ */
+export function getAdjacencyMaps(graph: MetadataDependencyGraph): {
+  outgoing: Map<string, DependencyEdge[]>;
+  incoming: Map<string, DependencyEdge[]>;
+} {
+  let cached = adjacencyCache.get(graph);
+  if (!cached || cached.edgeCount !== graph.edges.length) {
+    const outgoing = new Map<string, DependencyEdge[]>();
+    const incoming = new Map<string, DependencyEdge[]>();
+    const next: AdjacencyIndex = { edgeCount: graph.edges.length, outgoing, incoming };
+    for (const edge of graph.edges) {
+      appendToAdjacency(next, edge);
+    }
+    adjacencyCache.set(graph, next);
+    cached = next;
+  }
+  return { outgoing: cached.outgoing, incoming: cached.incoming };
+}
+
 function getEdgeKeySet(graph: MetadataDependencyGraph): Set<string> {
   let set = edgeKeySets.get(graph);
   if (!set) {
@@ -100,7 +151,20 @@ function addEdge(graph: MetadataDependencyGraph, edge: DependencyEdge): void {
   if (!keySet.has(key)) {
     keySet.add(key);
     graph.edges.push(edge);
+    const cachedAdj = adjacencyCache.get(graph);
+    if (cachedAdj) {
+      if (cachedAdj.edgeCount === graph.edges.length - 1) {
+        appendToAdjacency(cachedAdj, edge);
+        cachedAdj.edgeCount = graph.edges.length;
+      } else {
+        adjacencyCache.delete(graph);
+      }
+    }
   }
+}
+
+function kebabToCamelCase(kebab: string): string {
+  return kebab.toLowerCase().replace(/-([a-z0-9])/g, (_, ch: string) => ch.toUpperCase());
 }
 
 const STD_SOBJECTS = new Set([
@@ -303,15 +367,19 @@ export async function buildLocalDependencyGraph(workspaceRoot: string): Promise<
   const fileMatchesTarget = (rel: string): boolean =>
     rel.endsWith('.cls') ||
     rel.endsWith('.trigger') ||
+    rel.endsWith('.genAiPlanner-meta.xml') ||
+    rel.endsWith('.genAiPlannerBundle-meta.xml') ||
+    rel.endsWith('.genAiPlannerBundle') ||
+    rel.endsWith('.genAiPlugin-meta.xml') ||
     rel.endsWith('.genAiFunction-meta.xml') ||
+    rel.endsWith('.genAiPromptTemplate-meta.xml') ||
     rel.endsWith('.flow-meta.xml') ||
     rel.endsWith('.validationRule-meta.xml') ||
     rel.endsWith('.permissionset-meta.xml') ||
-    /\/lwc\/([^/]+)\/\1\.js$/.test(rel);
+    rel.endsWith('.profile-meta.xml') ||
+    /\/lwc\/([^/]+)\/[^/]+\.(?:js|html)$/.test(rel);
 
-  const filesToRead = allFiles.filter(
-    (rel) => fileMatchesTarget(rel) && !rel.endsWith('.validationRule-meta.xml')
-  );
+  const filesToRead = allFiles.filter((rel) => fileMatchesTarget(rel));
   const fileContents = new Map<string, string>();
   const READ_BATCH_SIZE = 32;
   for (let i = 0; i < filesToRead.length; i += READ_BATCH_SIZE) {
@@ -357,6 +425,41 @@ export async function buildLocalDependencyGraph(workspaceRoot: string): Promise<
         addEdge(graph, { from: `ApexTrigger:${name}`, to: `SObject:${sobject}`, kind: 'triggers-on' });
       }
       apexFiles.push({ rel, name: `TRIGGER:${name}`, strippedContent: ast.strippedSource, isTest: false });
+    } else if (
+      rel.endsWith('.genAiPlanner-meta.xml') ||
+      rel.endsWith('.genAiPlannerBundle-meta.xml') ||
+      rel.endsWith('.genAiPlannerBundle')
+    ) {
+      const name = path.basename(rel).replace(/\.genAiPlanner(?:Bundle)?(?:-meta\.xml)?$/, '');
+      const content = fileContents.get(rel) ?? '';
+      const plannerId = `GenAiPlanner:${name}`;
+      addNode(graph, { id: plannerId, name, kind: 'GenAiPlanner', filePath: rel });
+      for (const m of content.matchAll(/<(?:genAiPluginName|pluginName)>\s*([^<]+?)\s*<\/(?:genAiPluginName|pluginName)>/g)) {
+        const pluginName = m[1].trim();
+        if (pluginName) {
+          addNode(graph, { id: `GenAiPlugin:${pluginName}`, name: pluginName, kind: 'GenAiPlugin' });
+          addEdge(graph, { from: plannerId, to: `GenAiPlugin:${pluginName}`, kind: 'calls' });
+        }
+      }
+      for (const m of content.matchAll(/<(?:genAiFunctionName|functionName)>\s*([^<]+?)\s*<\/(?:genAiFunctionName|functionName)>/g)) {
+        const fnName = m[1].trim();
+        if (fnName) {
+          addNode(graph, { id: `GenAiFunction:${fnName}`, name: fnName, kind: 'GenAiFunction' });
+          addEdge(graph, { from: plannerId, to: `GenAiFunction:${fnName}`, kind: 'calls' });
+        }
+      }
+    } else if (rel.endsWith('.genAiPlugin-meta.xml')) {
+      const name = path.basename(rel, '.genAiPlugin-meta.xml');
+      const content = fileContents.get(rel) ?? '';
+      const pluginId = `GenAiPlugin:${name}`;
+      addNode(graph, { id: pluginId, name, kind: 'GenAiPlugin', filePath: rel });
+      for (const m of content.matchAll(/<(?:functionName|genAiFunctionName)>\s*([^<]+?)\s*<\/(?:functionName|genAiFunctionName)>/g)) {
+        const fnName = m[1].trim();
+        if (fnName) {
+          addNode(graph, { id: `GenAiFunction:${fnName}`, name: fnName, kind: 'GenAiFunction' });
+          addEdge(graph, { from: pluginId, to: `GenAiFunction:${fnName}`, kind: 'calls' });
+        }
+      }
     } else if (rel.endsWith('.genAiFunction-meta.xml')) {
       const name = path.basename(rel, '.genAiFunction-meta.xml');
       const content = fileContents.get(rel) ?? '';
@@ -369,9 +472,60 @@ export async function buildLocalDependencyGraph(workspaceRoot: string): Promise<
         if (targetType === 'flow') {
           addNode(graph, { id: `Flow:${target}`, name: target, kind: 'Flow' });
           addEdge(graph, { from: `GenAiFunction:${name}`, to: `Flow:${target}`, kind: 'calls' });
+        } else if (targetType === 'generatepromptresponse' || targetType === 'prompttemplate') {
+          addNode(graph, { id: `GenAiPromptTemplate:${target}`, name: target, kind: 'GenAiPromptTemplate' });
+          addEdge(graph, { from: `GenAiFunction:${name}`, to: `GenAiPromptTemplate:${target}`, kind: 'calls' });
         } else {
           addNode(graph, { id: `ApexClass:${target}`, name: target, kind: 'ApexClass' });
           addEdge(graph, { from: `GenAiFunction:${name}`, to: `ApexClass:${target}`, kind: 'invokes-apex' });
+        }
+      }
+    } else if (rel.endsWith('.genAiPromptTemplate-meta.xml')) {
+      const name = path.basename(rel, '.genAiPromptTemplate-meta.xml');
+      const content = fileContents.get(rel) ?? '';
+      const promptId = `GenAiPromptTemplate:${name}`;
+      addNode(graph, { id: promptId, name, kind: 'GenAiPromptTemplate', filePath: rel });
+
+      let primaryEntity: string | undefined;
+      for (const m of content.matchAll(/<(?:relatedEntity|objectName)>\s*([^<]+?)\s*<\/(?:relatedEntity|objectName)>/g)) {
+        const obj = m[1].trim();
+        if (obj) {
+          primaryEntity ??= obj;
+          addNode(graph, { id: `SObject:${obj}`, name: obj, kind: 'SObject' });
+          addEdge(graph, { from: promptId, to: `SObject:${obj}`, kind: 'references-object' });
+        }
+      }
+      for (const m of content.matchAll(/sobject:\/\/([A-Za-z][A-Za-z0-9_]*)/g)) {
+        const obj = m[1];
+        primaryEntity ??= obj;
+        addNode(graph, { id: `SObject:${obj}`, name: obj, kind: 'SObject' });
+        addEdge(graph, { from: promptId, to: `SObject:${obj}`, kind: 'references-object' });
+      }
+      for (const m of content.matchAll(/(?:apex:\/\/|\{!\$Apex:|<(?:apexClassName|apexClass)>\s*)([A-Za-z][A-Za-z0-9_]*)/g)) {
+        const clsName = m[1].trim();
+        addNode(graph, { id: `ApexClass:${clsName}`, name: clsName, kind: 'ApexClass' });
+        addEdge(graph, { from: promptId, to: `ApexClass:${clsName}`, kind: 'invokes-apex' });
+      }
+      for (const m of content.matchAll(/(?:flow:\/\/|\{!\$Flow:)([A-Za-z][A-Za-z0-9_]*)/g)) {
+        const flowName = m[1].trim();
+        addNode(graph, { id: `Flow:${flowName}`, name: flowName, kind: 'Flow' });
+        addEdge(graph, { from: promptId, to: `Flow:${flowName}`, kind: 'calls' });
+      }
+      for (const m of content.matchAll(/\{!\$Input:([A-Za-z][A-Za-z0-9_]*)\.([A-Za-z][A-Za-z0-9_]*)\}/g)) {
+        const inputObj = m[1];
+        const fieldName = m[2];
+        const resolvedObj =
+          STD_SOBJECTS.has(inputObj) || CUSTOM_SOBJECT_REGEX.test(inputObj)
+            ? inputObj
+            : primaryEntity;
+        if (resolvedObj) {
+          addNode(graph, { id: `SObject:${resolvedObj}`, name: resolvedObj, kind: 'SObject' });
+          addEdge(graph, { from: promptId, to: `SObject:${resolvedObj}`, kind: 'references-object' });
+          if (fieldName.endsWith('__c')) {
+            const fieldId = `CustomField:${resolvedObj}.${fieldName}`;
+            addNode(graph, { id: fieldId, name: `${resolvedObj}.${fieldName}`, kind: 'CustomField', sobject: resolvedObj });
+            addEdge(graph, { from: promptId, to: fieldId, kind: 'references-object' });
+          }
         }
       }
     } else if (rel.endsWith('.flow-meta.xml')) {
@@ -404,18 +558,35 @@ export async function buildLocalDependencyGraph(workspaceRoot: string): Promise<
         addNode(graph, { id: `SObject:${obj}`, name: obj, kind: 'SObject' });
         addEdge(graph, { from: `Flow:${name}`, to: `SObject:${obj}`, kind: 'references-object' });
       }
+      for (const m of content.matchAll(/\b([A-Za-z][A-Za-z0-9_]*__mdt)\b/g)) {
+        const mdt = m[1];
+        addNode(graph, { id: `SObject:${mdt}`, name: mdt, kind: 'SObject' });
+        addEdge(graph, { from: `Flow:${name}`, to: `SObject:${mdt}`, kind: 'references-object' });
+      }
     } else if (rel.endsWith('.field-meta.xml')) {
       const objMatch = rel.match(/\/objects\/([^/]+)\/fields\//);
       const sobject = objMatch?.[1];
+      const fieldName = path.basename(rel, '.field-meta.xml');
       if (sobject) {
         addNode(graph, { id: `SObject:${sobject}`, name: sobject, kind: 'SObject' });
+        const fieldId = `CustomField:${sobject}.${fieldName}`;
+        addNode(graph, {
+          id: fieldId,
+          name: `${sobject}.${fieldName}`,
+          kind: 'CustomField',
+          filePath: rel,
+          sobject,
+        });
+        addEdge(graph, { from: fieldId, to: `SObject:${sobject}`, kind: 'references-object' });
       }
     } else if (rel.endsWith('.validationRule-meta.xml')) {
       const name = path.basename(rel, '.validationRule-meta.xml');
       const objMatch = rel.match(/\/objects\/([^/]+)\/validationRules\//);
       const sobject = objMatch?.[1];
+      const vrId = `ValidationRule:${sobject ? `${sobject}.${name}` : name}`;
+      const content = fileContents.get(rel) ?? '';
       addNode(graph, {
-        id: `ValidationRule:${sobject ? `${sobject}.${name}` : name}`,
+        id: vrId,
         name: sobject ? `${sobject}.${name}` : name,
         kind: 'ValidationRule',
         filePath: rel,
@@ -424,10 +595,46 @@ export async function buildLocalDependencyGraph(workspaceRoot: string): Promise<
       if (sobject) {
         addNode(graph, { id: `SObject:${sobject}`, name: sobject, kind: 'SObject' });
         addEdge(graph, {
-          from: `ValidationRule:${sobject}.${name}`,
+          from: vrId,
           to: `SObject:${sobject}`,
           kind: 'references-object',
         });
+      }
+      const formulaMatch = content.match(/<errorConditionFormula>([\s\S]*?)<\/errorConditionFormula>/);
+      if (formulaMatch) {
+        const formula = formulaMatch[1];
+        for (const mdtMatch of formula.matchAll(/\b([A-Za-z][A-Za-z0-9_]*__mdt)\b/g)) {
+          const mdt = mdtMatch[1];
+          addNode(graph, { id: `SObject:${mdt}`, name: mdt, kind: 'SObject' });
+          addEdge(graph, { from: vrId, to: `SObject:${mdt}`, kind: 'references-object' });
+        }
+        // Cross-object custom relationship references (e.g. Parent_Obj__r.Status__c)
+        const crossObjectFieldMatches = new Set<string>();
+        for (const relMatch of formula.matchAll(/\b([A-Za-z][A-Za-z0-9_]*)__r\.([A-Za-z][A-Za-z0-9_]*__c)\b/g)) {
+          const relObj = `${relMatch[1]}__c`;
+          const relField = relMatch[2];
+          crossObjectFieldMatches.add(relField);
+          addNode(graph, { id: `SObject:${relObj}`, name: relObj, kind: 'SObject' });
+          addEdge(graph, { from: vrId, to: `SObject:${relObj}`, kind: 'references-object' });
+          const relFieldId = `CustomField:${relObj}.${relField}`;
+          addNode(graph, { id: relFieldId, name: `${relObj}.${relField}`, kind: 'CustomField', sobject: relObj });
+          addEdge(graph, { from: vrId, to: relFieldId, kind: 'references-object' });
+        }
+        const seenFields = new Set<string>();
+        for (const fieldMatch of formula.matchAll(/\b([A-Za-z][A-Za-z0-9_]*__c)\b/g)) {
+          const fieldRef = fieldMatch[1];
+          if (seenFields.has(fieldRef) || crossObjectFieldMatches.has(fieldRef)) continue;
+          seenFields.add(fieldRef);
+          const fieldId = sobject ? `CustomField:${sobject}.${fieldRef}` : `CustomField:${fieldRef}`;
+          const fieldLabel = sobject ? `${sobject}.${fieldRef}` : fieldRef;
+          addNode(graph, {
+            id: fieldId,
+            name: fieldLabel,
+            kind: 'CustomField',
+            ...(sobject ? { sobject } : {}),
+          });
+          addEdge(graph, { from: vrId, to: fieldId, kind: 'references-object' });
+        }
       }
     } else if (rel.endsWith('.permissionset-meta.xml')) {
       const name = path.basename(rel, '.permissionset-meta.xml');
@@ -443,11 +650,58 @@ export async function buildLocalDependencyGraph(workspaceRoot: string): Promise<
         addNode(graph, { id: `SObject:${obj}`, name: obj, kind: 'SObject' });
         addEdge(graph, { from: `PermissionSet:${name}`, to: `SObject:${obj}`, kind: 'references-object' });
       }
-    } else if (/\/lwc\/([^/]+)\/\1\.js$/.test(rel)) {
-      const m = rel.match(/\/lwc\/([^/]+)\//);
-      const name = m?.[1] ?? path.basename(rel, '.js');
+    } else if (rel.endsWith('.profile-meta.xml')) {
+      const name = path.basename(rel, '.profile-meta.xml');
       const content = fileContents.get(rel) ?? '';
-      addNode(graph, { id: `LightningComponentBundle:${name}`, name, kind: 'LightningComponentBundle', filePath: rel });
+      const profileId = `Profile:${name}`;
+      addNode(graph, { id: profileId, name, kind: 'Profile', filePath: rel });
+      for (const block of content.matchAll(/<classAccesses>([\s\S]*?)<\/classAccesses>/g)) {
+        const inner = block[1];
+        if (/<enabled>\s*false\s*<\/enabled>/i.test(inner)) continue;
+        const clsName = inner.match(/<apexClass>\s*([^<]+?)\s*<\/apexClass>/)?.[1]?.trim();
+        if (clsName) {
+          addNode(graph, { id: `ApexClass:${clsName}`, name: clsName, kind: 'ApexClass' });
+          addEdge(graph, { from: profileId, to: `ApexClass:${clsName}`, kind: 'calls' });
+        }
+      }
+      for (const block of content.matchAll(/<objectPermissions>([\s\S]*?)<\/objectPermissions>/g)) {
+        const obj = block[1].match(/<object>\s*([^<]+?)\s*<\/object>/)?.[1]?.trim();
+        if (obj) {
+          addNode(graph, { id: `SObject:${obj}`, name: obj, kind: 'SObject' });
+          addEdge(graph, { from: profileId, to: `SObject:${obj}`, kind: 'references-object' });
+        }
+      }
+      for (const block of content.matchAll(/<fieldPermissions>([\s\S]*?)<\/fieldPermissions>/g)) {
+        const fieldFull = block[1].match(/<field>\s*([^<]+?)\s*<\/field>/)?.[1]?.trim();
+        if (fieldFull) {
+          const dotIdx = fieldFull.indexOf('.');
+          const sobject = dotIdx !== -1 ? fieldFull.slice(0, dotIdx) : undefined;
+          const fieldId = `CustomField:${fieldFull}`;
+          addNode(graph, {
+            id: fieldId,
+            name: fieldFull,
+            kind: 'CustomField',
+            ...(sobject ? { sobject } : {}),
+          });
+          addEdge(graph, { from: profileId, to: fieldId, kind: 'references-object' });
+          if (sobject) {
+            addNode(graph, { id: `SObject:${sobject}`, name: sobject, kind: 'SObject' });
+            addEdge(graph, { from: profileId, to: `SObject:${sobject}`, kind: 'references-object' });
+          }
+        }
+      }
+    } else if (/\/lwc\/([^/]+)\/[^/]+\.js$/.test(rel)) {
+      const m = rel.match(/\/lwc\/([^/]+)\/([^/]+)\.js$/);
+      const name = m?.[1] ?? path.basename(rel, '.js');
+      const fileStem = m?.[2] ?? name;
+      const isPrimaryJs = fileStem === name;
+      const content = fileContents.get(rel) ?? '';
+      addNode(graph, {
+        id: `LightningComponentBundle:${name}`,
+        name,
+        kind: 'LightningComponentBundle',
+        ...(isPrimaryJs ? { filePath: rel } : {}),
+      });
       for (const imp of content.matchAll(/@salesforce\/apex\/([A-Za-z0-9_]+)\./g)) {
         const clsName = imp[1];
         addNode(graph, { id: `ApexClass:${clsName}`, name: clsName, kind: 'ApexClass' });
@@ -457,14 +711,38 @@ export async function buildLocalDependencyGraph(workspaceRoot: string): Promise<
           kind: 'imports-apex',
         });
       }
-      for (const imp of content.matchAll(/@salesforce\/schema\/([A-Za-z0-9_]+)(?:\.|\b)/g)) {
+      for (const imp of content.matchAll(/@salesforce\/schema\/([A-Za-z0-9_]+)(?:\.([A-Za-z0-9_]+))?/g)) {
         const obj = imp[1];
+        const field = imp[2];
         addNode(graph, { id: `SObject:${obj}`, name: obj, kind: 'SObject' });
         addEdge(graph, {
           from: `LightningComponentBundle:${name}`,
           to: `SObject:${obj}`,
           kind: 'references-object',
         });
+        if (field && field.endsWith('__c')) {
+          const fieldId = `CustomField:${obj}.${field}`;
+          addNode(graph, { id: fieldId, name: `${obj}.${field}`, kind: 'CustomField', sobject: obj });
+          addEdge(graph, {
+            from: `LightningComponentBundle:${name}`,
+            to: fieldId,
+            kind: 'references-object',
+          });
+        }
+      }
+    } else if (/\/lwc\/([^/]+)\/[^/]+\.html$/.test(rel)) {
+      const m = rel.match(/\/lwc\/([^/]+)\/[^/]+\.html$/);
+      const name = m?.[1] ?? path.basename(rel, '.html');
+      const content = fileContents.get(rel) ?? '';
+      const lwcId = `LightningComponentBundle:${name}`;
+      addNode(graph, { id: lwcId, name, kind: 'LightningComponentBundle' });
+      for (const tag of content.matchAll(/<c-([a-z][a-z0-9-]*)(?=[\s/>])/gi)) {
+        const childName = kebabToCamelCase(tag[1]);
+        if (childName && childName !== name) {
+          const childId = `LightningComponentBundle:${childName}`;
+          addNode(graph, { id: childId, name: childName, kind: 'LightningComponentBundle' });
+          addEdge(graph, { from: lwcId, to: childId, kind: 'calls' });
+        }
       }
     }
   }
@@ -595,7 +873,10 @@ export function computeBlastRadius(
     const lowerFilePath = node.filePath?.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
     const lowerFileBase = lowerFilePath ? path.posix.basename(lowerFilePath) : undefined;
     const lowerFileStem = lowerFileBase
-      ? lowerFileBase.replace(/\.(cls|trigger|flow-meta\.xml|validationrule-meta\.xml|permissionset-meta\.xml|genai[a-z]*-meta\.xml|js|html|css)(-meta\.xml)?$/i, '')
+      ? lowerFileBase.replace(
+          /\.(cls|trigger|flow-meta\.xml|validationrule-meta\.xml|permissionset-meta\.xml|profile-meta\.xml|field-meta\.xml|genai[a-z]*-meta\.xml|js|html|css)(-meta\.xml)?$/i,
+          ''
+        )
       : undefined;
 
     for (const seed of normalizedSeeds) {
@@ -643,11 +924,16 @@ export function computeBlastRadius(
     }
   }
 
-  for (const edge of graph.edges) {
-    if (seedNodeIds.has(edge.to)) {
-      const targetNode = graph.nodes.get(edge.to);
-      const callerNode = graph.nodes.get(edge.from);
-      if (callerNode) {
+  const { outgoing, incoming } = getAdjacencyMaps(graph);
+  const directCallerIds = new Set<string>();
+
+  for (const seedId of seedNodeIds) {
+    const targetNode = graph.nodes.get(seedId);
+    const inEdges = incoming.get(seedId);
+    if (inEdges) {
+      for (const edge of inEdges) {
+        const callerNode = graph.nodes.get(edge.from);
+        if (!callerNode) continue;
         // SObject nodes are shared across the entire org (e.g. Account, Opportunity).
         // Do NOT pull unrelated Apex classes or @IsTest classes into callers/impactedTestClasses
         // merely because they reference the same SObject; only surface object-level automation
@@ -668,6 +954,9 @@ export function computeBlastRadius(
 
         callers.add(callerNode.name);
         collectNodeFile(edge.from);
+        if (callerNode.kind !== 'SObject') {
+          directCallerIds.add(edge.from);
+        }
         if (callerNode.kind === 'ApexTrigger') impactedTriggers.add(callerNode.name);
         if (callerNode.kind === 'Flow') impactedFlows.add(callerNode.name);
         if (callerNode.kind === 'ValidationRule') impactedValidationRules.add(callerNode.name);
@@ -677,45 +966,48 @@ export function computeBlastRadius(
         }
       }
     }
-    if (seedNodeIds.has(edge.from)) {
-      const calleeNode = graph.nodes.get(edge.to);
-      if (calleeNode && calleeNode.kind !== 'SObject') {
-        callees.add(calleeNode.name);
-        collectNodeFile(edge.to);
+
+    const outEdges = outgoing.get(seedId);
+    if (outEdges) {
+      for (const edge of outEdges) {
+        const calleeNode = graph.nodes.get(edge.to);
+        if (calleeNode && calleeNode.kind !== 'SObject') {
+          callees.add(calleeNode.name);
+          collectNodeFile(edge.to);
+        }
       }
     }
   }
 
   // Multi-hop transitive caller/test propagation (up to 3 hops, excluding shared SObject nodes)
   const visitedCallers = new Set<string>(seedNodeIds);
-  let frontier = new Set<string>(
-    Array.from(callers)
-      .map((c) => {
-        for (const [id, n] of graph.nodes.entries()) {
-          if (n.name === c && n.kind !== 'SObject') return id;
-        }
-        return undefined;
-      })
-      .filter((id): id is string => Boolean(id))
-  );
+  for (const id of directCallerIds) {
+    visitedCallers.add(id);
+  }
+  let frontier = directCallerIds;
 
   for (let hop = 0; hop < 2 && frontier.size > 0; hop++) {
     const nextFrontier = new Set<string>();
-    for (const edge of graph.edges) {
-      if (!frontier.has(edge.to)) continue;
-      const callerNode = graph.nodes.get(edge.from);
-      if (!callerNode || callerNode.kind === 'SObject') continue;
-      collectNodeFile(edge.from);
-      if (callerNode.kind === 'ApexClass' && callerNode.isTestClass) {
-        impactedTestClasses.add(callerNode.name);
-      } else if (hop === 0) {
-        callers.add(callerNode.name);
-      }
-      if (callerNode.kind === 'ApexTrigger') impactedTriggers.add(callerNode.name);
-      if (callerNode.kind === 'Flow') impactedFlows.add(callerNode.name);
-      if (!visitedCallers.has(edge.from)) {
-        visitedCallers.add(edge.from);
-        nextFrontier.add(edge.from);
+    for (const targetId of frontier) {
+      const inEdges = incoming.get(targetId);
+      if (!inEdges) continue;
+      for (const edge of inEdges) {
+        const callerNode = graph.nodes.get(edge.from);
+        if (!callerNode || callerNode.kind === 'SObject') continue;
+        collectNodeFile(edge.from);
+        if (callerNode.kind === 'ApexClass' && callerNode.isTestClass) {
+          impactedTestClasses.add(callerNode.name);
+        } else if (hop === 0) {
+          callers.add(callerNode.name);
+        }
+        if (callerNode.kind === 'ApexTrigger') impactedTriggers.add(callerNode.name);
+        if (callerNode.kind === 'Flow') impactedFlows.add(callerNode.name);
+        if (callerNode.kind === 'ValidationRule') impactedValidationRules.add(callerNode.name);
+        if (callerNode.kind === 'PermissionSet') impactedPermissionSets.add(callerNode.name);
+        if (!visitedCallers.has(edge.from)) {
+          visitedCallers.add(edge.from);
+          nextFrontier.add(edge.from);
+        }
       }
     }
     frontier = nextFrontier;

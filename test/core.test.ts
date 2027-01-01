@@ -1628,7 +1628,7 @@ test('reconcileTestPackagesWithExistingClasses & Coordinator resolve _Test namin
       'utf-8'
     );
 
-    const synthesized = synthesizeTestPackagesFromDeveloperOutput({
+    const synthesized = await synthesizeTestPackagesFromDeveloperOutput({
       plan: {
         complexity: 'low',
         reasoning: 'test',

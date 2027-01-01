@@ -429,7 +429,7 @@ test('synthesizeTestPackagesFromDeveloperOutput resolves existing test classes i
       'utf-8'
     );
 
-    const tps = synthesizeTestPackagesFromDeveloperOutput({
+    const tps = await synthesizeTestPackagesFromDeveloperOutput({
       workspaceRoot: tmpDir,
       plan: {
         architectureSummary: 'Sync account service',

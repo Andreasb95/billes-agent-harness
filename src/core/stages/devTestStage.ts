@@ -978,7 +978,7 @@ export async function runDevTestValidationCycle(
       );
     } else {
       if (state.activeTestPackages.length === 0 && plan.testPackages.length === 0) {
-        const synthesized = synthesizeTestPackagesFromDeveloperOutput({
+        const synthesized = await synthesizeTestPackagesFromDeveloperOutput({
           plan,
           handovers: state.developerHandovers,
           workedFilesByPackage: state.developerWorkedFilesByPackage,

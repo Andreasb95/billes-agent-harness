@@ -154,18 +154,27 @@ export async function resolveScopedSourceDirs(
   }
 
   if (!requestedPaths || requestedPaths.length === 0) {
+    const allowedList = Array.from(normalizedAllowed);
     const existingAllowed: string[] = [];
-    for (const rel of normalizedAllowed) {
-      const exists = await fs
-        .stat(path.resolve(workspaceRoot, rel))
-        .then(() => true)
-        .catch(() => false);
-      if (exists) {
-        existingAllowed.push(rel);
+    const STAT_BATCH_SIZE = 32;
+    for (let i = 0; i < allowedList.length; i += STAT_BATCH_SIZE) {
+      const batch = allowedList.slice(i, i + STAT_BATCH_SIZE);
+      const existsFlags = await Promise.all(
+        batch.map((rel) =>
+          fs
+            .stat(path.resolve(workspaceRoot, rel))
+            .then(() => true)
+            .catch(() => false)
+        )
+      );
+      for (let j = 0; j < batch.length; j += 1) {
+        if (existsFlags[j]) {
+          existingAllowed.push(batch[j]);
+        }
       }
     }
     if (existingAllowed.length === 0) {
-      return Array.from(normalizedAllowed);
+      return allowedList;
     }
     return existingAllowed;
   }
@@ -305,13 +314,108 @@ async function markPathAsRetrieved(
   }
 }
 
+export interface RawSObjectDescribeField {
+  name?: string;
+  label?: string;
+  type?: string;
+  nillable?: boolean;
+  custom?: boolean;
+  referenceTo?: string[];
+}
+
+export interface RawSObjectDescribePayload {
+  result?: {
+    name?: string;
+    label?: string;
+    custom?: boolean;
+    fields?: RawSObjectDescribeField[];
+  };
+}
+
+export interface DescribeSObjectFilterOptions {
+  fieldFilter?: string;
+  customOnly?: boolean;
+  offset?: number;
+}
+
+export function formatSObjectDescribeResult(
+  parsed: RawSObjectDescribePayload,
+  sobject: string,
+  opts?: DescribeSObjectFilterOptions
+): unknown {
+  if (!parsed?.result?.fields) {
+    return parsed;
+  }
+  const MAX_DESCRIBE_FIELDS = 50;
+  const filterLower = opts?.fieldFilter?.trim().toLowerCase();
+  let filteredFields = opts?.customOnly
+    ? parsed.result.fields.filter((f) => Boolean(f.custom))
+    : parsed.result.fields;
+  if (filterLower) {
+    filteredFields = filteredFields.filter(
+      (f) =>
+        (f.name ?? '').toLowerCase().includes(filterLower) ||
+        (f.label ?? '').toLowerCase().includes(filterLower)
+    );
+  }
+  const sortedFields = [
+    ...filteredFields.filter((f) => f.custom || f.nillable === false),
+    ...filteredFields.filter((f) => !f.custom && f.nillable !== false),
+  ];
+  const offset = opts?.offset ?? 0;
+  const orderedFields = sortedFields.slice(offset, offset + MAX_DESCRIBE_FIELDS);
+  const hasMore = offset + orderedFields.length < sortedFields.length;
+  return {
+    name: parsed.result.name ?? sobject,
+    label: parsed.result.label,
+    custom: parsed.result.custom,
+    totalFieldCount: parsed.result.fields.length,
+    matchedFieldCount: sortedFields.length,
+    offset,
+    returnedFieldCount: orderedFields.length,
+    ...(hasMore
+      ? {
+          truncated: true,
+          nextOffset: offset + orderedFields.length,
+          hint: `Pass offset=${offset + orderedFields.length}, customOnly=true, or fieldFilter to inspect remaining fields.`,
+        }
+      : {}),
+    fields: orderedFields.map((f) => ({
+      name: f.name,
+      label: f.label,
+      type: f.type,
+      ...(f.referenceTo?.length ? { referenceTo: f.referenceTo } : {}),
+      ...(f.nillable === false ? { required: true } : {}),
+      ...(f.custom ? { custom: true } : {}),
+    })),
+  };
+}
+
+export async function describeSObjectWithCache(
+  cache: Map<string, RawSObjectDescribePayload>,
+  targetOrg: string,
+  sobject: string,
+  fetcher: () => Promise<RawSObjectDescribePayload>,
+  opts?: DescribeSObjectFilterOptions
+): Promise<unknown> {
+  const cacheKey = `${targetOrg}::${sobject.toLowerCase()}`;
+  let parsed = cache.get(cacheKey);
+  if (!parsed) {
+    parsed = await fetcher();
+    if (parsed?.result?.fields) {
+      cache.set(cacheKey, parsed);
+    }
+  }
+  return formatSObjectDescribeResult(parsed, sobject, opts);
+}
+
 export function createSfCliTool(
   workspaceRoot: string,
   allowedOperations: SfCliOperation[],
   options?: SfCliToolOptions
 ): ToolDefinition {
   const allowedSet = new Set(allowedOperations);
-  const describeCache = new Map<string, unknown>();
+  const describeCache = new Map<string, RawSObjectDescribePayload>();
 
   return {
     name: 'sf_cli',
@@ -445,78 +549,24 @@ export function createSfCliTool(
           if (!SOBJECT_REGEX.test(sobject)) {
             throw new Error(`Invalid SObject API name: "${sobject}".`);
           }
-          const cacheKey = `${targetOrg}::${sobject}::${args.fieldFilter?.trim().toLowerCase() ?? ''}::${Boolean(args.customOnly)}::${args.offset ?? 0}`;
-          if (describeCache.has(cacheKey)) {
-            return describeCache.get(cacheKey);
-          }
-          const res = await execSf(
-            ['sobject', 'describe', '--sobject', sobject, '--target-org', targetOrg, '--json'],
-            workspaceRoot,
-            90_000
-          );
-          const parsed = parseJsonOrText(res.stdout, res.stderr, res.exitCode) as {
-            result?: {
-              name?: string;
-              label?: string;
-              custom?: boolean;
-              fields?: Array<{
-                name?: string;
-                label?: string;
-                type?: string;
-                nillable?: boolean;
-                custom?: boolean;
-                referenceTo?: string[];
-              }>;
-            };
-          };
-          if (parsed?.result?.fields) {
-            const MAX_DESCRIBE_FIELDS = 50;
-            const filterLower = args.fieldFilter?.trim().toLowerCase();
-            let filteredFields = args.customOnly
-              ? parsed.result.fields.filter((f) => Boolean(f.custom))
-              : parsed.result.fields;
-            if (filterLower) {
-              filteredFields = filteredFields.filter(
-                (f) =>
-                  (f.name ?? '').toLowerCase().includes(filterLower) ||
-                  (f.label ?? '').toLowerCase().includes(filterLower)
+          return describeSObjectWithCache(
+            describeCache,
+            targetOrg,
+            sobject,
+            async () => {
+              const res = await execSf(
+                ['sobject', 'describe', '--sobject', sobject, '--target-org', targetOrg, '--json'],
+                workspaceRoot,
+                90_000
               );
+              return parseJsonOrText(res.stdout, res.stderr, res.exitCode) as RawSObjectDescribePayload;
+            },
+            {
+              fieldFilter: args.fieldFilter,
+              customOnly: args.customOnly,
+              offset: args.offset,
             }
-            const sortedFields = [
-              ...filteredFields.filter((f) => f.custom || f.nillable === false),
-              ...filteredFields.filter((f) => !f.custom && f.nillable !== false),
-            ];
-            const offset = args.offset ?? 0;
-            const orderedFields = sortedFields.slice(offset, offset + MAX_DESCRIBE_FIELDS);
-            const hasMore = offset + orderedFields.length < sortedFields.length;
-            const resultPayload = {
-              name: parsed.result.name ?? sobject,
-              label: parsed.result.label,
-              custom: parsed.result.custom,
-              totalFieldCount: parsed.result.fields.length,
-              matchedFieldCount: sortedFields.length,
-              offset,
-              returnedFieldCount: orderedFields.length,
-              ...(hasMore
-                ? {
-                    truncated: true,
-                    nextOffset: offset + orderedFields.length,
-                    hint: `Pass offset=${offset + orderedFields.length}, customOnly=true, or fieldFilter to inspect remaining fields.`,
-                  }
-                : {}),
-              fields: orderedFields.map((f) => ({
-                name: f.name,
-                label: f.label,
-                type: f.type,
-                ...(f.referenceTo?.length ? { referenceTo: f.referenceTo } : {}),
-                ...(f.nillable === false ? { required: true } : {}),
-                ...(f.custom ? { custom: true } : {}),
-              })),
-            };
-            describeCache.set(cacheKey, resultPayload);
-            return resultPayload;
-          }
-          return parsed;
+          );
         }
 
         case 'validate': {

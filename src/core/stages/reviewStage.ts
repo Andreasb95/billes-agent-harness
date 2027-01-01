@@ -249,59 +249,94 @@ function normalizeReviewPath(filePath: string): string {
   return filePath.replace(/\\/g, '/').replace(/^\/+/, '');
 }
 
+const FILE_IO_CONCURRENCY = 16;
+
+async function mapInBatches<T, R>(
+  items: readonly T[],
+  batchSize: number,
+  fn: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results: R[] = [];
+  for (let i = 0; i < items.length; i += batchSize) {
+    const batch = items.slice(i, i + batchSize);
+    const batchResults = await Promise.all(batch.map(fn));
+    results.push(...batchResults);
+  }
+  return results;
+}
+
 /**
  * Fast (<5ms) built-in Apex AST static scan for Reviewer:
- * surfaces SOQL/DML in loops, hardcoded 15/18-char Salesforce IDs, and missing sharing declarations
+ * surfaces SOQL/DML in loops, dynamic SOQL injection, missing CRUD/FLS on entry-point classes,
+ * assertion-less @IsTest classes, hardcoded 15/18-char Salesforce IDs, and missing sharing declarations
  * even when external PMD/SonarQube/Code Analyzer tools are not configured.
  */
 export async function runBuiltInSalesforceStaticScan(
   workspaceRoot: string,
   modifiedFiles: string[]
 ): Promise<string[]> {
-  const findings: string[] = [];
-  for (const rel of modifiedFiles) {
-    const norm = normalizeReviewPath(rel);
-    if (!/\.(cls|trigger)$/i.test(norm)) continue;
+  const apexFiles = modifiedFiles
+    .map(normalizeReviewPath)
+    .filter((norm) => /\.(cls|trigger)$/i.test(norm));
+
+  const perFileFindings = await mapInBatches(apexFiles, FILE_IO_CONCURRENCY, async (norm) => {
     let source: string;
     try {
       source = await fs.readFile(path.resolve(workspaceRoot, norm), 'utf-8');
     } catch {
-      continue;
+      return [] as string[];
     }
+    const fileFindings: string[] = [];
     const ast = analyzeApexAst(source);
     if (ast.soqlInLoopLines.length > 0) {
-      findings.push(`- [GOVERNOR RISK] ${norm}: SOQL query inside loop on line(s) ${ast.soqlInLoopLines.join(', ')}.`);
+      fileFindings.push(`- [GOVERNOR RISK] ${norm}: SOQL query inside loop on line(s) ${ast.soqlInLoopLines.join(', ')}.`);
     }
     if (ast.dmlInLoopLines.length > 0) {
-      findings.push(`- [GOVERNOR RISK] ${norm}: DML statement inside loop on line(s) ${ast.dmlInLoopLines.join(', ')}.`);
+      fileFindings.push(`- [GOVERNOR RISK] ${norm}: DML statement inside loop on line(s) ${ast.dmlInLoopLines.join(', ')}.`);
+    }
+    if (ast.dynamicSoqlInjectionLines.length > 0) {
+      fileFindings.push(
+        `- [SECURITY] ${norm}: Potential SOQL injection in dynamic Database.query/getQueryLocator concatenation on line(s) ${ast.dynamicSoqlInjectionLines.join(', ')} (use bind variables, Database.queryWithBinds, or String.escapeSingleQuotes).`
+      );
+    }
+    if (norm.endsWith('.cls') && ast.missingCrudFlsOnEntryPoint) {
+      fileFindings.push(
+        `- [SECURITY] ${norm}: @AuraEnabled/@RestResource entry-point class executes SOQL/DML without CRUD/FLS enforcement (add WITH USER_MODE, WITH SECURITY_ENFORCED, Security.stripInaccessible, or AccessLevel.USER_MODE).`
+      );
+    }
+    if (norm.endsWith('.cls') && ast.isAssertionLessTestClass) {
+      fileFindings.push(
+        `- [TEST QUALITY] ${norm}: @IsTest class contains test method(s) with zero Assert.* or System.assert* calls (add meaningful assertions instead of coverage-only execution).`
+      );
     }
     if (!ast.isTestClass && ast.hardcodedIdLines.length > 0) {
-      findings.push(`- [PORTABILITY] ${norm}: Hardcoded Salesforce ID literal on line(s) ${ast.hardcodedIdLines.join(', ')} (use Custom Metadata, Custom Labels, or DeveloperName queries).`);
+      fileFindings.push(`- [PORTABILITY] ${norm}: Hardcoded Salesforce ID literal on line(s) ${ast.hardcodedIdLines.join(', ')} (use Custom Metadata, Custom Labels, or DeveloperName queries).`);
     }
     if (norm.endsWith('.cls') && !ast.isTestClass) {
       for (const cls of ast.classes.filter((c) => c.isTopLevel && c.kind === 'class' && c.sharing === 'none')) {
-        findings.push(`- [SECURITY] ${norm}:${cls.line}: Top-level class "${cls.name}" omits sharing declaration (add with sharing, without sharing, or inherited sharing).`);
+        fileFindings.push(`- [SECURITY] ${norm}:${cls.line}: Top-level class "${cls.name}" omits sharing declaration (add with sharing, without sharing, or inherited sharing).`);
       }
     }
-  }
-  return findings;
+    return fileFindings;
+  });
+
+  return perFileFindings.flat();
 }
 
 export async function computePerFileHashes(
   workspaceRoot: string,
   relFiles: string[]
 ): Promise<Map<string, string>> {
-  const result = new Map<string, string>();
-  for (const rel of relFiles) {
+  const entries = await mapInBatches(relFiles, FILE_IO_CONCURRENCY, async (rel) => {
     const norm = normalizeReviewPath(rel);
     try {
       const buf = await fs.readFile(path.resolve(workspaceRoot, norm));
-      result.set(norm, crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16));
+      return [norm, crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16)] as const;
     } catch {
-      result.set(norm, '<missing>');
+      return [norm, '<missing>'] as const;
     }
-  }
-  return result;
+  });
+  return new Map(entries);
 }
 
 /**

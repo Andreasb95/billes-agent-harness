@@ -65,14 +65,21 @@ export async function retrieveExistingFilesFromSharedSandbox(
   const missingLocalFiles: string[] = [];
   const beforeHashes = new Map<string, string>();
 
-  for (const relFile of uniqueFiles) {
-    const fullPath = path.resolve(workspaceRoot, relFile);
-    const hash = await hashFileIfPresent(fullPath);
-    if (hash !== undefined) {
-      existingLocalFiles.push(relFile);
-      beforeHashes.set(relFile, hash);
-    } else {
-      missingLocalFiles.push(relFile);
+  const FS_BATCH_SIZE = 32;
+  for (let i = 0; i < uniqueFiles.length; i += FS_BATCH_SIZE) {
+    const batch = uniqueFiles.slice(i, i + FS_BATCH_SIZE);
+    const hashes = await Promise.all(
+      batch.map((relFile) => hashFileIfPresent(path.resolve(workspaceRoot, relFile)))
+    );
+    for (let j = 0; j < batch.length; j += 1) {
+      const relFile = batch[j];
+      const hash = hashes[j];
+      if (hash !== undefined) {
+        existingLocalFiles.push(relFile);
+        beforeHashes.set(relFile, hash);
+      } else {
+        missingLocalFiles.push(relFile);
+      }
     }
   }
 
@@ -156,25 +163,39 @@ export async function retrieveExistingFilesFromSharedSandbox(
       metaArgs.push('--target-org', targetOrg, '--json');
       await execSf(metaArgs, workspaceRoot, 120_000);
 
-      for (const rel of Array.from(specs.values()).flat()) {
-        const afterHash = await hashFileIfPresent(path.resolve(workspaceRoot, rel));
-        if (afterHash !== undefined) {
-          retrieved.push(rel);
-          driftedFiles.push(rel);
-          markRetrievedWithCompanion(rel, retrievedFilesTracker);
-        } else {
-          skippedNewOrMissing.push(rel);
+      const probedFiles = Array.from(specs.values()).flat();
+      for (let i = 0; i < probedFiles.length; i += FS_BATCH_SIZE) {
+        const batch = probedFiles.slice(i, i + FS_BATCH_SIZE);
+        const afterHashes = await Promise.all(
+          batch.map((rel) => hashFileIfPresent(path.resolve(workspaceRoot, rel)))
+        );
+        for (let j = 0; j < batch.length; j += 1) {
+          const rel = batch[j];
+          if (afterHashes[j] !== undefined) {
+            retrieved.push(rel);
+            driftedFiles.push(rel);
+            markRetrievedWithCompanion(rel, retrievedFilesTracker);
+          } else {
+            skippedNewOrMissing.push(rel);
+          }
         }
       }
     }
   }
 
   // 3. Detect org drift on locally existing files
-  for (const rel of existingLocalFiles) {
-    const prev = beforeHashes.get(rel);
-    const next = await hashFileIfPresent(path.resolve(workspaceRoot, rel));
-    if (prev && next && prev !== next) {
-      driftedFiles.push(rel);
+  for (let i = 0; i < existingLocalFiles.length; i += FS_BATCH_SIZE) {
+    const batch = existingLocalFiles.slice(i, i + FS_BATCH_SIZE);
+    const nextHashes = await Promise.all(
+      batch.map((rel) => hashFileIfPresent(path.resolve(workspaceRoot, rel)))
+    );
+    for (let j = 0; j < batch.length; j += 1) {
+      const rel = batch[j];
+      const prev = beforeHashes.get(rel);
+      const next = nextHashes[j];
+      if (prev && next && prev !== next) {
+        driftedFiles.push(rel);
+      }
     }
   }
 

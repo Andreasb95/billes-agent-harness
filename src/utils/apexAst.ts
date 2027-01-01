@@ -22,11 +22,18 @@ export interface ApexAstAnalysis {
   strippedSource: string;
   classes: ApexClassDeclarationInfo[];
   isTestClass: boolean;
+  hasTestMethods: boolean;
+  isAssertionLessTestClass: boolean;
   hasSeeAllDataTrue: boolean;
   hasDeprecatedSystemAssert: boolean;
   hasModernAssert: boolean;
+  hasEntryPointAnnotation: boolean;
+  hasSoqlOrDml: boolean;
+  hasCrudFlsEnforcement: boolean;
+  missingCrudFlsOnEntryPoint: boolean;
   soqlInLoopLines: number[];
   dmlInLoopLines: number[];
+  dynamicSoqlInjectionLines: number[];
   hardcodedIdLines: number[];
   invocableMethods: InvocableMethodAnnotationInfo[];
 }
@@ -217,7 +224,17 @@ export function analyzeApexAst(source: string): ApexAstAnalysis {
   const isTestClass = /@isTest\b/i.test(stripped) || /\btestMethod\b/i.test(stripped);
   const hasSeeAllDataTrue = /@isTest\s*\([^)]*\bSeeAllData\s*=\s*true\b/i.test(stripped);
   const hasDeprecatedSystemAssert = /\bSystem\s*\.\s*assert(?:Equals|NotEquals)?\s*\(/i.test(stripped);
-  const hasModernAssert = /\bAssert\s*\.\s*[A-Za-z_][A-Za-z0-9_]*\s*\(/.test(stripped);
+  const hasModernAssert = /(?<!\.)\bAssert\s*\.\s*[A-Za-z_][A-Za-z0-9_]*\s*\(/i.test(stripped);
+  const hasEntryPointAnnotation = /@(?:AuraEnabled|RestResource)\b/i.test(stripped);
+  const hasCrudFlsEnforcement =
+    /\bWITH\s+USER_MODE\b/i.test(stripped) ||
+    /\bWITH\s+SECURITY_ENFORCED\b/i.test(stripped) ||
+    /\bSecurity\s*\.\s*stripInaccessible\s*\(/i.test(stripped) ||
+    /\bAccessLevel\s*\.\s*USER_MODE\b/i.test(stripped) ||
+    /\b(?:insert|update|upsert|delete|undelete|merge)\s+as\s+user\b/i.test(stripped);
+
+  let hasTestMethods = false;
+  let hasKeywordDml = false;
 
   let braceDepth = 0;
   let bracketDepth = 0;
@@ -325,6 +342,59 @@ export function analyzeApexAst(source: string): ApexAstAnalysis {
       continue;
     }
 
+    // Track test methods inside @IsTest classes
+    if (braceDepth >= 1 && tok.type === 'word') {
+      if (tok.lower === 'testmethod') {
+        hasTestMethods = true;
+      } else if (tok.lower === '@istest') {
+        let look = idx + 1;
+        if (tokens[look]?.value === '(') {
+          let pDepth = 1;
+          look++;
+          while (look < tokens.length && pDepth > 0) {
+            if (tokens[look].value === '(') pDepth++;
+            else if (tokens[look].value === ')') pDepth--;
+            look++;
+          }
+        }
+        const CLASS_MODIFIERS = new Set([
+          'public',
+          'private',
+          'protected',
+          'global',
+          'static',
+          'virtual',
+          'abstract',
+          'with',
+          'without',
+          'inherited',
+          'sharing',
+        ]);
+        while (
+          look < tokens.length &&
+          tokens[look].type === 'word' &&
+          (CLASS_MODIFIERS.has(tokens[look].lower) || tokens[look].value.startsWith('@'))
+        ) {
+          look++;
+        }
+        const nextWord = tokens[look]?.lower;
+        if (nextWord && nextWord !== 'class' && nextWord !== 'interface' && nextWord !== 'enum') {
+          hasTestMethods = true;
+        }
+      }
+    }
+
+    // Track any DML keyword usage (for entry-point CRUD/FLS check)
+    if (bracketDepth === 0 && tok.type === 'word') {
+      const prevTok = tokens[idx - 1];
+      if (
+        prevTok?.value !== '.' &&
+        (DML_KEYWORDS.has(tok.lower) || (tok.lower === 'merge' && tokens[idx + 1]?.value !== '('))
+      ) {
+        hasKeywordDml = true;
+      }
+    }
+
     // Detect DML inside loop
     const inLoop = loopBraceStack.length > 0 || pendingSingleStatementLoop;
     if (inLoop && bracketDepth === 0 && tok.type === 'word') {
@@ -377,18 +447,139 @@ export function analyzeApexAst(source: string): ApexAstAnalysis {
     }
   }
 
+  const hasSoqlOrDml =
+    hasKeywordDml ||
+    /\[\s*SELECT\b/i.test(stripped) ||
+    /\bDatabase\s*\.\s*(?:query|queryWithBinds|getQueryLocator|countQuery|countQueryWithBinds)\s*\(/i.test(stripped) ||
+    /\bDatabase\s*\.\s*(?:insert|update|upsert|delete|undelete|merge)(?:Immediate|Async)?\s*\(/i.test(stripped);
+
+  const isAssertionLessTestClass =
+    isTestClass && hasTestMethods && !hasModernAssert && !hasDeprecatedSystemAssert;
+  const missingCrudFlsOnEntryPoint =
+    !isTestClass && hasEntryPointAnnotation && hasSoqlOrDml && !hasCrudFlsEnforcement;
+
   return {
     strippedSource: stripped,
     classes,
     isTestClass,
+    hasTestMethods,
+    isAssertionLessTestClass,
     hasSeeAllDataTrue,
     hasDeprecatedSystemAssert,
     hasModernAssert,
+    hasEntryPointAnnotation,
+    hasSoqlOrDml,
+    hasCrudFlsEnforcement,
+    missingCrudFlsOnEntryPoint,
     soqlInLoopLines: Array.from(soqlInLoopLines).sort((a, b) => a - b),
     dmlInLoopLines: Array.from(dmlInLoopLines).sort((a, b) => a - b),
+    dynamicSoqlInjectionLines: detectDynamicSoqlInjectionLines(stripped),
     hardcodedIdLines: detectHardcodedSalesforceIds(source),
     invocableMethods: extractInvocableMethods(source, stripped),
   };
+}
+
+function stripBalancedOuterParens(expr: string): string {
+  let current = expr.trim();
+  while (current.startsWith('(') && current.endsWith(')')) {
+    let depth = 0;
+    let wrapsAll = true;
+    for (let i = 0; i < current.length; i++) {
+      const c = current[i];
+      if (c === '(') depth++;
+      else if (c === ')') {
+        depth--;
+        if (depth === 0 && i < current.length - 1) {
+          wrapsAll = false;
+          break;
+        }
+      }
+    }
+    if (!wrapsAll) break;
+    current = current.slice(1, -1).trim();
+  }
+  return current;
+}
+
+function splitTopLevel(expr: string, delimiter: string): string[] {
+  const parts: string[] = [];
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let inSingleQuote = false;
+  let start = 0;
+
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i];
+    if (inSingleQuote) {
+      if (ch === "'") inSingleQuote = false;
+      continue;
+    }
+    if (ch === "'") {
+      inSingleQuote = true;
+      continue;
+    }
+    if (ch === '(') parenDepth++;
+    else if (ch === ')') parenDepth = Math.max(0, parenDepth - 1);
+    else if (ch === '[') bracketDepth++;
+    else if (ch === ']') bracketDepth = Math.max(0, bracketDepth - 1);
+    else if (ch === delimiter && parenDepth === 0 && bracketDepth === 0) {
+      parts.push(expr.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(expr.slice(start));
+  return parts;
+}
+
+function isSafeDynamicSoqlOperand(rawOperand: string): boolean {
+  const op = stripBalancedOuterParens(rawOperand);
+  if (!op) return true;
+  // Stripped single-quoted string literal ('   ')
+  if (/^'[\s]*'$/.test(op)) return true;
+  // Numeric, boolean, or null literal
+  if (/^(?:\d+(?:\.\d+)?|true|false|null)$/i.test(op)) return true;
+  // Wrapped in String.escapeSingleQuotes(...)
+  if (/^String\s*\.\s*escapeSingleQuotes\s*\([\s\S]*\)$/i.test(op)) return true;
+  return false;
+}
+
+function detectDynamicSoqlInjectionLines(stripped: string): number[] {
+  const lines = new Set<number>();
+  const regex = /\bDatabase\s*\.\s*(?:query|getQueryLocator)\s*\(/gi;
+  let match: RegExpExecArray | null;
+
+  while ((match = regex.exec(stripped)) !== null) {
+    const openParenIdx = match.index + match[0].length - 1;
+    let depth = 1;
+    let cursor = openParenIdx + 1;
+    let inSingleQuote = false;
+
+    while (cursor < stripped.length && depth > 0) {
+      const ch = stripped[cursor];
+      if (inSingleQuote) {
+        if (ch === "'") inSingleQuote = false;
+      } else if (ch === "'") {
+        inSingleQuote = true;
+      } else if (ch === '(') {
+        depth++;
+      } else if (ch === ')') {
+        depth--;
+      }
+      cursor++;
+    }
+
+    if (depth !== 0) continue;
+    const argsText = stripped.slice(openParenIdx + 1, cursor - 1);
+    const firstArg = stripBalancedOuterParens(splitTopLevel(argsText, ',')[0] ?? '');
+    const concatParts = splitTopLevel(firstArg, '+');
+    if (concatParts.length < 2) continue;
+
+    if (concatParts.some((part) => !isSafeDynamicSoqlOperand(part))) {
+      lines.add(lineNumberAt(stripped, match.index));
+    }
+  }
+
+  return Array.from(lines).sort((a, b) => a - b);
 }
 
 const HARDCODED_SF_ID_LITERAL_REGEX =

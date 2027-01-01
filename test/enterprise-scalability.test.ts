@@ -87,7 +87,7 @@ describe('Enterprise Salesforce SDD scalability', () => {
       );
       await fs.writeFile(path.join(salesClasses, 'ZetaService_Test.cls'), '@IsTest private class ZetaService_Test {}');
 
-      const testPkgs = synthesizeTestPackagesFromDeveloperOutput({
+      const testPkgs = await synthesizeTestPackagesFromDeveloperOutput({
         workspaceRoot: tmp,
         packagePrefixes: ['force-app/', 'sales-app/'],
         plan: {
@@ -708,7 +708,7 @@ describe('Enterprise Salesforce SDD scalability', () => {
     assert.equal(failures[1].coveragePct, 0);
   });
 
-  it('SwarmPlanSchema accepts uppercase Jira branch names & LWC-only TestPackages, and Coordinator avoids fake Apex tests for LWC', () => {
+  it('SwarmPlanSchema accepts uppercase Jira branch names & LWC-only TestPackages, and Coordinator avoids fake Apex tests for LWC', async () => {
     const schema = createSwarmPlanSchema(['force-app/']);
     const parsed = schema.parse({
       architectureSummary: 'LWC account summary card.',
@@ -739,7 +739,7 @@ describe('Enterprise Salesforce SDD scalability', () => {
     });
     assert.equal(parsed.suggestedBranchName, 'feat/SF-1234-account-card');
 
-    const synthesized = synthesizeTestPackagesFromDeveloperOutput({
+    const synthesized = await synthesizeTestPackagesFromDeveloperOutput({
       plan: { ...parsed, testPackages: [] },
       handovers: [],
       workedFilesByPackage: new Map(),

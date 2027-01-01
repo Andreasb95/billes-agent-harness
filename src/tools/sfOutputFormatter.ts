@@ -42,6 +42,7 @@ export function compressSoqlResult(parsed: unknown, maxRecords = 50): unknown {
 export interface ValidationScopeFilterOptions {
   scopedFiles?: Iterable<string>;
   scopedTestClasses?: Iterable<string>;
+  scopedClasses?: Iterable<string>;
 }
 
 function buildScopeMatchers(options?: ValidationScopeFilterOptions): {
@@ -91,8 +92,24 @@ function buildScopeMatchers(options?: ValidationScopeFilterOptions): {
     }
   }
 
+  for (const rawClass of options?.scopedClasses ?? []) {
+    const clean = rawClass
+      .replace(/\\/g, '/')
+      .replace(/^\/+/, '')
+      .replace(/-meta\.xml$/i, '')
+      .trim();
+    if (!clean) continue;
+    const base = clean.split('/').pop() ?? '';
+    const stem = base.replace(/\.(cls|trigger)$/i, '').split('.')[0];
+    if (stem) {
+      const lower = stem.toLowerCase();
+      stems.add(lower);
+      prodApexStems.add(lower);
+    }
+  }
+
   return {
-    hasScope: normFiles.size > 0 || testClassNames.size > 0,
+    hasScope: normFiles.size > 0 || testClassNames.size > 0 || prodApexStems.size > 0,
     normFiles,
     stems,
     prodApexStems,
@@ -311,9 +328,19 @@ export function compressDeployValidationResult(
 }
 
 export function compressApexTestResult(
-  parsed: unknown,
-  scopeOptions?: ValidationScopeFilterOptions
+  rawOrParsed: unknown,
+  scopeOptions?: ValidationScopeFilterOptions | Iterable<string>
 ): unknown {
+  let parsed = rawOrParsed;
+  if (typeof parsed === 'string') {
+    const trimmed = parsed.trim();
+    if (!trimmed) return rawOrParsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return rawOrParsed;
+    }
+  }
   if (!parsed || typeof parsed !== 'object') {
     return parsed;
   }
@@ -329,8 +356,12 @@ export function compressApexTestResult(
   if (!obj.result?.tests) {
     return parsed;
   }
+  const normalizedScopeOptions: ValidationScopeFilterOptions | undefined =
+    scopeOptions && typeof scopeOptions === 'object' && Symbol.iterator in scopeOptions
+      ? { scopedClasses: scopeOptions as Iterable<string> }
+      : (scopeOptions as ValidationScopeFilterOptions | undefined);
   const failures = obj.result.tests.filter((t) => t.Outcome && t.Outcome !== 'Pass');
-  const matchers = buildScopeMatchers(scopeOptions);
+  const matchers = buildScopeMatchers(normalizedScopeOptions);
   const scopeMetadata: Record<string, unknown> = {};
   if (matchers.hasScope && failures.length > 0) {
     const scopedFailures = failures.filter((t) => isTestFailureInScope(t, matchers));
@@ -339,7 +370,7 @@ export function compressApexTestResult(
     scopeMetadata.scopedTestErrorCount = scopedFailures.length;
     scopeMetadata.unrelatedTestErrorCount = unrelatedFailures.length;
   }
-  const codeCoverage = summarizeCodeCoverageEntries(obj.result.coverage);
+  const codeCoverage = summarizeCodeCoverageEntries(obj.result.coverage, matchers);
   return {
     status: obj.status,
     message: obj.message,

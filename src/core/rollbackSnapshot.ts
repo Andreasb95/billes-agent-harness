@@ -83,22 +83,29 @@ export async function createRollbackSnapshot(
   const filesDir = path.join(rollbackDir, 'files');
   await fs.mkdir(filesDir, { recursive: true });
 
+  const FS_BATCH_SIZE = 32;
   const expanded = expandWithCompanionMeta(files);
   const entries: RollbackFileEntry[] = [];
 
-  for (const relPath of expanded) {
-    const src = path.resolve(workspaceRoot, relPath);
-    const sha256 = await sha256IfPresent(src);
-    if (sha256 !== null) {
-      const dest = path.join(filesDir, relPath);
-      await fs.mkdir(path.dirname(dest), { recursive: true });
-      await fs.copyFile(src, dest);
-    }
-    entries.push({
-      relPath,
-      sha256,
-      existedBefore: sha256 !== null,
-    });
+  for (let i = 0; i < expanded.length; i += FS_BATCH_SIZE) {
+    const batch = expanded.slice(i, i + FS_BATCH_SIZE);
+    const batchEntries = await Promise.all(
+      batch.map(async (relPath): Promise<RollbackFileEntry> => {
+        const src = path.resolve(workspaceRoot, relPath);
+        const sha256 = await sha256IfPresent(src);
+        if (sha256 !== null) {
+          const dest = path.join(filesDir, relPath);
+          await fs.mkdir(path.dirname(dest), { recursive: true });
+          await fs.copyFile(src, dest);
+        }
+        return {
+          relPath,
+          sha256,
+          existedBefore: sha256 !== null,
+        };
+      })
+    );
+    entries.push(...batchEntries);
   }
 
   const manifest: RollbackManifest = {
@@ -124,13 +131,25 @@ export async function listRollbackSnapshots(workspaceRoot: string): Promise<Roll
   } catch {
     return [];
   }
+  const FS_BATCH_SIZE = 32;
   const manifests: RollbackManifest[] = [];
-  for (const d of dirs) {
-    try {
-      const raw = await fs.readFile(path.join(base, d, 'manifest.json'), 'utf-8');
-      manifests.push(JSON.parse(raw) as RollbackManifest);
-    } catch {
-      // Skip incomplete directories
+  for (let i = 0; i < dirs.length; i += FS_BATCH_SIZE) {
+    const batch = dirs.slice(i, i + FS_BATCH_SIZE);
+    const parsed = await Promise.all(
+      batch.map(async (d) => {
+        try {
+          const raw = await fs.readFile(path.join(base, d, 'manifest.json'), 'utf-8');
+          return JSON.parse(raw) as RollbackManifest;
+        } catch {
+          // Skip incomplete directories
+          return undefined;
+        }
+      })
+    );
+    for (const m of parsed) {
+      if (m) {
+        manifests.push(m);
+      }
     }
   }
   return manifests.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
@@ -158,11 +177,17 @@ export async function checkSharedSandboxConflicts(
       .copyFile(path.join(workspaceRoot, 'sfdx-project.json'), path.join(tmpDir, 'sfdx-project.json'))
       .catch(() => {});
 
-    for (const rel of checkedFiles) {
-      const src = path.resolve(workspaceRoot, rel);
-      const dst = path.join(tmpDir, rel);
-      await fs.mkdir(path.dirname(dst), { recursive: true });
-      await fs.copyFile(src, dst).catch(() => {});
+    const FS_BATCH_SIZE = 32;
+    for (let i = 0; i < checkedFiles.length; i += FS_BATCH_SIZE) {
+      const batch = checkedFiles.slice(i, i + FS_BATCH_SIZE);
+      await Promise.all(
+        batch.map(async (rel) => {
+          const src = path.resolve(workspaceRoot, rel);
+          const dst = path.join(tmpDir, rel);
+          await fs.mkdir(path.dirname(dst), { recursive: true });
+          await fs.copyFile(src, dst).catch(() => {});
+        })
+      );
     }
 
     const resolvedArgs = await resolveSourceDirsOrManifestArgs(tmpDir, checkedFiles);
@@ -189,10 +214,17 @@ export async function checkSharedSandboxConflicts(
     }
 
     const conflictedFiles: string[] = [];
-    for (const rel of checkedFiles) {
-      const currentOrgHash = await sha256IfPresent(path.join(tmpDir, rel));
-      if (currentOrgHash && baselineHashes[rel] && currentOrgHash !== baselineHashes[rel]) {
-        conflictedFiles.push(rel);
+    for (let i = 0; i < checkedFiles.length; i += FS_BATCH_SIZE) {
+      const batch = checkedFiles.slice(i, i + FS_BATCH_SIZE);
+      const hashes = await Promise.all(
+        batch.map((rel) => sha256IfPresent(path.join(tmpDir, rel)))
+      );
+      for (let j = 0; j < batch.length; j += 1) {
+        const rel = batch[j];
+        const currentOrgHash = hashes[j];
+        if (currentOrgHash && baselineHashes[rel] && currentOrgHash !== baselineHashes[rel]) {
+          conflictedFiles.push(rel);
+        }
       }
     }
 

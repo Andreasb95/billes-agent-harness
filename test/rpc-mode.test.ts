@@ -11,6 +11,7 @@ import { RpcRunController } from '../src/adapters/rpc/rpcRunController';
 import { applyRuleProposal } from '../src/adapters/rpc/rpcSelfHealing';
 import { startRpcServer } from '../src/adapters/rpc/rpcServer';
 import { RpcTransport } from '../src/adapters/rpc/rpcTransport';
+import { getProjectDataDir } from '../src/core/harnessPaths';
 import { HarnessLifecycleEmitter } from '../src/core/lifecycleEvents';
 import { QuarantineStore } from '../src/core/quarantineStore';
 import { createScopedTools } from '../src/tools/scopedFileTools';
@@ -214,7 +215,7 @@ test('QuarantineStore captures blocked file-write guards and supports discard, p
     );
     assert.match(forcedDisk, /@IsTest/);
     const overridesLog = await fs.readFile(
-      path.join(tmpDir, '.harness', 'quarantine', 'overrides.jsonl'),
+      getProjectDataDir(tmpDir, 'quarantine', 'overrides.jsonl'),
       'utf-8'
     );
     assert.match(overridesLog, new RegExp(q1));
@@ -261,6 +262,7 @@ test('QuarantineStore captures blocked file-write guards and supports discard, p
     assert.equal(await store.getRecord(tmpDir, rec3.quarantine_id), undefined);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(getProjectDataDir(tmpDir), { recursive: true, force: true }).catch(() => {});
   }
 });
 

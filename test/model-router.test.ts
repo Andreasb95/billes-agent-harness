@@ -28,7 +28,7 @@ import {
   computeDynamicTokenThreshold,
   summarizeAndCompactMessages,
 } from '../src/core/stages/pipelineHelpers';
-import { loadSpecSession } from '../src/core/specStore';
+import { getSpecsDir, loadSpecSession } from '../src/core/specStore';
 import { compactToolResultText } from '../src/providers/httpRetry';
 import { createDirectApiProvider } from '../src/providers/directApiProviders';
 
@@ -448,9 +448,9 @@ test('runHarnessPipeline wires injected ModelRouter and persists RoutingDecision
     assert.equal(observedMetas[0].routingDecision.selectedModel, 'claude-haiku-4.5');
     assert.equal(observedMetas[0].routingDecision.matchedRule, 'role_default:business-developer');
 
-    const projectDirs = await fs.readdir(specsRoot);
-    assert.equal(projectDirs.length, 1);
-    const specFiles = await fs.readdir(path.join(specsRoot, projectDirs[0]));
+    const specsDir = getSpecsDir(tmpDir);
+    const specFiles = (await fs.readdir(specsDir)).filter((f) => f.endsWith('.json'));
+    assert.equal(specFiles.length, 1);
     const specId = specFiles[0].replace(/\.json$/, '');
     const saved = await loadSpecSession(tmpDir, specId);
     assert.equal(saved.routingProfile, 'fast-cheap');

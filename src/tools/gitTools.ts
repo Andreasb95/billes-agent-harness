@@ -735,15 +735,16 @@ export async function getGitDiff(
   baseBranch?: string,
   options?: { statOnly?: boolean; filePath?: string }
 ): Promise<string> {
-  const status = await execGit(['status', '--short'], workspaceRoot);
   const pathSuffix = options?.filePath ? ['--', options.filePath] : [];
   const statFlag = options?.statOnly ? ['--stat'] : [];
-  const diffArgs = baseBranch
-    ? ['diff', ...statFlag, `${baseBranch}...HEAD`, ...pathSuffix]
-    : ['diff', ...statFlag, ...pathSuffix];
-  const unstaged = await execGit(['diff', ...statFlag, ...pathSuffix], workspaceRoot);
-  const staged = await execGit(['diff', '--cached', ...statFlag, ...pathSuffix], workspaceRoot);
-  const branchDiff = baseBranch ? await execGit(diffArgs, workspaceRoot) : { stdout: '' };
+  const [status, unstaged, staged, branchDiff] = await Promise.all([
+    execGit(['status', '--short'], workspaceRoot),
+    execGit(['diff', ...statFlag, ...pathSuffix], workspaceRoot),
+    execGit(['diff', '--cached', ...statFlag, ...pathSuffix], workspaceRoot),
+    baseBranch
+      ? execGit(['diff', ...statFlag, `${baseBranch}...HEAD`, ...pathSuffix], workspaceRoot)
+      : Promise.resolve({ stdout: '' }),
+  ]);
 
   const combined = [
     '=== GIT STATUS ===',
