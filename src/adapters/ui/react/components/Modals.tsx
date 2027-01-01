@@ -385,7 +385,14 @@ const AGENT_MODEL_ROLES: { id: string; label: string; defaultTier: string }[] = 
   { id: 'deploy-manager', label: 'Deploy Manager', defaultTier: 'Fast' },
 ];
 
-export const SettingsModal: React.FC<SettingsModalProps> = ({
+export const SettingsModal: React.FC<SettingsModalProps> = (props) => {
+  if (!props.open) {
+    return null;
+  }
+  return <SettingsModalContent {...props} />;
+};
+
+const SettingsModalContent: React.FC<SettingsModalProps> = ({
   open,
   qualityConfig,
   modelOverride,

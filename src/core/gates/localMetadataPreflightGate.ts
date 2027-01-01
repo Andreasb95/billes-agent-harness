@@ -4,7 +4,7 @@ import { analyzeApexAst } from '../../utils/apexAst';
 import { ComponentFailure } from './salesforceValidationGate';
 
 export interface LocalPreflightOptions {
-  /** Check that .cls, .trigger, and root LWC .js files have companion -meta.xml files on disk. */
+  /** Check that .cls, .trigger, .page, .component, .resource, and root LWC .js files have companion -meta.xml files on disk. */
   requireCompanionMeta?: boolean;
 }
 
@@ -241,9 +241,126 @@ const VALID_TRIGGER_EVENTS = new Set([
   'after undelete',
 ]);
 
+const FLOW_DML_SOQL_TAGS = new Set([
+  'recordLookups',
+  'recordUpdates',
+  'recordCreates',
+  'recordDeletes',
+]);
+
+const FLOW_ELEMENT_TAGS = [
+  'loops',
+  'recordLookups',
+  'recordUpdates',
+  'recordCreates',
+  'recordDeletes',
+  'assignments',
+  'decisions',
+  'actionCalls',
+  'subflows',
+  'screens',
+  'collectionProcessors',
+  'transforms',
+  'waits',
+  'customErrors',
+];
+
+function extractTargetReferences(xmlBlock: string): string[] {
+  const withoutFault = xmlBlock.replace(/<faultConnector>[\s\S]*?<\/faultConnector>/g, '');
+  const targets: string[] = [];
+  for (const m of withoutFault.matchAll(/<targetReference>\s*([^<\s][^<]*?)\s*<\/targetReference>/g)) {
+    const ref = m[1].trim();
+    if (ref) targets.push(ref);
+  }
+  return targets;
+}
+
+/**
+ * Detects DML/SOQL elements (`recordLookups`, `recordUpdates`, `recordCreates`, `recordDeletes`)
+ * reachable inside a `<loops>` `<nextValueConnector>` chain before returning to the loop element.
+ */
+function findFlowLoopDataOperationViolation(
+  xml: string
+): { loopName: string; elementTag: string; elementName: string } | undefined {
+  if (!/<loops[\s>]/i.test(xml)) {
+    return undefined;
+  }
+
+  interface FlowNode {
+    name: string;
+    tag: string;
+    isDataOp: boolean;
+    targets: string[];
+    nextValueTargets: string[];
+  }
+
+  const nodes = new Map<string, FlowNode>();
+  const loops: FlowNode[] = [];
+
+  for (const tag of FLOW_ELEMENT_TAGS) {
+    const blockRegex = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tag}>`, 'g');
+    for (const match of xml.matchAll(blockRegex)) {
+      const body = match[1];
+      const name = extractXmlTagText(body, 'name');
+      if (!name) continue;
+
+      const isDataOp = FLOW_DML_SOQL_TAGS.has(tag);
+      let nextValueTargets: string[] = [];
+      if (tag === 'loops') {
+        const nextValMatch = body.match(/<nextValueConnector>([\s\S]*?)<\/nextValueConnector>/);
+        if (nextValMatch) {
+          nextValueTargets = extractTargetReferences(nextValMatch[1]);
+        }
+      }
+
+      const node: FlowNode = {
+        name,
+        tag,
+        isDataOp,
+        targets: extractTargetReferences(body),
+        nextValueTargets,
+      };
+      nodes.set(name, node);
+      if (tag === 'loops') {
+        loops.push(node);
+      }
+    }
+  }
+
+  for (const loop of loops) {
+    const visited = new Set<string>([loop.name]);
+    const queue = [...loop.nextValueTargets];
+
+    while (queue.length > 0) {
+      const currentName = queue.shift()!;
+      if (visited.has(currentName)) continue;
+      visited.add(currentName);
+
+      const node = nodes.get(currentName);
+      if (!node) continue;
+
+      if (node.isDataOp) {
+        return {
+          loopName: loop.name,
+          elementTag: node.tag,
+          elementName: node.name,
+        };
+      }
+
+      for (const nextTarget of node.targets) {
+        if (!visited.has(nextTarget)) {
+          queue.push(nextTarget);
+        }
+      }
+    }
+  }
+
+  return undefined;
+}
+
 /**
  * Semantic validator for core Salesforce XML metadata:
- * LWC `.js-meta.xml`, Flows, CustomFields, ValidationRules, and PermissionSets.
+ * LWC `.js-meta.xml`, Flows, CustomObjects, CustomMetadata, CustomFields, ValidationRules, and PermissionSets.
  */
 export function validateCoreSalesforceXmlSemantics(
   relFile: string,
@@ -289,6 +406,64 @@ export function validateCoreSalesforceXmlSemantics(
       return {
         componentType: 'Flow',
         problem: `Flow "${relFile}" has an empty <processType> tag (e.g. AutoLaunchedFlow, Flow, Workflow).`,
+      };
+    }
+    const processType = processTypeMatch?.[1].trim();
+    if (processType === 'AutoLaunchedFlow') {
+      const startMatch = xml.match(/<start>([\s\S]*?)<\/start>/);
+      if (startMatch) {
+        const startBlock = startMatch[1];
+        const triggerType = extractXmlTagText(startBlock, 'triggerType');
+        if (triggerType && triggerType.toLowerCase() !== 'scheduled' && !extractXmlTagText(startBlock, 'object')) {
+          return {
+            componentType: 'Flow',
+            problem: `Record-Triggered Flow "${relFile}" defines <triggerType>${triggerType}</triggerType> in <start> without an <object>.`,
+          };
+        }
+      }
+    }
+    const loopViolation = findFlowLoopDataOperationViolation(xml);
+    if (loopViolation) {
+      return {
+        componentType: 'Flow',
+        problem: `Flow "${relFile}" executes DML/SOQL (<${loopViolation.elementTag}> "${loopViolation.elementName}") inside loop "${loopViolation.loopName}". Move data operations outside the loop to avoid governor limits.`,
+      };
+    }
+    return undefined;
+  }
+
+  // CustomObject metadata
+  if (norm.endsWith('.object-meta.xml')) {
+    if (!/<CustomObject[\s>]/i.test(xml)) {
+      return { componentType: 'CustomObject', problem: `Root <CustomObject> tag is missing in "${relFile}".` };
+    }
+    const objectName = path.basename(norm, '.object-meta.xml');
+    const isCustomObject = /__c$/i.test(objectName);
+    const hasLabel = Boolean(extractXmlTagText(xml, 'label'));
+    if (isCustomObject && hasLabel) {
+      const missing: string[] = [];
+      if (!extractXmlTagText(xml, 'deploymentStatus')) missing.push('<deploymentStatus>');
+      if (!extractXmlTagText(xml, 'sharingModel')) missing.push('<sharingModel>');
+      if (!/<nameField[\s>]/i.test(xml)) missing.push('<nameField>');
+      if (missing.length > 0) {
+        return {
+          componentType: 'CustomObject',
+          problem: `CustomObject "${relFile}" is missing required tag(s): ${missing.join(', ')}.`,
+        };
+      }
+    }
+    return undefined;
+  }
+
+  // CustomMetadata record metadata
+  if (norm.endsWith('.md-meta.xml')) {
+    if (!/<CustomMetadata[\s>]/i.test(xml)) {
+      return { componentType: 'CustomMetadata', problem: `Root <CustomMetadata> tag is missing in "${relFile}".` };
+    }
+    if (!extractXmlTagText(xml, 'label')) {
+      return {
+        componentType: 'CustomMetadata',
+        problem: `CustomMetadata "${relFile}" is missing a non-empty <label>.`,
       };
     }
     return undefined;
@@ -592,6 +767,24 @@ export async function runLocalMetadataPreflightGate(
           componentType: relFile.endsWith('.cls') ? 'ApexClass' : 'ApexTrigger',
           fullName: path.basename(relFile),
           problem: `Missing companion metadata file "${companionRel}". Create it with valid <apiVersion> and <status>Active</status>.`,
+        });
+      }
+      return localFailures;
+    }
+
+    if (relFile.endsWith('.page') || relFile.endsWith('.component') || relFile.endsWith('.resource')) {
+      const companionRel = `${relFile}-meta.xml`;
+      if (!(await fileExistsOnDisk(path.resolve(workspaceRoot, companionRel)))) {
+        const componentType = relFile.endsWith('.page')
+          ? 'ApexPage'
+          : relFile.endsWith('.component')
+            ? 'ApexComponent'
+            : 'StaticResource';
+        localFailures.push({
+          filePath: relFile,
+          componentType,
+          fullName: path.basename(relFile),
+          problem: `Missing companion metadata file "${companionRel}".`,
         });
       }
       return localFailures;

@@ -12,7 +12,10 @@ import {
   FlaskConical,
   GitBranch,
   Loader2,
+  Maximize2,
+  Minus,
   MousePointerClick,
+  Plus,
   Wrench,
   X,
 } from 'lucide-react';
@@ -41,14 +44,25 @@ interface UnifiedNode {
   layer: number;
 }
 
-interface EdgePath {
+interface RawEdgeGeometry {
   id: string;
   from: string;
   to: string;
   d: string;
+}
+
+interface EdgePath extends RawEdgeGeometry {
   active: boolean;
   highlighted: boolean;
   dimmed: boolean;
+}
+
+const MIN_ZOOM = 0.4;
+const MAX_ZOOM = 1.75;
+const ZOOM_STEP = 0.15;
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 export const SwarmDagView: React.FC<SwarmDagViewProps> = ({
@@ -61,8 +75,10 @@ export const SwarmDagView: React.FC<SwarmDagViewProps> = ({
   const [filter, setFilter] = useState<'all' | 'running' | 'pending' | 'passed' | 'failed'>('all');
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [highlightNeighbors, setHighlightNeighbors] = useState(false);
-  const [edges, setEdges] = useState<EdgePath[]>([]);
+  const [rawEdges, setRawEdges] = useState<RawEdgeGeometry[]>([]);
+  const [zoom, setZoom] = useState<number>(1);
 
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLDivElement>(null);
   const nodeRefs = useRef<Record<string, HTMLButtonElement | null>>({});
 
@@ -74,7 +90,7 @@ export const SwarmDagView: React.FC<SwarmDagViewProps> = ({
     return map;
   }, [packageStatuses]);
 
-  const allNodes = useMemo<UnifiedNode[]>(() => {
+  const topology = useMemo(() => {
     const devDepth = new Map<string, number>();
     const devMap = new Map(plan.developerPackages.map((p) => [p.id, p]));
 
@@ -102,41 +118,44 @@ export const SwarmDagView: React.FC<SwarmDagViewProps> = ({
     }
     const maxDevLayer = Math.max(0, ...Array.from(devDepth.values()));
 
-    const devNodes: UnifiedNode[] = plan.developerPackages.map((p) => {
-      const st = statusById.get(p.id);
-      return {
-        id: p.id,
-        kind: 'dev',
-        title: p.title,
-        subtitle: p.specialty,
-        instructions: p.instructions,
-        files: p.allowedFiles,
-        deps: p.dependsOn || [],
-        status: st?.status || 'pending',
-        errorSummary: st?.errorSummary,
-        layer: devDepth.get(p.id) ?? 0,
-      };
-    });
+    const devNodes = plan.developerPackages.map((p) => ({
+      id: p.id,
+      kind: 'dev' as const,
+      title: p.title,
+      subtitle: p.specialty,
+      instructions: p.instructions,
+      files: p.allowedFiles,
+      deps: p.dependsOn || [],
+      layer: devDepth.get(p.id) ?? 0,
+    }));
 
-    const testNodes: UnifiedNode[] = (plan.testPackages || []).map((tp) => {
-      const st = statusById.get(tp.id);
-      return {
-        id: tp.id,
-        kind: 'test',
-        title: tp.title,
-        subtitle: `${tp.testClassNames.length} test class${tp.testClassNames.length === 1 ? '' : 'es'}`,
-        instructions: tp.instructions,
-        files: tp.allowedFiles,
-        deps: tp.targetDeveloperPackages || [],
-        testClasses: tp.testClassNames,
-        status: st?.status || 'pending',
-        errorSummary: st?.errorSummary,
-        layer: maxDevLayer + 1,
-      };
-    });
+    const testNodes = (plan.testPackages || []).map((tp) => ({
+      id: tp.id,
+      kind: 'test' as const,
+      title: tp.title,
+      subtitle: `${tp.testClassNames.length} test class${tp.testClassNames.length === 1 ? '' : 'es'}`,
+      instructions: tp.instructions,
+      files: tp.allowedFiles,
+      deps: tp.targetDeveloperPackages || [],
+      testClasses: tp.testClassNames,
+      layer: maxDevLayer + 1,
+    }));
 
     return [...devNodes, ...testNodes];
-  }, [plan, statusById]);
+  }, [plan]);
+
+  const allNodes = useMemo<UnifiedNode[]>(() => {
+    return topology.map((n) => {
+      const st = statusById.get(n.id);
+      return {
+        ...n,
+        status: st?.status || 'pending',
+        errorSummary: st?.errorSummary,
+      };
+    });
+  }, [topology, statusById]);
+
+  const nodeById = useMemo(() => new Map(allNodes.map((n) => [n.id, n])), [allNodes]);
 
   const counts = useMemo(() => {
     let passed = 0;
@@ -188,21 +207,22 @@ export const SwarmDagView: React.FC<SwarmDagViewProps> = ({
     [filter]
   );
 
-  const recomputeEdges = useCallback(() => {
+  const recomputeEdgeGeometry = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) {
-      setEdges([]);
+      setRawEdges([]);
       return;
     }
     const cRect = canvas.getBoundingClientRect();
-    const nextEdges: EdgePath[] = [];
+    const scale = canvas.offsetWidth > 0 && cRect.width > 0 ? cRect.width / canvas.offsetWidth : 1;
+    const nextEdges: RawEdgeGeometry[] = [];
 
-    const nodeById = new Map(allNodes.map((n) => [n.id, n]));
+    const topoById = new Map(topology.map((n) => [n.id, n]));
     const isReachableThrough = (targetDep: string, viaIds: string[], visited = new Set<string>()): boolean => {
       for (const vid of viaIds) {
         if (visited.has(vid)) continue;
         visited.add(vid);
-        const vNode = nodeById.get(vid);
+        const vNode = topoById.get(vid);
         if (!vNode) continue;
         if (vNode.deps.includes(targetDep)) return true;
         if (isReachableThrough(targetDep, vNode.deps, visited)) return true;
@@ -210,12 +230,13 @@ export const SwarmDagView: React.FC<SwarmDagViewProps> = ({
       return false;
     };
 
-    for (const node of allNodes) {
+    for (const node of topology) {
       const toEl = nodeRefs.current[node.id];
       if (!toEl) continue;
       const toRect = toEl.getBoundingClientRect();
-      const x2 = toRect.left - cRect.left;
-      const y2 = toRect.top - cRect.top + toRect.height / 2;
+      const x2 = (toRect.left - cRect.left) / scale;
+      const y2 = (toRect.top - cRect.top + toRect.height / 2) / scale;
+      const toHeight = toRect.height / scale;
 
       for (const depId of node.deps) {
         // Omit transitively implied edges (e.g. A -> C when A -> B -> C exists) so lines never overlap behind cards
@@ -226,54 +247,107 @@ export const SwarmDagView: React.FC<SwarmDagViewProps> = ({
         const fromEl = nodeRefs.current[depId];
         if (!fromEl) continue;
         const fromRect = fromEl.getBoundingClientRect();
-        const x1 = fromRect.right - cRect.left;
-        const y1 = fromRect.top - cRect.top + fromRect.height / 2;
-        const fromNode = nodeById.get(depId);
+        const x1 = (fromRect.right - cRect.left) / scale;
+        const y1 = (fromRect.top - cRect.top + fromRect.height / 2) / scale;
+        const fromHeight = fromRect.height / scale;
+        const fromNode = topoById.get(depId);
         const layerSpan = fromNode ? node.layer - fromNode.layer : 1;
         const dx = Math.max(32, Math.abs(x2 - x1) * 0.5);
         // Curve genuine skip-layer edges cleanly below intermediate cards
-        const arcOffset = layerSpan > 1 ? Math.max(fromRect.height, toRect.height) * 0.65 + 24 : 0;
+        const arcOffset = layerSpan > 1 ? Math.max(fromHeight, toHeight) * 0.65 + 24 : 0;
         const d =
           arcOffset > 0
             ? `M ${x1} ${y1} C ${x1 + dx * 0.6} ${y1 + arcOffset}, ${x2 - dx * 0.6} ${y2 + arcOffset}, ${x2} ${y2}`
             : `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
-        const active =
-          node.status === 'running' ||
-          node.status === 'in-progress' ||
-          fromNode?.status === 'running' ||
-          fromNode?.status === 'passed';
-        const highlighted = Boolean(activeFocusId && (activeFocusId === node.id || activeFocusId === depId));
-        const dimmed = Boolean(
-          (highlightNeighbors && selectedId && !highlighted) ||
-            (filter !== 'all' && (!matchesStateFilter(node) || (fromNode && !matchesStateFilter(fromNode))))
-        );
 
         nextEdges.push({
           id: `${depId}->${node.id}`,
           from: depId,
           to: node.id,
           d,
-          active: Boolean(active),
-          highlighted,
-          dimmed,
         });
       }
     }
-    setEdges(nextEdges);
-  }, [allNodes, activeFocusId, highlightNeighbors, selectedId, filter, matchesStateFilter]);
+    setRawEdges(nextEdges);
+  }, [topology]);
 
   useEffect(() => {
-    recomputeEdges();
+    recomputeEdgeGeometry();
     const canvas = canvasRef.current;
     if (!canvas || typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => recomputeEdges());
+    const ro = new ResizeObserver(() => recomputeEdgeGeometry());
     ro.observe(canvas);
-    window.addEventListener('resize', recomputeEdges);
+    window.addEventListener('resize', recomputeEdgeGeometry);
     return () => {
       ro.disconnect();
-      window.removeEventListener('resize', recomputeEdges);
+      window.removeEventListener('resize', recomputeEdgeGeometry);
     };
-  }, [recomputeEdges]);
+  }, [recomputeEdgeGeometry]);
+
+  const edges = useMemo<EdgePath[]>(() => {
+    return rawEdges.map((edge) => {
+      const node = nodeById.get(edge.to);
+      const fromNode = nodeById.get(edge.from);
+      const active = Boolean(
+        node?.status === 'running' ||
+          node?.status === 'in-progress' ||
+          fromNode?.status === 'running' ||
+          fromNode?.status === 'passed'
+      );
+      const highlighted = Boolean(
+        activeFocusId && (activeFocusId === edge.to || activeFocusId === edge.from)
+      );
+      const dimmed = Boolean(
+        (highlightNeighbors && selectedId && !highlighted) ||
+          (filter !== 'all' &&
+            ((node && !matchesStateFilter(node)) || (fromNode && !matchesStateFilter(fromNode))))
+      );
+      return {
+        ...edge,
+        active,
+        highlighted,
+        dimmed,
+      };
+    });
+  }, [rawEdges, nodeById, activeFocusId, highlightNeighbors, selectedId, filter, matchesStateFilter]);
+
+  useEffect(() => {
+    if (!selectedId) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onSelectId(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [selectedId, onSelectId]);
+
+  const handleZoomOut = useCallback(() => {
+    setZoom((z) => Math.max(MIN_ZOOM, Math.round((z - ZOOM_STEP) * 100) / 100));
+  }, []);
+
+  const handleZoomReset = useCallback(() => {
+    setZoom(1);
+  }, []);
+
+  const handleZoomIn = useCallback(() => {
+    setZoom((z) => Math.min(MAX_ZOOM, Math.round((z + ZOOM_STEP) * 100) / 100));
+  }, []);
+
+  const handleZoomFit = useCallback(() => {
+    const scrollEl = scrollContainerRef.current;
+    const canvasEl = canvasRef.current;
+    if (!scrollEl || !canvasEl || canvasEl.offsetWidth <= 0) {
+      setZoom(1);
+      return;
+    }
+    const availWidth = Math.max(120, scrollEl.clientWidth - 24);
+    const availHeight = Math.max(120, scrollEl.clientHeight - 24);
+    const scaleX = availWidth / canvasEl.offsetWidth;
+    const scaleY = canvasEl.offsetHeight > 0 ? availHeight / canvasEl.offsetHeight : 1;
+    const fitted = Math.min(1, Math.max(MIN_ZOOM, Math.min(scaleX, scaleY)));
+    setZoom(Math.round(fitted * 100) / 100);
+  }, []);
 
   const selectedNode = useMemo(
     () => (selectedId ? allNodes.find((n) => n.id === selectedId) || null : null),
@@ -287,9 +361,14 @@ export const SwarmDagView: React.FC<SwarmDagViewProps> = ({
 
   const selectedTools = useMemo(() => {
     if (!selectedNode) return [];
+    const targetId = selectedNode.id;
+    const boundaryRe = new RegExp(`(?:^|[^a-zA-Z0-9_-])${escapeRegExp(targetId)}(?:$|[^a-zA-Z0-9_-])`, 'i');
     return toolActivities.filter((t) => {
-      const hay = `${t.role || ''} ${t.summary || ''} ${t.toolName || ''}`.toLowerCase();
-      return hay.includes(selectedNode.id.toLowerCase());
+      if (t.packageId !== undefined && t.packageId !== '') {
+        return t.packageId === targetId;
+      }
+      const hay = `${t.role || ''} ${t.summary || ''} ${t.toolName || ''}`;
+      return boundaryRe.test(hay);
     });
   }, [toolActivities, selectedNode]);
 
@@ -361,13 +440,67 @@ export const SwarmDagView: React.FC<SwarmDagViewProps> = ({
             <MousePointerClick size={14} aria-hidden="true" />
             <span>Click any node to inspect</span>
           </span>
+          <div
+            className="hive-zoom-controls"
+            role="group"
+            aria-label="Topology canvas zoom controls"
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 4, marginLeft: 8 }}
+          >
+            <button
+              type="button"
+              className="btn-secondary btn-xs"
+              aria-label="Zoom out"
+              title="Zoom out"
+              disabled={zoom <= MIN_ZOOM}
+              onClick={handleZoomOut}
+            >
+              <Minus size={12} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="btn-secondary btn-xs mono"
+              aria-label={`Reset zoom to 100%, currently ${Math.round(zoom * 100)}%`}
+              title="Reset zoom to 100%"
+              onClick={handleZoomReset}
+              style={{ minWidth: 46 }}
+            >
+              {Math.round(zoom * 100)}%
+            </button>
+            <button
+              type="button"
+              className="btn-secondary btn-xs"
+              aria-label="Zoom in"
+              title="Zoom in"
+              disabled={zoom >= MAX_ZOOM}
+              onClick={handleZoomIn}
+            >
+              <Plus size={12} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="btn-secondary btn-xs btn-with-icon"
+              aria-label="Fit topology to viewport"
+              title="Fit to view"
+              onClick={handleZoomFit}
+            >
+              <Maximize2 size={12} aria-hidden="true" />
+              <span>Fit</span>
+            </button>
+          </div>
         </div>
       </div>
 
       {/* Main Swarm Topology Container + Docked Right Inspector Drawer */}
       <section className="hive-canvas-shell" aria-label="Interactive Swarm Topology Canvas">
-        <div className="hive-stage-scroll">
-          <div className="hive-stage" ref={canvasRef}>
+        <div className="hive-stage-scroll" ref={scrollContainerRef}>
+          <div
+            className="hive-stage"
+            ref={canvasRef}
+            style={{
+              transform: zoom !== 1 ? `scale(${zoom})` : undefined,
+              transformOrigin: 'top left',
+            }}
+          >
             {/* SVG Edges & Animated Handoff Packets */}
             <svg className="hive-edges-svg" aria-hidden="true">
               <defs>
@@ -425,6 +558,8 @@ export const SwarmDagView: React.FC<SwarmDagViewProps> = ({
                             }}
                             type="button"
                             className={`hive-node pkg-node${isSel ? ' selected' : ''}${dimmed ? ' dimmed' : ''}${isRunning ? ' is-running' : isPassed ? ' is-passed' : isFailed ? ' is-failed' : ' is-pending'}`}
+                            aria-pressed={isSel}
+                            aria-label={`${node.kind === 'dev' ? 'Developer' : 'Test'} package ${node.id}: ${node.title}, status ${node.status}, ${node.files.length} file${node.files.length === 1 ? '' : 's'}${node.deps.length > 0 ? `, ${node.deps.length} dependenc${node.deps.length === 1 ? 'y' : 'ies'}` : ''}`}
                             onMouseEnter={() => setHoveredId(node.id)}
                             onMouseLeave={() => setHoveredId(null)}
                             onClick={() => onSelectId(isSel ? null : node.id)}

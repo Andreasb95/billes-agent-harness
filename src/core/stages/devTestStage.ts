@@ -10,6 +10,7 @@ import { runLwcBrowserQaGate } from '../../tools/lwcBrowserVerifyTool';
 import { createLwcJestTool } from '../../tools/lwcJestTool';
 import { detectLocalDependencyHints } from '../../tools/validationScope';
 import { formatChangedFiles } from '../../utils/codeFormatter';
+import { execSf } from '../../utils/processRunner';
 import { loadSfdxProjectInfo } from '../../utils/sfdxProject';
 import { CheckpointFailureEntry, recordCheckpointFailures, saveStepCheckpoint } from '../checkpointStore';
 import { CircuitBreakerError, isSpecToPrMode } from '../autonomy';
@@ -187,6 +188,120 @@ export async function computeFilesContentHash(workspaceRoot: string, relFiles: s
     }
   }
   return hash.digest('hex').slice(0, 16);
+}
+
+/**
+ * Normalizes and sorts a list of relative source file paths for set equality comparisons.
+ */
+export function normalizeSourceFileSet(files: string[]): string[] {
+  return Array.from(
+    new Set(
+      files
+        .map((f) => f.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '').trim())
+        .filter(Boolean)
+    )
+  ).sort();
+}
+
+/**
+ * Determines whether a passing Developer Compile Gate result can be reused in place of
+ * a redundant declarative-only `NoTestRun` validation call.
+ */
+export function canReuseDeclarativeCompileGate(options: {
+  compileGate?: {
+    result: ValidationGateResult;
+    sourceDirs: string[];
+    filesHash: string;
+  };
+  validationRequiresTests: boolean;
+  testerRan: boolean;
+  targetSourceDirs: string[];
+  targetFilesHash: string;
+}): boolean {
+  const { compileGate, validationRequiresTests, testerRan, targetSourceDirs, targetFilesHash } = options;
+  if (!compileGate || !compileGate.result.success) return false;
+  if (validationRequiresTests || testerRan) return false;
+  if (compileGate.filesHash !== targetFilesHash) return false;
+
+  const prevNorm = normalizeSourceFileSet(compileGate.sourceDirs);
+  const nextNorm = normalizeSourceFileSet(targetSourceDirs);
+  if (prevNorm.length === 0 || prevNorm.length !== nextNorm.length) return false;
+  for (let i = 0; i < prevNorm.length; i++) {
+    if (prevNorm[i] !== nextNorm[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Resolves Apex class names to relative `.cls` paths inside a workspace/worktree
+ * (e.g. a detached base-branch worktree for quarantine verification).
+ */
+export async function resolveApexClassPathsInWorkspace(
+  workspaceRoot: string,
+  classNames: string[]
+): Promise<{ sourceDirs: string[]; resolvedClasses: string[]; missingClasses: string[] }> {
+  const index = await buildApexClassIndex(workspaceRoot);
+  const sourceDirs: string[] = [];
+  const resolvedClasses: string[] = [];
+  const missingClasses: string[] = [];
+  const seenPaths = new Set<string>();
+
+  for (const raw of classNames) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const className = trimmed.includes('.') ? trimmed.split('.')[0] : trimmed;
+    const hit = index.get(className.toLowerCase());
+    if (hit) {
+      if (!seenPaths.has(hit.relPath)) {
+        seenPaths.add(hit.relPath);
+        sourceDirs.push(hit.relPath);
+      }
+      if (!resolvedClasses.includes(hit.className)) {
+        resolvedClasses.push(hit.className);
+      }
+    } else {
+      missingClasses.push(className);
+    }
+  }
+
+  return { sourceDirs, resolvedClasses, missingClasses };
+}
+
+/**
+ * Extracts failing Apex test class and `ClassName.methodName` identifiers from
+ * `sf apex run test --result-format json` stdout.
+ */
+export function parseApexRunTestFailures(stdout: string): string[] | undefined {
+  const trimmed = stdout.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      result?: {
+        tests?: Array<{
+          ApexClass?: { Name?: string };
+          FullName?: string;
+          MethodName?: string;
+          Outcome?: string;
+        }>;
+      };
+    };
+    const tests = parsed.result?.tests;
+    if (!Array.isArray(tests)) return undefined;
+    const failing: string[] = [];
+    for (const t of tests) {
+      const outcome = String(t.Outcome ?? '').toLowerCase();
+      if (!outcome || outcome === 'pass' || outcome === 'skip') continue;
+      const fullName = typeof t.FullName === 'string' ? t.FullName : '';
+      const className = t.ApexClass?.Name || (fullName ? fullName.split('.')[0] : '');
+      const methodName =
+        t.MethodName || (fullName.includes('.') ? fullName.split('.').slice(1).join('.') : '');
+      if (className) failing.push(className);
+      if (className && methodName) failing.push(`${className}.${methodName}`);
+    }
+    return failing;
+  } catch {
+    return undefined;
+  }
 }
 
 function extractProductionApexNames(files: string[]): string[] {
@@ -720,6 +835,14 @@ export async function runDevTestValidationCycle(
     }
 
     // Quick compile gate for developer files before Tester handover
+    let passedDevCompileGate:
+      | {
+          result: ValidationGateResult;
+          sourceDirs: string[];
+          filesHash: string;
+        }
+      | undefined;
+
     if ((harnessConfig.features?.salesforce ?? true) && state.devOrg && state.activeDevPackages.length > 0) {
       const candidateDevDirs = Array.from(
         new Set([
@@ -807,6 +930,11 @@ export async function runDevTestValidationCycle(
           }
           }
         } else {
+          passedDevCompileGate = {
+            result: compileGate,
+            sourceDirs: devSourceDirs,
+            filesHash: await computeFilesContentHash(adapter.workspaceRoot, devSourceDirs),
+          };
           adapter.streamText('Developer compile check passed.\n');
         }
       }
@@ -838,6 +966,8 @@ export async function runDevTestValidationCycle(
       adapter.streamText('\n**skipTests enabled** — skipping Tester swarm and Apex test execution.\n');
       return;
     }
+
+    let testerRanThisCycle = false;
 
     if (!needsUnitTests) {
       state.testStepStatus = 'skipped';
@@ -883,6 +1013,7 @@ export async function runDevTestValidationCycle(
 
       // Handover to Tester Swarm
       if (state.activeTestPackages.length > 0) {
+        testerRanThisCycle = true;
         state.latestTesterReports = await runTesterSwarm(
           state.activeTestPackages,
           brief,
@@ -974,14 +1105,65 @@ export async function runDevTestValidationCycle(
 
     const allWorkedFiles = collectWorkedOnFiles(plan, state.createdFiles, state.developerWorkedFilesByPackage);
 
-    // Local pre-flight gate on all Developer + Tester worked files
+    // Run independent post-Tester deterministic gates concurrently (local pre-flight, LWC Jest, LWC Browser-QA)
+    const touchedLwcFiles = allWorkedFiles.filter((f) => /\/lwc\/[A-Za-z0-9_]+\//.test(f));
+    const lwcNames = Array.from(
+      new Set(
+        touchedLwcFiles
+          .map((f) => f.match(/\/lwc\/([A-Za-z0-9_]+)\//)?.[1])
+          .filter((n): n is string => Boolean(n))
+      )
+    );
+
+    const shouldRunPreflight = sfEnabled && harnessConfig.validation.enforceLocalMetadataPreflight;
+    const shouldRunLwcJest =
+      sfEnabled &&
+      harnessConfig.validation.enforceLwcJest &&
+      touchedLwcFiles.length > 0 &&
+      (await hasLwcJestConfigured(adapter.workspaceRoot));
+    const shouldRunLwcBrowserQa =
+      sfEnabled && harnessConfig.validation.enforceLwcBrowserQa && lwcNames.length > 0;
+
+    if (shouldRunLwcJest && shouldRunLwcBrowserQa) {
+      adapter.reportProgress(
+        `Running post-Tester deterministic gates in parallel (pre-flight, LWC Jest, Browser-QA for ${lwcNames.join(', ')})...`
+      );
+    } else if (shouldRunLwcJest) {
+      adapter.reportProgress(`Running deterministic LWC Jest tests (${lwcNames.join(', ')})...`);
+    } else if (shouldRunLwcBrowserQa) {
+      adapter.reportProgress(`Running LWC Browser-QA gate (${lwcNames.join(', ')})...`);
+    }
+
+    const [preflightResult, jestRes, browserQa] = await Promise.all([
+      shouldRunPreflight
+        ? runLocalMetadataPreflightGate(adapter.workspaceRoot, allWorkedFiles, {
+            requireCompanionMeta,
+          })
+        : Promise.resolve(undefined),
+      shouldRunLwcJest
+        ? (createLwcJestTool(adapter.workspaceRoot, harnessConfig.sandbox).execute({
+            testPathPattern: lwcNames.join('|'),
+            coverage: false,
+          }) as Promise<{
+            passed: boolean;
+            summary?: { numTotalTests: number; numPassedTests: number; numFailedTests: number };
+            output: string;
+            failedTests?: Array<{ testFilePath: string; fullName: string; failureMessages: string[] }>;
+          }>)
+        : Promise.resolve(undefined),
+      shouldRunLwcBrowserQa
+        ? runLwcBrowserQaGate(adapter.workspaceRoot, lwcNames, {
+            targetOrg: state.devOrg,
+            sandbox: harnessConfig.sandbox,
+          })
+        : Promise.resolve(undefined),
+    ]);
+
+    // Aggregate results in deterministic order: 1) Local Pre-flight, 2) LWC Jest, 3) LWC Browser-QA
     let preflightFailures: ValidationGateResult['componentFailures'] = [];
-    if (sfEnabled && harnessConfig.validation.enforceLocalMetadataPreflight) {
-      const preflight = await runLocalMetadataPreflightGate(adapter.workspaceRoot, allWorkedFiles, {
-        requireCompanionMeta,
-      });
-      preflightFailures = preflight.failures;
-      if (!preflight.success && preflightFailures.length > 0) {
+    if (preflightResult) {
+      preflightFailures = preflightResult.failures;
+      if (!preflightResult.success && preflightFailures.length > 0) {
         await recordCheckpointFailures(
           adapter.workspaceRoot,
           session.id,
@@ -995,33 +1177,7 @@ export async function runDevTestValidationCycle(
       }
     }
 
-    // Deterministic LWC Jest Gate when LWC bundles and sfdx-lwc-jest are present
-    const touchedLwcFiles = allWorkedFiles.filter((f) => /\/lwc\/[A-Za-z0-9_]+\//.test(f));
-    if (
-      sfEnabled &&
-      harnessConfig.validation.enforceLwcJest &&
-      touchedLwcFiles.length > 0 &&
-      (await hasLwcJestConfigured(adapter.workspaceRoot))
-    ) {
-      const lwcNames = Array.from(
-        new Set(
-          touchedLwcFiles
-            .map((f) => f.match(/\/lwc\/([A-Za-z0-9_]+)\//)?.[1])
-            .filter((n): n is string => Boolean(n))
-        )
-      );
-      adapter.reportProgress(`Running deterministic LWC Jest tests (${lwcNames.join(', ')})...`);
-      const jestTool = createLwcJestTool(adapter.workspaceRoot, harnessConfig.sandbox);
-      const jestRes = (await jestTool.execute({
-        testPathPattern: lwcNames.join('|'),
-        coverage: false,
-      })) as {
-        passed: boolean;
-        summary?: { numTotalTests: number; numPassedTests: number; numFailedTests: number };
-        output: string;
-        failedTests?: Array<{ testFilePath: string; fullName: string; failureMessages: string[] }>;
-      };
-
+    if (jestRes) {
       if (!jestRes.passed) {
         const isRunnerUnavailable =
           !jestRes.summary &&
@@ -1051,36 +1207,21 @@ export async function runDevTestValidationCycle(
       }
     }
 
-    // Optional Visual & Functional LWC Browser-QA Gate (DOM runtime, SLDS, ARIA, LWS)
-    if (sfEnabled && harnessConfig.validation.enforceLwcBrowserQa && touchedLwcFiles.length > 0) {
-      const lwcNames = Array.from(
-        new Set(
-          touchedLwcFiles
-            .map((f) => f.match(/\/lwc\/([A-Za-z0-9_]+)\//)?.[1])
-            .filter((n): n is string => Boolean(n))
-        )
-      );
-      if (lwcNames.length > 0) {
-        adapter.reportProgress(`Running LWC Browser-QA gate (${lwcNames.join(', ')})...`);
-        const browserQa = await runLwcBrowserQaGate(adapter.workspaceRoot, lwcNames, {
-          targetOrg: state.devOrg,
-          sandbox: harnessConfig.sandbox,
+    if (browserQa) {
+      if (!browserQa.passed) {
+        const errorIssues = browserQa.issues.filter((i) => i.severity === 'error');
+        const firstError = errorIssues[0];
+        const detailLines = errorIssues
+          .slice(0, 5)
+          .map((i) => `- [${i.category}] ${i.filePath}${i.line ? `:${i.line}` : ''}: ${i.message}`)
+          .join('\n');
+        testerDefects.push({
+          filePath: firstError?.filePath ?? touchedLwcFiles[0],
+          testName: 'lwc-browser-qa',
+          reason: detailLines ? `${browserQa.summary}\n${detailLines}` : browserQa.summary,
         });
-        if (!browserQa.passed) {
-          const errorIssues = browserQa.issues.filter((i) => i.severity === 'error');
-          const firstError = errorIssues[0];
-          const detailLines = errorIssues
-            .slice(0, 5)
-            .map((i) => `- [${i.category}] ${i.filePath}${i.line ? `:${i.line}` : ''}: ${i.message}`)
-            .join('\n');
-          testerDefects.push({
-            filePath: firstError?.filePath ?? touchedLwcFiles[0],
-            testName: 'lwc-browser-qa',
-            reason: detailLines ? `${browserQa.summary}\n${detailLines}` : browserQa.summary,
-          });
-        } else {
-          adapter.streamText(`LWC Browser-QA gate passed (${browserQa.mode}).\n`);
-        }
+      } else {
+        adapter.streamText(`LWC Browser-QA gate passed (${browserQa.mode}).\n`);
       }
     }
 
@@ -1141,16 +1282,39 @@ export async function runDevTestValidationCycle(
         });
 
         if (!validationPlan.requiresTests) {
-          adapter.reportProgress(
-            `Running deterministic Salesforce metadata validation (NoTestRun) on "${state.devOrg}"...`
-          );
-          state.latestValidationResult = await runSalesforceValidationGate(adapter.workspaceRoot, state.devOrg, {
-            sourceDirs: existingWorkedFiles,
-            testLevel: 'NoTestRun',
-            minCoveragePct: 0,
-            requiredApexClasses: [],
-            requiredTriggerNames: [],
-          });
+          const currentFilesHash = await computeFilesContentHash(adapter.workspaceRoot, existingWorkedFiles);
+          if (
+            canReuseDeclarativeCompileGate({
+              compileGate: passedDevCompileGate,
+              validationRequiresTests: validationPlan.requiresTests,
+              testerRan: testerRanThisCycle,
+              targetSourceDirs: existingWorkedFiles,
+              targetFilesHash: currentFilesHash,
+            }) &&
+            passedDevCompileGate
+          ) {
+            state.latestValidationResult = passedDevCompileGate.result;
+            const jobNote = passedDevCompileGate.result.jobId
+              ? ` (reusing validated job \`${passedDevCompileGate.result.jobId}\` for Quick-Deploy)`
+              : '';
+            adapter.reportProgress(
+              `Skipped redundant declarative Salesforce validation on "${state.devOrg}"${jobNote}.`
+            );
+            adapter.streamText(
+              `\n- **Validation Deduplicated:** Reused passing Developer Compile Gate result on unchanged declarative file set${jobNote}.\n`
+            );
+          } else {
+            adapter.reportProgress(
+              `Running deterministic Salesforce metadata validation (NoTestRun) on "${state.devOrg}"...`
+            );
+            state.latestValidationResult = await runSalesforceValidationGate(adapter.workspaceRoot, state.devOrg, {
+              sourceDirs: existingWorkedFiles,
+              testLevel: 'NoTestRun',
+              minCoveragePct: 0,
+              requiredApexClasses: [],
+              requiredTriggerNames: [],
+            });
+          }
         } else {
           const testSummary =
             validationPlan.testLevel === 'RunSpecifiedTests'
@@ -1206,13 +1370,53 @@ export async function runDevTestValidationCycle(
                         baseBranch: session.baseBranch!,
                         testClasses: candidateTestNames,
                         runBaseTests: async (wtPath, classes) => {
-                          const baseGate = await runSalesforceValidationGate(wtPath, state.devOrg!, {
-                            testClasses: classes,
-                          });
-                          return baseGate.testFailures.flatMap((tf) => [
-                            tf.className,
-                            `${tf.className}.${tf.methodName}`,
-                          ]);
+                          const normalizedClasses = Array.from(
+                            new Set(
+                              classes
+                                .map((c) => (c.includes('.') ? c.split('.')[0] : c).trim())
+                                .filter(Boolean)
+                            )
+                          );
+                          const { sourceDirs } = await resolveApexClassPathsInWorkspace(wtPath, normalizedClasses);
+                          if (sourceDirs.length > 0) {
+                            const baseGate = await runSalesforceValidationGate(wtPath, state.devOrg!, {
+                              sourceDirs,
+                              testClasses: normalizedClasses,
+                            });
+                            return baseGate.testFailures.flatMap((tf) => [
+                              tf.className,
+                              `${tf.className}.${tf.methodName}`,
+                            ]);
+                          }
+                          if (normalizedClasses.length === 0) {
+                            return [];
+                          }
+                          // Fallback when candidate test classes do not exist locally on the base branch:
+                          // run them directly against the org via `sf apex run test`.
+                          const sfRes = await execSf(
+                            [
+                              'apex',
+                              'run',
+                              'test',
+                              '--tests',
+                              ...normalizedClasses,
+                              '--target-org',
+                              state.devOrg!,
+                              '--result-format',
+                              'json',
+                              '--wait',
+                              '15',
+                            ],
+                            wtPath,
+                            16 * 60_000
+                          );
+                          const parsedFailures = parseApexRunTestFailures(sfRes.stdout);
+                          if (!parsedFailures) {
+                            throw new Error(
+                              `Base-branch Apex test fallback failed for [${normalizedClasses.join(', ')}]: ${sfRes.stderr.trim() || 'no parseable JSON result'}`
+                            );
+                          }
+                          return parsedFailures;
                         },
                       })
                   : undefined,
@@ -1249,8 +1453,12 @@ export async function runDevTestValidationCycle(
                         baseBranch: session.baseBranch!,
                         testClasses: candidatePaths,
                         runBaseTests: async (wtPath, paths) => {
+                          const existingBasePaths = await filterExistingSourcePaths(wtPath, paths);
+                          if (existingBasePaths.length === 0) {
+                            return [];
+                          }
                           const baseGate = await runSalesforceValidationGate(wtPath, state.devOrg!, {
-                            sourceDirs: paths,
+                            sourceDirs: existingBasePaths,
                           });
                           return baseGate.componentFailures.flatMap((cf) =>
                             [cf.filePath, cf.fullName].filter(Boolean)

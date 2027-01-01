@@ -13,14 +13,26 @@ const DECLARATIVE_PATH_PATTERNS: RegExp[] = [
   /\.object-meta\.xml$/i,
   /(?:^|\/)flows\//i,
   /(?:^|\/)permissionsets\//i,
+  /(?:^|\/)permissionsetgroups\//i,
   /(?:^|\/)layouts\//i,
   /(?:^|\/)tabs\//i,
   /(?:^|\/)objects\/[^/]+\/validationRules\//i,
   /(?:^|\/)objects\/[^/]+\/recordTypes\//i,
+  /(?:^|\/)objects\/[^/]+\/listViews\//i,
+  /(?:^|\/)objects\/[^/]+\/fieldSets\//i,
+  /(?:^|\/)objects\/[^/]+\/webLinks\//i,
   /(?:^|\/)customMetadata\//i,
   /(?:^|\/)flexipages\//i,
   /(?:^|\/)quickActions\//i,
   /(?:^|\/)labels\//i,
+  /(?:^|\/)globalValueSets\//i,
+  /(?:^|\/)standardValueSets\//i,
+  /(?:^|\/)customPermissions\//i,
+  /(?:^|\/)namedCredentials\//i,
+  /(?:^|\/)externalCredentials\//i,
+  /(?:^|\/)notificationtypes\//i,
+  /(?:^|\/)connectedApps\//i,
+  /(?:^|\/)(?:externalClientApps|extlClntApps|extlClntAppOauthSettings|extlClntAppGlobalOauthSets|extlClntAppPolicies|extlClntAppOauthPolicies)\//i,
 ];
 
 const APEX_CLASS_OR_TRIGGER_PATTERN = /(?:^|\/)(?:classes|triggers)\/(?:[^/]+\/)*[^/]+\.(?:cls|trigger)$/i;
@@ -59,7 +71,7 @@ export function isNonTestApexPath(filePath: string): boolean {
 
 export function isDeclarativeMetadataPath(filePath: string): boolean {
   const norm = normalizeSalesforcePath(filePath);
-  if (!norm || isApexCodePath(norm)) {
+  if (!norm || isApexCodePath(norm) || /\.(?:page|component)(?:-meta\.xml)?$/i.test(norm)) {
     return false;
   }
   return DECLARATIVE_PATH_PATTERNS.some((p) => p.test(norm));

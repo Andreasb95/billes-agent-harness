@@ -11,6 +11,10 @@ export interface RoutedRepairPlan {
   unmappedErrors: string[];
 }
 
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 function appendError(map: Map<string, string[]>, key: string, message: string): void {
   const list = map.get(key) ?? [];
   if (!list.includes(message)) {
@@ -86,6 +90,28 @@ export function routeFailuresToPackages(
     return false;
   };
 
+  // Lazily compute blast radius at most once per routeFailuresToPackages call
+  let cachedImpactedNames: Set<string> | undefined;
+  const getImpactedNames = (): Set<string> => {
+    if (cachedImpactedNames) return cachedImpactedNames;
+    if (!depGraph) {
+      cachedImpactedNames = new Set();
+      return cachedImpactedNames;
+    }
+    const blast = computeBlastRadius(depGraph, [
+      ...developerPackages.flatMap((p) => getPackageCandidateFiles(p.id, p.allowedFiles)),
+    ]);
+    cachedImpactedNames = new Set(
+      [
+        ...blast.callers,
+        ...blast.impactedTriggers,
+        ...blast.impactedFlows,
+        ...blast.impactedValidationRules,
+      ].map((n) => n.toLowerCase())
+    );
+    return cachedImpactedNames;
+  };
+
   // 1. Route component compilation failures
   for (const failure of validationResult?.componentFailures ?? []) {
     const lineInfo = failure.lineNumber ? ` (line ${failure.lineNumber})` : '';
@@ -139,17 +165,7 @@ export function routeFailuresToPackages(
     }
 
     if (depGraph) {
-      const blast = computeBlastRadius(depGraph, [
-        ...developerPackages.flatMap((p) => getPackageCandidateFiles(p.id, p.allowedFiles)),
-      ]);
-      const impactedNames = new Set(
-        [
-          ...blast.callers,
-          ...blast.impactedTriggers,
-          ...blast.impactedFlows,
-          ...blast.impactedValidationRules,
-        ].map((n) => n.toLowerCase())
-      );
+      const impactedNames = getImpactedNames();
       const failureName = (failure.fullName ?? '').toLowerCase();
       const failureStem = extractComponentStem(failure.filePath ?? '');
       if (
@@ -175,7 +191,10 @@ export function routeFailuresToPackages(
     const stackText = testFailure.stackTrace ? ` | Stack: ${testFailure.stackTrace}` : '';
     const msg = `Apex test failure in ${testFailure.className}.${testFailure.methodName}: ${testFailure.message}${stackText}`;
 
-    const matchingTestPkg = testPackages.find((tp) => tp.testClassNames.includes(testFailure.className));
+    const failureClassLower = testFailure.className.toLowerCase();
+    const matchingTestPkg = testPackages.find((tp) =>
+      tp.testClassNames.some((tc) => tc.toLowerCase() === failureClassLower)
+    );
     let mappedToDev = false;
 
     if (testFailure.stackTrace) {
@@ -219,7 +238,7 @@ export function routeFailuresToPackages(
         ...(workedFilesByPackage?.get(pkg.id) ?? []),
       ]);
       return Array.from(candidateFiles).some((f) =>
-        new RegExp(`/${covFailure.className}\\.(cls|trigger)$`, 'i').test(f)
+        new RegExp(`/${escapeRegex(covFailure.className)}\\.(cls|trigger)$`, 'i').test(f)
       );
     });
 
@@ -249,7 +268,7 @@ export function routeFailuresToPackages(
 
     // Skip if already represented by a more specific per-class coverageFailure with line numbers
     const alreadyCoveredBySpecificFailure = Array.from(covFailureNamesLower).some((cls) =>
-      new RegExp(`\\b${cls}\\b`, 'i').test(trimmed)
+      new RegExp(`\\b${escapeRegex(cls)}\\b`, 'i').test(trimmed)
     );
     if (alreadyCoveredBySpecificFailure) continue;
 
@@ -257,7 +276,7 @@ export function routeFailuresToPackages(
       const candidateFiles = getPackageCandidateFiles(pkg.id, pkg.allowedFiles);
       return candidateFiles.some((f) => {
         const stem = extractComponentStem(f);
-        return stem.length > 0 && new RegExp(`\\b${stem}\\b`, 'i').test(warningLower);
+        return stem.length > 0 && new RegExp(`\\b${escapeRegex(stem)}\\b`, 'i').test(warningLower);
       });
     });
 
