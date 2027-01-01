@@ -1,4 +1,4 @@
-import * as path from 'node:path';
+﻿import * as path from 'node:path';
 import * as readline from 'node:readline';
 import { loadHarnessConfig } from '../../config/schemas/qualityConfig';
 import { createUnifiedLlmProvider, resolveProviderName } from '../../providers/providerFactory';
@@ -9,7 +9,10 @@ import { createRunTelemetryWiring, launchCoordinatedRun } from '../shared/runSes
 import { UiEvent } from '../ui/uiEvents';
 import { WebUiHostAdapter } from '../ui/webUiHostAdapter';
 
-export const RUST_BRIDGE_PROTOCOL_VERSION = '1.1';
+import { createHostCommandHost, createHostFileBackend } from '../../core/fileBackend';
+import { HostApi, HostRequestFrame, HostResponseCommand } from './hostApi';
+
+export const RUST_BRIDGE_PROTOCOL_VERSION = '1.2';
 
 export type BridgeCommand =
   | { type: 'ping'; requestId?: string }
@@ -32,6 +35,10 @@ export type BridgeCommand =
       workspaceRoot?: string;
       modelOverride?: string;
       providerOverride?: string;
+      /** Route agent file reads/writes inside the workspace through the Host API (fs/read, fs/write). */
+      useHostFs?: boolean;
+      /** Run allowlisted workspace commands in the IDE terminal, asking permission first. */
+      useHostTerminal?: boolean;
     }
   | { type: 'cancel_run'; requestId?: string }
   | { type: 'respond_gate'; requestId?: string; gateId: string; value: unknown }
@@ -43,6 +50,7 @@ export type BridgeCommand =
       endpoint: string;
       body?: Record<string, unknown>;
     }
+  | { type: 'host_response'; requestId: string; ok: boolean; result?: unknown; error?: string }
   | { type: 'shutdown'; requestId?: string };
 
 export type BridgeOutboundMessage =
@@ -51,6 +59,7 @@ export type BridgeOutboundMessage =
   | { type: 'ack'; requestId?: string; ok: boolean; detail?: string }
   | { type: 'api_response'; requestId: string; status: number; body: Record<string, unknown> }
   | { type: 'bridge_error'; requestId?: string; message: string }
+  | HostRequestFrame
   | UiEvent;
 
 export interface RustBridgeOptions {
@@ -63,6 +72,8 @@ export interface RustBridgeOptions {
 }
 
 export interface RustBridgeHandle {
+  /** Harness -> IDE requests (buffer-aware fs, diagnostics, terminal, permissions, diff proposals). */
+  hostApi: HostApi;
   close: () => void;
   done: Promise<void>;
 }
@@ -116,6 +127,7 @@ export function startRustBridge(options: RustBridgeOptions): RustBridgeHandle {
   } | null = null;
 
   let closed = false;
+  const hostApi = new HostApi((frame) => emit(frame));
   const rl = readline.createInterface({ input, crlfDelay: Infinity });
 
   const handleCommand = async (cmd: BridgeCommand): Promise<void> => {
@@ -305,12 +317,26 @@ export function startRustBridge(options: RustBridgeOptions): RustBridgeHandle {
           usageTracker
         );
 
+        if (cmd.useHostFs) {
+          adapter.fileBackend = createHostFileBackend(hostApi, runWorkspace);
+        }
+        if (cmd.useHostTerminal) {
+          adapter.commandHost = createHostCommandHost(hostApi, runWorkspace);
+        }
         activeRun = { abortController, adapter, summary: runSummary };
         emit({ type: 'ack', requestId: cmd.requestId, ok: true });
         void done.finally(() => {
           activeRun = null;
           void completionDriver.dispose().catch(() => {});
         });
+        return;
+      }
+
+      case 'host_response': {
+        const matched = hostApi.handleResponse(cmd as HostResponseCommand);
+        if (!matched) {
+          emit({ type: 'bridge_error', requestId: cmd.requestId, message: 'Unknown host requestId' });
+        }
         return;
       }
 
@@ -356,6 +382,7 @@ export function startRustBridge(options: RustBridgeOptions): RustBridgeHandle {
 
   const done = new Promise<void>((resolve) => {
     rl.once('close', () => {
+      hostApi.cancelAll('Bridge closed');
       if (activeRun) {
         activeRun.abortController.abort();
         activeRun.adapter.cancelAllGates();
@@ -384,5 +411,5 @@ export function startRustBridge(options: RustBridgeOptions): RustBridgeHandle {
     workspaceRoot,
   });
 
-  return { close, done };
+  return { hostApi, close, done };
 }

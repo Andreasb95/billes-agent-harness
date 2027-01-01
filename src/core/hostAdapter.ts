@@ -1,4 +1,4 @@
-import type { z } from 'zod';
+﻿import type { z } from 'zod';
 import type { ContextWindowBreakdown } from './contextWindow';
 import type { HarnessLifecycleSink } from './lifecycleEvents';
 import type { RoutingDecision } from './modelRouter';
@@ -125,6 +125,10 @@ export interface IdeHostAdapter {
   signal?: AbortSignal;
   lifecycle?: HarnessLifecycleSink;
   quarantineStore?: QuarantineStore;
+  /** Optional file IO backend; set by IDE hosts so agents see editor buffers. */
+  fileBackend?: import('./fileBackend').FileBackend;
+  /** Optional IDE terminal + permission prompt for run_workspace_command. */
+  commandHost?: import('../tools/workspaceCommandTool').CommandHost;
   registerAgentAbortSignal?(agentId: string, role: string): AbortSignal;
   unregisterAgentAbortSignal?(agentId: string): void;
   streamText(markdown: string): void;

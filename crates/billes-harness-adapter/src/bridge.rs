@@ -196,6 +196,24 @@ impl HarnessBridge {
         })
     }
 
+    /// Answer a `BridgeEvent::HostRequest` from the harness.
+    pub fn respond_host(
+        &self,
+        request_id: impl Into<String>,
+        result: Result<Value, String>,
+    ) -> Result<(), BridgeError> {
+        let (ok, result, error) = match result {
+            Ok(v) => (true, Some(v), None),
+            Err(e) => (false, None, Some(e)),
+        };
+        self.send_command(&BridgeCommand::HostResponse {
+            request_id: request_id.into(),
+            ok,
+            result,
+            error,
+        })
+    }
+
     pub fn set_workspace(&self, workspace_root: impl Into<String>) -> Result<(), BridgeError> {
         let request_id = self.next_request_id();
         self.send_command(&BridgeCommand::SetWorkspace {

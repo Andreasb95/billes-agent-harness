@@ -1,6 +1,18 @@
-use std::collections::HashMap;
+﻿use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// Bridge protocol version this client was written against.
+/// Must equal `RUST_BRIDGE_PROTOCOL_VERSION` in `src/adapters/rust/rustBridge.ts`
+/// (enforced by `test/bridge-contract.test.ts`). See PROTOCOL.md.
+pub const BRIDGE_PROTOCOL_VERSION: &str = "1.2";
+
+/// Returns true when a server-reported protocol version is compatible with this client
+/// (same major version; the server's minor may be newer or equal).
+pub fn is_compatible_protocol(server_version: &str) -> bool {
+    let major = |v: &str| v.split('.').next().map(str::to_owned);
+    major(server_version).is_some() && major(server_version) == major(BRIDGE_PROTOCOL_VERSION)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,6 +56,12 @@ pub struct StartRunParams {
     pub model_override: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_override: Option<String>,
+    /// Route agent file IO inside the workspace through the Host API (protocol >= 1.2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub use_host_fs: Option<bool>,
+    /// Run allowlisted commands in the IDE terminal with a permission prompt (protocol >= 1.2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub use_host_terminal: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,6 +148,16 @@ pub enum BridgeCommand {
         endpoint: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         body: Option<Value>,
+    },
+    /// Answer to a `BridgeEvent::HostRequest` (protocol >= 1.2).
+    HostResponse {
+        #[serde(rename = "requestId")]
+        request_id: String,
+        ok: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        result: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     Shutdown {
         #[serde(rename = "requestId", skip_serializing_if = "Option::is_none")]
@@ -466,6 +494,15 @@ pub enum ReasoningStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BridgeEvent {
+    /// Harness asks the IDE to do something (fs/read, fs/write, diagnostics/get,
+    /// terminal/run, permission/request, change/propose). Answer with `BridgeCommand::HostResponse`.
+    HostRequest {
+        #[serde(rename = "requestId")]
+        request_id: String,
+        method: String,
+        #[serde(default)]
+        params: Value,
+    },
     BridgeReady {
         #[serde(rename = "protocolVersion")]
         protocol_version: String,

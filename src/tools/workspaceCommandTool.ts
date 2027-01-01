@@ -1,4 +1,4 @@
-import * as path from 'node:path';
+﻿import * as path from 'node:path';
 import type { CopilotSandboxConfig, WorkspaceCommandsConfig } from '../config/schemas/qualityConfig';
 import { execCommandWithSandbox } from '../core/dockerSandbox';
 import type { ToolDefinition } from '../core/hostAdapter';
@@ -168,10 +168,17 @@ function truncateOutput(text: string, maxChars: number = MAX_OUTPUT_CHARS): stri
   return `${text.slice(0, half)}\n\n... [truncated ${text.length - maxChars} chars] ...\n\n${text.slice(-half)}`;
 }
 
+/** IDE-provided execution: permission prompt and terminal run (Host API). */
+export interface CommandHost {
+  requestPermission?(action: string, detail: string): Promise<boolean>;
+  run(cwd: string, command: string, args: string[], timeoutMs: number): Promise<{ exitCode: number; stdout: string; stderr: string }>;
+}
+
 export function createWorkspaceCommandTool(
   workspaceRoot: string,
   sandbox?: CopilotSandboxConfig,
-  config?: Partial<WorkspaceCommandsConfig>
+  config?: Partial<WorkspaceCommandsConfig>,
+  commandHost?: CommandHost
 ): ToolDefinition {
   const defaultTimeoutMs = config?.timeoutMs ?? 120_000;
   const maxOutputChars = config?.maxOutputChars ?? MAX_OUTPUT_CHARS;
@@ -240,7 +247,15 @@ export function createWorkspaceCommandTool(
           ? Math.max(1000, Math.min(defaultTimeoutMs, Math.floor(input.timeoutMs)))
           : defaultTimeoutMs;
 
-      const res = await execCommandWithSandbox(sandbox, effectiveCwd, command, args, requestedTimeout);
+      if (commandHost?.requestPermission) {
+        const granted = await commandHost.requestPermission('run_command', [command, ...args].join(' '));
+        if (!granted) {
+          return { passed: false, exitCode: 1, command, args, error: 'The IDE user denied permission to run this command.' };
+        }
+      }
+      const res = commandHost
+        ? await commandHost.run(effectiveCwd, command, args, requestedTimeout)
+        : await execCommandWithSandbox(sandbox, effectiveCwd, command, args, requestedTimeout);
       return {
         passed: res.exitCode === 0,
         exitCode: res.exitCode,

@@ -1,4 +1,4 @@
-import { ROLE_POLICIES, SddRole, isToolAllowed } from '../../config/agentPolicies';
+﻿import { ROLE_POLICIES, SddRole, isToolAllowed } from '../../config/agentPolicies';
 import {
   ApprovalOptions,
   ChatMessage,
@@ -50,6 +50,8 @@ function inferStageIndex(status: string): number {
 
 export class WebUiHostAdapter implements IdeHostAdapter {
   public useWorktrees?: boolean;
+  public commandHost?: import('../../tools/workspaceCommandTool').CommandHost;
+  public fileBackend?: import('../../core/fileBackend').FileBackend;
   private pendingGates = new Map<string, (value: unknown) => void>();
   private gateCounter = 0;
 

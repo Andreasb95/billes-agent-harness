@@ -1,4 +1,4 @@
-import * as fs from 'node:fs/promises';
+﻿import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { ROLE_POLICIES, isToolAllowed, resolveEffectiveTier } from '../config/agentPolicies';
@@ -216,6 +216,7 @@ async function buildPackageTools(params: {
 
   const tools: ToolDefinition[] = [
     ...createScopedTools(adapter.workspaceRoot, allowedFiles, sandboxGuard, {
+      fileBackend: adapter.fileBackend,
       allowCreateUnderPrefixes: packagePrefixes && packagePrefixes.length > 0 ? packagePrefixes : ['force-app/'],
       reservedFiles,
       createdFiles,
@@ -245,7 +246,7 @@ async function buildPackageTools(params: {
   }
 
   if (!sfEnabled || params.workspaceCommands?.enabled) {
-    tools.push(createWorkspaceCommandTool(adapter.workspaceRoot, params.sandbox, params.workspaceCommands));
+    tools.push(createWorkspaceCommandTool(adapter.workspaceRoot, params.sandbox, params.workspaceCommands, adapter.commandHost));
   }
 
   if (devOrg && sfEnabled) {

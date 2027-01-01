@@ -1,8 +1,9 @@
-import * as fs from 'node:fs/promises';
+﻿import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { z } from 'zod';
 import { ToolDefinition } from '../core/hostAdapter';
 import type { IdeHostAdapter } from '../core/hostAdapter';
+import { diskFileBackend, type FileBackend } from '../core/fileBackend';
 import { loadSkillContent } from '../core/skillLoader';
 import type { HarnessLifecycleSink } from '../core/lifecycleEvents';
 import type { QuarantineStore } from '../core/quarantineStore';
@@ -99,6 +100,8 @@ export interface ScopedFileToolOptions {
   };
   /** Pre-gate Salesforce scope classification used to block Apex test classes on declarative-only tasks. */
   salesforceScope?: SalesforceScope;
+  /** File IO backend (defaults to local disk; IDE hosts route through the Host API). */
+  fileBackend?: FileBackend;
 }
 
 const fileWriteLockQueues = new Map<string, Promise<void>>();
@@ -486,6 +489,7 @@ export function createScopedTools(
   sharedSandboxGuard?: SharedSandboxWriteGuard,
   options?: ScopedFileToolOptions
 ): ToolDefinition[] {
+  const fileBackend = options?.fileBackend ?? diskFileBackend;
   const normalizedAllowed = new Set(allowedWriteFiles.map((f) => f.replace(/\\/g, '/')));
   const allowCreatePrefixes = (options?.allowCreateUnderPrefixes ?? []).map((p) => p.replace(/\\/g, '/'));
   const allowUnrestrictedWorkspaceWrites = options?.allowUnrestrictedWorkspaceWrites ?? false;
@@ -819,7 +823,7 @@ export function createScopedTools(
       execute: async (rawArgs) => {
         const { filePath, startLine, endLine } = ReadInputSchema.parse(rawArgs);
         const { fullPath } = resolveSafeWorkspacePath(workspaceRoot, filePath);
-        const content = await fs.readFile(fullPath, 'utf-8');
+        const content = await fileBackend.readFile(fullPath);
         if (startLine === undefined && endLine === undefined) {
           const lines = content.split(/\r?\n/);
           if (lines.length <= MAX_FULL_READ_LINES && content.length <= MAX_FULL_READ_CHARS) {
@@ -869,7 +873,7 @@ export function createScopedTools(
         return withFileWriteLock(fullPath, async () => {
           let existingContent: string;
           try {
-            existingContent = await fs.readFile(fullPath, 'utf-8');
+            existingContent = await fileBackend.readFile(fullPath);
           } catch {
             throw new Error(
               `Cannot edit "${cleanRel}" because it does not exist on disk yet. Use write_project_file to create new files.`
@@ -886,7 +890,7 @@ export function createScopedTools(
             validateContentGuards(cleanRel, updated);
           });
 
-          await fs.writeFile(fullPath, updated, 'utf-8');
+          await fileBackend.writeFile(fullPath, updated);
           writtenFiles?.add(cleanRel);
           sharedSandboxGuard?.retrievedFiles.add(cleanRel);
 
@@ -908,7 +912,7 @@ export function createScopedTools(
               return withFileWriteLock(fullPath, async () => {
                 let existingContent: string;
                 try {
-                  existingContent = await fs.readFile(fullPath, 'utf-8');
+                  existingContent = await fileBackend.readFile(fullPath);
                 } catch {
                   throw new Error(
                     `Cannot fast_apply_file "${cleanRel}" because it does not exist on disk yet. Use write_project_file to create new files.`
@@ -936,7 +940,7 @@ export function createScopedTools(
                   validateContentGuards(cleanRel, mergedContent);
                 });
 
-                await fs.writeFile(fullPath, mergedContent, 'utf-8');
+                await fileBackend.writeFile(fullPath, mergedContent);
                 writtenFiles?.add(cleanRel);
                 sharedSandboxGuard?.retrievedFiles.add(cleanRel);
 
@@ -966,7 +970,7 @@ export function createScopedTools(
         return withFileWriteLock(fullPath, async () => {
           let existingContent: string | undefined;
           try {
-            existingContent = await fs.readFile(fullPath, 'utf-8');
+            existingContent = await fileBackend.readFile(fullPath);
           } catch {
             existingContent = undefined;
           }
@@ -994,7 +998,7 @@ export function createScopedTools(
           });
 
           await fs.mkdir(path.dirname(fullPath), { recursive: true });
-          await fs.writeFile(fullPath, content, 'utf-8');
+          await fileBackend.writeFile(fullPath, content);
           if (!fileExists) {
             createdFiles.add(cleanRel);
           }
