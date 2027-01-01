@@ -27,7 +27,7 @@ import {
   buildSalesforceScopePromptInstruction,
   classifySalesforceScope,
 } from '../salesforceScope';
-import type { RunPipelineOptions } from '../harnessOrchestrator';
+import type { FlowDefinition, FlowRunOptions } from './flowRegistry';
 import {
   PipelineContext,
   askReviewGate,
@@ -47,7 +47,7 @@ import { PipelineAbortedError, assertNotAborted, wrapToolsWithTelemetry } from '
 export async function runBuildOnTheGoFlow(
   userRequest: string,
   adapter: IdeHostAdapter,
-  options?: RunPipelineOptions
+  options?: FlowRunOptions
 ): Promise<void> {
   const { ctx, effectiveRequest } = await initPipelineContext(userRequest, adapter, {
     flowMode: 'build-on-the-go',
@@ -374,3 +374,21 @@ async function runInteractiveCodingLoop(
     await persistSession(adapter, session);
   }
 }
+
+export const buildOnTheGoFlow: FlowDefinition = {
+  metadata: {
+    id: 'build-on-the-go',
+    name: 'Build on the Go',
+    description: 'Rapid interactive prototyping chat with direct workspace edits and minimal upfront spec.',
+    kind: 'interactive',
+    supportsWorktrees: false,
+    supportsResume: true,
+    supportsSpecToPr: false,
+    uiHints: {
+      launcherTitle: 'Build on the Go',
+      thinkingLabel: 'Building prototype iteration...',
+      bannerLabel: 'Build on the Go — Prototype',
+    },
+  },
+  run: (userRequest, adapter, options) => runBuildOnTheGoFlow(userRequest, adapter, options),
+};

@@ -639,8 +639,11 @@ test('runFlowPipeline executes System Design (Architect Sparring) with revision 
     assert.equal(jobs.length, 1);
     assert.equal(jobs[0].status, 'queued');
     assert.equal(jobs[0].autoApproveSpec, true);
-    assert.ok(jobs[0].specPath?.startsWith('.harness/specs/'));
-    const savedSpec = await fs.readFile(path.join(tmpDir, jobs[0].specPath!), 'utf-8');
+    assert.ok(jobs[0].specPath?.includes('factory-specs'));
+    const savedSpecPath = path.isAbsolute(jobs[0].specPath!)
+      ? jobs[0].specPath!
+      : path.join(tmpDir, jobs[0].specPath!);
+    const savedSpec = await fs.readFile(savedSpecPath, 'utf-8');
     assert.ok(savedSpec.includes('Order ERP Sync v2'));
   } finally {
     if (prevSpecsRoot === undefined) delete process.env.BILLES_SPECS_ROOT;

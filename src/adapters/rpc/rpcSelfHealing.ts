@@ -1,5 +1,6 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { getLegacyRepoHarnessDir, getProjectDataDir } from '../../core/harnessPaths';
 import { HarnessLifecycleSink } from '../../core/lifecycleEvents';
 import type { StagedProposalRecord } from '../../self-healing/types';
 
@@ -94,11 +95,18 @@ export async function applyRuleProposal(
   proposalId: string,
   lifecycle?: HarnessLifecycleSink
 ): Promise<ApplyRuleProposalResult> {
-  const proposalsDir = path.join(workspaceRoot, '.harness', 'proposals');
-  const recordPath = path.join(proposalsDir, `${proposalId}.json`);
-  const raw = await fs.readFile(recordPath, 'utf-8').catch(() => {
-    throw new Error(`Self-healing proposal "${proposalId}" not found at ${recordPath}.`);
-  });
+  const userPath = getProjectDataDir(workspaceRoot, 'proposals', `${proposalId}.json`);
+  const legacyPath = getLegacyRepoHarnessDir(workspaceRoot, 'proposals', `${proposalId}.json`);
+  let recordPath = userPath;
+  let raw: string;
+  try {
+    raw = await fs.readFile(userPath, 'utf-8');
+  } catch {
+    recordPath = legacyPath;
+    raw = await fs.readFile(legacyPath, 'utf-8').catch(() => {
+      throw new Error(`Self-healing proposal "${proposalId}" not found at ${userPath}.`);
+    });
+  }
 
   const record = JSON.parse(raw) as Omit<StagedProposalRecord, 'status'> & {
     status: string;

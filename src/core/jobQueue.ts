@@ -1,6 +1,7 @@
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { getLegacyRepoHarnessDir, getProjectDataDir } from './harnessPaths';
 import type { AttachedContextFile, SpecStage } from './specStore';
 import type { WorkflowUsageSummary } from './usageTracker';
 
@@ -87,7 +88,7 @@ const DEFAULT_LEASE_MS = 15 * 60 * 1000;
 const LOCK_STALE_MS = 30 * 1000;
 
 export function getJobsDir(workspaceRoot: string): string {
-  return path.join(workspaceRoot, '.harness', 'jobs');
+  return getProjectDataDir(workspaceRoot, 'jobs');
 }
 
 export function getJobLogsDir(workspaceRoot: string): string {
@@ -95,8 +96,8 @@ export function getJobLogsDir(workspaceRoot: string): string {
 }
 
 export function getInboxDir(workspaceRoot: string, customInboxDir?: string): string {
-  if (!customInboxDir) {
-    return path.join(workspaceRoot, '.harness', 'inbox');
+  if (!customInboxDir || customInboxDir === '.harness/inbox') {
+    return getProjectDataDir(workspaceRoot, 'inbox');
   }
   return path.isAbsolute(customInboxDir)
     ? customInboxDir
@@ -408,43 +409,52 @@ export async function ingestInboxSpecs(
   workspaceRoot: string,
   defaults?: Omit<EnqueueJobInput, 'featureRequest' | 'specPath' | 'title'> & { inboxDir?: string }
 ): Promise<FactoryJob[]> {
-  const inboxDir = getInboxDir(workspaceRoot, defaults?.inboxDir);
-  const entries = await fs.readdir(inboxDir, { withFileTypes: true }).catch(() => []);
-  const specFiles = entries.filter(
-    (e) =>
-      e.isFile() &&
-      !e.name.startsWith('.') &&
-      /\.(md|markdown|txt)$/i.test(e.name)
-  );
-
-  if (specFiles.length === 0) return [];
-
-  const processedDir = path.join(inboxDir, 'processed');
-  await fs.mkdir(processedDir, { recursive: true });
+  const primaryInbox = getInboxDir(workspaceRoot, defaults?.inboxDir);
+  const dirsToScan = [primaryInbox];
+  if (!defaults?.inboxDir || defaults.inboxDir === '.harness/inbox') {
+    const legacyInbox = getLegacyRepoHarnessDir(workspaceRoot, 'inbox');
+    if (legacyInbox !== primaryInbox) {
+      dirsToScan.push(legacyInbox);
+    }
+  }
 
   const created: FactoryJob[] = [];
-  for (const file of specFiles) {
-    const fullPath = path.join(inboxDir, file.name);
-    const content = await fs.readFile(fullPath, 'utf-8').catch(() => '');
-    if (!content.trim()) continue;
+  for (const inboxDir of dirsToScan) {
+    const entries = await fs.readdir(inboxDir, { withFileTypes: true }).catch(() => []);
+    const specFiles = entries.filter(
+      (e) =>
+        e.isFile() &&
+        !e.name.startsWith('.') &&
+        /\.(md|markdown|txt)$/i.test(e.name)
+    );
+    if (specFiles.length === 0) continue;
 
-    const job = await enqueueJob(workspaceRoot, {
-      featureRequest: content,
-      specPath: path.relative(workspaceRoot, fullPath).replace(/\\/g, '/'),
-      baseBranch: defaults?.baseBranch,
-      devOrg: defaults?.devOrg,
-      provider: defaults?.provider,
-      model: defaults?.model,
-      autoApproveSpec: defaults?.autoApproveSpec ?? true,
-      priority: defaults?.priority ?? 0,
-    });
-    created.push(job);
+    const processedDir = path.join(inboxDir, 'processed');
+    await fs.mkdir(processedDir, { recursive: true });
 
-    const archivedPath = path.join(processedDir, `${job.id}-${file.name}`);
-    await fs.rename(fullPath, archivedPath).catch(async () => {
-      await fs.copyFile(fullPath, archivedPath);
-      await fs.unlink(fullPath);
-    });
+    for (const file of specFiles) {
+      const fullPath = path.join(inboxDir, file.name);
+      const content = await fs.readFile(fullPath, 'utf-8').catch(() => '');
+      if (!content.trim()) continue;
+
+      const job = await enqueueJob(workspaceRoot, {
+        featureRequest: content,
+        specPath: path.relative(workspaceRoot, fullPath).replace(/\\/g, '/'),
+        baseBranch: defaults?.baseBranch,
+        devOrg: defaults?.devOrg,
+        provider: defaults?.provider,
+        model: defaults?.model,
+        autoApproveSpec: defaults?.autoApproveSpec ?? true,
+        priority: defaults?.priority ?? 0,
+      });
+      created.push(job);
+
+      const archivedPath = path.join(processedDir, `${job.id}-${file.name}`);
+      await fs.rename(fullPath, archivedPath).catch(async () => {
+        await fs.copyFile(fullPath, archivedPath);
+        await fs.unlink(fullPath);
+      });
+    }
   }
 
   return created;

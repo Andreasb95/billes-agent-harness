@@ -151,6 +151,8 @@ export interface InitPipelineContextOptions {
   resumeFrom?: string;
   modelRouter?: ModelRouter;
   routingProfile?: string;
+  resolveConfig?: (config: HarnessConfig) => HarnessConfig;
+  shouldSkipFingerprintOnResume?: (session: SpecSession) => boolean;
 }
 
 /**
@@ -595,11 +597,10 @@ export async function initPipelineContext(
 
   await persistSession(adapter, session);
 
-  const harnessConfig = await loadHarnessConfig(adapter.workspaceRoot);
+  const baseHarnessConfig = await loadHarnessConfig(adapter.workspaceRoot);
+  const harnessConfig = opts.resolveConfig ? opts.resolveConfig(baseHarnessConfig) : baseHarnessConfig;
   const skipFingerprintOnResume =
-    opts.flowMode === 'sdd' &&
-    Boolean(opts.resumeSpecId) &&
-    STAGE_ORDER[session.currentStage] >= STAGE_ORDER['deploy'];
+    Boolean(opts.resumeSpecId) && Boolean(opts.shouldSkipFingerprintOnResume?.(session));
   const [rolePrompts, skills, fingerprint] = await Promise.all([
     loadAllRolePrompts(adapter.workspaceRoot, harnessConfig),
     discoverSkills(adapter.workspaceRoot).catch(() => []),

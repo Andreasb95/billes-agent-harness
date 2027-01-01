@@ -4,7 +4,7 @@ import { loadHarnessConfig } from '../../config/schemas/qualityConfig';
 import { createUnifiedLlmProvider, resolveProviderName } from '../../providers/providerFactory';
 import { hydrateOnePasswordSecrets } from '../../utils/onePassword';
 import { AttachedContextFile, normalizeAgentRole, normalizeFlowMode } from '../../core/specStore';
-import { ActiveRunSummary, dispatchSharedHarnessApi } from '../shared/harnessApiDispatcher';
+import { ActiveRunSummary, dispatchSharedHarnessApi, stopFactoryWorker } from '../shared/harnessApiDispatcher';
 import { createRunTelemetryWiring, launchCoordinatedRun } from '../shared/runSessionCoordinator';
 import { UiEvent } from '../ui/uiEvents';
 import { WebUiHostAdapter } from '../ui/webUiHostAdapter';
@@ -381,13 +381,14 @@ export function startRustBridge(options: RustBridgeOptions): RustBridgeHandle {
   });
 
   const done = new Promise<void>((resolve) => {
-    rl.once('close', () => {
+    rl.once('close', async () => {
       hostApi.cancelAll('Bridge closed');
       if (activeRun) {
         activeRun.abortController.abort();
         activeRun.adapter.cancelAllGates();
         activeRun = null;
       }
+      await stopFactoryWorker(workspaceRoot).catch(() => {});
       if (options.redirectConsoleToStderr ?? output === process.stdout) {
         console.log = origConsoleLog;
         console.info = origConsoleInfo;

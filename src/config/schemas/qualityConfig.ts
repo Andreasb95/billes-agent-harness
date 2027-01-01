@@ -1,6 +1,7 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { z } from 'zod';
+import { getProjectDataDir } from '../../core/harnessPaths';
 
 const ToolIdSchema = z
   .string()
@@ -492,6 +493,42 @@ export type AutonomyConfig = z.infer<typeof AutonomyConfigSchema>;
 export type FeaturesConfig = z.infer<typeof FeaturesConfigSchema>;
 export type AgentsConfig = z.infer<typeof AgentsConfigSchema>;
 
+export const FlowBudgetsOverrideSchema = z.object({
+  maxCreditsPerRun: z.number().min(0).optional(),
+  maxTokensPerRun: z.number().int().min(0).optional(),
+  maxToolCallsPerAgent: z.number().int().min(1).max(1000).optional(),
+  maxParallelToolCalls: z.number().int().min(1).max(32).optional(),
+  maxAgentTurns: z.number().int().min(1).max(200).optional(),
+});
+
+export const FlowRetriesOverrideSchema = z.object({
+  devTestCycles: z.number().int().min(1).max(10).optional(),
+  reviewRounds: z.number().int().min(1).max(5).optional(),
+  reviewRepairCycles: z.number().int().min(1).max(10).optional(),
+});
+
+export const FlowAutonomyOverrideSchema = z.object({
+  mode: AutonomyModeSchema.optional(),
+  autoCreatePr: z.boolean().optional(),
+  skipDeployGate: z.boolean().optional(),
+  autoApproveSpec: z.boolean().optional(),
+  maxRunCostUsd: z.number().min(0).max(1000).optional(),
+});
+
+export const FlowOverrideConfigSchema = z.object({
+  enabled: z.boolean().optional(),
+  routingProfile: z.string().min(1).optional(),
+  useWorktrees: z.boolean().optional(),
+  budgets: FlowBudgetsOverrideSchema.optional(),
+  retries: FlowRetriesOverrideSchema.optional(),
+  autonomy: FlowAutonomyOverrideSchema.optional(),
+});
+
+export type FlowBudgetsOverride = z.infer<typeof FlowBudgetsOverrideSchema>;
+export type FlowRetriesOverride = z.infer<typeof FlowRetriesOverrideSchema>;
+export type FlowAutonomyOverride = z.infer<typeof FlowAutonomyOverrideSchema>;
+export type FlowOverrideConfig = z.infer<typeof FlowOverrideConfigSchema>;
+
 export const HarnessConfigSchema = z
   .object({
     provider: LlmProviderNameSchema.default('copilot'),
@@ -521,6 +558,7 @@ export const HarnessConfigSchema = z
       },
     }),
     factory: FactoryConfigSchema.default({ ...DEFAULT_FACTORY_CONFIG }),
+    flows: z.record(z.string(), FlowOverrideConfigSchema).optional(),
     selfHealing: SelfHealingConfigSchema.default({ ...DEFAULT_SELF_HEALING_CONFIG }),
     reviewer: z
       .object({
@@ -609,22 +647,25 @@ async function readOptionalJsonFile<T>(
 }
 
 export async function loadHarnessConfig(workspaceRoot: string): Promise<HarnessConfig> {
-  const configPath = path.join(workspaceRoot, CONFIG_FILE_NAME);
-  const legacyConfigPath = path.join(workspaceRoot, LEGACY_CONFIG_FILE_NAME);
+  const userLocalConfigPath = getProjectDataDir(workspaceRoot, 'harness.config.json');
+  const legacyHarnessConfigPath = path.join(workspaceRoot, CONFIG_FILE_NAME);
+  const legacyRootConfigPath = path.join(workspaceRoot, LEGACY_CONFIG_FILE_NAME);
+  const candidateConfigs: Array<{ filePath: string; label: string }> = [
+    { filePath: userLocalConfigPath, label: userLocalConfigPath },
+    { filePath: legacyHarnessConfigPath, label: CONFIG_FILE_NAME },
+    { filePath: legacyRootConfigPath, label: LEGACY_CONFIG_FILE_NAME },
+  ];
   let baseConfig: HarnessConfig;
   let raw: string | undefined;
   let loadedName = CONFIG_FILE_NAME;
-  try {
-    raw = await fs.readFile(configPath, 'utf-8');
-  } catch (err: unknown) {
-    const nodeErr = err as { code?: string };
-    if (nodeErr.code !== 'ENOENT') throw err;
+  for (const candidate of candidateConfigs) {
     try {
-      raw = await fs.readFile(legacyConfigPath, 'utf-8');
-      loadedName = LEGACY_CONFIG_FILE_NAME;
-    } catch (legacyErr: unknown) {
-      const legacyNodeErr = legacyErr as { code?: string };
-      if (legacyNodeErr.code !== 'ENOENT') throw legacyErr;
+      raw = await fs.readFile(candidate.filePath, 'utf-8');
+      loadedName = candidate.label;
+      break;
+    } catch (err: unknown) {
+      const nodeErr = err as { code?: string };
+      if (nodeErr.code !== 'ENOENT') throw err;
     }
   }
 
@@ -676,6 +717,11 @@ export async function loadHarnessConfig(workspaceRoot: string): Promise<HarnessC
 
   const hostsFile =
     (await readOptionalJsonFile(
+      getProjectDataDir(workspaceRoot, 'allowed-hosts.json'),
+      'allowed-hosts.json',
+      AllowedHostsFileSchema
+    )) ??
+    (await readOptionalJsonFile(
       path.join(workspaceRoot, ALLOWED_HOSTS_FILE_NAME),
       ALLOWED_HOSTS_FILE_NAME,
       AllowedHostsFileSchema
@@ -686,6 +732,11 @@ export async function loadHarnessConfig(workspaceRoot: string): Promise<HarnessC
       AllowedHostsFileSchema
     ));
   const pathsFile =
+    (await readOptionalJsonFile(
+      getProjectDataDir(workspaceRoot, 'allowed-paths.json'),
+      'allowed-paths.json',
+      WritePathsFileSchema
+    )) ??
     (await readOptionalJsonFile(
       path.join(workspaceRoot, WRITE_PATHS_FILE_NAME),
       WRITE_PATHS_FILE_NAME,
@@ -761,7 +812,7 @@ export async function saveHarnessConfig(workspaceRoot: string, rawConfig: unknow
     const details = validated.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ');
     throw new Error(`Invalid ${CONFIG_FILE_NAME}: ${details}`);
   }
-  const configPath = path.join(workspaceRoot, CONFIG_FILE_NAME);
+  const configPath = getProjectDataDir(workspaceRoot, 'harness.config.json');
   await fs.mkdir(path.dirname(configPath), { recursive: true });
   await fs.writeFile(configPath, JSON.stringify(validated.data, null, 2) + '\n', 'utf-8');
   return validated.data;
@@ -773,7 +824,7 @@ export async function saveAllowedHostsConfig(workspaceRoot: string, allowedHosts
     const details = validated.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ');
     throw new Error(`Invalid ${ALLOWED_HOSTS_FILE_NAME}: ${details}`);
   }
-  const filePath = path.join(workspaceRoot, ALLOWED_HOSTS_FILE_NAME);
+  const filePath = getProjectDataDir(workspaceRoot, 'allowed-hosts.json');
   await fs.mkdir(path.dirname(filePath), { recursive: true });
   await fs.writeFile(filePath, JSON.stringify(validated.data, null, 2) + '\n', 'utf-8');
   return validated.data.allowedHosts;
@@ -785,7 +836,7 @@ export async function saveWritePathsConfig(workspaceRoot: string, readwritePaths
     const details = validated.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ');
     throw new Error(`Invalid ${WRITE_PATHS_FILE_NAME}: ${details}`);
   }
-  const filePath = path.join(workspaceRoot, WRITE_PATHS_FILE_NAME);
+  const filePath = getProjectDataDir(workspaceRoot, 'allowed-paths.json');
   await fs.mkdir(path.dirname(filePath), { recursive: true });
   await fs.writeFile(filePath, JSON.stringify(validated.data, null, 2) + '\n', 'utf-8');
   return validated.data.readwritePaths;

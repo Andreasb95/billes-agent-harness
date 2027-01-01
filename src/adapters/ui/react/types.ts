@@ -73,6 +73,21 @@ export interface AttachedFileItem {
   content: string;
 }
 
+export interface FlowMetadataUi {
+  id: string;
+  name: string;
+  description: string;
+  kind: string;
+  supportsWorktrees: boolean;
+  supportsResume: boolean;
+  supportsSpecToPr: boolean;
+  uiHints?: {
+    launcherTitle?: string;
+    thinkingLabel?: string;
+    bannerLabel?: string;
+  };
+}
+
 export interface FlowModeConfig {
   id: FlowMode;
   name: string;

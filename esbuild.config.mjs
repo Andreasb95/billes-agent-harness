@@ -28,6 +28,16 @@ const targets = [
     banner: { js: '#!/usr/bin/env node' },
   },
   {
+    ...sharedConfig,
+    entryPoints: ['src/workers/factoryWorkerEntry.ts'],
+    outfile: 'dist/factory-worker.js',
+  },
+  {
+    ...sharedConfig,
+    entryPoints: ['src/workers/flowWorkerEntry.ts'],
+    outfile: 'dist/flow-worker.js',
+  },
+  {
     bundle: true,
     platform: 'browser',
     target: 'es2024',

@@ -7,6 +7,13 @@ import { evaluateRunFriction } from './evaluationAgent';
 import { collectFrictionFromSession, createLiveFrictionTracker } from './frictionCollector';
 import { runFlowPipeline } from './harnessOrchestrator';
 import { HeadlessHostAdapter } from './headlessHostAdapter';
+import type { ContextWindowBreakdown } from './contextWindow';
+import type { ModelUsageUpdate, ToolActivityUpdate } from './hostAdapter';
+import {
+  launchFlowProcessBridge,
+  resolveFlowWorkerEntry,
+  type FlowProcessHandle,
+} from '../workers/flowProcessBridge';
 import { listImprovementProposals, type ImprovementProposal } from './improvementStore';
 import {
   appendJobLog,
@@ -26,6 +33,9 @@ import { UsageTracker, type WorkflowUsageSummary } from './usageTracker';
 export interface WorkerPoolStatus {
   running: boolean;
   workerPoolId: string;
+  pid?: number;
+  memoryMb?: number;
+  detached?: boolean;
   concurrency: number;
   autoScale?: boolean;
   maxConcurrency?: number;
@@ -56,6 +66,8 @@ export interface FactoryWorkerPoolOptions {
   providerOverride?: string;
   modelOverride?: string;
   once?: boolean;
+  detached?: boolean;
+  isolateJobs?: boolean;
   onLog?: (message: string) => void;
   onJobUpdated?: (job: FactoryJob) => void;
   onImprovementsUpdated?: (proposals: ImprovementProposal[]) => void;
@@ -74,6 +86,8 @@ export class FactoryWorkerPool {
   private readonly providerOverride?: string;
   private readonly modelOverride?: string;
   private readonly once: boolean;
+  private readonly detached: boolean;
+  private readonly isolateJobs: boolean;
   private readonly onLog?: (message: string) => void;
   private readonly onJobUpdated?: (job: FactoryJob) => void;
   private readonly onImprovementsUpdated?: (proposals: ImprovementProposal[]) => void;
@@ -97,6 +111,8 @@ export class FactoryWorkerPool {
     this.providerOverride = options.providerOverride;
     this.modelOverride = options.modelOverride;
     this.once = Boolean(options.once);
+    this.detached = Boolean(options.detached);
+    this.isolateJobs = Boolean(options.isolateJobs);
     this.onLog = options.onLog;
     this.onJobUpdated = options.onJobUpdated;
     this.onImprovementsUpdated = options.onImprovementsUpdated;
@@ -110,6 +126,9 @@ export class FactoryWorkerPool {
     return {
       running: this.running,
       workerPoolId: this.workerPoolId,
+      pid: process.pid,
+      memoryMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
+      ...(this.detached ? { detached: true } : {}),
       concurrency: effectiveConcurrency,
       autoScale: this.autoScale,
       maxConcurrency: this.concurrency,
@@ -359,19 +378,6 @@ export class FactoryWorkerPool {
     });
 
     const liveFriction = createLiveFrictionTracker();
-    let adapter: HeadlessHostAdapter | undefined;
-    const activeProvider = resolveProviderName(providerName, harnessConfig?.provider);
-    const provider = createUnifiedLlmProvider({
-      provider: activeProvider,
-      workingDirectory: this.workspaceRoot,
-      modelOverride,
-      tierModels: harnessConfig?.models,
-      sandbox: harnessConfig?.sandbox,
-      onUsage: (u) => {
-        const summary = usageTracker.recordUsage({ ...u, provider: activeProvider });
-        adapter?.onUsageUpdated(summary);
-      },
-    });
 
     const logBuffer: string[] = [];
     let flushTimer: ReturnType<typeof setTimeout> | undefined;
@@ -381,129 +387,221 @@ export class FactoryWorkerPool {
       void appendJobLog(this.workspaceRoot, job.id, chunk).catch(() => {});
     };
 
-    adapter = new HeadlessHostAdapter({
-      workspaceRoot: this.workspaceRoot,
-      devOrg: job.devOrg ?? this.defaultDevOrg,
-      baseBranch,
-      useWorktrees: true,
-      signal,
-      completionDriver: (messages, tools, tier, meta) =>
-        provider(messages, tools, tier, meta),
-      onLog: (line) => {
-        logBuffer.push(line);
-        if (!flushTimer) {
-          flushTimer = setTimeout(() => {
-            flushTimer = undefined;
-            flushLogs();
-          }, 500);
+    const handleLog = (line: string) => {
+      logBuffer.push(line);
+      if (!flushTimer) {
+        flushTimer = setTimeout(() => {
+          flushTimer = undefined;
+          flushLogs();
+        }, 500);
+      }
+    };
+
+    const handleProgress = (status: string) => {
+      scheduleLivePatch({ progressMessage: status });
+    };
+
+    const handleUsageUpdated = (summary: WorkflowUsageSummary) => {
+      latestUsage = summary;
+      scheduleLivePatch({
+        usageSummary: summary,
+        costUsd: estimateRunCostUsd(summary),
+      });
+    };
+
+    const handleToolActivity = (activity: ToolActivityUpdate) => {
+      liveFriction.recordToolActivity(activity);
+      if (activity.status === 'running') {
+        const summary = usageTracker.recordToolCall(activity.role, activity.packageId);
+        handleUsageUpdated(summary);
+      }
+      const entry: FactoryJobToolEntry = {
+        id: activity.id,
+        toolName: activity.toolName,
+        role: activity.role,
+        summary: activity.summary,
+        status: activity.status,
+        ...(typeof activity.durationMs === 'number' ? { durationMs: activity.durationMs } : {}),
+        timestamp: activity.timestamp,
+      };
+      const existingTools = latestTelemetry.recentTools ?? [];
+      const idx = existingTools.findIndex((t) => t.id === entry.id);
+      const nextTools =
+        idx >= 0
+          ? existingTools.map((t, i) => (i === idx ? entry : t))
+          : [entry, ...existingTools].slice(0, 10);
+      latestTelemetry = { ...latestTelemetry, recentTools: nextTools };
+      scheduleLivePatch({ telemetry: latestTelemetry });
+    };
+
+    const handleModelUsed = (usage: ModelUsageUpdate) => {
+      latestTelemetry = {
+        ...latestTelemetry,
+        activeModel: usage.model,
+        activeTier: usage.tier,
+        activeRole: usage.role,
+        routingReason:
+          usage.routingDecision?.escalationReason ?? usage.routingDecision?.matchedRule,
+      };
+      scheduleLivePatch({ telemetry: latestTelemetry });
+    };
+
+    const handleContextWindow = (breakdown: ContextWindowBreakdown) => {
+      const maxTokens = breakdown.maxPromptTokens;
+      const usagePct =
+        maxTokens && maxTokens > 0
+          ? Math.min(100, Math.round((breakdown.totalTokens / maxTokens) * 100))
+          : undefined;
+      latestTelemetry = {
+        ...latestTelemetry,
+        contextWindow: {
+          usedTokens: breakdown.totalTokens,
+          ...(maxTokens ? { maxTokens } : {}),
+          ...(typeof usagePct === 'number' ? { usagePct } : {}),
+          role: breakdown.role,
+          ...(breakdown.model ? { model: breakdown.model } : {}),
+        },
+      };
+      scheduleLivePatch({ telemetry: latestTelemetry });
+    };
+
+    const handleSpecUpdated = (spec: unknown) => {
+      const s = spec as Partial<SpecSession> | undefined;
+      const patch: Partial<Omit<FactoryJob, 'id' | 'createdAt'>> = {};
+      let stageChanged = false;
+      if (s?.id && s.id !== capturedSpecId) {
+        capturedSpecId = s.id;
+        patch.specId = s.id;
+      }
+      if (s?.currentStage && s.currentStage !== capturedStage) {
+        const nowStageMs = Date.now();
+        if (capturedStage) {
+          stageTimingsMs[capturedStage] =
+            (stageTimingsMs[capturedStage] ?? 0) + Math.max(0, nowStageMs - stageEnteredAtMs);
         }
-      },
-      onProgress: (status) => {
-        scheduleLivePatch({ progressMessage: status });
-      },
-      onToolActivity: (activity) => {
-        liveFriction.recordToolActivity(activity);
-        if (activity.status === 'running') {
-          const summary = usageTracker.recordToolCall(activity.role, activity.packageId);
-          adapter?.onUsageUpdated(summary);
-        }
-        const entry: FactoryJobToolEntry = {
-          id: activity.id,
-          toolName: activity.toolName,
-          role: activity.role,
-          summary: activity.summary,
-          status: activity.status,
-          ...(typeof activity.durationMs === 'number' ? { durationMs: activity.durationMs } : {}),
-          timestamp: activity.timestamp,
-        };
-        const existingTools = latestTelemetry.recentTools ?? [];
-        const idx = existingTools.findIndex((t) => t.id === entry.id);
-        const nextTools =
-          idx >= 0
-            ? existingTools.map((t, i) => (i === idx ? entry : t))
-            : [entry, ...existingTools].slice(0, 10);
-        latestTelemetry = { ...latestTelemetry, recentTools: nextTools };
-        scheduleLivePatch({ telemetry: latestTelemetry });
-      },
-      onModelUsed: (usage) => {
-        latestTelemetry = {
-          ...latestTelemetry,
-          activeModel: usage.model,
-          activeTier: usage.tier,
-          activeRole: usage.role,
-          routingReason:
-            usage.routingDecision?.escalationReason ?? usage.routingDecision?.matchedRule,
-        };
-        scheduleLivePatch({ telemetry: latestTelemetry });
-      },
-      onContextWindow: (breakdown) => {
-        const maxTokens = breakdown.maxPromptTokens;
-        const usagePct =
-          maxTokens && maxTokens > 0
-            ? Math.min(100, Math.round((breakdown.totalTokens / maxTokens) * 100))
-            : undefined;
-        latestTelemetry = {
-          ...latestTelemetry,
-          contextWindow: {
-            usedTokens: breakdown.totalTokens,
-            ...(maxTokens ? { maxTokens } : {}),
-            ...(typeof usagePct === 'number' ? { usagePct } : {}),
-            role: breakdown.role,
-            ...(breakdown.model ? { model: breakdown.model } : {}),
-          },
-        };
-        scheduleLivePatch({ telemetry: latestTelemetry });
-      },
-      onSpecUpdated: (spec) => {
-        const s = spec as Partial<SpecSession> | undefined;
-        const patch: Partial<Omit<FactoryJob, 'id' | 'createdAt'>> = {};
-        let stageChanged = false;
-        if (s?.id && s.id !== capturedSpecId) {
-          capturedSpecId = s.id;
-          patch.specId = s.id;
-        }
-        if (s?.currentStage && s.currentStage !== capturedStage) {
-          const nowStageMs = Date.now();
-          if (capturedStage) {
-            stageTimingsMs[capturedStage] =
-              (stageTimingsMs[capturedStage] ?? 0) + Math.max(0, nowStageMs - stageEnteredAtMs);
-          }
-          capturedStage = s.currentStage;
-          stageEnteredAtMs = nowStageMs;
-          patch.currentStage = s.currentStage;
-          patch.stageTimingsMs = { ...stageTimingsMs };
-          stageChanged = true;
-        }
-        if (s?.prUrl && s.prUrl !== capturedPrUrl) {
-          capturedPrUrl = s.prUrl;
-          patch.prUrl = s.prUrl;
-        }
-        if (s?.featureBranch && s.featureBranch !== capturedBranch) {
-          capturedBranch = s.featureBranch;
-          patch.branchName = s.featureBranch;
-        }
-        if (Object.keys(patch).length > 0) {
-          scheduleLivePatch(patch, stageChanged);
-        }
-      },
-      onUsageUpdated: (summary) => {
-        latestUsage = summary;
-        scheduleLivePatch({
-          usageSummary: summary,
-          costUsd: estimateRunCostUsd(summary),
-        });
+        capturedStage = s.currentStage;
+        stageEnteredAtMs = nowStageMs;
+        patch.currentStage = s.currentStage;
+        patch.stageTimingsMs = { ...stageTimingsMs };
+        stageChanged = true;
+      }
+      if (s?.prUrl && s.prUrl !== capturedPrUrl) {
+        capturedPrUrl = s.prUrl;
+        patch.prUrl = s.prUrl;
+      }
+      if (s?.featureBranch && s.featureBranch !== capturedBranch) {
+        capturedBranch = s.featureBranch;
+        patch.branchName = s.featureBranch;
+      }
+      if (Object.keys(patch).length > 0) {
+        scheduleLivePatch(patch, stageChanged);
+      }
+    };
+
+    const activeProvider = resolveProviderName(providerName, harnessConfig?.provider);
+    const provider = createUnifiedLlmProvider({
+      provider: activeProvider,
+      workingDirectory: this.workspaceRoot,
+      modelOverride,
+      tierModels: harnessConfig?.models,
+      sandbox: harnessConfig?.sandbox,
+      onUsage: (u) => {
+        const summary = usageTracker.recordUsage({ ...u, provider: activeProvider });
+        handleUsageUpdated(summary);
       },
     });
 
-    const wrappedAdapter = liveFriction.wrapAdapter(adapter);
+    const flowWorkerEntry = this.isolateJobs
+      ? resolveFlowWorkerEntry(this.workspaceRoot)
+      : undefined;
+
     try {
-      await runFlowPipeline(job.featureRequest, wrappedAdapter, {
-        flowMode: 'sdd',
-        attachedFiles: job.attachedFiles,
-        useWorktrees: true,
-        autoApproveSpec: job.autoApproveSpec,
-        forceSpecToPr: true,
-      });
+      if (flowWorkerEntry) {
+        let handle: FlowProcessHandle | undefined;
+        handle = launchFlowProcessBridge({
+          flowId: 'factory-sdd',
+          userRequest: job.featureRequest,
+          workspaceRoot: this.workspaceRoot,
+          devOrg: job.devOrg ?? this.defaultDevOrg,
+          baseBranch,
+          options: {
+            attachedFiles: job.attachedFiles,
+            useWorktrees: true,
+            autoApproveSpec: job.autoApproveSpec,
+          },
+          abortSignal: signal,
+          workerEntryPath: flowWorkerEntry,
+          completionDriver: (messages, tools, tier, meta) =>
+            provider(messages, tools, tier, meta),
+          emitEvent: (ev) => {
+            if (ev.type === 'markdown') {
+              handleLog(ev.chunk);
+            } else if (ev.type === 'status') {
+              handleLog(`[progress] ${ev.message}\n`);
+              handleProgress(ev.message);
+            } else if (ev.type === 'tool_activity') {
+              handleToolActivity(ev);
+            } else if (ev.type === 'model_used') {
+              handleModelUsed(ev);
+            } else if (ev.type === 'context_window') {
+              handleContextWindow(ev.breakdown);
+            } else if (ev.type === 'spec_updated') {
+              handleSpecUpdated(ev.spec);
+            } else if (ev.type === 'workflow_usage') {
+              handleUsageUpdated(ev.usage);
+            } else if (ev.type === 'gate_request') {
+              if (ev.isDeployGate) {
+                handleLog(
+                  `[gate:blocked] Deploy gate "${ev.title}" cannot be auto-approved in isolated worker mode.\n`
+                );
+                handle?.resolveGate(
+                  ev.gateId,
+                  ev.kind === 'approval' ? false : { action: 'cancel' }
+                );
+              } else if (ev.kind === 'approval') {
+                handleLog(`[gate:approved] ${ev.title}\n`);
+                handle?.resolveGate(ev.gateId, true);
+              } else if (ev.kind === 'review') {
+                handleLog(`[review-gate:approved] ${ev.title}\n`);
+                handle?.resolveGate(ev.gateId, { action: 'approve' });
+              } else {
+                const resolved =
+                  ev.defaultValue ??
+                  ev.choices?.[0] ??
+                  'Proceed with best-practice defaults based on the provided specification.';
+                handleLog(`[prompt:auto] ${ev.title} -> ${resolved}\n`);
+                handle?.resolveGate(ev.gateId, resolved);
+              }
+            }
+          },
+        });
+        await handle.done;
+      } else {
+        const adapter = new HeadlessHostAdapter({
+          workspaceRoot: this.workspaceRoot,
+          devOrg: job.devOrg ?? this.defaultDevOrg,
+          baseBranch,
+          useWorktrees: true,
+          signal,
+          completionDriver: (messages, tools, tier, meta) =>
+            provider(messages, tools, tier, meta),
+          onLog: handleLog,
+          onProgress: handleProgress,
+          onToolActivity: handleToolActivity,
+          onModelUsed: handleModelUsed,
+          onContextWindow: handleContextWindow,
+          onSpecUpdated: handleSpecUpdated,
+          onUsageUpdated: handleUsageUpdated,
+        });
+
+        const wrappedAdapter = liveFriction.wrapAdapter(adapter);
+        await runFlowPipeline(job.featureRequest, wrappedAdapter, {
+          flowMode: 'factory-sdd',
+          attachedFiles: job.attachedFiles,
+          useWorktrees: true,
+          autoApproveSpec: job.autoApproveSpec,
+        });
+      }
 
       const endMs = Date.now();
       if (capturedStage && capturedStage !== 'completed') {

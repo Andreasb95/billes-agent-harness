@@ -1,5 +1,6 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { getProjectDataDir } from '../../core/harnessPaths';
 import { loadHarnessConfig, saveHarnessConfig } from '../../config/schemas/qualityConfig';
 import { normalizeAgentRole } from '../../core/specStore';
 import { analyzeFeatureBlastRadius, formatBlastRadiusForPrompt } from '../../core/dependencyGraph';
@@ -453,7 +454,7 @@ async function main() {
           .map((s) => s.trim())
           .filter(Boolean)
       : undefined;
-    const outputDir = outArg ? path.resolve(process.cwd(), outArg) : path.join(process.cwd(), '.harness', 'evals');
+    const outputDir = outArg ? path.resolve(process.cwd(), outArg) : getProjectDataDir(process.cwd(), 'evals');
 
     const { report, jsonPath, markdownPath } = await runEvalSuite({
       scenarioIds,

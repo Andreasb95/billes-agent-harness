@@ -26,6 +26,7 @@ interface FactoryQueueViewProps {
   orgs: SfOrgInfo[];
   branches?: string[];
   currentBranch?: string;
+  initialWorker?: WorkerPoolStatus & { pid?: number; memoryMb?: number };
   onToast: (message: string, variant?: 'info' | 'success' | 'error') => void;
 }
 
@@ -193,18 +194,22 @@ export const FactoryQueueView: React.FC<FactoryQueueViewProps> = ({
   orgs,
   branches = [],
   currentBranch,
+  initialWorker,
   onToast,
 }) => {
   const [jobs, setJobs] = useState<FactoryJob[]>([]);
-  const [worker, setWorker] = useState<WorkerPoolStatus>({
-    running: false,
-    workerPoolId: 'idle',
-    concurrency: 0,
-    autoScale: true,
-    maxConcurrency: 8,
-    activeJobIds: [],
-    processedCount: 0,
-  });
+  const [worker, setWorker] = useState<WorkerPoolStatus>(
+    initialWorker ?? {
+      running: false,
+      workerPoolId: 'idle',
+      concurrency: 0,
+      autoScale: true,
+      maxConcurrency: 8,
+      activeJobIds: [],
+      processedCount: 0,
+    }
+  );
+  const [restartingWorker, setRestartingWorker] = useState(false);
   const [maxWorkers, setMaxWorkers] = useState(8);
   const [workerDevOrg, setWorkerDevOrg] = useState('');
   const [title, setTitle] = useState('');
@@ -553,6 +558,41 @@ export const FactoryQueueView: React.FC<FactoryQueueViewProps> = ({
     }
   };
 
+  const handleWorkerRestart = async () => {
+    if (restartingWorker) return;
+    setRestartingWorker(true);
+    try {
+      await fetchFromHost<{ worker: WorkerPoolStatus }>('/api/factory/worker', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'stop' }),
+      });
+      const res = await fetchFromHost<{ worker: WorkerPoolStatus }>('/api/factory/worker', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'start',
+          autoScale: true,
+          concurrency: maxWorkers,
+          devOrg: workerDevOrg.trim() || undefined,
+        }),
+      });
+      if (res) {
+        setWorker(res.worker);
+        onToast(
+          res.worker.running
+            ? `Factory Worker Pool restarted (auto-scale up to ${res.worker.maxConcurrency ?? maxWorkers})`
+            : 'Factory Worker Pool restarted',
+          'info'
+        );
+      }
+    } catch (err: unknown) {
+      onToast(err instanceof Error ? err.message : 'Failed to restart worker', 'error');
+    } finally {
+      setRestartingWorker(false);
+    }
+  };
+
   const handleJobAction = async (jobId: string, action: 'retry' | 'cancel' | 'delete') => {
     try {
       const res = await fetchFromHost<{ jobs: FactoryJob[] }>('/api/factory/jobs/action', {
@@ -603,6 +643,11 @@ export const FactoryQueueView: React.FC<FactoryQueueViewProps> = ({
   const activeTotalTokens = activeUsage ? activeUsage.totalInputTokens + activeUsage.totalOutputTokens : 0;
   const activeAgentRecords = activeUsage ? Object.values(activeUsage.byAgent) : [];
 
+  const workerProcessMeta = worker as WorkerPoolStatus & { pid?: number; memoryMb?: number };
+  const workerPid = typeof workerProcessMeta.pid === 'number' ? workerProcessMeta.pid : undefined;
+  const workerMemoryMb = typeof workerProcessMeta.memoryMb === 'number' ? workerProcessMeta.memoryMb : undefined;
+  const workerUptime = worker.running && worker.startedAt ? formatDuration(worker.startedAt, undefined, nowMs) : undefined;
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', padding: '4px 0' }}>
       {/* TOP FACTORY COMMAND BAR */}
@@ -644,6 +689,9 @@ export const FactoryQueueView: React.FC<FactoryQueueViewProps> = ({
             <p style={{ margin: '2px 0 0', fontSize: '11px', color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>
               Auto-scale max {worker.maxConcurrency ?? maxWorkers} · Processed: {worker.processedCount}
               {worker.defaultDevOrg ? ` · Sandbox: ${worker.defaultDevOrg}` : ''}
+              {workerPid !== undefined ? ` · PID: ${workerPid}` : ''}
+              {workerMemoryMb !== undefined ? ` · Mem: ${Math.round(workerMemoryMb)} MB` : ''}
+              {workerUptime ? ` · Uptime: ${workerUptime}` : ''}
             </p>
           </div>
         </div>
@@ -703,15 +751,28 @@ export const FactoryQueueView: React.FC<FactoryQueueViewProps> = ({
             <RefreshCw size={13} />
           </button>
           {worker.running && (
-            <button
-              type="button"
-              className="btn-secondary"
-              onClick={handleWorkerToggle}
-              style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px' }}
-            >
-              <Square size={13} />
-              Stop Workers
-            </button>
+            <>
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={restartingWorker}
+                onClick={() => void handleWorkerRestart()}
+                title="Stop and restart the Factory Worker process"
+                style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px' }}
+              >
+                <RotateCcw size={13} />
+                {restartingWorker ? 'Restarting...' : 'Restart Worker'}
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={handleWorkerToggle}
+                style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px' }}
+              >
+                <Square size={13} />
+                Stop Workers
+              </button>
+            </>
           )}
         </div>
       </div>

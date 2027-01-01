@@ -1,6 +1,7 @@
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { getProjectDataDir } from './harnessPaths';
 import { HarnessLifecycleSink } from './lifecycleEvents';
 
 export type QuarantineStatus = 'pending' | 'discarded' | 'patched' | 'forced';
@@ -96,7 +97,7 @@ export class QuarantineStore {
   private readonly records = new Map<string, QuarantineRecord>();
 
   private getQuarantineDir(workspaceRoot: string): string {
-    return path.join(workspaceRoot, '.harness', 'quarantine');
+    return getProjectDataDir(workspaceRoot, 'quarantine');
   }
 
   private getRecordPath(workspaceRoot: string, quarantineId: string): string {

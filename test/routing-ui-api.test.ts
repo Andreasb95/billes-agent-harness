@@ -19,6 +19,7 @@ import { ProfileToolbar } from '../src/adapters/ui/react/components/routing/Prof
 import { RoleRoutingTable } from '../src/adapters/ui/react/components/routing/RoleRoutingTable';
 import { LiveSimulator } from '../src/adapters/ui/react/components/routing/LiveSimulator';
 import { validateRoutingDraft } from '../src/adapters/ui/react/components/routing/validateRoutingDraft';
+import { getProjectDataDir } from '../src/core/harnessPaths';
 import { startWebUiServer } from '../src/adapters/ui/webUiServer';
 import { DEFAULT_MODEL_ROUTING_CONFIG } from '../src/config/schemas/modelRoutingConfig';
 import { validateModelRoutingConfigWithIssues } from '../src/config/schemas/modelRoutingSchema';
@@ -70,7 +71,7 @@ test('Routing REST API: GET/PUT /api/routing/config and POST /api/routing/simula
     });
     assert.equal(putRes.status, 200);
 
-    const diskRaw = await fs.readFile(path.join(tmpDir, 'model-routing.config.json'), 'utf-8');
+    const diskRaw = await fs.readFile(getProjectDataDir(tmpDir, 'model-routing.config.json'), 'utf-8');
     const diskParsed = JSON.parse(diskRaw);
     assert.equal(diskParsed.profiles.balanced.roleDefaults.developer, 'gpt-4.1');
 

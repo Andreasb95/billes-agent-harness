@@ -2,6 +2,7 @@ import * as crypto from 'node:crypto';
 import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { getHarnessUserHomeDir, getProjectStorageKey } from './harnessPaths';
 import type { SddRole } from '../config/agentPolicies';
 import { ArchitectBrief } from '../config/schemas/architectBrief';
 import { DeveloperHandover } from '../config/schemas/developerHandover';
@@ -198,22 +199,15 @@ export function getSpecsRoot(): string {
   if (envRoot) {
     return path.resolve(envRoot);
   }
-  return path.join(resolveHarnessRoot(), 'specs');
+  return path.join(getHarnessUserHomeDir(), 'projects');
 }
 
 export function getProjectKey(workspaceRoot: string): string {
-  const resolved = path.resolve(workspaceRoot);
-  const base = path
-    .basename(resolved)
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '') || 'project';
-  const hash = crypto.createHash('sha1').update(resolved).digest('hex').slice(0, 8);
-  return `${base}-${hash}`;
+  return getProjectStorageKey(workspaceRoot);
 }
 
 export function getSpecsDir(workspaceRoot: string): string {
-  return path.join(getSpecsRoot(), getProjectKey(workspaceRoot));
+  return path.join(getSpecsRoot(), getProjectKey(workspaceRoot), 'specs');
 }
 
 async function migrateLegacySpecsIfNeeded(workspaceRoot: string): Promise<void> {
@@ -304,15 +298,18 @@ export async function listSpecSessions(workspaceRoot: string): Promise<SpecSumma
     jsonFiles.map(async (file): Promise<SpecSummary | undefined> => {
       try {
         const raw = await fs.readFile(path.join(dir, file), 'utf-8');
-        const parsed = JSON.parse(raw) as SpecSession;
+        const parsed = JSON.parse(raw) as Partial<SpecSession>;
+        if (!parsed.id || !parsed.updatedAt || !parsed.createdAt) {
+          return undefined;
+        }
         return {
           id: parsed.id,
           flowMode: parsed.flowMode,
           agentRole: parsed.agentRole,
-          featureTitle: parsed.featureTitle,
-          featureRequest: parsed.featureRequest,
-          status: parsed.status,
-          currentStage: parsed.currentStage,
+          featureTitle: parsed.featureTitle ?? '',
+          featureRequest: parsed.featureRequest ?? '',
+          status: parsed.status ?? 'open',
+          currentStage: parsed.currentStage ?? 'business-developer',
           devOrg: parsed.devOrg,
           baseBranch: parsed.baseBranch,
           featureBranch: parsed.featureBranch,

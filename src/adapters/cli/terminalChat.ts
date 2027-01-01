@@ -1,5 +1,6 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { getProjectDataDir } from '../../core/harnessPaths';
 import * as readline from 'node:readline/promises';
 import { z } from 'zod';
 import { SddRole } from '../../config/agentPolicies';
@@ -134,13 +135,13 @@ export function formatColoredDiff(oldText: string, newText: string, maxLines = 4
 }
 
 export async function saveChatSession(workspaceRoot: string, session: PersistedChatSession): Promise<void> {
-  const dir = path.join(workspaceRoot, CHAT_SESSIONS_REL);
+  const dir = getProjectDataDir(workspaceRoot, 'chat-sessions');
   await fs.mkdir(dir, { recursive: true });
   await fs.writeFile(path.join(dir, `${session.id}.json`), JSON.stringify(session, null, 2), 'utf-8');
 }
 
 export async function listChatSessions(workspaceRoot: string): Promise<PersistedChatSession[]> {
-  const dir = path.join(workspaceRoot, CHAT_SESSIONS_REL);
+  const dir = getProjectDataDir(workspaceRoot, 'chat-sessions');
   const files = await fs.readdir(dir).catch(() => [] as string[]);
   const sessions: PersistedChatSession[] = [];
   for (const f of files) {

@@ -10,6 +10,7 @@ import { PipelineAbortedError } from '../../core/telemetry';
 import { UsageEventInput, UsageTracker, WorkflowUsageSummary } from '../../core/usageTracker';
 import { runWithProcessAbortSignal } from '../../utils/processRunner';
 import { createUnifiedLlmProvider } from '../../providers/providerFactory';
+import { launchFlowProcessBridge, resolveFlowWorkerEntry } from '../../workers/flowProcessBridge';
 import { McpClientManager } from '../mcp/mcpClient';
 import { UiEvent } from '../ui/uiEvents';
 import { WebUiHostAdapter } from '../ui/webUiHostAdapter';
@@ -41,6 +42,8 @@ export interface StartCoordinatedRunOptions {
         meta?: CompletionMeta
       ) => Promise<string>);
   externalToolsProvider?: () => ToolDefinition[];
+  /** Run the flow in an isolated child process when dist/flow-worker.js is available (default: true). */
+  isolateProcess?: boolean;
   onSpecIdResolved?: (specId: string) => void;
   onFinished?: (result: { activeRunSpecId?: string; liveMoments: FrictionMoment[] }) => Promise<void> | void;
 }
@@ -115,51 +118,62 @@ export function launchCoordinatedRun(
 ): { adapter: WebUiHostAdapter; done: Promise<void> } {
   const liveFriction = createLiveFrictionTracker();
   let activeRunSpecId: string | undefined = opts.resumeSpecId;
-  const mcpManager = new McpClientManager(opts.workspaceRoot, {
-    sandbox: opts.harnessConfig?.sandbox,
-  });
-  const mcpStartPromise = Promise.race([
-    mcpManager.start().catch(() => [] as ToolDefinition[]),
-    new Promise<ToolDefinition[]>((resolve) => setTimeout(() => resolve([]), 10_000)),
-    new Promise<ToolDefinition[]>((_, reject) => {
-      if (opts.abortSignal.aborted) {
-        reject(new PipelineAbortedError('Workflow aborted by user.'));
-        return;
-      }
-      opts.abortSignal.addEventListener(
-        'abort',
-        () => reject(new PipelineAbortedError('Workflow aborted by user.')),
-        { once: true }
-      );
-    }),
-  ]);
+  const workerEntryPath =
+    opts.isolateProcess !== false && !opts.externalToolsProvider
+      ? resolveFlowWorkerEntry(opts.workspaceRoot)
+      : undefined;
+
+  const mcpManager = workerEntryPath
+    ? undefined
+    : new McpClientManager(opts.workspaceRoot, {
+        sandbox: opts.harnessConfig?.sandbox,
+      });
+  const mcpStartPromise = mcpManager
+    ? Promise.race([
+        mcpManager.start().catch(() => [] as ToolDefinition[]),
+        new Promise<ToolDefinition[]>((resolve) => setTimeout(() => resolve([]), 10_000)),
+        new Promise<ToolDefinition[]>((_, reject) => {
+          if (opts.abortSignal.aborted) {
+            reject(new PipelineAbortedError('Workflow aborted by user.'));
+            return;
+          }
+          opts.abortSignal.addEventListener(
+            'abort',
+            () => reject(new PipelineAbortedError('Workflow aborted by user.')),
+            { once: true }
+          );
+        }),
+      ])
+    : Promise.resolve([] as ToolDefinition[]);
 
   const combinedExternalToolsProvider = (role?: SddRole): ToolDefinition[] => {
     const hostTools = opts.externalToolsProvider ? opts.externalToolsProvider() : [];
-    const mcpTools = mcpManager.getTools(role);
+    const mcpTools = mcpManager ? mcpManager.getTools(role) : [];
     if (mcpTools.length === 0) return hostTools;
     const seen = new Set(hostTools.map((t) => t.name));
     return [...hostTools, ...mcpTools.filter((t) => !seen.has(t.name))];
+  };
+
+  const handleUiEvent = (ev: UiEvent) => {
+    if (ev.type === 'tool_activity' && ev.status === 'running') {
+      const summary = usageTracker.recordToolCall(ev.role, ev.packageId);
+      opts.emitEvent({ type: 'workflow_usage', usage: summary });
+    }
+    if (ev.type === 'tool_activity') {
+      liveFriction.recordToolActivity(ev);
+    }
+    if (ev.type === 'spec_updated' && ev.spec?.id) {
+      activeRunSpecId = ev.spec.id;
+      opts.onSpecIdResolved?.(ev.spec.id);
+    }
+    opts.emitEvent(ev);
   };
 
   const adapter = new WebUiHostAdapter(
     opts.workspaceRoot,
     opts.devOrg,
     opts.baseBranch,
-    (ev) => {
-      if (ev.type === 'tool_activity' && ev.status === 'running') {
-        const summary = usageTracker.recordToolCall(ev.role, ev.packageId);
-        opts.emitEvent({ type: 'workflow_usage', usage: summary });
-      }
-      if (ev.type === 'tool_activity') {
-        liveFriction.recordToolActivity(ev);
-      }
-      if (ev.type === 'spec_updated' && ev.spec?.id) {
-        activeRunSpecId = ev.spec.id;
-        opts.onSpecIdResolved?.(ev.spec.id);
-      }
-      opts.emitEvent(ev);
-    },
+    handleUiEvent,
     opts.completionDriver,
     combinedExternalToolsProvider,
     opts.abortSignal,
@@ -180,10 +194,17 @@ export function launchCoordinatedRun(
     skipTests: opts.skipTests,
   });
 
-  const done = mcpStartPromise
-    .then(() =>
-      runWithProcessAbortSignal(opts.abortSignal, () =>
-        runFlowPipeline(opts.featureRequest, wrappedAdapter, {
+  const executeFlow = (): Promise<void> => {
+    if (workerEntryPath) {
+      const flowId = opts.forceSpecToPr ? 'factory-sdd' : opts.flowMode ?? 'sdd';
+      const bridge = launchFlowProcessBridge({
+        flowId,
+        userRequest: opts.featureRequest,
+        workspaceRoot: opts.workspaceRoot,
+        devOrg: opts.devOrg,
+        baseBranch: opts.baseBranch,
+        skipTests: opts.skipTests,
+        options: {
           attachedFiles: opts.attachedFiles.length > 0 ? opts.attachedFiles : undefined,
           resumeSpecId: opts.resumeSpecId,
           resumeFrom: opts.resumeFrom,
@@ -193,9 +214,34 @@ export function launchCoordinatedRun(
           useWorktrees: opts.useWorktrees,
           autoApproveSpec: opts.autoApproveSpec,
           forceSpecToPr: opts.forceSpecToPr,
-        })
-      )
-    )
+        },
+        abortSignal: opts.abortSignal,
+        emitEvent: handleUiEvent,
+        completionDriver: opts.completionDriver,
+        workerEntryPath,
+      });
+      adapter.resolveGate = bridge.resolveGate;
+      adapter.cancelAllGates = bridge.abortPendingGates;
+      return bridge.done;
+    }
+
+    return runWithProcessAbortSignal(opts.abortSignal, () =>
+      runFlowPipeline(opts.featureRequest, wrappedAdapter, {
+        attachedFiles: opts.attachedFiles.length > 0 ? opts.attachedFiles : undefined,
+        resumeSpecId: opts.resumeSpecId,
+        resumeFrom: opts.resumeFrom,
+        flowMode: opts.flowMode,
+        agentRole: opts.agentRole,
+        routingProfile: opts.routingProfile,
+        useWorktrees: opts.useWorktrees,
+        autoApproveSpec: opts.autoApproveSpec,
+        forceSpecToPr: opts.forceSpecToPr,
+      })
+    );
+  };
+
+  const done = mcpStartPromise
+    .then(() => executeFlow())
     .then(() => opts.emitEvent({ type: 'run_finished', success: true }))
     .catch((err: unknown) => {
       const aborted = opts.abortSignal.aborted || err instanceof PipelineAbortedError;
@@ -207,10 +253,12 @@ export function launchCoordinatedRun(
       });
     })
     .finally(async () => {
-      await Promise.race([
-        mcpManager.close().catch(() => {}),
-        new Promise<void>((resolve) => setTimeout(resolve, opts.abortSignal.aborted ? 2_000 : 10_000)),
-      ]);
+      if (mcpManager) {
+        await Promise.race([
+          mcpManager.close().catch(() => {}),
+          new Promise<void>((resolve) => setTimeout(resolve, opts.abortSignal.aborted ? 2_000 : 10_000)),
+        ]);
+      }
       const specs = await listSpecSessions(opts.workspaceRoot).catch(() => []);
       opts.emitEvent({ type: 'specs_updated', specs });
       await opts.onFinished?.({

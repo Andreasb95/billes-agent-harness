@@ -10,6 +10,7 @@ import { runLocalMetadataPreflightGate } from '../../core/gates/localMetadataPre
 import { runSalesforceValidationGate } from '../../core/gates/salesforceValidationGate';
 import { listSpecSessions, loadSpecSession } from '../../core/specStore';
 import { readRoleMd } from '../../core/stages/pipelineHelpers';
+import { getLegacyRepoHarnessDir, getProjectDataDir } from '../../core/harnessPaths';
 import { loadLatestEvalReport } from '../../evals/evalRunner';
 import {
   MAX_HTTP_BODY_BYTES,
@@ -301,17 +302,22 @@ async function listMcpResources(defaultWorkspace: string): Promise<
     }
   }
 
-  const handoffsDir = path.join(defaultWorkspace, '.harness', 'handoffs');
-  const handoffFiles = await fs.readdir(handoffsDir).catch(() => [] as string[]);
-  for (const file of handoffFiles) {
-    if (!file.endsWith('.md')) continue;
-    const specId = file.slice(0, -'.md'.length);
-    resources.push({
-      uri: `billes://handoffs/${specId}`,
-      name: `PR / Copado Handoff Pack (${specId})`,
-      description: `Markdown PR & Copado deployment handoff pack (.harness/handoffs/${file})`,
-      mimeType: 'text/markdown',
-    });
+  const handoffsDir = getProjectDataDir(defaultWorkspace, 'handoffs');
+  const legacyHandoffsDir = getLegacyRepoHarnessDir(defaultWorkspace, 'handoffs');
+  const seenHandoffs = new Set<string>();
+  for (const dir of [handoffsDir, legacyHandoffsDir]) {
+    const handoffFiles = await fs.readdir(dir).catch(() => [] as string[]);
+    for (const file of handoffFiles) {
+      if (!file.endsWith('.md') || seenHandoffs.has(file)) continue;
+      seenHandoffs.add(file);
+      const specId = file.slice(0, -'.md'.length);
+      resources.push({
+        uri: `billes://handoffs/${specId}`,
+        name: `PR / Copado Handoff Pack (${specId})`,
+        description: `Markdown PR & Copado deployment handoff pack (${file})`,
+        mimeType: 'text/markdown',
+      });
+    }
   }
 
   const latestEval = await loadLatestEvalReport(defaultWorkspace);
@@ -356,8 +362,9 @@ async function readMcpResource(
 
   const handoffMatch = uri.match(/^billes:\/\/handoffs\/([a-zA-Z0-9_-]+)$/);
   if (handoffMatch) {
-    const filePath = path.join(defaultWorkspace, '.harness', 'handoffs', `${handoffMatch[1]}.md`);
-    const md = await fs.readFile(filePath, 'utf-8');
+    const userFilePath = getProjectDataDir(defaultWorkspace, 'handoffs', `${handoffMatch[1]}.md`);
+    const legacyFilePath = getLegacyRepoHarnessDir(defaultWorkspace, 'handoffs', `${handoffMatch[1]}.md`);
+    const md = await fs.readFile(userFilePath, 'utf-8').catch(() => fs.readFile(legacyFilePath, 'utf-8'));
     return {
       uri,
       mimeType: 'text/markdown',

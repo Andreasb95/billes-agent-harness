@@ -1,5 +1,6 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { getProjectDataDir } from '../../core/harnessPaths';
 import {
   DEFAULT_CIRCUIT_BREAKER_CONFIG,
   ModelRoutingConfig,
@@ -256,7 +257,7 @@ export async function saveModelRoutingConfig(
     ? path.isAbsolute(explicitPath)
       ? explicitPath
       : path.join(workspaceRoot, explicitPath)
-    : path.join(workspaceRoot, MODEL_ROUTING_CONFIG_FILE);
+    : getProjectDataDir(workspaceRoot, MODEL_ROUTING_CONFIG_FILE);
 
   await fs.mkdir(path.dirname(targetPath), { recursive: true });
   const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
@@ -415,6 +416,7 @@ export async function tryLoadModelRoutingConfig(
   const candidates = explicitPath
     ? [path.isAbsolute(explicitPath) ? explicitPath : path.join(workspaceRoot, explicitPath)]
     : [
+        getProjectDataDir(workspaceRoot, MODEL_ROUTING_CONFIG_FILE),
         path.join(workspaceRoot, HARNESS_MODEL_ROUTING_CONFIG_FILE),
         path.join(workspaceRoot, MODEL_ROUTING_CONFIG_FILE),
       ];

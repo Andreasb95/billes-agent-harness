@@ -1,5 +1,6 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { getProjectDataDir } from '../harnessPaths';
 import { ROLE_POLICIES, SddRole, isToolAllowed, resolveEffectiveTier } from '../../config/agentPolicies';
 import { wrapToolsWithBudget } from '../../providers/llmDecorators';
 import { createGitInspectTool } from '../../tools/gitTools';
@@ -9,7 +10,7 @@ import { loadSfdxProjectInfo } from '../../utils/sfdxProject';
 import { ChatMessage, IdeHostAdapter } from '../hostAdapter';
 import { enqueueJob } from '../jobQueue';
 import { loadRoleReferences } from '../referenceLoader';
-import type { RunPipelineOptions } from '../harnessOrchestrator';
+import type { FlowDefinition, FlowRunOptions } from './flowRegistry';
 import {
   askReviewGate,
   buildResumedChatMessages,
@@ -88,7 +89,7 @@ function buildFactorySpecDocument(
 export async function runSystemDesignFlow(
   userRequest: string,
   adapter: IdeHostAdapter,
-  options?: RunPipelineOptions
+  options?: FlowRunOptions
 ): Promise<void> {
   const { ctx, effectiveRequest } = await initPipelineContext(userRequest, adapter, {
     flowMode: 'system-design',
@@ -206,15 +207,18 @@ export async function runSystemDesignFlow(
 
       if (decision.action === 'approve') {
         const specDoc = buildFactorySpecDocument(effectiveRequest, messages);
-        const relSpecPath = `.harness/specs/${specDoc.slug}-${session.id}.md`;
-        const absSpecPath = path.join(adapter.workspaceRoot, relSpecPath);
+        const absSpecPath = getProjectDataDir(
+          adapter.workspaceRoot,
+          'factory-specs',
+          `${specDoc.slug}-${session.id}.md`
+        );
         await fs.mkdir(path.dirname(absSpecPath), { recursive: true });
         await fs.writeFile(absSpecPath, specDoc.markdown, 'utf-8');
 
         const queuedJob = await enqueueJob(adapter.workspaceRoot, {
           title: specDoc.title,
           featureRequest: specDoc.markdown,
-          specPath: relSpecPath,
+          specPath: absSpecPath,
           baseBranch: adapter.baseBranch ?? session.baseBranch,
           devOrg: adapter.devOrg ?? session.devOrg,
           autoApproveSpec: true,
@@ -225,7 +229,7 @@ export async function runSystemDesignFlow(
         session.status = 'completed';
         await persistSession(adapter, session);
         emitText(
-          `\n**Factory Spec saved and queued!**\n- Spec file: \`${relSpecPath}\`\n- Factory Job: \`${queuedJob.id}\` (\`${queuedJob.status}\`)\n- Open the **Factory Queue** tab (or run \`billes-harness worker\`) to execute it.\n`
+          `\n**Factory Spec saved and queued!**\n- Spec file: \`${absSpecPath}\`\n- Factory Job: \`${queuedJob.id}\` (\`${queuedJob.status}\`)\n- Open the **Factory Queue** tab (or run \`billes-harness worker\`) to execute it.\n`
         );
         adapter.reportProgress(`Factory Spec queued (${queuedJob.id}).`);
         return;
@@ -254,3 +258,21 @@ export async function runSystemDesignFlow(
     await adapter.closeSession?.(sessionKey).catch(() => {});
   }
 }
+
+export const systemDesignFlow: FlowDefinition = {
+  metadata: {
+    id: 'system-design',
+    name: 'Factory Spec',
+    description: 'Interactive read-only Architect sparring that produces and queues a Factory Spec.',
+    kind: 'interactive',
+    supportsWorktrees: false,
+    supportsResume: true,
+    supportsSpecToPr: false,
+    uiHints: {
+      launcherTitle: 'Factory Spec',
+      thinkingLabel: 'Architect is thinking...',
+      bannerLabel: 'Factory Spec — Interactive Spec Builder',
+    },
+  },
+  run: (userRequest, adapter, options) => runSystemDesignFlow(userRequest, adapter, options),
+};

@@ -1,6 +1,6 @@
 import * as fs from 'node:fs/promises';
-import * as os from 'node:os';
 import * as path from 'node:path';
+import { getHarnessUserHomeDir } from './harnessPaths';
 
 export type UiTheme = 'light' | 'dark' | 'cyberpunk';
 
@@ -10,7 +10,7 @@ export interface UiState {
 }
 
 export function getDefaultUiStatePath(): string {
-  return path.join(os.homedir(), '.billes-agent-harness', 'ui-state.json');
+  return path.join(getHarnessUserHomeDir(), 'ui-state.json');
 }
 
 export async function loadUiState(stateFilePath = getDefaultUiStatePath()): Promise<UiState> {

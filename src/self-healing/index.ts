@@ -1,6 +1,7 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { DEFAULT_SELF_HEALING_CONFIG, loadHarnessConfig } from '../config/schemas/qualityConfig';
+import { getLegacyRepoHarnessDir, getProjectDataDir } from '../core/harnessPaths';
 import { deliverHealingProposalPr } from './delivery';
 import { detectRecurringFailures } from './detector';
 import { generateProposal } from './proposer';
@@ -33,11 +34,15 @@ export async function runSelfHealingPass(
   const harnessCfg = await loadHarnessConfig(options.repoRoot).catch(() => undefined);
   const config = harnessCfg?.selfHealing ?? { ...DEFAULT_SELF_HEALING_CONFIG };
   const minOccurrences = options.minOccurrences ?? config.minOccurrences ?? 2;
-  const checkpointsDir = path.join(options.repoRoot, '.harness', 'checkpoints');
-  const proposalsDir = path.join(options.repoRoot, '.harness', 'proposals');
+  const userCheckpointsDir = getProjectDataDir(options.repoRoot, 'checkpoints');
+  const legacyCheckpointsDir = getLegacyRepoHarnessDir(options.repoRoot, 'checkpoints');
+  const proposalsDir = getProjectDataDir(options.repoRoot, 'proposals');
 
-  options.onProgress?.(`Scanning checkpoints in ${checkpointsDir} (minOccurrences=${minOccurrences})...`);
-  const signatures = await detectRecurringFailures(checkpointsDir, minOccurrences);
+  options.onProgress?.(`Scanning checkpoints in ${userCheckpointsDir} (minOccurrences=${minOccurrences})...`);
+  let signatures = await detectRecurringFailures(userCheckpointsDir, minOccurrences);
+  if (signatures.length === 0) {
+    signatures = await detectRecurringFailures(legacyCheckpointsDir, minOccurrences);
+  }
 
   const results: SelfHealingPassResult['results'] = [];
   const stagedFiles: string[] = [];

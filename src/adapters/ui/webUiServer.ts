@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { ROLE_POLICIES } from '../../config/agentPolicies';
 import { loadHarnessConfig } from '../../config/schemas/qualityConfig';
 import { ContextWindowBreakdown } from '../../core/contextWindow';
+import { getProjectDataDir } from '../../core/harnessPaths';
 import { evaluateRunFriction } from '../../core/evaluationAgent';
 import { collectFrictionFromSession } from '../../core/frictionCollector';
 import {
@@ -647,7 +648,7 @@ export async function startWebUiServer(
           scenarioIds,
           provider: resolvedProvider,
           modelOverride: reqModel,
-          outputDir: path.join(currentWorkspaceRoot, '.harness', 'evals'),
+          outputDir: getProjectDataDir(currentWorkspaceRoot, 'evals'),
           onProgress: (message) => broadcast({ type: 'eval_progress', message }),
         })
           .then(({ report, markdownPath, jsonPath }) => {

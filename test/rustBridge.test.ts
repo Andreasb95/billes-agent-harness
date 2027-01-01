@@ -226,7 +226,7 @@ test('startRustBridge supports command-center factory jobs, worker lifecycle, an
     assert.equal(ack.type, 'ack');
     await bridge.done;
   } finally {
-    await fs.rm(tmpRoot, { recursive: true, force: true });
+    await fs.rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -321,6 +321,6 @@ test('startRustBridge supports eval, self-healing (heal), and skill improvements
     assert.equal(ack.type, 'ack');
     await bridge.done;
   } finally {
-    await fs.rm(tmpRoot, { recursive: true, force: true });
+    await fs.rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

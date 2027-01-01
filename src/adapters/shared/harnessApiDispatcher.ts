@@ -60,7 +60,10 @@ import {
   readJobLog,
   retryJob,
 } from '../../core/jobQueue';
-import { FactoryWorkerPool, type WorkerPoolStatus } from '../../core/workerPool';
+import { getProjectDataDir } from '../../core/harnessPaths';
+import { defaultFlowRegistry, loadWorkspaceFlows, registerBuiltinFlows } from '../../core/flows';
+import { type WorkerPoolStatus } from '../../core/workerPool';
+import { FactoryProcessController } from '../../workers/factoryProcessController';
 import {
   createUnifiedLlmProvider,
   fetchAllAvailableModelsWithMetadata,
@@ -125,7 +128,14 @@ interface WarmChatSessionEntry {
 
 const WARM_CHAT_TTL_MS = 10 * 60 * 1000;
 const warmChatSessions = new Map<string, WarmChatSessionEntry>();
-const factoryWorkerPools = new Map<string, FactoryWorkerPool>();
+const factoryWorkerPools = new Map<string, FactoryProcessController>();
+
+export async function stopFactoryWorker(workspaceRoot: string): Promise<void> {
+  const pool = factoryWorkerPools.get(workspaceRoot);
+  if (!pool) return;
+  await pool.stop();
+  factoryWorkerPools.delete(workspaceRoot);
+}
 
 function getFactoryWorkerStatus(workspaceRoot: string, processedCountFallback = 0): WorkerPoolStatus {
   const pool = factoryWorkerPools.get(workspaceRoot);
@@ -144,7 +154,7 @@ async function ensureFactoryWorkerPoolRunning(
   workspaceRoot: string,
   ctx: HarnessApiContext,
   options?: { devOrg?: string; maxWorkers?: number }
-): Promise<FactoryWorkerPool> {
+): Promise<FactoryProcessController> {
   let pool = factoryWorkerPools.get(workspaceRoot);
   if (pool && pool.getStatus().running) {
     pool.wakeUp();
@@ -155,7 +165,7 @@ async function ensureFactoryWorkerPoolRunning(
     typeof options?.maxWorkers === 'number' && options.maxWorkers > 0
       ? options.maxWorkers
       : cfg?.factory?.concurrency ?? 8;
-  pool = new FactoryWorkerPool({
+  pool = new FactoryProcessController({
     workspaceRoot,
     concurrency,
     autoScale: true,
@@ -165,6 +175,9 @@ async function ensureFactoryWorkerPoolRunning(
     modelOverride: ctx.getModelOverride(),
     onJobUpdated: () => {
       void broadcastFactoryUpdated(workspaceRoot, ctx);
+    },
+    onStatusUpdated: (worker) => {
+      void broadcastFactoryUpdated(workspaceRoot, ctx, undefined, worker);
     },
     onImprovementsUpdated: (proposals) => {
       ctx.broadcast?.({ type: 'improvements_updated', proposals });
@@ -471,7 +484,7 @@ export async function dispatchSharedHarnessApi(
         const concurrency = rawConcurrency ?? cfg?.factory?.concurrency ?? 8;
         const defaultDevOrg =
           typeof body.devOrg === 'string' && body.devOrg.trim() ? body.devOrg.trim() : undefined;
-        pool = new FactoryWorkerPool({
+        pool = new FactoryProcessController({
           workspaceRoot: currentWorkspaceRoot,
           concurrency,
           autoScale,
@@ -481,6 +494,9 @@ export async function dispatchSharedHarnessApi(
           modelOverride: ctx.getModelOverride(),
           onJobUpdated: () => {
             void broadcastFactoryUpdated(currentWorkspaceRoot, ctx);
+          },
+          onStatusUpdated: (worker) => {
+            void broadcastFactoryUpdated(currentWorkspaceRoot, ctx, undefined, worker);
           },
           onImprovementsUpdated: (proposals) => {
             ctx.broadcast?.({ type: 'improvements_updated', proposals });
@@ -507,6 +523,16 @@ export async function dispatchSharedHarnessApi(
       };
     }
     return { status: 400, body: { error: `Unknown worker action: "${action}"` } };
+  }
+
+  if (upperMethod === 'GET' && urlPath === '/api/flows') {
+    registerBuiltinFlows();
+    await loadWorkspaceFlows(currentWorkspaceRoot, defaultFlowRegistry).catch(() => []);
+    const includeHidden = parsedUrl.searchParams.get('includeHidden') === 'true';
+    return {
+      status: 200,
+      body: { flows: defaultFlowRegistry.list({ includeHidden }) },
+    };
   }
 
   if (upperMethod === 'GET' && urlPath === '/api/config') {
@@ -793,7 +819,7 @@ export async function dispatchSharedHarnessApi(
     const outputDir =
       typeof body.outputDir === 'string' && body.outputDir.trim()
         ? path.resolve(currentWorkspaceRoot, body.outputDir.trim())
-        : path.join(currentWorkspaceRoot, '.harness', 'evals');
+        : getProjectDataDir(currentWorkspaceRoot, 'evals');
 
     try {
       const { report, jsonPath, markdownPath } = await runEvalSuite({

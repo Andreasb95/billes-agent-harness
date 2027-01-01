@@ -1,6 +1,7 @@
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { getLegacyRepoHarnessDir, getProjectDataDir } from '../core/harnessPaths';
 import { LlmProviderName } from '../config/schemas/qualityConfig';
 import { runLocalMetadataPreflightGate } from '../core/gates/localMetadataPreflightGate';
 import { ApprovalOptions, ChatMessage, CompletionMeta, IdeHostAdapter, ToolDefinition } from '../core/hostAdapter';
@@ -587,20 +588,26 @@ export async function runEvalSuite(options?: RunEvalSuiteOptions): Promise<{
 }
 
 export async function loadLatestEvalReport(workspaceRoot: string): Promise<EvalSuiteReport | undefined> {
-  const dir = path.join(workspaceRoot, '.harness', 'evals');
-  try {
-    const files = (await fs.readdir(dir))
-      .filter((f) => f.startsWith('eval-') && f.endsWith('.json'))
-      .sort()
-      .reverse();
-    if (files.length === 0) {
-      return undefined;
+  const dirs = [
+    getProjectDataDir(workspaceRoot, 'evals'),
+    getLegacyRepoHarnessDir(workspaceRoot, 'evals'),
+  ];
+  for (const dir of dirs) {
+    try {
+      const files = (await fs.readdir(dir))
+        .filter((f) => f.startsWith('eval-') && f.endsWith('.json'))
+        .sort()
+        .reverse();
+      if (files.length === 0) {
+        continue;
+      }
+      const raw = await fs.readFile(path.join(dir, files[0]), 'utf-8');
+      return JSON.parse(raw) as EvalSuiteReport;
+    } catch {
+      // Try next candidate dir
     }
-    const raw = await fs.readFile(path.join(dir, files[0]), 'utf-8');
-    return JSON.parse(raw) as EvalSuiteReport;
-  } catch {
-    return undefined;
   }
+  return undefined;
 }
 
 export function getEvalScenariosMeta() {

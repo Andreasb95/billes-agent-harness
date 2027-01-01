@@ -1,10 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { FileCode2, FileJson, FileSpreadsheet, FileText, LayoutGrid, Play, UploadCloud, X, Zap } from 'lucide-react';
-import { AttachedFileItem, FLOW_MODES, FlowMode, HarnessConfig, ProviderModelOption, SddRole, SfOrgInfo } from '../types';
+import { FileCode2, FileJson, FileSpreadsheet, FileText, Layers, LayoutGrid, Play, UploadCloud, X, Zap } from 'lucide-react';
+import { fetchFromHost } from '../transport';
+import { AttachedFileItem, FLOW_MODES, FlowMetadataUi, FlowMode, FlowModeConfig, HarnessConfig, ProviderModelOption, SddRole, SfOrgInfo } from '../types';
 import { Select } from './Select';
 
+const BUILTIN_FLOW_IDS = new Set<string>(['sdd', 'system-design', 'build-on-the-go']);
+
 interface LauncherViewProps {
-  selectedFlowMode: FlowMode;
+  selectedFlowMode: FlowMode | string;
   orgs: SfOrgInfo[];
   branches: string[];
   currentBranch?: string;
@@ -15,6 +18,7 @@ interface LauncherViewProps {
   qualityConfig?: HarnessConfig;
   isSalesforceProject?: boolean;
   isRunning: boolean;
+  initialFlows?: FlowMetadataUi[];
   onSelectFlowMode: (mode: FlowMode) => void;
   onStart: (params: {
     featureRequest: string;
@@ -49,6 +53,7 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
   qualityConfig,
   isSalesforceProject = true,
   isRunning,
+  initialFlows = [],
   onSelectFlowMode,
   onStart,
   onOpenSettings,
@@ -62,10 +67,29 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
   const [skipTests, setSkipTests] = useState(false);
   const [attachedFiles, setAttachedFiles] = useState<AttachedFileItem[]>([]);
   const [dragOver, setDragOver] = useState(false);
+  const [discoveredFlows, setDiscoveredFlows] = useState<FlowMetadataUi[]>(initialFlows);
   const branchTouchedRef = useRef(false);
   const modelTouchedRef = useRef(false);
   const promptRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetchFromHost<{ flows?: FlowMetadataUi[] } | FlowMetadataUi[]>('/api/flows')
+      .then((res) => {
+        if (cancelled || !res) return;
+        const list = Array.isArray(res) ? res : Array.isArray(res.flows) ? res.flows : [];
+        if (list.length > 0) {
+          setDiscoveredFlows(list);
+        }
+      })
+      .catch(() => {
+        // Fail silently with built-in defaults so SSR and offline environments never break
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     if (!branchTouchedRef.current && currentBranch) {
@@ -79,7 +103,24 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
     }
   }, [modelOverride]);
 
-  const cfg = FLOW_MODES[selectedFlowMode] || FLOW_MODES.sdd;
+  const customFlows = discoveredFlows.filter((f) => f && typeof f.id === 'string' && !BUILTIN_FLOW_IDS.has(f.id));
+  const selectedCustomFlow = customFlows.find((f) => f.id === selectedFlowMode);
+  const cfg: FlowModeConfig =
+    FLOW_MODES[selectedFlowMode as FlowMode] ||
+    (selectedCustomFlow
+      ? {
+          id: selectedCustomFlow.id as FlowMode,
+          name: selectedCustomFlow.name,
+          subtitle: selectedCustomFlow.kind || 'Custom Flow',
+          buttonLabel: selectedCustomFlow.uiHints?.launcherTitle || `Start ${selectedCustomFlow.name}`,
+          cardTitle: `${selectedCustomFlow.uiHints?.launcherTitle || selectedCustomFlow.name} — Configuration`,
+          promptLabel: selectedCustomFlow.description || `Describe what you want to run with ${selectedCustomFlow.name}`,
+          promptPlaceholder: selectedCustomFlow.description || 'Describe your task or feature request...',
+          endpointTag: selectedCustomFlow.uiHints?.bannerLabel || selectedCustomFlow.kind || 'Custom Flow',
+          showOrgBranch: true,
+          showSkipTests: true,
+        }
+      : FLOW_MODES.sdd);
   const nonProdOrgs = orgs.filter((o) => {
     const typeLower = (o.type || '').toLowerCase();
     return (
@@ -174,11 +215,18 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
             { name: '2. Scope & Acceptance Criteria', tag: 'Codebase-Aware' },
             { name: '3. Save & Queue Spec', tag: 'Factory Queue' },
           ]
-        : [
-            { name: '1. Rapid Prototype', tag: 'Interactive' },
-            { name: '2. Iterative Build', tag: 'Workspace' },
-            { name: '3. Quick Validate', tag: skipTests ? 'No Tests' : sfEnabled ? 'Apex / Jest' : 'Tests / Lint' },
-          ];
+        : selectedCustomFlow
+          ? [
+              { name: selectedCustomFlow.name, tag: selectedCustomFlow.uiHints?.bannerLabel || selectedCustomFlow.kind || 'Custom' },
+              ...(selectedCustomFlow.supportsWorktrees ? [{ name: 'Git Worktrees', tag: 'Supported' }] : []),
+              ...(selectedCustomFlow.supportsResume ? [{ name: 'Session Resume', tag: 'Supported' }] : []),
+              ...(selectedCustomFlow.supportsSpecToPr ? [{ name: 'Spec-to-PR', tag: 'Supported' }] : []),
+            ]
+          : [
+              { name: '1. Rapid Prototype', tag: 'Interactive' },
+              { name: '2. Iterative Build', tag: 'Workspace' },
+              { name: '3. Quick Validate', tag: skipTests ? 'No Tests' : sfEnabled ? 'Apex / Jest' : 'Tests / Lint' },
+            ];
 
   return (
     <section id="view-launcher" className="view-section active">
@@ -229,6 +277,22 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
                 <Zap size={15} strokeWidth={1.9} aria-hidden="true" />
                 <span>Build on the Go</span>
               </button>
+              {customFlows.map((flow) => (
+                <button
+                  key={flow.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={selectedFlowMode === flow.id}
+                  className={`flow-mode-tab flow-mode-card${selectedFlowMode === flow.id ? ' active' : ''}`}
+                  data-flow-mode={flow.id}
+                  data-flow-kind={flow.kind}
+                  title={flow.description}
+                  onClick={() => onSelectFlowMode(flow.id as FlowMode)}
+                >
+                  <Layers size={15} strokeWidth={1.9} aria-hidden="true" />
+                  <span>{flow.uiHints?.launcherTitle || flow.name}</span>
+                </button>
+              ))}
             </div>
 
         <label htmlFor="featureInput" id="featureInputLabel">
