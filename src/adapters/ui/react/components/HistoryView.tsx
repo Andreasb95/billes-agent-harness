@@ -42,7 +42,7 @@ const HISTORY_META: Record<
   },
 };
 
-export const HistoryView: React.FC<HistoryViewProps> = ({
+const HistoryViewInner: React.FC<HistoryViewProps> = ({
   specs,
   flowFilter,
   activeSpecId,
@@ -240,3 +240,6 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     </section>
   );
 };
+
+export const HistoryView = React.memo(HistoryViewInner);
+HistoryView.displayName = 'HistoryView';

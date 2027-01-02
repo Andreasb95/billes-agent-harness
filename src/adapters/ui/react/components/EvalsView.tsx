@@ -74,7 +74,7 @@ function getScoreTone(score: number): 'good' | 'warn' | 'bad' {
   return 'bad';
 }
 
-export const EvalsView: React.FC<EvalsViewProps> = ({
+const EvalsViewInner: React.FC<EvalsViewProps> = ({
   evalScenarios,
   latestEvalReport,
   isEvalRunning,
@@ -458,3 +458,6 @@ export const EvalsView: React.FC<EvalsViewProps> = ({
     </section>
   );
 };
+
+export const EvalsView = React.memo(EvalsViewInner);
+EvalsView.displayName = 'EvalsView';

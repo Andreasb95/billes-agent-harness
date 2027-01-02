@@ -91,6 +91,8 @@ export interface RunEvalSuiteOptions {
   trials?: number;
   /** Optional directory containing candidate `.agent/skills` overrides to inject into each eval workspace. */
   overlaySkillsDir?: string;
+  /** Optional directory containing candidate `.agent/rules` overrides to inject into each eval workspace. */
+  overlayRulesDir?: string;
   /** Optional directory containing candidate `.agent/roles` overrides to inject into each eval workspace. */
   overlayRolesDir?: string;
   /** Optional custom completion driver (used for deterministic unit tests and offline replay evals). */
@@ -287,6 +289,11 @@ async function runSingleScenarioTrial(
       const targetSkillsDir = path.join(tmpWorkspace, '.agent', 'skills');
       await fs.mkdir(targetSkillsDir, { recursive: true });
       await fs.cp(options.overlaySkillsDir, targetSkillsDir, { recursive: true, force: true }).catch(() => {});
+    }
+    if (options?.overlayRulesDir) {
+      const targetRulesDir = path.join(tmpWorkspace, '.agent', 'rules');
+      await fs.mkdir(targetRulesDir, { recursive: true });
+      await fs.cp(options.overlayRulesDir, targetRulesDir, { recursive: true, force: true }).catch(() => {});
     }
     if (options?.overlayRolesDir) {
       const targetRolesDir = path.join(tmpWorkspace, '.agent', 'roles');
@@ -624,6 +631,7 @@ export interface WhatIfReplayOptions {
   provider?: LlmProviderName;
   modelOverride?: string;
   overlaySkillsDir?: string;
+  overlayRulesDir?: string;
   trials?: number;
   /** When true, replays recorded completions deterministically instead of calling a live LLM. */
   offlineReplay?: boolean;
@@ -655,6 +663,7 @@ export async function runWhatIfEvalReplay(options: WhatIfReplayOptions): Promise
     provider: options.provider,
     modelOverride: options.modelOverride,
     overlaySkillsDir: options.overlaySkillsDir,
+    overlayRulesDir: options.overlayRulesDir,
     trials: options.offlineReplay ? 1 : options.trials,
     onProgress: options.onProgress,
     ...(options.offlineReplay

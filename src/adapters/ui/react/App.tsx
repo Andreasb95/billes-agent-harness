@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -29,6 +29,11 @@ import { RunView } from './components/RunView';
 import { SandboxView } from './components/SandboxView';
 import { Sidebar } from './components/Sidebar';
 import { fetchFromHost, getTransport, sendToHost, subscribeHostEvents } from './transport';
+import {
+  createStreamingDeltaBuffer,
+  RunStreamCoalescer,
+  StreamingDeltaBatch,
+} from './runStreamStore';
 import {
   AppState,
   FLOW_MODES,
@@ -184,7 +189,7 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  const handleApplyUpdate = async () => {
+  const handleApplyUpdate = useCallback(async () => {
     if (getTransport() !== 'http' || isUpdating) {
       return;
     }
@@ -204,7 +209,7 @@ export const App: React.FC = () => {
     } finally {
       setIsUpdating(false);
     }
-  };
+  }, [isUpdating, showToast]);
 
   useEffect(() => {
     document.body.classList.toggle('sidebar-collapsed', state.sidebarCollapsed);
@@ -241,6 +246,45 @@ export const App: React.FC = () => {
     };
   }, []);
 
+  const flushStreamBatch = useCallback((batch: StreamingDeltaBatch) => {
+    if (!batch.markdownChunk && batch.reasoningEntries.length === 0) {
+      return;
+    }
+    setState((prev) => {
+      let nextAgentActivities = prev.agentActivities;
+      if (batch.reasoningEntries.length > 0) {
+        for (const entry of batch.reasoningEntries) {
+          nextAgentActivities = upsertAgentActivity(nextAgentActivities, {
+            id: entry.id,
+            timestamp: entry.timestamp,
+            role: entry.role,
+            packageId: entry.packageId,
+            kind: 'reasoning',
+            status: entry.status,
+            title: entry.status === 'running' ? 'Thinking...' : 'Reasoning',
+            detail: entry.text,
+          });
+        }
+      }
+      return {
+        ...prev,
+        rawFeed: batch.markdownChunk ? prev.rawFeed + batch.markdownChunk : prev.rawFeed,
+        agentActivities: nextAgentActivities,
+      };
+    });
+  }, []);
+
+  const streamCoalescerRef = useRef<RunStreamCoalescer | null>(null);
+  if (!streamCoalescerRef.current) {
+    streamCoalescerRef.current = createStreamingDeltaBuffer(flushStreamBatch);
+  }
+
+  useEffect(() => {
+    return () => {
+      streamCoalescerRef.current?.dispose();
+    };
+  }, []);
+
   const handleHostEvent = useCallback((raw: UiEvent | Record<string, unknown>) => {
     const rawType = (raw as { type?: string }).type;
     if (rawType === 'orgs_updated') {
@@ -265,6 +309,29 @@ export const App: React.FC = () => {
       setOrgsLoading(loadingFlag === true);
     }
     const ev = raw as UiEvent;
+    const coalescer = streamCoalescerRef.current;
+
+    if (ev.type === 'markdown') {
+      coalescer?.pushMarkdown(ev.chunk);
+      return;
+    }
+    if (ev.type === 'reasoning_activity') {
+      coalescer?.pushReasoning({
+        id: ev.id,
+        role: ev.role,
+        packageId: ev.packageId,
+        text: ev.text,
+        status: ev.status,
+        timestamp: ev.timestamp,
+      });
+      return;
+    }
+
+    // Flush buffered streaming deltas synchronously before structural events
+    // (snapshot, spec_updated, gate_request, run_finished, run_started, etc.)
+    // so stream ordering is 100% deterministic.
+    coalescer?.flushNow();
+
     setState((prev) => {
       switch (ev.type) {
         case 'context': {
@@ -429,19 +496,6 @@ export const App: React.FC = () => {
           });
           return { ...prev, toolActivities: nextTools, agentActivities: nextActivities };
         }
-        case 'reasoning_activity': {
-          const nextActivities = upsertAgentActivity(prev.agentActivities, {
-            id: ev.id,
-            timestamp: ev.timestamp,
-            role: ev.role,
-            packageId: ev.packageId,
-            kind: 'reasoning',
-            status: ev.status,
-            title: ev.status === 'running' ? 'Thinking...' : 'Reasoning',
-            detail: ev.text,
-          });
-          return { ...prev, agentActivities: nextActivities };
-        }
         case 'model_used': {
           const key = `${ev.role}:${ev.packageId ?? ''}`;
           const nextModels = prev.modelUsages.filter((m) => `${m.role}:${m.packageId ?? ''}` !== key);
@@ -470,8 +524,6 @@ export const App: React.FC = () => {
           nextCw.push(ev.breakdown);
           return { ...prev, contextWindows: nextCw };
         }
-        case 'markdown':
-          return { ...prev, rawFeed: prev.rawFeed + ev.chunk };
         case 'gate_request':
           return {
             ...prev,
@@ -689,7 +741,7 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleViewSpec = async (id: string) => {
+  const handleViewSpec = useCallback(async (id: string) => {
     try {
       if (getTransport() === 'vscode') {
         await sendToHost('loadSpec', { id });
@@ -700,9 +752,9 @@ export const App: React.FC = () => {
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to load spec.', 'error');
     }
-  };
+  }, [handleHostEvent, showToast]);
 
-  const handleDeleteSpec = async (id: string) => {
+  const handleDeleteSpec = useCallback(async (id: string) => {
     try {
       if (getTransport() === 'vscode') {
         await sendToHost('deleteSpec', { id });
@@ -720,9 +772,9 @@ export const App: React.FC = () => {
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to delete spec.', 'error');
     }
-  };
+  }, [showToast]);
 
-  const handleSaveConfig = async (config: HarnessConfig, modelOverride?: string) => {
+  const handleSaveConfig = useCallback(async (config: HarnessConfig, modelOverride?: string) => {
     try {
       if (getTransport() === 'vscode') {
         await sendToHost('saveConfig', { config, modelOverride });
@@ -742,9 +794,9 @@ export const App: React.FC = () => {
       showToast(err instanceof Error ? err.message : 'Failed to save settings.', 'error');
       throw err;
     }
-  };
+  }, [showToast]);
 
-  const handleUpdateImprovement = async (
+  const handleUpdateImprovement = useCallback(async (
     id: string,
     status: 'new' | 'accepted' | 'rejected' | 'implemented',
     rejectionNote?: string
@@ -766,7 +818,7 @@ export const App: React.FC = () => {
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to update proposal.', 'error');
     }
-  };
+  }, [showToast]);
 
   const runActionSafe = useCallback(
     (action: string, payload: Record<string, unknown>) => {
@@ -777,10 +829,103 @@ export const App: React.FC = () => {
     [showToast]
   );
 
-  const newImpCount = state.improvements.filter((p) => p.status === 'new').length;
-  const sddCount = state.specs.filter((s) => (s.flowMode || 'sdd') === 'sdd').length;
-  const designCount = state.specs.filter((s) => s.flowMode === 'system-design').length;
-  const prototypeCount = state.specs.filter((s) => s.flowMode === 'build-on-the-go').length;
+  const handleRefreshOrgs = useCallback(() => {
+    void handleRefreshContext(true);
+  }, [handleRefreshContext]);
+
+  const handleSelectFlowMode = useCallback((mode: FlowMode) => {
+    setState((p) => ({ ...p, selectedFlowMode: mode }));
+  }, []);
+
+  const handleStartFlow = useCallback(
+    (params: Parameters<React.ComponentProps<typeof LauncherView>['onStart']>[0]) => {
+      runActionSafe('start', params as unknown as Record<string, unknown>);
+    },
+    [runActionSafe]
+  );
+
+  const handleNewSpecFromHistory = useCallback(() => {
+    const targetMode: FlowMode =
+      state.activeNav === 'history-design'
+        ? 'system-design'
+        : state.activeNav === 'history-prototype'
+          ? 'build-on-the-go'
+          : 'sdd';
+    setState((p) => ({ ...p, selectedFlowMode: targetMode }));
+    navigateTo('launcher');
+  }, [state.activeNav, navigateTo]);
+
+  const handleResumeSpec = useCallback(
+    (id: string) => {
+      runActionSafe('start', { resumeSpecId: id });
+    },
+    [runActionSafe]
+  );
+
+  const handleSelectRunTab = useCallback((tab: RunTabKey) => {
+    setState((p) => ({ ...p, activeRunTab: tab }));
+  }, []);
+
+  const handleChatReply = useCallback(
+    (gateId: string, feedback: string) => {
+      runActionSafe('gate', { gateId, value: { action: 'revise', feedback } });
+    },
+    [runActionSafe]
+  );
+
+  const handleChatApprove = useCallback(
+    (gateId: string) => {
+      runActionSafe('gate', { gateId, value: { action: 'approve' } });
+    },
+    [runActionSafe]
+  );
+
+  const handleChatCancel = useCallback(
+    (gateId: string) => {
+      runActionSafe('gate', { gateId, value: { action: 'cancel' } });
+    },
+    [runActionSafe]
+  );
+
+  const handleStopRun = useCallback(() => {
+    runActionSafe('cancel', {});
+  }, [runActionSafe]);
+
+  const handleRunEval = useCallback(
+    (scenarioIds: string[]) => {
+      runActionSafe('run_eval', { scenarioIds });
+    },
+    [runActionSafe]
+  );
+
+  const handleCloseSettings = useCallback(() => {
+    setState((p) => ({ ...p, settingsOpen: false }));
+  }, []);
+
+  const handleMinimizeGate = useCallback(() => {
+    setState((p) => ({ ...p, gateMinimized: true }));
+  }, []);
+
+  const handleResolveGate = useCallback((gateId: string, value: unknown) => {
+    void sendToHost('gate', { gateId, value });
+  }, []);
+
+  const newImpCount = useMemo(
+    () => state.improvements.filter((p) => p.status === 'new').length,
+    [state.improvements]
+  );
+  const { sddCount, designCount, prototypeCount } = useMemo(() => {
+    let sdd = 0;
+    let design = 0;
+    let prototype = 0;
+    for (const s of state.specs) {
+      const mode = s.flowMode || 'sdd';
+      if (mode === 'system-design') design += 1;
+      else if (mode === 'build-on-the-go') prototype += 1;
+      else if (mode === 'sdd') sdd += 1;
+    }
+    return { sddCount: sdd, designCount: design, prototypeCount: prototype };
+  }, [state.specs]);
 
   const pageTitle =
     state.activeNav === 'launcher'
@@ -992,7 +1137,7 @@ export const App: React.FC = () => {
                 selectedFlowMode={state.selectedFlowMode}
                 orgs={state.orgs}
                 orgsLoading={orgsLoading}
-                onRefreshOrgs={() => void handleRefreshContext(true)}
+                onRefreshOrgs={handleRefreshOrgs}
                 branches={state.branches}
                 currentBranch={state.currentBranch}
                 availableModels={state.availableModels}
@@ -1002,8 +1147,8 @@ export const App: React.FC = () => {
                 qualityConfig={state.qualityConfig}
                 isSalesforceProject={state.isSalesforceProject}
                 isRunning={state.isRunning}
-                onSelectFlowMode={(mode) => setState((p) => ({ ...p, selectedFlowMode: mode }))}
-                onStart={(params) => runActionSafe('start', params as unknown as Record<string, unknown>)}
+                onSelectFlowMode={handleSelectFlowMode}
+                onStart={handleStartFlow}
                 onOpenSettings={handleOpenSettings}
                 onToast={showToast}
               />
@@ -1035,19 +1180,10 @@ export const App: React.FC = () => {
                 }
                 activeSpecId={state.activeSpecId}
                 isRunning={state.isRunning}
-                onNewSpec={() => {
-                  const targetMode =
-                    state.activeNav === 'history-design'
-                      ? 'system-design'
-                      : state.activeNav === 'history-prototype'
-                        ? 'build-on-the-go'
-                        : 'sdd';
-                  setState((p) => ({ ...p, selectedFlowMode: targetMode }));
-                  navigateTo('launcher');
-                }}
-                onViewSpec={(id) => void handleViewSpec(id)}
-                onResumeSpec={(id) => runActionSafe('start', { resumeSpecId: id })}
-                onDeleteSpec={(id) => void handleDeleteSpec(id)}
+                onNewSpec={handleNewSpecFromHistory}
+                onViewSpec={handleViewSpec}
+                onResumeSpec={handleResumeSpec}
+                onDeleteSpec={handleDeleteSpec}
               />
             )}
 
@@ -1069,12 +1205,12 @@ export const App: React.FC = () => {
                 modelUsages={state.modelUsages}
                 contextWindows={state.contextWindows}
                 activeGate={state.activeGate}
-                onSelectTab={(tab) => setState((p) => ({ ...p, activeRunTab: tab }))}
-                onChatReply={(gateId, feedback) => runActionSafe('gate', { gateId, value: { action: 'revise', feedback } })}
-                onChatApprove={(gateId) => runActionSafe('gate', { gateId, value: { action: 'approve' } })}
-                onChatCancel={(gateId) => runActionSafe('gate', { gateId, value: { action: 'cancel' } })}
-                onStopRun={() => runActionSafe('cancel', {})}
-                onResumeSpec={(id) => runActionSafe('start', { resumeSpecId: id })}
+                onSelectTab={handleSelectRunTab}
+                onChatReply={handleChatReply}
+                onChatApprove={handleChatApprove}
+                onChatCancel={handleChatCancel}
+                onStopRun={handleStopRun}
+                onResumeSpec={handleResumeSpec}
                 onNavigate={navigateTo}
                 onToast={showToast}
               />
@@ -1179,7 +1315,7 @@ export const App: React.FC = () => {
                   });
                 }}
                 onUpdateStatus={handleUpdateImprovement}
-                onViewSpec={(id) => void handleViewSpec(id)}
+                onViewSpec={handleViewSpec}
                 onToast={showToast}
               />
             )}
@@ -1191,19 +1327,19 @@ export const App: React.FC = () => {
                 isEvalRunning={state.isEvalRunning}
                 isRunning={state.isRunning}
                 evalProgressMsg={state.evalProgressMsg}
-                onRunEval={(scenarioIds) => runActionSafe('run_eval', { scenarioIds })}
+                onRunEval={handleRunEval}
               />
             )}
 
             {state.activeNav === 'routing' && (
               <ModelRoutingSettingsPage
-                onNotify={(msg, variant) => showToast(msg, variant)}
+                onNotify={showToast}
               />
             )}
 
             {state.activeNav === 'mcp' && (
               <McpServersView
-                onNotify={(msg, variant) => showToast(msg, variant)}
+                onNotify={showToast}
               />
             )}
           </main>
@@ -1214,8 +1350,8 @@ export const App: React.FC = () => {
         gate={state.activeGate}
         activeSpec={state.activeSpec}
         minimized={state.gateMinimized}
-        onMinimize={() => setState((p) => ({ ...p, gateMinimized: true }))}
-        onResolve={(gateId, value) => void sendToHost('gate', { gateId, value })}
+        onMinimize={handleMinimizeGate}
+        onResolve={handleResolveGate}
       />
 
       <SettingsModal
@@ -1225,7 +1361,7 @@ export const App: React.FC = () => {
         availableProviders={state.availableProviders}
         availableModels={state.availableModels}
         onePasswordStatus={state.onePasswordStatus}
-        onClose={() => setState((p) => ({ ...p, settingsOpen: false }))}
+        onClose={handleCloseSettings}
         onSaveConfig={handleSaveConfig}
         onRefreshModels={refreshLiveModels}
       />
@@ -1249,7 +1385,7 @@ export const App: React.FC = () => {
         onToggleTheme={toggleTheme}
         onToggleSidebar={toggleSidebarCollapse}
         onToggleAiChat={toggleAiChat}
-        onViewSpec={(id) => void handleViewSpec(id)}
+        onViewSpec={handleViewSpec}
       />
     </>
   );

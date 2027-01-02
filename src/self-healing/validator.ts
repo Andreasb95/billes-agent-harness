@@ -1,7 +1,7 @@
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { DEFAULT_SELF_HEALING_CONFIG } from '../config/schemas/qualityConfig';
+import { DEFAULT_SELF_HEALING_CONFIG, type LlmProviderName } from '../config/schemas/qualityConfig';
 import { type EvalSuiteReport, runWhatIfEvalReplay } from '../evals/evalRunner';
 import { createGitWorktree, removeGitWorktree } from '../tools/gitTools';
 import { execGit } from '../utils/processRunner';
@@ -129,14 +129,31 @@ export function summarizeEvalReport(report: EvalSuiteReport): EvalReplaySummary 
 }
 
 export interface ValidateWorktreeDeps {
-  runOfflineEval?: (opts: { recordingPath: string; overlaySkillsDir?: string; worktreePath?: string }) => Promise<EvalReplaySummary>;
+  runOfflineEval?: (opts: {
+    recordingPath: string;
+    overlaySkillsDir?: string;
+    overlayRulesDir?: string;
+    worktreePath?: string;
+  }) => Promise<EvalReplaySummary>;
   createWorktree?: (repoRoot: string, worktreePath: string) => Promise<void>;
   applyPatch?: (worktreePath: string, unifiedDiff: string) => Promise<void>;
   removeWorktree?: (repoRoot: string, worktreePath: string) => Promise<void>;
 }
 
+export interface ValidateProposalOptions extends ValidateWorktreeDeps {
+  /**
+   * When true, replays recorded completions deterministically without calling a live LLM.
+   * Defaults to `false` so candidate `.agent/skills` / `.agent/rules` overlays actually
+   * influence model outputs during what-if validation; set `true` only for deterministic
+   * dry/offline replay.
+   */
+  offlineReplay?: boolean;
+  provider?: LlmProviderName;
+  modelOverride?: string;
+}
+
 /**
- * Validates a `HealingProposal` in a temporary detached Git worktree using offline eval replay.
+ * Validates a `HealingProposal` in a temporary detached Git worktree using eval replay.
  * Approves ONLY if `regressions.length === 0` AND `candidate.passed > baseline.passed`.
  * Always removes the temporary worktree in a `finally` block.
  */
@@ -145,18 +162,22 @@ export async function validateProposalInWorktree(
   recordingPath: string,
   proposal: HealingProposal,
   config: SelfHealingConfig = { ...DEFAULT_SELF_HEALING_CONFIG },
-  deps?: ValidateWorktreeDeps
+  deps?: ValidateProposalOptions
 ): Promise<ValidationVerdict> {
   assertPathAllowed(proposal.targetFile, config);
   assertDiffPathsAllowed(proposal.unifiedDiff, config);
 
+  const offlineReplay = deps?.offlineReplay ?? false;
   const runOfflineEval =
     deps?.runOfflineEval ??
     (async (opts) => {
       const res = await runWhatIfEvalReplay({
         recordingPath: opts.recordingPath,
-        offlineReplay: true,
+        offlineReplay,
+        provider: deps?.provider,
+        modelOverride: deps?.modelOverride,
         overlaySkillsDir: opts.overlaySkillsDir,
+        overlayRulesDir: opts.overlayRulesDir,
       });
       return summarizeEvalReport(res.report);
     });
@@ -201,10 +222,17 @@ export async function validateProposalInWorktree(
       .then((s) => s.isDirectory())
       .catch(() => false);
 
+    const worktreeRulesDir = path.join(worktreePath, '.agent', 'rules');
+    const hasRulesDir = await fs
+      .stat(worktreeRulesDir)
+      .then((s) => s.isDirectory())
+      .catch(() => false);
+
     const candidate = await runOfflineEval({
       recordingPath,
       worktreePath,
       ...(hasSkillsDir ? { overlaySkillsDir: worktreeSkillsDir } : {}),
+      ...(hasRulesDir ? { overlayRulesDir: worktreeRulesDir } : {}),
     });
 
     const baselineMap = new Map(baseline.scenarioResults.map((s) => [s.scenarioId, s.passed]));

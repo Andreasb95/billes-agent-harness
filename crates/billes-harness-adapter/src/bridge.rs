@@ -2,10 +2,10 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -32,9 +32,14 @@ pub enum BridgeError {
     StdinClosed,
     #[error("bridge request timed out waiting for response")]
     Timeout,
+    #[error("bridge process disconnected before responding")]
+    Disconnected,
     #[error("bridge returned error: {0}")]
     Remote(String),
 }
+
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 #[derive(Debug, Clone)]
 pub struct BridgeConfig {
@@ -86,6 +91,7 @@ pub struct HarnessBridge {
     stdin: Mutex<Option<ChildStdin>>,
     events_rx: Mutex<Option<mpsc::Receiver<BridgeEvent>>>,
     pending: PendingWaiters,
+    disconnected: Arc<AtomicBool>,
     next_id: AtomicU64,
     _reader_thread: JoinHandle<()>,
 }
@@ -118,31 +124,12 @@ impl HarnessBridge {
         let (tx, rx) = mpsc::channel::<BridgeEvent>();
         let pending: PendingWaiters = Arc::new(Mutex::new(HashMap::new()));
         let pending_clone = Arc::clone(&pending);
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let disconnected_clone = Arc::clone(&disconnected);
 
         let reader_thread = thread::spawn(move || {
             let reader = BufReader::new(stdout);
-            for line in reader.lines() {
-                let Ok(line) = line else { break };
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let Ok(event) = serde_json::from_str::<BridgeEvent>(trimmed) else {
-                    continue;
-                };
-
-                if let Some(req_id) = extract_request_id(&event) {
-                    if let Ok(mut map) = pending_clone.lock() {
-                        if let Some(waiter) = map.remove(req_id) {
-                            let _ = waiter.send(event.clone());
-                        }
-                    }
-                }
-
-                if tx.send(event).is_err() {
-                    break;
-                }
-            }
+            run_reader_loop(reader, &pending_clone, &disconnected_clone, &tx);
         });
 
         Ok(Self {
@@ -150,6 +137,7 @@ impl HarnessBridge {
             stdin: Mutex::new(stdin),
             events_rx: Mutex::new(Some(rx)),
             pending,
+            disconnected,
             next_id: AtomicU64::new(1),
             _reader_thread: reader_thread,
         })
@@ -233,28 +221,46 @@ impl HarnessBridge {
         })
     }
 
+    fn register_pending(
+        &self,
+        request_id: &str,
+    ) -> Result<mpsc::Receiver<BridgeEvent>, BridgeError> {
+        let mut map = self.pending.lock().map_err(|_| BridgeError::Disconnected)?;
+        if self.disconnected.load(Ordering::Acquire) {
+            return Err(BridgeError::Disconnected);
+        }
+        let (tx, rx) = mpsc::channel();
+        map.insert(request_id.to_string(), tx);
+        Ok(rx)
+    }
+
+    fn wait_for_pending(
+        &self,
+        request_id: &str,
+        rx: mpsc::Receiver<BridgeEvent>,
+        timeout: Duration,
+    ) -> Result<BridgeEvent, BridgeError> {
+        wait_for_pending_response(&self.pending, request_id, rx, timeout)
+    }
+
     /// Sends a synchronous-style `ping` command and waits for `Pong { timestamp }`.
     pub fn ping(&self, timeout: Duration) -> Result<String, BridgeError> {
         let request_id = self.next_request_id();
-        let (tx, rx) = mpsc::channel();
-        if let Ok(mut map) = self.pending.lock() {
-            map.insert(request_id.clone(), tx);
+        let rx = self.register_pending(&request_id)?;
+
+        if let Err(err) = self.send_command(&BridgeCommand::Ping {
+            request_id: Some(request_id.clone()),
+        }) {
+            if let Ok(mut map) = self.pending.lock() {
+                map.remove(&request_id);
+            }
+            return Err(err);
         }
 
-        self.send_command(&BridgeCommand::Ping {
-            request_id: Some(request_id.clone()),
-        })?;
-
-        match rx.recv_timeout(timeout) {
-            Ok(BridgeEvent::Pong { timestamp, .. }) => Ok(timestamp),
-            Ok(BridgeEvent::BridgeError { message, .. }) => Err(BridgeError::Remote(message)),
-            Ok(_) => Err(BridgeError::Remote("Unexpected pong event".to_string())),
-            Err(_) => {
-                if let Ok(mut map) = self.pending.lock() {
-                    map.remove(&request_id);
-                }
-                Err(BridgeError::Timeout)
-            }
+        match self.wait_for_pending(&request_id, rx, timeout)? {
+            BridgeEvent::Pong { timestamp, .. } => Ok(timestamp),
+            BridgeEvent::BridgeError { message, .. } => Err(BridgeError::Remote(message)),
+            _ => Err(BridgeError::Remote("Unexpected pong event".to_string())),
         }
     }
 
@@ -267,28 +273,24 @@ impl HarnessBridge {
         timeout: Duration,
     ) -> Result<(u16, Value), BridgeError> {
         let request_id = self.next_request_id();
-        let (tx, rx) = mpsc::channel();
-        if let Ok(mut map) = self.pending.lock() {
-            map.insert(request_id.clone(), tx);
-        }
+        let rx = self.register_pending(&request_id)?;
 
-        self.send_command(&BridgeCommand::ApiRequest {
+        if let Err(err) = self.send_command(&BridgeCommand::ApiRequest {
             request_id: request_id.clone(),
             method: method.to_string(),
             endpoint: endpoint.to_string(),
             body,
-        })?;
-
-        match rx.recv_timeout(timeout) {
-            Ok(BridgeEvent::ApiResponse { status, body, .. }) => Ok((status, body)),
-            Ok(BridgeEvent::BridgeError { message, .. }) => Err(BridgeError::Remote(message)),
-            Ok(_) => Err(BridgeError::Remote("Unexpected response event".to_string())),
-            Err(_) => {
-                if let Ok(mut map) = self.pending.lock() {
-                    map.remove(&request_id);
-                }
-                Err(BridgeError::Timeout)
+        }) {
+            if let Ok(mut map) = self.pending.lock() {
+                map.remove(&request_id);
             }
+            return Err(err);
+        }
+
+        match self.wait_for_pending(&request_id, rx, timeout)? {
+            BridgeEvent::ApiResponse { status, body, .. } => Ok((status, body)),
+            BridgeEvent::BridgeError { message, .. } => Err(BridgeError::Remote(message)),
+            _ => Err(BridgeError::Remote("Unexpected response event".to_string())),
         }
     }
 
@@ -1056,7 +1058,7 @@ impl HarnessBridge {
             *stdin_guard = None;
         }
         if let Ok(mut child) = self.child.lock() {
-            let _ = child.wait();
+            wait_with_timeout_or_kill(&mut child, SHUTDOWN_TIMEOUT);
         }
         Ok(())
     }
@@ -1065,6 +1067,95 @@ impl HarnessBridge {
 impl Drop for HarnessBridge {
     fn drop(&mut self) {
         let _ = self.shutdown();
+    }
+}
+
+fn run_reader_loop<R: BufRead>(
+    reader: R,
+    pending: &PendingWaiters,
+    disconnected: &AtomicBool,
+    events_tx: &mpsc::Sender<BridgeEvent>,
+) {
+    for line in reader.lines() {
+        let Ok(line) = line else { break };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(event) = serde_json::from_str::<BridgeEvent>(trimmed) else {
+            continue;
+        };
+
+        if let Some(req_id) = extract_request_id(&event) {
+            if let Ok(mut map) = pending.lock() {
+                if let Some(waiter) = map.remove(req_id) {
+                    let _ = waiter.send(event.clone());
+                }
+            }
+        }
+
+        if events_tx.send(event).is_err() {
+            break;
+        }
+    }
+
+    let drained: Vec<_> = pending
+        .lock()
+        .map(|mut map| {
+            disconnected.store(true, Ordering::Release);
+            map.drain().collect()
+        })
+        .unwrap_or_else(|_| {
+            disconnected.store(true, Ordering::Release);
+            Vec::new()
+        });
+    drop(drained);
+}
+
+fn wait_for_pending_response(
+    pending: &PendingWaiters,
+    request_id: &str,
+    rx: mpsc::Receiver<BridgeEvent>,
+    timeout: Duration,
+) -> Result<BridgeEvent, BridgeError> {
+    match rx.recv_timeout(timeout) {
+        Ok(event) => Ok(event),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            if let Ok(mut map) = pending.lock() {
+                map.remove(request_id);
+            }
+            Err(BridgeError::Timeout)
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            if let Ok(mut map) = pending.lock() {
+                map.remove(request_id);
+            }
+            Err(BridgeError::Disconnected)
+        }
+    }
+}
+
+fn wait_with_timeout_or_kill(child: &mut Child, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                thread::sleep(SHUTDOWN_POLL_INTERVAL.min(remaining));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+        }
     }
 }
 
@@ -1089,4 +1180,118 @@ fn encode_query_component(raw: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn pending_requests_fail_fast_on_reader_eof() {
+        let pending: PendingWaiters = Arc::new(Mutex::new(HashMap::new()));
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let (events_tx, _events_rx) = mpsc::channel();
+
+        let request_id = "rust-eof-1";
+        let (waiter_tx, waiter_rx) = mpsc::channel();
+        pending
+            .lock()
+            .expect("pending mutex should not be poisoned")
+            .insert(request_id.to_string(), waiter_tx);
+
+        let pending_reader = Arc::clone(&pending);
+        let disconnected_reader = Arc::clone(&disconnected);
+        let reader_handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            let eof_reader = Cursor::new(Vec::<u8>::new());
+            run_reader_loop(
+                eof_reader,
+                &pending_reader,
+                &disconnected_reader,
+                &events_tx,
+            );
+        });
+
+        let started = Instant::now();
+        let result =
+            wait_for_pending_response(&pending, request_id, waiter_rx, Duration::from_secs(5));
+        let elapsed = started.elapsed();
+
+        reader_handle.join().expect("reader thread should finish");
+
+        assert!(
+            matches!(result, Err(BridgeError::Disconnected)),
+            "expected Disconnected error on EOF, got: {result:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "pending request should fail fast on EOF, took {elapsed:?}"
+        );
+        assert!(
+            disconnected.load(Ordering::Acquire),
+            "disconnected flag should be set after reader exits"
+        );
+        assert!(
+            pending
+                .lock()
+                .expect("pending mutex should not be poisoned")
+                .is_empty(),
+            "pending map should be drained after reader exits"
+        );
+    }
+
+    #[test]
+    fn wait_with_timeout_or_kill_reaps_hung_child_promptly() {
+        let mut child = Command::new("node")
+            .arg("-e")
+            .arg("setTimeout(() => {}, 10000)")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("node should spawn for hung child test");
+
+        let started = Instant::now();
+        wait_with_timeout_or_kill(&mut child, Duration::from_millis(100));
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(2500),
+            "hung child should be killed and reaped promptly, took {elapsed:?}"
+        );
+        assert!(
+            child
+                .try_wait()
+                .expect("try_wait after reap should succeed")
+                .is_some(),
+            "child process should be exited and reaped"
+        );
+    }
+
+    #[test]
+    fn wait_with_timeout_or_kill_returns_immediately_for_exiting_child() {
+        let mut child = Command::new("node")
+            .arg("-e")
+            .arg("process.exit(0)")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("node should spawn for clean exit test");
+
+        let started = Instant::now();
+        wait_with_timeout_or_kill(&mut child, Duration::from_secs(2));
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "cleanly exiting child should not wait full timeout, took {elapsed:?}"
+        );
+        let status = child
+            .try_wait()
+            .expect("try_wait after clean exit should succeed")
+            .expect("child process should have exited");
+        assert!(status.success(), "child should have exited cleanly");
+    }
 }

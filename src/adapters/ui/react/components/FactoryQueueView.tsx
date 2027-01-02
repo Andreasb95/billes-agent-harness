@@ -193,7 +193,7 @@ const EVENT_TAG_COLORS: Record<Extract<LogSegment, { kind: 'event' }>['tag'], st
   error: 'var(--status-danger, #ef4444)',
 };
 
-export const FactoryQueueView: React.FC<FactoryQueueViewProps> = ({
+const FactoryQueueViewInner: React.FC<FactoryQueueViewProps> = ({
   orgs,
   branches = [],
   currentBranch,
@@ -1525,3 +1525,6 @@ export const FactoryQueueView: React.FC<FactoryQueueViewProps> = ({
     </div>
   );
 };
+
+export const FactoryQueueView = React.memo(FactoryQueueViewInner);
+FactoryQueueView.displayName = 'FactoryQueueView';

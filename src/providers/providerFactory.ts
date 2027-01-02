@@ -45,24 +45,49 @@ const CONTEXT_WINDOWS_BY_MODEL: Record<string, number> = {
   'claude-opus-4-5': 200_000,
   'gpt-4.1': 1_000_000,
   'gpt-4.1-mini': 1_000_000,
+  'gpt-4.1-nano': 1_000_000,
   'gpt-4o': 128_000,
   'gpt-4o-mini': 128_000,
   'o4-mini': 200_000,
   o3: 200_000,
+  o1: 200_000,
   'gemini-2.5-pro': 1_000_000,
   'gemini-2.5-flash': 1_000_000,
   'gemini-2.5-flash-lite': 1_000_000,
 };
 
+const CONTEXT_WINDOW_PATTERNS: Array<{ pattern: RegExp; tokens: number }> = [
+  { pattern: /^gpt-4\.1(?:$|-)/, tokens: 1_000_000 },
+  { pattern: /^gpt-5(?:$|[.-])/, tokens: 400_000 },
+  { pattern: /^(?:o1|o3|o4-mini)(?:$|-)/, tokens: 200_000 },
+  { pattern: /^claude-(?:sonnet-4|opus-4|haiku-4|3[.-]7|3[.-]5)/, tokens: 200_000 },
+  { pattern: /^gemini-(?:2\.0|2\.5|3)(?:$|[.-])/, tokens: 1_000_000 },
+];
+
 const DEFAULT_CONTEXT_WINDOW_TOKENS = 128_000;
 
 /**
  * Returns the known context window size (in tokens) for a model ID,
+ * supporting exact lookups plus normalized prefix/pattern matching,
  * falling back to 128k tokens for unrecognized models.
  */
 export function getModelContextWindow(modelId?: string): number {
   if (!modelId) return DEFAULT_CONTEXT_WINDOW_TOKENS;
-  return CONTEXT_WINDOWS_BY_MODEL[modelId] ?? DEFAULT_CONTEXT_WINDOW_TOKENS;
+  const trimmed = modelId.trim();
+  if (!trimmed) return DEFAULT_CONTEXT_WINDOW_TOKENS;
+  if (CONTEXT_WINDOWS_BY_MODEL[trimmed] !== undefined) {
+    return CONTEXT_WINDOWS_BY_MODEL[trimmed];
+  }
+  const normalized = trimmed.toLowerCase();
+  if (CONTEXT_WINDOWS_BY_MODEL[normalized] !== undefined) {
+    return CONTEXT_WINDOWS_BY_MODEL[normalized];
+  }
+  for (const entry of CONTEXT_WINDOW_PATTERNS) {
+    if (entry.pattern.test(normalized)) {
+      return entry.tokens;
+    }
+  }
+  return DEFAULT_CONTEXT_WINDOW_TOKENS;
 }
 
 function inferTierFromModelId(id: string, hint?: 'fast' | 'standard' | 'reasoning'): 'fast' | 'balanced' | 'reasoning' {
@@ -135,7 +160,7 @@ export async function fetchAllAvailableModelsWithMetadata(
               contextWindow:
                 typeof rawCtx === 'number' && rawCtx > 0
                   ? rawCtx
-                  : CONTEXT_WINDOWS_BY_MODEL[m.id] ?? 128_000,
+                  : getModelContextWindow(m.id),
               ...(typeof billingMultiplier === 'number' ? { billingMultiplier } : {}),
             });
           }
@@ -159,7 +184,7 @@ export async function fetchAllAvailableModelsWithMetadata(
         label: opt.label,
         provider,
         tier: inferTierFromModelId(opt.id, opt.tierHint),
-        contextWindow: CONTEXT_WINDOWS_BY_MODEL[opt.id] ?? 128_000,
+        contextWindow: getModelContextWindow(opt.id),
         ...(typeof billingMultiplier === 'number' ? { billingMultiplier } : {}),
       });
     }
@@ -178,7 +203,7 @@ export async function fetchAllAvailableModelsWithMetadata(
             id,
             tierKey === 'fast' || tierKey === 'reasoning' || tierKey === 'standard' ? tierKey : undefined
           ),
-          contextWindow: CONTEXT_WINDOWS_BY_MODEL[id] ?? 128_000,
+          contextWindow: getModelContextWindow(id),
         });
       }
     }
@@ -210,7 +235,7 @@ export function listAllAvailableModelsWithMetadata(
         label: opt.label,
         provider,
         tier,
-        contextWindow: CONTEXT_WINDOWS_BY_MODEL[opt.id] ?? 128_000,
+        contextWindow: getModelContextWindow(opt.id),
         ...(typeof billingMultiplier === 'number' ? { billingMultiplier } : {}),
       });
     }
@@ -227,7 +252,7 @@ export function listAllAvailableModelsWithMetadata(
           label: `${id} (Custom)`,
           provider: 'copilot',
           tier,
-          contextWindow: CONTEXT_WINDOWS_BY_MODEL[id] ?? 128_000,
+          contextWindow: getModelContextWindow(id),
         });
       }
     }

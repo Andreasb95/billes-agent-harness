@@ -34,6 +34,10 @@ export interface DeliverHealingProposalPrResult {
   message: string;
 }
 
+export function normalizeUnifiedDiffTrailingNewline(unifiedDiff: string): string {
+  return unifiedDiff.endsWith('\n') ? unifiedDiff : `${unifiedDiff}\n`;
+}
+
 /**
  * Delivers an approved self-healing proposal as a separate Pull Request
  * from an isolated temporary Git worktree, never touching the active workspace branch.
@@ -66,7 +70,7 @@ export async function deliverHealingProposalPr(
       featureBranch: branchName,
     });
 
-    await fs.writeFile(patchFile, proposal.unifiedDiff, 'utf-8');
+    await fs.writeFile(patchFile, normalizeUnifiedDiffTrailingNewline(proposal.unifiedDiff), 'utf-8');
     const checkRes = await execGit(['apply', '--check', patchFile], worktreeDir);
     if (checkRes.exitCode !== 0) {
       return {

@@ -94,12 +94,13 @@ export async function generateProposal(
     })
   );
 
-  const completionFn =
-    options.completionFn ??
-    createUnifiedLlmProvider({
-      provider: harnessCfg?.provider ?? 'copilot',
-      modelOverride: options.modelOverride ?? harnessCfg?.models?.reasoning ?? harnessCfg?.models?.standard,
-    });
+  const ownedProvider = options.completionFn
+    ? undefined
+    : createUnifiedLlmProvider({
+        provider: harnessCfg?.provider ?? 'copilot',
+        modelOverride: options.modelOverride ?? harnessCfg?.models?.reasoning ?? harnessCfg?.models?.standard,
+      });
+  const completionFn = options.completionFn ?? ownedProvider!;
 
   const messages: ChatMessage[] = [
     {
@@ -135,7 +136,14 @@ export async function generateProposal(
     },
   };
 
-  const raw = await completionFn(messages, [], 'reasoning', meta);
+  let raw: string;
+  try {
+    raw = await completionFn(messages, [], 'reasoning', meta);
+  } finally {
+    if (ownedProvider) {
+      await ownedProvider.dispose?.().catch(() => {});
+    }
+  }
   const parsedJson = JSON.parse(extractJsonString(raw));
   const validated = ProposalOutputSchema.parse(parsedJson);
 

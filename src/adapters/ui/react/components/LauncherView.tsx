@@ -43,7 +43,7 @@ const PROVIDER_DISPLAY: Record<string, string> = {
   gemini: 'Gemini',
 };
 
-export const LauncherView: React.FC<LauncherViewProps> = ({
+const LauncherViewInner: React.FC<LauncherViewProps> = ({
   selectedFlowMode,
   orgs,
   orgsLoading = false,
@@ -662,3 +662,6 @@ export const LauncherView: React.FC<LauncherViewProps> = ({
     </section>
   );
 };
+
+export const LauncherView = React.memo(LauncherViewInner);
+LauncherView.displayName = 'LauncherView';

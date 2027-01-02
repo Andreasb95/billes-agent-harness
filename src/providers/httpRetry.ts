@@ -52,7 +52,7 @@ export interface LoopParams {
 
 export const MAX_PROMPT_TOKENS_BY_PROVIDER: Record<DirectApiProviderKind, number> = {
   anthropic: 200_000,
-  openai: 128_000,
+  openai: 1_000_000,
   gemini: 1_000_000,
 };
 
