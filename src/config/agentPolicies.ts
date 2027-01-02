@@ -1,3 +1,5 @@
+import type { HarnessConfig } from './schemas/qualityConfig';
+
 export type SddRole =
   | 'business-developer'
   | 'architect'
@@ -19,6 +21,23 @@ export type SfCliOperation =
   | 'apex_run'
   | 'list_metadata'
   | 'sobject_list';
+
+export const VALID_SF_CLI_OPERATIONS: readonly SfCliOperation[] = [
+  'retrieve',
+  'soql_query',
+  'describe_sobject',
+  'validate',
+  'validate_with_tests',
+  'run_apex_tests',
+  'run_agent_tests',
+  'org_limits',
+  'apex_logs',
+  'apex_run',
+  'list_metadata',
+  'sobject_list',
+] as const;
+
+const VALID_SF_CLI_OPERATION_SET: ReadonlySet<string> = new Set(VALID_SF_CLI_OPERATIONS);
 
 export type ModelTier = 'fast' | 'standard' | 'reasoning';
 
@@ -270,6 +289,77 @@ export const BUILD_ON_THE_GO_POLICY: RolePolicy = {
 
 export function isToolAllowed(toolName: string, patterns: string[]): boolean {
   return patterns.some((p) => (p.endsWith('*') ? toolName.startsWith(p.slice(0, -1)) : toolName === p));
+}
+
+export interface ResolvedRolePolicy extends RolePolicy {
+  extraInstructions?: string;
+  appliedFlowId?: string;
+}
+
+export function resolveRolePolicy(
+  role: SddRole,
+  config?: Pick<HarnessConfig, 'flows'>,
+  flowId?: string,
+  baseOverride?: RolePolicy
+): ResolvedRolePolicy {
+  const base = baseOverride ?? ROLE_POLICIES[role];
+  const resolved: ResolvedRolePolicy = {
+    requiredSkills: [...base.requiredSkills],
+    allowedOptionalSkills: [...base.allowedOptionalSkills],
+    references: [...base.references],
+    ...(base.inlineReferences ? { inlineReferences: [...base.inlineReferences] } : {}),
+    allowedTools: [...base.allowedTools],
+    allowedSfOperations: [...base.allowedSfOperations],
+    tier: base.tier,
+  };
+
+  const override = flowId ? config?.flows?.[flowId]?.agentPolicies?.[role] : undefined;
+
+  if (override) {
+    for (const tool of override.addTools ?? []) {
+      if (!resolved.allowedTools.includes(tool)) {
+        resolved.allowedTools.push(tool);
+      }
+    }
+    const removeTools = new Set(override.removeTools ?? []);
+    if (removeTools.size > 0) {
+      resolved.allowedTools = resolved.allowedTools.filter((tool) => !removeTools.has(tool));
+    }
+
+    for (const op of override.addSfOperations ?? []) {
+      if (VALID_SF_CLI_OPERATION_SET.has(op) && !resolved.allowedSfOperations.includes(op as SfCliOperation)) {
+        resolved.allowedSfOperations.push(op as SfCliOperation);
+      }
+    }
+    const removeOps = new Set<string>(override.removeSfOperations ?? []);
+    if (removeOps.size > 0) {
+      resolved.allowedSfOperations = resolved.allowedSfOperations.filter((op) => !removeOps.has(op));
+    }
+
+    for (const skill of override.addSkills ?? []) {
+      if (!resolved.allowedOptionalSkills.includes(skill)) {
+        resolved.allowedOptionalSkills.push(skill);
+      }
+    }
+    const removeSkills = new Set(override.removeSkills ?? []);
+    if (removeSkills.size > 0) {
+      resolved.allowedOptionalSkills = resolved.allowedOptionalSkills.filter((skill) => !removeSkills.has(skill));
+      resolved.requiredSkills = resolved.requiredSkills.filter((skill) => !removeSkills.has(skill));
+    }
+
+    const trimmedInstructions = override.extraInstructions?.trim();
+    if (trimmedInstructions) {
+      resolved.extraInstructions = trimmedInstructions;
+    }
+    resolved.appliedFlowId = flowId;
+  }
+
+  // HARD SAFETY LOCK: sf_deploy can NEVER be granted to non-deploy roles via config or wildcards.
+  if (role !== 'deploy-manager') {
+    resolved.allowedTools = resolved.allowedTools.filter((tool) => !isToolAllowed('sf_deploy', [tool]));
+  }
+
+  return resolved;
 }
 
 export interface TierResolutionOptions {

@@ -5,6 +5,8 @@ import {
   ArrowRight,
   Bot,
   Check,
+  ChevronDown,
+  ChevronRight,
   Code2,
   Compass,
   Eye,
@@ -18,6 +20,7 @@ import {
   RotateCcw,
   Search,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Star,
   X,
@@ -36,6 +39,8 @@ import { MarkdownView } from './MarkdownView';
 import { Select } from './Select';
 import { ToggleSwitch } from './ToggleSwitch';
 
+import type { FlowAgentPolicyOverride } from '../../../../config/schemas/qualityConfig';
+
 interface AgentsSkillsViewProps {
   qualityConfig?: HarnessConfig;
   availableModels?: ProviderModelOption[];
@@ -45,6 +50,79 @@ interface AgentsSkillsViewProps {
     agents: NonNullable<HarnessConfig['agents']>,
     roleModels: Record<string, string>
   ) => Promise<void>;
+  onSaveConfig?: (config: HarnessConfig) => Promise<void>;
+}
+
+const FLOW_POLICY_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: 'sdd', label: 'SDD Flow' },
+  { value: 'factory-sdd', label: 'Factory Spec-to-PR' },
+  { value: 'system-design', label: 'System Design' },
+  { value: 'build-on-the-go', label: 'Build on the Go' },
+];
+
+const COMMON_TOGGLEABLE_TOOLS: string[] = [
+  'run_workspace_command',
+  'sf_cli',
+  'git_diff',
+  'run_quality_tool',
+  'edit_project_file',
+  'write_project_file',
+];
+
+const COMMON_TOGGLEABLE_SF_OPS: string[] = [
+  'soql_query',
+  'describe_sobject',
+  'list_metadata',
+  'sobject_list',
+  'apex_logs',
+  'org_limits',
+  'retrieve',
+  'validate',
+  'apex_run',
+];
+
+type FlowPolicyMap = Record<string, Record<string, FlowAgentPolicyOverride>>;
+
+function extractFlowPolicies(config?: HarnessConfig): FlowPolicyMap {
+  const out: FlowPolicyMap = {};
+  if (!config?.flows) {
+    return out;
+  }
+  for (const [flowId, flowCfg] of Object.entries(config.flows)) {
+    if (!flowCfg?.agentPolicies) {
+      continue;
+    }
+    const rolesMap: Record<string, FlowAgentPolicyOverride> = {};
+    for (const [roleId, pol] of Object.entries(flowCfg.agentPolicies)) {
+      if (!pol) continue;
+      rolesMap[roleId] = {
+        addTools: [...(pol.addTools || [])],
+        removeTools: [...(pol.removeTools || [])],
+        addSfOperations: [...(pol.addSfOperations || [])],
+        removeSfOperations: [...(pol.removeSfOperations || [])],
+        addSkills: [...(pol.addSkills || [])],
+        removeSkills: [...(pol.removeSkills || [])],
+        ...(pol.extraInstructions ? { extraInstructions: pol.extraInstructions } : {}),
+      };
+    }
+    if (Object.keys(rolesMap).length > 0) {
+      out[flowId] = rolesMap;
+    }
+  }
+  return out;
+}
+
+function isPolicyOverrideEmpty(pol?: FlowAgentPolicyOverride): boolean {
+  if (!pol) return true;
+  return (
+    (pol.addTools?.length ?? 0) === 0 &&
+    (pol.removeTools?.length ?? 0) === 0 &&
+    (pol.addSfOperations?.length ?? 0) === 0 &&
+    (pol.removeSfOperations?.length ?? 0) === 0 &&
+    (pol.addSkills?.length ?? 0) === 0 &&
+    (pol.removeSkills?.length ?? 0) === 0 &&
+    !(pol.extraInstructions && pol.extraInstructions.trim().length > 0)
+  );
 }
 
 interface FlowRoleMeta {
@@ -147,6 +225,7 @@ export const AgentsSkillsView: React.FC<AgentsSkillsViewProps> = ({
   availableSkills = [],
   rolePolicies = {},
   onSaveFlowConfig,
+  onSaveConfig,
 }) => {
   const defaultRoleSkillsMap = useMemo(() => computeDefaultRoleSkills(rolePolicies), [rolePolicies]);
   const rulesInputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -180,6 +259,16 @@ export const AgentsSkillsView: React.FC<AgentsSkillsViewProps> = ({
   );
   const [roleModels, setRoleModels] = useState<Record<string, string>>(qualityConfig?.models?.roles || {});
   const [saving, setSaving] = useState(false);
+
+  // Per-Flow Agent Permissions state (persisted into config.flows[flowId].agentPolicies[role])
+  const [selectedFlowId, setSelectedFlowId] = useState<string>('sdd');
+  const [flowPermissionsOpen, setFlowPermissionsOpen] = useState<boolean>(true);
+  const [flowPolicies, setFlowPolicies] = useState<FlowPolicyMap>(() => extractFlowPolicies(qualityConfig));
+  const [savedFlowPolicies, setSavedFlowPolicies] = useState<FlowPolicyMap>(() =>
+    extractFlowPolicies(qualityConfig)
+  );
+  const [savingFlowPermissions, setSavingFlowPermissions] = useState<boolean>(false);
+  const [flowPermissionsSavedNotice, setFlowPermissionsSavedNotice] = useState<boolean>(false);
 
   // Connected MCP Servers state (synced with /api/mcp)
   const [mcpServers, setMcpServers] = useState<McpServerConfigItem[]>([]);
@@ -302,6 +391,9 @@ export const AgentsSkillsView: React.FC<AgentsSkillsViewProps> = ({
     setRoleRequiredSkills(qualityConfig?.agents?.roleRequiredSkills || {});
     setRoleInstructions(qualityConfig?.agents?.roleInstructions || {});
     setRoleModels(qualityConfig?.models?.roles || {});
+    const extracted = extractFlowPolicies(qualityConfig);
+    setFlowPolicies(extracted);
+    setSavedFlowPolicies(extracted);
   }, [qualityConfig, defaultRoleSkillsMap]);
 
   const persistedComparableSkills = useMemo(() => {
@@ -315,6 +407,20 @@ export const AgentsSkillsView: React.FC<AgentsSkillsViewProps> = ({
     return map;
   }, [qualityConfig, rolePolicies, defaultRoleSkillsMap]);
 
+  const isRoleFlowPolicyModified = (roleId: string): boolean => {
+    for (const flow of FLOW_POLICY_OPTIONS) {
+      const cur = flowPolicies[flow.value]?.[roleId];
+      const saved = savedFlowPolicies[flow.value]?.[roleId];
+      const curEmpty = isPolicyOverrideEmpty(cur);
+      const savedEmpty = isPolicyOverrideEmpty(saved);
+      if (curEmpty && savedEmpty) continue;
+      if (JSON.stringify(cur || {}) !== JSON.stringify(saved || {})) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const isRoleModified = (roleId: string): boolean => {
     const skillsChanged =
       JSON.stringify(roleSkills[roleId] || []) !== JSON.stringify(persistedComparableSkills[roleId] || []);
@@ -326,7 +432,166 @@ export const AgentsSkillsView: React.FC<AgentsSkillsViewProps> = ({
       (qualityConfig?.agents?.roleInstructions?.[roleId] || '').trim();
     const modelChanged =
       (roleModels[roleId] || '') !== (qualityConfig?.models?.roles?.[roleId] || '');
-    return skillsChanged || reqChanged || rulesChanged || modelChanged;
+    return skillsChanged || reqChanged || rulesChanged || modelChanged || isRoleFlowPolicyModified(roleId);
+  };
+
+  const updateFlowRolePolicy = (
+    flowId: string,
+    roleId: string,
+    updater: (prev: FlowAgentPolicyOverride) => FlowAgentPolicyOverride
+  ) => {
+    setFlowPermissionsSavedNotice(false);
+    setFlowPolicies((prev) => {
+      const currentFlow = prev[flowId] || {};
+      const currentRole: FlowAgentPolicyOverride = currentFlow[roleId] || {
+        addTools: [],
+        removeTools: [],
+        addSfOperations: [],
+        removeSfOperations: [],
+        addSkills: [],
+        removeSkills: [],
+      };
+      const nextRole = updater({
+        addTools: [...(currentRole.addTools || [])],
+        removeTools: [...(currentRole.removeTools || [])],
+        addSfOperations: [...(currentRole.addSfOperations || [])],
+        removeSfOperations: [...(currentRole.removeSfOperations || [])],
+        addSkills: [...(currentRole.addSkills || [])],
+        removeSkills: [...(currentRole.removeSkills || [])],
+        ...(currentRole.extraInstructions !== undefined
+          ? { extraInstructions: currentRole.extraInstructions }
+          : {}),
+      });
+      const nextFlowRoles = { ...currentFlow };
+      if (isPolicyOverrideEmpty(nextRole)) {
+        delete nextFlowRoles[roleId];
+      } else {
+        nextFlowRoles[roleId] = nextRole;
+      }
+      const nextAll = { ...prev };
+      if (Object.keys(nextFlowRoles).length === 0) {
+        delete nextAll[flowId];
+      } else {
+        nextAll[flowId] = nextFlowRoles;
+      }
+      return nextAll;
+    });
+  };
+
+  const toggleFlowTool = (flowId: string, roleId: string, toolName: string) => {
+    if (toolName === 'sf_deploy') {
+      return;
+    }
+    const baseTools = rolePolicies[roleId]?.allowedTools || [];
+    const inBase = baseTools.includes(toolName);
+    updateFlowRolePolicy(flowId, roleId, (pol) => {
+      const currentlyEnabled =
+        (inBase || pol.addTools.includes(toolName)) && !pol.removeTools.includes(toolName);
+      if (currentlyEnabled) {
+        pol.addTools = pol.addTools.filter((t) => t !== toolName);
+        if (inBase && !pol.removeTools.includes(toolName)) {
+          pol.removeTools = [...pol.removeTools, toolName];
+        }
+      } else {
+        pol.removeTools = pol.removeTools.filter((t) => t !== toolName);
+        if (!inBase && !pol.addTools.includes(toolName)) {
+          pol.addTools = [...pol.addTools, toolName];
+        }
+      }
+      return pol;
+    });
+  };
+
+  const toggleFlowSfOp = (flowId: string, roleId: string, opName: string) => {
+    const baseOps = rolePolicies[roleId]?.allowedSfOperations || [];
+    const inBase = baseOps.includes(opName);
+    updateFlowRolePolicy(flowId, roleId, (pol) => {
+      const currentlyEnabled =
+        (inBase || pol.addSfOperations.includes(opName)) && !pol.removeSfOperations.includes(opName);
+      if (currentlyEnabled) {
+        pol.addSfOperations = pol.addSfOperations.filter((op) => op !== opName);
+        if (inBase && !pol.removeSfOperations.includes(opName)) {
+          pol.removeSfOperations = [...pol.removeSfOperations, opName];
+        }
+      } else {
+        pol.removeSfOperations = pol.removeSfOperations.filter((op) => op !== opName);
+        if (!inBase && !pol.addSfOperations.includes(opName)) {
+          pol.addSfOperations = [...pol.addSfOperations, opName];
+        }
+      }
+      return pol;
+    });
+  };
+
+  const buildMergedFlowsConfig = (
+    baseFlows: HarnessConfig['flows'] | undefined,
+    policiesMap: FlowPolicyMap
+  ): HarnessConfig['flows'] => {
+    const nextFlows: NonNullable<HarnessConfig['flows']> = { ...(baseFlows || {}) };
+    const allFlowIds = new Set([...Object.keys(nextFlows), ...Object.keys(policiesMap)]);
+    for (const flowId of allFlowIds) {
+      const existingFlow = nextFlows[flowId] || {};
+      const editedRoles = policiesMap[flowId] || {};
+      const cleanedAgentPolicies: Record<string, FlowAgentPolicyOverride> = {};
+      for (const [roleKey, pol] of Object.entries(editedRoles)) {
+        if (isPolicyOverrideEmpty(pol)) continue;
+        cleanedAgentPolicies[roleKey] = {
+          addTools: pol.addTools || [],
+          removeTools: pol.removeTools || [],
+          addSfOperations: pol.addSfOperations || [],
+          removeSfOperations: pol.removeSfOperations || [],
+          addSkills: pol.addSkills || [],
+          removeSkills: pol.removeSkills || [],
+          ...(pol.extraInstructions?.trim() ? { extraInstructions: pol.extraInstructions.trim() } : {}),
+        };
+      }
+      if (Object.keys(cleanedAgentPolicies).length > 0) {
+        nextFlows[flowId] = {
+          ...existingFlow,
+          agentPolicies: cleanedAgentPolicies,
+        };
+      } else if (nextFlows[flowId]) {
+        const rest = { ...existingFlow };
+        delete rest.agentPolicies;
+        if (Object.keys(rest).length === 0) {
+          delete nextFlows[flowId];
+        } else {
+          nextFlows[flowId] = rest;
+        }
+      }
+    }
+    return Object.keys(nextFlows).length > 0 ? nextFlows : undefined;
+  };
+
+  const persistFlowPermissions = async (overrideBase?: HarnessConfig) => {
+    setSavingFlowPermissions(true);
+    try {
+      let baseCfg: HarnessConfig = overrideBase || qualityConfig || ({} as HarnessConfig);
+      if (!overrideBase && !onSaveConfig) {
+        const latest = await fetchFromHost<{ config?: HarnessConfig }>('/api/config').catch(() => undefined);
+        if (latest?.config) {
+          baseCfg = latest.config;
+        }
+      }
+      const nextFlows = buildMergedFlowsConfig(baseCfg.flows, flowPolicies);
+      const nextCfg: HarnessConfig = {
+        ...baseCfg,
+        ...(nextFlows ? { flows: nextFlows } : { flows: undefined }),
+      };
+      if (onSaveConfig) {
+        await onSaveConfig(nextCfg);
+      } else {
+        await fetchFromHost('/api/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ config: nextCfg }),
+        });
+      }
+      setSavedFlowPolicies(extractFlowPolicies(nextCfg));
+      setFlowPermissionsSavedNotice(true);
+    } finally {
+      setSavingFlowPermissions(false);
+    }
   };
 
   const isDirty =
@@ -440,6 +705,24 @@ export const AgentsSkillsView: React.FC<AgentsSkillsViewProps> = ({
       }
       return copy;
     });
+    setFlowPolicies((prev) => {
+      const next = { ...prev };
+      for (const flow of FLOW_POLICY_OPTIONS) {
+        const persistedRole = savedFlowPolicies[flow.value]?.[roleId];
+        const nextFlowRoles = { ...(next[flow.value] || {}) };
+        if (persistedRole) {
+          nextFlowRoles[roleId] = { ...persistedRole };
+        } else {
+          delete nextFlowRoles[roleId];
+        }
+        if (Object.keys(nextFlowRoles).length > 0) {
+          next[flow.value] = nextFlowRoles;
+        } else {
+          delete next[flow.value];
+        }
+      }
+      return next;
+    });
   };
 
   const requestAgentSwitch = (targetId: string | null) => {
@@ -481,15 +764,36 @@ export const AgentsSkillsView: React.FC<AgentsSkillsViewProps> = ({
           cleanedRequired[roleKey] = Array.from(new Set(list));
         }
       }
-      await onSaveFlowConfig(
-        {
-          disabledSkills,
-          roleSkills: customizedRoleSkills,
-          roleRequiredSkills: cleanedRequired,
-          roleInstructions: cleanedInstructions,
-        },
-        cleanedRoleModels
-      );
+      const nextAgents = {
+        disabledSkills,
+        roleSkills: customizedRoleSkills,
+        roleRequiredSkills: cleanedRequired,
+        roleInstructions: cleanedInstructions,
+      };
+      const hasFlowPolicyChanges = FLOW_ROLES.some((r) => isRoleFlowPolicyModified(r.id));
+      await onSaveFlowConfig(nextAgents, cleanedRoleModels);
+      if (hasFlowPolicyChanges) {
+        const baseCfg = qualityConfig || ({} as HarnessConfig);
+        const existingModels = baseCfg.models || {};
+        const hasAnyModelCfg =
+          Boolean(existingModels.fast) ||
+          Boolean(existingModels.standard) ||
+          Boolean(existingModels.reasoning) ||
+          Object.keys(cleanedRoleModels).length > 0;
+        const nextModels = hasAnyModelCfg
+          ? {
+              ...(existingModels.fast ? { fast: existingModels.fast } : {}),
+              ...(existingModels.standard ? { standard: existingModels.standard } : {}),
+              ...(existingModels.reasoning ? { reasoning: existingModels.reasoning } : {}),
+              ...(Object.keys(cleanedRoleModels).length > 0 ? { roles: cleanedRoleModels } : {}),
+            }
+          : undefined;
+        await persistFlowPermissions({
+          ...baseCfg,
+          models: nextModels,
+          agents: nextAgents,
+        });
+      }
     } finally {
       setSaving(false);
     }
@@ -1613,6 +1917,316 @@ export const AgentsSkillsView: React.FC<AgentsSkillsViewProps> = ({
                     </div>
                   )}
                 </div>
+
+                {/* 6. PER-FLOW PERMISSIONS CARD */}
+                {(() => {
+                  const currentFlowOverride = flowPolicies[selectedFlowId]?.[activeRole.id];
+                  const baseTools = activePolicy.allowedTools || [];
+                  const baseOps = activePolicy.allowedSfOperations || [];
+                  const addTools = currentFlowOverride?.addTools || [];
+                  const removeTools = currentFlowOverride?.removeTools || [];
+                  const addOps = currentFlowOverride?.addSfOperations || [];
+                  const removeOps = currentFlowOverride?.removeSfOperations || [];
+                  const effectiveTools = Array.from(
+                    new Set([...baseTools, ...addTools].filter((t) => !removeTools.includes(t)))
+                  ).filter((t) => activeRole.id === 'deploy-manager' || t !== 'sf_deploy');
+                  const effectiveOps = Array.from(
+                    new Set([...baseOps, ...addOps].filter((op) => !removeOps.includes(op)))
+                  );
+                  const flowExtraInstructions = currentFlowOverride?.extraInstructions || '';
+                  const selectedFlowLabel =
+                    FLOW_POLICY_OPTIONS.find((f) => f.value === selectedFlowId)?.label || selectedFlowId;
+                  const roleFlowDirty = isRoleFlowPolicyModified(activeRole.id);
+
+                  return (
+                    <div
+                      data-section="flow-permissions"
+                      style={{
+                        width: '100%',
+                        maxWidth: 480,
+                        boxSizing: 'border-box',
+                        marginTop: 12,
+                        borderRadius: 12,
+                        padding: '12px 16px',
+                        background: 'var(--bg-surface)',
+                        border: roleFlowDirty
+                          ? `1.5px solid ${activeRole.color}88`
+                          : '1px solid var(--border-subtle)',
+                        fontSize: '0.76rem',
+                      }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setFlowPermissionsOpen((prev) => !prev)}
+                        aria-expanded={flowPermissionsOpen}
+                        style={{
+                          width: '100%',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                          background: 'transparent',
+                          border: 'none',
+                          padding: 0,
+                          color: 'inherit',
+                          cursor: 'pointer',
+                          textAlign: 'left',
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700, fontSize: '0.84rem' }}>
+                          {flowPermissionsOpen ? (
+                            <ChevronDown size={14} strokeWidth={2.2} />
+                          ) : (
+                            <ChevronRight size={14} strokeWidth={2.2} />
+                          )}
+                          <SlidersHorizontal size={14} strokeWidth={2.1} style={{ color: activeRole.color }} />
+                          <span>Flow Permissions</span>
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          {roleFlowDirty && (
+                            <span className="pill pill-open" style={{ fontSize: '0.64rem' }}>
+                              Modified
+                            </span>
+                          )}
+                          <span className="pill" style={{ fontSize: '0.64rem' }}>
+                            {effectiveTools.length} tools &middot; {effectiveOps.length} SF ops
+                          </span>
+                        </div>
+                      </button>
+
+                      {flowPermissionsOpen && (
+                        <div style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 12 }}>
+                          <div>
+                            <label
+                              htmlFor="flowPermissionsSelector"
+                              style={{ display: 'block', fontSize: '0.73rem', fontWeight: 600, marginBottom: 4 }}
+                            >
+                              Target Flow
+                            </label>
+                            <Select
+                              id="flowPermissionsSelector"
+                              value={selectedFlowId}
+                              onValueChange={(nextFlow) => {
+                                setSelectedFlowId(nextFlow);
+                                setFlowPermissionsSavedNotice(false);
+                              }}
+                              options={FLOW_POLICY_OPTIONS}
+                            />
+                          </div>
+
+                          <div>
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                marginBottom: 6,
+                              }}
+                            >
+                              <span style={{ fontWeight: 700, color: 'var(--text-secondary)' }}>
+                                Tool Overrides ({selectedFlowLabel})
+                              </span>
+                              <span style={{ fontSize: '0.68rem', color: 'var(--text-muted)' }}>
+                                Click to grant or revoke
+                              </span>
+                            </div>
+                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                              {COMMON_TOGGLEABLE_TOOLS.map((tool) => {
+                                const enabled = effectiveTools.includes(tool);
+                                const isAdded = addTools.includes(tool);
+                                const isRemoved = removeTools.includes(tool);
+                                return (
+                                  <button
+                                    key={tool}
+                                    type="button"
+                                    aria-pressed={enabled}
+                                    data-flow-tool-pill={tool}
+                                    onClick={() => toggleFlowTool(selectedFlowId, activeRole.id, tool)}
+                                    style={{
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: 4,
+                                      padding: '3px 8px',
+                                      borderRadius: 999,
+                                      fontSize: '0.71rem',
+                                      fontFamily: 'var(--font-mono, monospace)',
+                                      cursor: 'pointer',
+                                      background: enabled ? `${activeRole.color}22` : 'var(--bg-surface-2)',
+                                      border: enabled
+                                        ? `1px solid ${activeRole.color}`
+                                        : isRemoved
+                                          ? '1px dashed rgba(239, 68, 68, 0.65)'
+                                          : '1px solid var(--border-subtle)',
+                                      color: enabled ? 'var(--text-primary)' : 'var(--text-muted)',
+                                      textDecoration: isRemoved ? 'line-through' : 'none',
+                                    }}
+                                    title={
+                                      isAdded
+                                        ? `Added for ${selectedFlowLabel} — click to revert`
+                                        : isRemoved
+                                          ? `Removed for ${selectedFlowLabel} — click to restore`
+                                          : enabled
+                                            ? `Enabled by default — click to remove for ${selectedFlowLabel}`
+                                            : `Not enabled by default — click to add for ${selectedFlowLabel}`
+                                    }
+                                  >
+                                    {enabled ? <Check size={10} strokeWidth={2.4} /> : <span>+</span>}
+                                    <span>{tool}</span>
+                                  </button>
+                                );
+                              })}
+
+                              {/* Hard security lock indicator for sf_deploy */}
+                              <span
+                                data-flow-tool-locked="sf_deploy"
+                                title="sf_deploy is locked to deploy-manager by security policy and cannot be granted to other roles"
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: 4,
+                                  padding: '3px 8px',
+                                  borderRadius: 999,
+                                  fontSize: '0.71rem',
+                                  fontFamily: 'var(--font-mono, monospace)',
+                                  background:
+                                    activeRole.id === 'deploy-manager'
+                                      ? 'rgba(16, 185, 129, 0.16)'
+                                      : 'rgba(127, 127, 127, 0.1)',
+                                  border:
+                                    activeRole.id === 'deploy-manager'
+                                      ? '1px solid rgba(16, 185, 129, 0.6)'
+                                      : '1px solid var(--border-subtle)',
+                                  color: 'var(--text-muted)',
+                                  cursor: 'not-allowed',
+                                }}
+                              >
+                                <Lock size={10} strokeWidth={2.2} />
+                                <span>sf_deploy</span>
+                                <span style={{ fontFamily: 'inherit', fontSize: '0.64rem', opacity: 0.85 }}>
+                                  (locked to deploy-manager)
+                                </span>
+                              </span>
+                            </div>
+                          </div>
+
+                          <div>
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                marginBottom: 6,
+                              }}
+                            >
+                              <span style={{ fontWeight: 700, color: 'var(--text-secondary)' }}>
+                                SF CLI Operation Overrides
+                              </span>
+                              <span style={{ fontSize: '0.68rem', color: 'var(--text-muted)' }}>
+                                Effective: {effectiveOps.length}
+                              </span>
+                            </div>
+                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                              {COMMON_TOGGLEABLE_SF_OPS.map((op) => {
+                                const enabled = effectiveOps.includes(op);
+                                const isAdded = addOps.includes(op);
+                                const isRemoved = removeOps.includes(op);
+                                return (
+                                  <button
+                                    key={op}
+                                    type="button"
+                                    aria-pressed={enabled}
+                                    data-flow-sfop-pill={op}
+                                    onClick={() => toggleFlowSfOp(selectedFlowId, activeRole.id, op)}
+                                    style={{
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: 4,
+                                      padding: '3px 8px',
+                                      borderRadius: 999,
+                                      fontSize: '0.71rem',
+                                      fontFamily: 'var(--font-mono, monospace)',
+                                      cursor: 'pointer',
+                                      background: enabled ? `${activeRole.color}22` : 'var(--bg-surface-2)',
+                                      border: enabled
+                                        ? `1px solid ${activeRole.color}`
+                                        : isRemoved
+                                          ? '1px dashed rgba(239, 68, 68, 0.65)'
+                                          : '1px solid var(--border-subtle)',
+                                      color: enabled ? 'var(--text-primary)' : 'var(--text-muted)',
+                                      textDecoration: isRemoved ? 'line-through' : 'none',
+                                    }}
+                                    title={
+                                      isAdded
+                                        ? `Added for ${selectedFlowLabel} — click to revert`
+                                        : isRemoved
+                                          ? `Removed for ${selectedFlowLabel} — click to restore`
+                                          : enabled
+                                            ? `Enabled by default — click to remove for ${selectedFlowLabel}`
+                                            : `Not enabled by default — click to add for ${selectedFlowLabel}`
+                                    }
+                                  >
+                                    {enabled ? <Check size={10} strokeWidth={2.4} /> : <span>+</span>}
+                                    <span>{op}</span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+
+                          <div>
+                            <label
+                              htmlFor="flowPermissionsExtraInstructions"
+                              style={{ display: 'block', fontSize: '0.73rem', fontWeight: 600, marginBottom: 4 }}
+                            >
+                              Flow-Specific Extra Instructions ({selectedFlowLabel})
+                            </label>
+                            <textarea
+                              id="flowPermissionsExtraInstructions"
+                              rows={3}
+                              placeholder={`Optional instructions appended to ${activeRole.label} only when running ${selectedFlowLabel}...`}
+                              value={flowExtraInstructions}
+                              onChange={(e) => {
+                                const nextVal = e.target.value;
+                                updateFlowRolePolicy(selectedFlowId, activeRole.id, (pol) => ({
+                                  ...pol,
+                                  extraInstructions: nextVal,
+                                }));
+                              }}
+                              style={{ width: '100%', fontSize: '0.76rem' }}
+                            />
+                          </div>
+
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 8,
+                              paddingTop: 6,
+                              borderTop: '1px solid var(--border-subtle)',
+                            }}
+                          >
+                            <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>
+                              {flowPermissionsSavedNotice
+                                ? `Saved to flows.${selectedFlowId}.agentPolicies.${activeRole.id}`
+                                : `Saves to config.flows["${selectedFlowId}"].agentPolicies["${activeRole.id}"]`}
+                            </span>
+                            <button
+                              id="saveFlowPermissionsBtn"
+                              type="button"
+                              className="btn-primary btn-xs btn-with-icon"
+                              disabled={savingFlowPermissions || !roleFlowDirty}
+                              onClick={() => void persistFlowPermissions()}
+                            >
+                              <Check size={12} strokeWidth={2.2} />
+                              <span>{savingFlowPermissions ? 'Saving...' : 'Save Flow Permissions'}</span>
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
               </>
             )}
           </div>

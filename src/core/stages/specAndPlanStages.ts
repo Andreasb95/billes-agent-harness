@@ -1,4 +1,4 @@
-import { ROLE_POLICIES, isToolAllowed, resolveEffectiveTier } from '../../config/agentPolicies';
+import { isToolAllowed, resolveEffectiveTier, resolveRolePolicy } from '../../config/agentPolicies';
 import { CircuitBreakerError, evaluatePlanGuardrails, isSpecToPrMode } from '../autonomy';
 import { ArchitectBrief, ArchitectBriefSchema } from '../../config/schemas/architectBrief';
 import { OpenQuestion } from '../../config/schemas/designDecisions';
@@ -65,8 +65,12 @@ export async function runBusinessDeveloperStage(
   effectiveRequest: string,
   autoApproveSpecOverride?: boolean
 ): Promise<ArchitectBrief | undefined> {
-  const { adapter, session, rolePrompts, attachedSection, projectFingerprint, emitText } = ctx;
-  const bdPolicy = ROLE_POLICIES['business-developer'];
+  const { adapter, session, rolePrompts, harnessConfig, attachedSection, projectFingerprint, emitText } = ctx;
+  const effectiveFlowId =
+    session.flowMode === 'sdd' && harnessConfig.autonomy?.mode === 'spec-to-pr'
+      ? 'factory-sdd'
+      : (session.flowMode ?? 'sdd');
+  const bdPolicy = resolveRolePolicy('business-developer', harnessConfig, effectiveFlowId);
   const bdTools = wrapToolsWithTelemetry(
     adapter,
     'business-developer',
@@ -81,7 +85,13 @@ export async function runBusinessDeveloperStage(
     'business-developer',
     projectFingerprint
   );
-  const bdSystemPrompt = [rolePrompts['business-developer'], bdFingerprint].filter(Boolean).join('\n\n');
+  const bdSystemPrompt = [
+    rolePrompts['business-developer'],
+    bdFingerprint,
+    bdPolicy.extraInstructions ? `## Flow-Specific Policy Instructions\n${bdPolicy.extraInstructions}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
   const bdMessages: ChatMessage[] = [
     { role: 'system', content: bdSystemPrompt },
     {
@@ -161,7 +171,11 @@ export async function runArchitectStage(
   brief: ArchitectBrief
 ): Promise<SwarmPlan | undefined> {
   const { adapter, session, rolePrompts, harnessConfig, skillIndex, projectFingerprint, emitText } = ctx;
-  const archPolicy = ROLE_POLICIES.architect;
+  const effectiveFlowId =
+    session.flowMode === 'sdd' && harnessConfig.autonomy?.mode === 'spec-to-pr'
+      ? 'factory-sdd'
+      : (session.flowMode ?? 'sdd');
+  const archPolicy = resolveRolePolicy('architect', harnessConfig, effectiveFlowId);
   const sfEnabled = harnessConfig.features?.salesforce ?? true;
   const agentforceEnabled = sfEnabled && (harnessConfig.features?.agentforce ?? true);
   const shouldInlineSharedSandbox =
@@ -180,7 +194,7 @@ export async function runArchitectStage(
     wrapToolsWithBudget(
       [
         ...createScopedTools(adapter.workspaceRoot, []),
-        ...(adapter.devOrg
+        ...(adapter.devOrg && sfEnabled && archPolicy.allowedSfOperations.length > 0
           ? [createSfCliTool(adapter.workspaceRoot, archPolicy.allowedSfOperations, { defaultOrg: adapter.devOrg })]
           : []),
         createSfOrgListTool(adapter.workspaceRoot),
@@ -272,6 +286,7 @@ export async function runArchitectStage(
     archFingerprint ?? sfdxDirsLine,
     featureConstraints,
     scopeInstruction,
+    archPolicy.extraInstructions ? `## Flow-Specific Policy Instructions\n${archPolicy.extraInstructions}` : '',
     `Available skills:\n${filteredSkillIndex}`,
   ]
     .filter(Boolean)

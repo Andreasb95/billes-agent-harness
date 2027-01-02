@@ -940,6 +940,16 @@ impl HarnessBridge {
         self.api_json("GET", "/api/agents", None, timeout)
     }
 
+    /// Lists agent role policies resolved for a specific workflow ID (`GET /api/agents?flowId=...`).
+    pub fn list_agent_policies_for_flow(
+        &self,
+        flow_id: &str,
+        timeout: Duration,
+    ) -> Result<Value, BridgeError> {
+        let endpoint = format!("/api/agents?flowId={}", encode_query_component(flow_id));
+        self.api_json("GET", &endpoint, None, timeout)
+    }
+
     /// Lists built-in and workspace workflow definitions.
     pub fn list_flows(
         &self,

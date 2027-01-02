@@ -565,6 +565,17 @@ export const FlowAutonomyOverrideSchema = z.object({
   maxRunCostUsd: z.number().min(0).max(1000).optional(),
 });
 
+export const FlowAgentPolicyOverrideSchema = z.object({
+  addTools: z.array(z.string().min(1)).default([]),
+  removeTools: z.array(z.string().min(1)).default([]),
+  addSfOperations: z.array(z.string().min(1)).default([]),
+  removeSfOperations: z.array(z.string().min(1)).default([]),
+  addSkills: z.array(z.string().min(1)).default([]),
+  removeSkills: z.array(z.string().min(1)).default([]),
+  extraInstructions: z.string().optional(),
+});
+export type FlowAgentPolicyOverride = z.infer<typeof FlowAgentPolicyOverrideSchema>;
+
 export const FlowOverrideConfigSchema = z.object({
   enabled: z.boolean().optional(),
   routingProfile: z.string().min(1).optional(),
@@ -572,6 +583,7 @@ export const FlowOverrideConfigSchema = z.object({
   budgets: FlowBudgetsOverrideSchema.optional(),
   retries: FlowRetriesOverrideSchema.optional(),
   autonomy: FlowAutonomyOverrideSchema.optional(),
+  agentPolicies: z.record(z.string(), FlowAgentPolicyOverrideSchema).optional(),
 });
 
 export type FlowBudgetsOverride = z.infer<typeof FlowBudgetsOverrideSchema>;

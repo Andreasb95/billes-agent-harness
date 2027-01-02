@@ -1,7 +1,7 @@
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { ROLE_POLICIES, isToolAllowed, resolveEffectiveTier } from '../../config/agentPolicies';
+import { isToolAllowed, resolveEffectiveTier, resolveRolePolicy } from '../../config/agentPolicies';
 import { ArchitectBrief } from '../../config/schemas/architectBrief';
 import { formatDesignDecisionsSection } from '../../config/schemas/designDecisions';
 import { QualityToolConfig } from '../../config/schemas/qualityConfig';
@@ -12,6 +12,7 @@ import { createGitDiffTool, getChangedFilesBetweenBranches } from '../../tools/g
 import { createLwcBrowserVerifyTool } from '../../tools/lwcBrowserVerifyTool';
 import { createQualityToolsTool, runConfiguredQualityTool } from '../../tools/qualityTools';
 import { createScopedTools } from '../../tools/scopedFileTools';
+import { createSfCliTool } from '../../tools/sfCliTool';
 import { analyzeApexAst } from '../../utils/apexAst';
 import { toCompactPromptSchemaJson } from '../../utils/processRunner';
 import { recordCheckpointFailures } from '../checkpointStore';
@@ -413,7 +414,13 @@ export async function runReviewerRoundLoop(
   allModifiedFiles: string[]
 ): Promise<ReviewVerdict> {
   const { adapter, session, rolePrompts, harnessConfig } = ctx;
-  const revPolicy = ROLE_POLICIES.reviewer;
+  const effectiveFlowId =
+    session.flowMode === 'sdd' && harnessConfig.autonomy?.mode === 'spec-to-pr'
+      ? 'factory-sdd'
+      : (session.flowMode ?? 'sdd');
+  const revPolicy = resolveRolePolicy('reviewer', harnessConfig, effectiveFlowId);
+  const sfEnabled = harnessConfig.features?.salesforce ?? true;
+  const devOrg = branchInfo.devOrg ?? adapter.devOrg ?? session.devOrg;
   const enabledQualityTools = harnessConfig.reviewer.qualityTools.filter((t) => t.enabled);
   const reviewJsonSchema = toCompactPromptSchemaJson(ReviewVerdictSchema);
   const retryLimits = harnessConfig.retries;
@@ -439,6 +446,12 @@ export async function runReviewerRoundLoop(
               }),
             ]
           : []),
+        ...(isToolAllowed('sf_cli', revPolicy.allowedTools) &&
+        devOrg &&
+        sfEnabled &&
+        revPolicy.allowedSfOperations.length > 0
+          ? [createSfCliTool(adapter.workspaceRoot, revPolicy.allowedSfOperations, { defaultOrg: devOrg })]
+          : []),
         ...(adapter.getExternalTools?.() ?? []),
       ].filter((t) => isToolAllowed(t.name, revPolicy.allowedTools)),
       { maxToolCalls: harnessConfig.budgets.maxToolCallsPerAgent }
@@ -463,6 +476,7 @@ export async function runReviewerRoundLoop(
     rolePrompts.reviewer,
     reviewerFingerprint,
     buildSalesforceScopePromptInstruction(initialScopeMode),
+    revPolicy.extraInstructions ? `## Flow-Specific Policy Instructions\n${revPolicy.extraInstructions}` : '',
   ]
     .filter(Boolean)
     .join('\n\n');

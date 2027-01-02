@@ -1,6 +1,6 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { ROLE_POLICIES } from '../../config/agentPolicies';
+import { ROLE_POLICIES, ResolvedRolePolicy, SddRole, resolveRolePolicy } from '../../config/agentPolicies';
 import {
   McpClientManager,
   deleteMcpServerConfig,
@@ -876,6 +876,23 @@ export async function dispatchSharedHarnessApi(
   }
 
   if (upperMethod === 'GET' && urlPath === '/api/agents') {
+    const flowId = (parsedUrl.searchParams.get('flowId') ?? '').trim();
+    if (flowId) {
+      const cfg = await loadHarnessConfig(currentWorkspaceRoot).catch(() => undefined);
+      const policies = {} as Record<SddRole, ResolvedRolePolicy>;
+      for (const role of Object.keys(ROLE_POLICIES) as SddRole[]) {
+        policies[role] = resolveRolePolicy(role, cfg, flowId);
+      }
+      return {
+        status: 200,
+        body: {
+          flowId,
+          policies,
+          agents: policies,
+          rolePolicies: policies,
+        },
+      };
+    }
     return { status: 200, body: { agents: ROLE_POLICIES, rolePolicies: ROLE_POLICIES } };
   }
 

@@ -1,7 +1,12 @@
 ﻿import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { ROLE_POLICIES, isToolAllowed, resolveEffectiveTier } from '../config/agentPolicies';
+import {
+  ResolvedRolePolicy,
+  isToolAllowed,
+  resolveEffectiveTier,
+  resolveRolePolicy,
+} from '../config/agentPolicies';
 import { ArchitectBrief } from '../config/schemas/architectBrief';
 import { formatDesignDecisionsSection } from '../config/schemas/designDecisions';
 import {
@@ -9,7 +14,12 @@ import {
   DeveloperHandoverSchema,
   verifyDeveloperHandover,
 } from '../config/schemas/developerHandover';
-import { CopilotSandboxConfig, OrgEnvironmentMode } from '../config/schemas/qualityConfig';
+import {
+  CopilotSandboxConfig,
+  HarnessConfig,
+  OrgEnvironmentMode,
+  loadHarnessConfig,
+} from '../config/schemas/qualityConfig';
 import { SwarmPlan, TestPackage, WorkPackage } from '../config/schemas/swarmPlan';
 import { TesterReport, TesterReportSchema } from '../config/schemas/testerReport';
 import { wrapToolsWithBudget } from '../providers/llmDecorators';
@@ -120,6 +130,8 @@ export interface DeveloperSwarmOptions {
   attachedSection?: string;
   sandbox?: CopilotSandboxConfig;
   workspaceCommands?: WorkspaceCommandsConfig;
+  harnessConfig?: HarnessConfig;
+  flowId?: string;
   orgStrategy?: OrgEnvironmentMode;
   features?: { salesforce?: boolean; agentforce?: boolean };
   salesforceScope?: SalesforceScope;
@@ -156,6 +168,8 @@ export interface TesterSwarmOptions {
   attachedSection?: string;
   sandbox?: CopilotSandboxConfig;
   workspaceCommands?: WorkspaceCommandsConfig;
+  harnessConfig?: HarnessConfig;
+  flowId?: string;
   orgStrategy?: OrgEnvironmentMode;
   features?: { salesforce?: boolean; agentforce?: boolean };
   salesforceScope?: SalesforceScope;
@@ -214,6 +228,7 @@ function emitInitialPackageStatuses(
 async function buildPackageTools(params: {
   adapter: IdeHostAdapter;
   role: 'developer' | 'tester';
+  policy: ResolvedRolePolicy;
   packageId: string;
   allowedFiles: string[];
   reservedFiles: string[];
@@ -227,6 +242,8 @@ async function buildPackageTools(params: {
   maxToolCallsPerAgent?: number;
   sandbox?: CopilotSandboxConfig;
   workspaceCommands?: WorkspaceCommandsConfig;
+  harnessConfig?: HarnessConfig;
+  flowId?: string;
   orgStrategy?: OrgEnvironmentMode;
   features?: { salesforce?: boolean; agentforce?: boolean };
   salesforceScope?: SalesforceScope;
@@ -235,6 +252,7 @@ async function buildPackageTools(params: {
   const {
     adapter,
     role,
+    policy,
     packageId,
     allowedFiles,
     reservedFiles,
@@ -246,7 +264,6 @@ async function buildPackageTools(params: {
     packagePrefixes,
     maxToolCallsPerAgent,
   } = params;
-  const policy = ROLE_POLICIES[role];
   const sandboxGuard: SharedSandboxWriteGuard = {
     requireRetrieveBeforeModify: Boolean(devOrg) && (params.orgStrategy ?? 'shared-sandbox') === 'shared-sandbox',
     retrievedFiles,
@@ -306,22 +323,27 @@ async function buildPackageTools(params: {
     tools.push(createLwcBrowserVerifyTool(adapter.workspaceRoot, { targetOrg: devOrg, sandbox: params.sandbox }));
   }
 
-  if (!sfEnabled || params.workspaceCommands?.enabled) {
+  if (
+    isToolAllowed('run_workspace_command', policy.allowedTools) &&
+    params.workspaceCommands?.enabled !== false
+  ) {
     tools.push(createWorkspaceCommandTool(adapter.workspaceRoot, params.sandbox, params.workspaceCommands, adapter.commandHost));
   }
 
-  if (devOrg && sfEnabled) {
+  if (devOrg && sfEnabled && policy.allowedSfOperations.length > 0) {
     const allowedSfOps = agentforceEnabled
       ? policy.allowedSfOperations
       : policy.allowedSfOperations.filter((op) => op !== 'run_agent_tests');
-    tools.push(
-      createSfCliTool(adapter.workspaceRoot, allowedSfOps, {
-        defaultOrg: devOrg,
-        retrievedFiles,
-        allowedValidateFiles: validateFiles,
-        defaultTestClasses: params.defaultTestClasses,
-      })
-    );
+    if (allowedSfOps.length > 0) {
+      tools.push(
+        createSfCliTool(adapter.workspaceRoot, allowedSfOps, {
+          defaultOrg: devOrg,
+          retrievedFiles,
+          allowedValidateFiles: validateFiles,
+          defaultTestClasses: params.defaultTestClasses,
+        })
+      );
+    }
   }
 
   tools.push(...(adapter.getExternalTools?.() ?? []));
@@ -521,13 +543,14 @@ async function runSpeculativeBestOfNDeveloperPackage(params: {
   brief: ArchitectBrief;
   plan: SwarmPlan;
   systemPrompt: string;
+  policy: ResolvedRolePolicy;
   adapter: IdeHostAdapter;
   options: DeveloperSwarmOptions;
   completedSummaries: Map<string, string>;
   packagePrefixes: string[];
   cycle: number;
 }): Promise<void> {
-  const { n, pkg, brief, plan, systemPrompt, adapter, options, completedSummaries, packagePrefixes, cycle } = params;
+  const { n, pkg, brief, plan, systemPrompt, policy, adapter, options, completedSummaries, packagePrefixes, cycle } = params;
   adapter.reportProgress(
     `[${pkg.specialty}] Running Best-of-${n} speculative candidates in isolated worktrees for high-complexity package ${pkg.id}...`
   );
@@ -608,6 +631,7 @@ async function runSpeculativeBestOfNDeveloperPackage(params: {
             brief,
             plan,
             systemPrompt,
+            policy,
             adapter: candidateAdapter,
             options: {
               ...options,
@@ -836,6 +860,7 @@ async function runSingleDeveloperPackage(params: {
   brief: ArchitectBrief;
   plan: SwarmPlan;
   systemPrompt: string;
+  policy?: ResolvedRolePolicy;
   adapter: IdeHostAdapter;
   options: DeveloperSwarmOptions;
   completedSummaries: Map<string, string>;
@@ -845,7 +870,9 @@ async function runSingleDeveloperPackage(params: {
   onFilesWritten?: (files: string[]) => void;
 }): Promise<void> {
   const { pkg, plan, systemPrompt, adapter: baseAdapter, options, completedSummaries, packagePrefixes, cycle, suppressStatusEmit, onFilesWritten } = params;
-  const policy = ROLE_POLICIES.developer;
+  const effectiveFlowId =
+    options.flowId ?? (options.harnessConfig?.autonomy?.mode === 'spec-to-pr' ? 'factory-sdd' : 'sdd');
+  const policy = params.policy ?? resolveRolePolicy('developer', options.harnessConfig, effectiveFlowId);
   const agentSignal = !suppressStatusEmit ? baseAdapter.registerAgentAbortSignal?.(pkg.id, 'developer') : undefined;
   const adapter: IdeHostAdapter =
     agentSignal && agentSignal !== baseAdapter.signal
@@ -892,6 +919,7 @@ async function runSingleDeveloperPackage(params: {
   const rawTools = await buildPackageTools({
     adapter,
     role: 'developer',
+    policy,
     packageId: pkg.id,
     allowedFiles: pkg.allowedFiles,
     reservedFiles: otherPackageFiles,
@@ -935,8 +963,14 @@ async function runSingleDeveloperPackage(params: {
     'flows',
     'triggers',
   ]);
+  const allowedPolicySkillSet = new Set([...policy.requiredSkills, ...policy.allowedOptionalSkills]);
   const suggestedSkills = Array.from(
-    new Set([...policy.requiredSkills, ...SPECIALTY_DEFAULT_SKILLS[pkg.specialty], ...pkg.requiredSkills])
+    new Set([
+      ...policy.requiredSkills,
+      ...SPECIALTY_DEFAULT_SKILLS[pkg.specialty].filter((s) => allowedPolicySkillSet.has(s)),
+      ...pkg.requiredSkills.filter((s) => allowedPolicySkillSet.has(s)),
+      ...policy.allowedOptionalSkills,
+    ])
   ).filter((s) => {
     if (!sfEnabled && (SF_SKILLS.has(s) || s.startsWith('platform-'))) return false;
     if (!agentforceEnabled && s === 'agentforce-dx') return false;
@@ -1093,15 +1127,20 @@ export async function runDeveloperSwarm(
   };
   const running = new Set<Promise<SwarmTaskOutcome>>();
   const sfdxInfo = await loadSfdxProjectInfo(adapter.workspaceRoot);
+  const harnessConfig =
+    options.harnessConfig ?? (await loadHarnessConfig(adapter.workspaceRoot).catch(() => undefined));
+  const effectiveFlowId =
+    options.flowId ?? (harnessConfig?.autonomy?.mode === 'spec-to-pr' ? 'factory-sdd' : 'sdd');
+  const devPolicy = resolveRolePolicy('developer', harnessConfig, effectiveFlowId);
   const sfEnabled = options.features?.salesforce ?? true;
   const shouldInlineSharedSandbox =
     Boolean(options.devOrg) && (options.orgStrategy ?? 'shared-sandbox') === 'shared-sandbox' && sfEnabled;
   const devInlineRefs = shouldInlineSharedSandbox
-    ? ROLE_POLICIES.developer.inlineReferences
-    : (ROLE_POLICIES.developer.inlineReferences ?? []).filter((r) => r !== 'shared-sandbox');
+    ? devPolicy.inlineReferences
+    : (devPolicy.inlineReferences ?? []).filter((r) => r !== 'shared-sandbox');
   const roleReferences = await loadRoleReferences(
     adapter.workspaceRoot,
-    ROLE_POLICIES.developer.references,
+    devPolicy.references,
     devInlineRefs
   );
   const designSection = formatDesignDecisionsSection(
@@ -1133,6 +1172,7 @@ export async function runDeveloperSwarm(
     roleReferences,
     roleFingerprint,
     scopeInstruction,
+    devPolicy.extraInstructions ? `## Flow-Specific Policy Instructions\n${devPolicy.extraInstructions}` : '',
     devTurnEfficiency,
     `FEATURE: ${brief.featureTitle}`,
     `ACCEPTANCE CRITERIA:\n${brief.acceptanceCriteria.map((c) => `- ${c}`).join('\n')}`,
@@ -1226,6 +1266,7 @@ export async function runDeveloperSwarm(
                 brief,
                 plan,
                 systemPrompt: sharedDeveloperSystemPrompt,
+                policy: devPolicy,
                 adapter: wtAdapter,
                 options: effectiveOptions,
                 completedSummaries,
@@ -1255,6 +1296,7 @@ export async function runDeveloperSwarm(
             brief,
             plan,
             systemPrompt: sharedDeveloperSystemPrompt,
+            policy: devPolicy,
             adapter,
             options: effectiveOptions,
             completedSummaries,
@@ -1271,6 +1313,7 @@ export async function runDeveloperSwarm(
                 brief,
                 plan,
                 systemPrompt: sharedDeveloperSystemPrompt,
+                policy: devPolicy,
                 adapter,
                 options: effectiveOptions,
                 completedSummaries,
@@ -1336,13 +1379,16 @@ async function runSingleTesterPackage(params: {
   testPkg: TestPackage;
   plan: SwarmPlan;
   systemPrompt: string;
+  policy?: ResolvedRolePolicy;
   adapter: IdeHostAdapter;
   options: TesterSwarmOptions;
   packagePrefixes: string[];
   cycle: number;
 }): Promise<TesterReport> {
   const { testPkg, plan, systemPrompt, adapter: baseAdapter, options, packagePrefixes, cycle } = params;
-  const policy = ROLE_POLICIES.tester;
+  const effectiveFlowId =
+    options.flowId ?? (options.harnessConfig?.autonomy?.mode === 'spec-to-pr' ? 'factory-sdd' : 'sdd');
+  const policy = params.policy ?? resolveRolePolicy('tester', options.harnessConfig, effectiveFlowId);
   const agentSignal = baseAdapter.registerAgentAbortSignal?.(testPkg.id, 'tester');
   const adapter: IdeHostAdapter =
     agentSignal && agentSignal !== baseAdapter.signal
@@ -1382,6 +1428,7 @@ async function runSingleTesterPackage(params: {
   const trackedTools = await buildPackageTools({
     adapter,
     role: 'tester',
+    policy,
     packageId: testPkg.id,
     allowedFiles: testPkg.allowedFiles,
     reservedFiles: otherPackageFiles,
@@ -1571,7 +1618,12 @@ export async function runTesterSwarm(
   const reports: TesterReport[] = [];
   const running = new Set<Promise<SwarmTaskOutcome>>();
   const sfdxInfo = await loadSfdxProjectInfo(adapter.workspaceRoot);
-  const roleReferences = await loadRoleReferences(adapter.workspaceRoot, ROLE_POLICIES.tester.references);
+  const harnessConfig =
+    options.harnessConfig ?? (await loadHarnessConfig(adapter.workspaceRoot).catch(() => undefined));
+  const effectiveFlowId =
+    options.flowId ?? (harnessConfig?.autonomy?.mode === 'spec-to-pr' ? 'factory-sdd' : 'sdd');
+  const testerPolicy = resolveRolePolicy('tester', harnessConfig, effectiveFlowId);
+  const roleReferences = await loadRoleReferences(adapter.workspaceRoot, testerPolicy.references);
   const testerReportJsonSchema = toCompactPromptSchemaJson(TesterReportSchema);
   const designSection = formatDesignDecisionsSection(
     brief.designDecisions,
@@ -1596,6 +1648,7 @@ export async function runTesterSwarm(
     roleReferences,
     roleFingerprint,
     scopeInstruction,
+    testerPolicy.extraInstructions ? `## Flow-Specific Policy Instructions\n${testerPolicy.extraInstructions}` : '',
     testerTurnEfficiency,
     '=== AUTHORITATIVE SPECIFICATION (FROM BUSINESS DEVELOPER — SOLE SOURCE OF TRUTH) ===',
     `FEATURE: ${brief.featureTitle}`,
@@ -1631,6 +1684,7 @@ export async function runTesterSwarm(
           testPkg,
           plan,
           systemPrompt: sharedTesterSystemPrompt,
+          policy: testerPolicy,
           adapter,
           options,
           packagePrefixes: sfdxInfo.packagePrefixes,

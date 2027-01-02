@@ -4,6 +4,7 @@ import {
   SddRole,
   isToolAllowed,
   resolveEffectiveTier,
+  resolveRolePolicy,
 } from '../../config/agentPolicies';
 import { wrapToolsWithBudget } from '../../providers/llmDecorators';
 import {
@@ -164,7 +165,12 @@ async function runInteractiveCodingLoop(
   const sessionKey = session.flowMode === 'sdd' ? `continue-${session.id}` : `proto-${session.id}`;
   const selectedRole = opts.selectedRole;
   const effectiveRole: SddRole = selectedRole ?? 'developer';
-  const effectivePolicy = selectedRole ? ROLE_POLICIES[selectedRole] : BUILD_ON_THE_GO_POLICY;
+  const effectivePolicy = resolveRolePolicy(
+    effectiveRole,
+    harnessConfig,
+    'build-on-the-go',
+    selectedRole ? ROLE_POLICIES[selectedRole] : BUILD_ON_THE_GO_POLICY
+  );
   const sfEnabled = harnessConfig.features?.salesforce ?? true;
   const agentforceEnabled = sfEnabled && (harnessConfig.features?.agentforce ?? true);
   const shouldInlineSharedSandbox =
@@ -225,7 +231,7 @@ async function runInteractiveCodingLoop(
               createSfOrgListTool(adapter.workspaceRoot),
             ]
           : []),
-        ...(session.devOrg && sfEnabled
+        ...(session.devOrg && sfEnabled && allowedSfOps.length > 0
           ? [
               createSfCliTool(adapter.workspaceRoot, allowedSfOps, {
                 defaultOrg: session.devOrg,
@@ -301,6 +307,7 @@ async function runInteractiveCodingLoop(
     devReferences,
     roleFingerprint ?? sfdxDirsLine,
     scopeInstruction,
+    effectivePolicy.extraInstructions ? `## Flow-Specific Policy Instructions\n${effectivePolicy.extraInstructions}` : '',
     opts.extraContextSection ?? '',
     filteredSkillIndex ? `Available skills:\n${filteredSkillIndex}` : '',
   ]

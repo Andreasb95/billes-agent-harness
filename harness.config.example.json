@@ -74,6 +74,22 @@
     "autoCreatePr": true,
     "skipDeployGate": true
   },
+  "flows": {
+    "build-on-the-go": {
+      "agentPolicies": {
+        "developer": {
+          "addSfOperations": ["apex_run"]
+        }
+      }
+    },
+    "factory-sdd": {
+      "agentPolicies": {
+        "developer": {
+          "removeSfOperations": ["apex_run"]
+        }
+      }
+    }
+  },
   "selfHealing": {
     "enabled": true,
     "minOccurrences": 2,

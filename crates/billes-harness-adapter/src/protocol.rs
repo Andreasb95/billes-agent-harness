@@ -244,6 +244,27 @@ pub enum FactoryOrgMode {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
+pub struct FlowAgentPolicyOverride {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub add_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub add_sf_operations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_sf_operations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub add_skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_skills: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra_instructions: Option<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct ScratchOrgPoolEntry {
     pub alias: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2616,5 +2637,52 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&status).expect("ser status"))
                 .expect("de status roundtrip");
         assert_eq!(status, status_back);
+    }
+
+    #[test]
+    fn round_trips_flow_agent_policy_override() {
+        let override_cfg: FlowAgentPolicyOverride = serde_json::from_str(
+            r#"{
+                "addTools": ["git_diff"],
+                "removeTools": ["run_workspace_command"],
+                "addSfOperations": ["apex_run"],
+                "removeSfOperations": ["validate"],
+                "addSkills": ["triggers"],
+                "removeSkills": ["flows"],
+                "extraInstructions": "Keep prototypes minimal.",
+                "futurePolicyFlag": true
+            }"#,
+        )
+        .expect("de FlowAgentPolicyOverride");
+        assert_eq!(override_cfg.add_tools, vec!["git_diff"]);
+        assert_eq!(override_cfg.remove_tools, vec!["run_workspace_command"]);
+        assert_eq!(override_cfg.add_sf_operations, vec!["apex_run"]);
+        assert_eq!(override_cfg.remove_sf_operations, vec!["validate"]);
+        assert_eq!(override_cfg.add_skills, vec!["triggers"]);
+        assert_eq!(override_cfg.remove_skills, vec!["flows"]);
+        assert_eq!(
+            override_cfg.extra_instructions.as_deref(),
+            Some("Keep prototypes minimal.")
+        );
+        assert_eq!(
+            override_cfg.extra.get("futurePolicyFlag"),
+            Some(&Value::Bool(true))
+        );
+
+        let serialized = serde_json::to_string(&override_cfg).expect("ser FlowAgentPolicyOverride");
+        assert!(serialized.contains(r#""addTools":["git_diff"]"#));
+        assert!(serialized.contains(r#""addSfOperations":["apex_run"]"#));
+        assert!(serialized.contains(r#""extraInstructions":"Keep prototypes minimal.""#));
+        let round_tripped: FlowAgentPolicyOverride =
+            serde_json::from_str(&serialized).expect("de FlowAgentPolicyOverride roundtrip");
+        assert_eq!(override_cfg, round_tripped);
+
+        let empty: FlowAgentPolicyOverride =
+            serde_json::from_str("{}").expect("de empty FlowAgentPolicyOverride");
+        assert_eq!(empty, FlowAgentPolicyOverride::default());
+        assert_eq!(
+            serde_json::to_string(&empty).expect("ser empty FlowAgentPolicyOverride"),
+            "{}"
+        );
     }
 }

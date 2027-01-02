@@ -1,7 +1,7 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { getProjectDataDir } from '../harnessPaths';
-import { ROLE_POLICIES, SddRole, isToolAllowed, resolveEffectiveTier } from '../../config/agentPolicies';
+import { SddRole, isToolAllowed, resolveEffectiveTier, resolveRolePolicy } from '../../config/agentPolicies';
 import { wrapToolsWithBudget } from '../../providers/llmDecorators';
 import { createGitInspectTool } from '../../tools/gitTools';
 import { createScopedTools } from '../../tools/scopedFileTools';
@@ -106,18 +106,17 @@ export async function runSystemDesignFlow(
   try {
     const selectedRole: SddRole | undefined = options?.agentRole ?? session.agentRole;
     const effectiveRole: SddRole = selectedRole ?? 'architect';
-    const archPolicy = ROLE_POLICIES.architect;
-    const effectivePolicy = ROLE_POLICIES[effectiveRole];
+    const archPolicy = resolveRolePolicy(effectiveRole, harnessConfig, 'system-design');
     const sfEnabled = harnessConfig.features?.salesforce ?? true;
     const agentforceEnabled = sfEnabled && (harnessConfig.features?.agentforce ?? true);
     const shouldInlineSharedSandbox =
       Boolean(adapter.devOrg) && (harnessConfig.orgStrategy ?? 'shared-sandbox') === 'shared-sandbox' && sfEnabled;
     const archInlineRefs = shouldInlineSharedSandbox
-      ? effectivePolicy.inlineReferences
-      : (effectivePolicy.inlineReferences ?? []).filter((r) => r !== 'shared-sandbox');
+      ? archPolicy.inlineReferences
+      : (archPolicy.inlineReferences ?? []).filter((r) => r !== 'shared-sandbox');
     const archReferences = await loadRoleReferences(
       adapter.workspaceRoot,
-      effectivePolicy.references,
+      archPolicy.references,
       archInlineRefs
     );
     const archTools = wrapToolsWithTelemetry(
@@ -126,7 +125,7 @@ export async function runSystemDesignFlow(
       wrapToolsWithBudget(
         [
           ...createScopedTools(adapter.workspaceRoot, []),
-          ...(adapter.devOrg && sfEnabled
+          ...(adapter.devOrg && sfEnabled && archPolicy.allowedSfOperations.length > 0
             ? [createSfCliTool(adapter.workspaceRoot, archPolicy.allowedSfOperations, { defaultOrg: adapter.devOrg })]
             : []),
           ...(sfEnabled ? [createSfOrgListTool(adapter.workspaceRoot)] : []),
@@ -166,6 +165,7 @@ export async function runSystemDesignFlow(
       ].join('\n'),
       archReferences,
       roleFingerprint ?? sfdxDirsLine,
+      archPolicy.extraInstructions ? `## Flow-Specific Policy Instructions\n${archPolicy.extraInstructions}` : '',
       filteredSkillIndex ? `Available skills:\n${filteredSkillIndex}` : '',
     ]
       .filter(Boolean)
