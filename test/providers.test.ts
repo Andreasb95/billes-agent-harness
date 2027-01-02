@@ -286,7 +286,7 @@ test('createDirectApiProvider executes tool loops and reports cached tokens for 
 });
 
 test('runEvalSuite scores 100/100 on trigger-handler-one-per-object and writes Markdown + JSON scorecards', async () => {
-  assert.equal(EVAL_SCENARIOS.length, 8);
+  assert.equal(EVAL_SCENARIOS.length, 14);
   const tmpOut = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-eval-out-'));
 
   try {

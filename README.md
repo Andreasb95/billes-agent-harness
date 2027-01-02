@@ -66,7 +66,8 @@ When a shared development sandbox is active:
 - **Statistical `pass^k` Evals, OpenTelemetry GenAI & Prompt-Injection Security**: Supports `--trials <k>` reporting both `pass@k` and `pass^k` consistency, exports dependency-free OTLP/HTTP JSON `gen_ai.*` spans (`OTEL_EXPORTER_OTLP_ENDPOINT` / `telemetry.otlpEndpoint`), wraps untrusted PR comments, SOQL records, and attached files in `<untrusted_external_data>` boundaries, and auto-enables the Copilot OS sandbox when supported.
 - **Software Factory Worker Queue & Autonomous Spec-to-PR (`autonomy` / `factory`)**: Enqueue specs from markdown files (`.harness/inbox/`), CLI (`billes-harness enqueue`), or the Visual UI (**Factory Queue**), and process them concurrently in isolated worktrees via `billes-harness worker` with plan guardrails (`maxPackages`, `maxFilesChanged`, `protectedPaths`, `blockDestructiveChanges`), cost caps (`maxRunCostUsd`), automatic PR creation, and Slack/Discord/Teams/generic webhook + desktop notifications.
 - **Validation Quarantine & Evidence-Gated Self-Healing (`billes-harness heal`)**: Isolates pre-existing base-branch failures (`unit_test`, `class_validation`, `quality_gate`) via `validation.quarantine` (verifying against the base branch and failing closed on ambiguity), and distills recurring friction from `--record` runs into human-gated `.agent/skills/` or `.agent/rules/` proposals (`proposal_file` or `pull_request` delivery) while enforcing immutable core paths (`src/`, `test/`, `.harness/`).
-- **NDJSON RPC Sidecar (`--mode=rpc`) & Rust IDE Adapter (`crates/billes-harness-adapter`)**: Stream typed `HarnessEvent` / `HarnessCommand` NDJSON over stdin/stdout (`--mode=rpc` / `--json-stream`) or connect native IDEs via `billes-harness bridge` and the [billes-harness-adapter](crates/billes-harness-adapter/README.md) Rust crate.
+- **NDJSON RPC Sidecar (`--mode=rpc`) & Full-Parity Rust IDE Adapter (`crates/billes-harness-adapter`)**: Stream typed `HarnessEvent` / `HarnessCommand` NDJSON over stdin/stdout (`--mode=rpc` / `--json-stream`) or connect native Rust IDEs via `billes-harness bridge` and the [billes-harness-adapter](crates/billes-harness-adapter/README.md) Rust crate — featuring full headless standalone parity (General AI Chat, SOQL/SObject Describe/Apex Debug Logs/Org Metadata Discovery, Blast Radius, Rollback Snapshots, Checkpoints, Sandbox Conflicts, Quarantine, MCP, Model Routing, Evals, Self-Healing, Factory Queue), strongly-typed response structs, a typed `HostApiHandler` trait, `BridgeEventLoop` multi-subscriber fan-out, and `SupervisedBridge` crash auto-restart.
+- **Advanced Salesforce DX Diagnostics, Auto-Remediation & Manifests**: Built-in `sfErrorHints` remediation engine, line-by-line uncovered Apex source snippets, `apex_logs` (with log compression), sandbox-only `apex_run`, `list_metadata` / `sobject_list` / `org_limits` pre-checks, auto-generated `package.xml` & `destructiveChangesPost.xml` handoff artifacts, and real-time SSE token/thinking streaming across Anthropic, OpenAI, and Gemini direct API providers.
 - **Native Salesforce Agentforce DX (`agentforce-ai`)**: First-class `agentforce-ai` developer specialty, bundled `agentforce-dx` skill, millisecond pre-flight XML validation for `GenAiPlanner*`, `GenAiPlugin`, `GenAiFunction`, `GenAiPromptTemplate`, and `@InvocableMethod(label=... description=...)`, plus `sf agent test run --result-format json` (`run_agent_tests`) and a dedicated Agentforce SDD benchmark scenario.
 
 ## Included Salesforce Skills (`.agent/skills/`)
@@ -178,8 +179,8 @@ Optional flags & commands:
 ### Benchmark Evaluation Suite (`billes-harness eval`)
 
 ```bash
-# List the 8 built-in Salesforce SDD benchmark scenarios (including Agentforce & HTTP Callout)
-billes-harness eval --list
+# List the 14 built-in Salesforce SDD benchmark scenarios (including Agentforce, LWC+Jest, CMDT, Batch/Queueable, Platform Events, FLS/Sharing, Multi-Package & HTTP Callout)
+billes-harness eval --list --json
 
 # Run evaluation suite with statistical consistency trials (computes pass@k and pass^k)
 billes-harness eval --scenario trigger-handler-one-per-object --trials 3 --provider anthropic
