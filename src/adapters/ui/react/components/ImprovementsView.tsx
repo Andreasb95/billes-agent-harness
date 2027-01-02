@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   Check,
@@ -16,8 +16,65 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
+import { fetchFromHost } from '../transport';
 import { ImprovementProposal, SpecSummary } from '../types';
 import { MarkdownView } from './MarkdownView';
+
+interface DiffLine {
+  type: 'same' | 'remove' | 'add';
+  text: string;
+}
+
+function computeUnifiedDiff(oldText: string, newText: string): DiffLine[] {
+  const oldLines = oldText.replace(/\r\n/g, '\n').split('\n');
+  const newLines = newText.replace(/\r\n/g, '\n').split('\n');
+
+  // Guard against O(N*M) blowup on very large files
+  if (oldLines.length * newLines.length > 160_000) {
+    return [
+      ...oldLines.map((text): DiffLine => ({ type: 'remove', text })),
+      ...newLines.map((text): DiffLine => ({ type: 'add', text })),
+    ];
+  }
+
+  const m = oldLines.length;
+  const n = newLines.length;
+  const dp: Uint16Array[] = Array.from({ length: m + 1 }, () => new Uint16Array(n + 1));
+
+  for (let i = m - 1; i >= 0; i--) {
+    for (let j = n - 1; j >= 0; j--) {
+      if (oldLines[i] === newLines[j]) {
+        dp[i][j] = dp[i + 1][j + 1] + 1;
+      } else {
+        dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1];
+      }
+    }
+  }
+
+  const result: DiffLine[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (oldLines[i] === newLines[j]) {
+      result.push({ type: 'same', text: oldLines[i] });
+      i++;
+      j++;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      result.push({ type: 'remove', text: oldLines[i] });
+      i++;
+    } else {
+      result.push({ type: 'add', text: newLines[j] });
+      j++;
+    }
+  }
+  while (i < m) {
+    result.push({ type: 'remove', text: oldLines[i++] });
+  }
+  while (j < n) {
+    result.push({ type: 'add', text: newLines[j++] });
+  }
+  return result;
+}
 
 interface ImprovementsViewProps {
   proposals: ImprovementProposal[];
@@ -98,6 +155,13 @@ export const ImprovementsView: React.FC<ImprovementsViewProps> = ({
   const [rejectionNotes, setRejectionNotes] = useState<Record<string, string>>({});
   const [updatingId, setUpdatingId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [bulkUpdating, setBulkUpdating] = useState(false);
+  const [skillContentCache, setSkillContentCache] = useState<
+    Record<string, { loading: boolean; content?: string; error?: string }>
+  >({});
+  const [diffViewMode, setDiffViewMode] = useState<'diff' | 'proposed'>('diff');
+  const rowBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
 
   const statusCounts = useMemo(() => {
     const counts = { all: proposals.length, new: 0, accepted: 0, implemented: 0, rejected: 0 };
@@ -138,6 +202,107 @@ export const ImprovementsView: React.FC<ImprovementsViewProps> = ({
     if (expandedId !== null) return expandedId;
     return filtered.length > 0 ? filtered[0].id : null;
   }, [expandedId, filtered]);
+
+  // Fetch current skill content for 'update' proposals on expand
+  useEffect(() => {
+    if (!activeExpandedId) return;
+    const expandedProposal = filtered.find((p) => p.id === activeExpandedId);
+    if (!expandedProposal || expandedProposal.skillAction !== 'update' || !expandedProposal.targetName) {
+      return;
+    }
+    const skillName = expandedProposal.targetName;
+    if (skillContentCache[skillName]) return;
+
+    let cancelled = false;
+    setSkillContentCache((prev) => ({ ...prev, [skillName]: { loading: true } }));
+    void fetchFromHost<{ content?: string; error?: string }>(
+      `/api/skills/content?name=${encodeURIComponent(skillName)}`
+    )
+      .then((res) => {
+        if (cancelled) return;
+        if (res?.error) {
+          setSkillContentCache((prev) => ({
+            ...prev,
+            [skillName]: { loading: false, error: res.error },
+          }));
+        } else {
+          setSkillContentCache((prev) => ({
+            ...prev,
+            [skillName]: { loading: false, content: res?.content ?? '' },
+          }));
+        }
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setSkillContentCache((prev) => ({
+          ...prev,
+          [skillName]: {
+            loading: false,
+            error: err instanceof Error ? err.message : 'Unable to load current skill content',
+          },
+        }));
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeExpandedId, filtered, skillContentCache]);
+
+  const visibleSelectedIds = useMemo(
+    () => selectedIds.filter((id) => filtered.some((p) => p.id === id)),
+    [selectedIds, filtered]
+  );
+
+  const toggleSelectId = (id: string) => {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const handleBulkStatusChange = async (status: 'accepted' | 'rejected') => {
+    if (visibleSelectedIds.length === 0 || bulkUpdating) return;
+    setBulkUpdating(true);
+    try {
+      const actionableIds = visibleSelectedIds.filter((id) => {
+        const p = filtered.find((item) => item.id === id);
+        return p && p.status !== 'implemented' && p.status !== 'rejected';
+      });
+      for (const id of actionableIds) {
+        await onUpdateStatus(id, status);
+      }
+      setSelectedIds([]);
+      onToast?.(
+        status === 'accepted'
+          ? `Applied ${actionableIds.length} proposal(s)`
+          : `Dismissed ${actionableIds.length} proposal(s)`,
+        'success'
+      );
+    } finally {
+      setBulkUpdating(false);
+    }
+  };
+
+  const handleListKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+    const tag = (e.target as HTMLElement | null)?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if (filtered.length === 0) return;
+
+    e.preventDefault();
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    let currentIdx = filtered.findIndex((p) => rowBtnRefs.current[p.id] === activeEl);
+    if (currentIdx === -1) {
+      currentIdx = filtered.findIndex((p) => p.id === activeExpandedId);
+    }
+    const delta = e.key === 'ArrowDown' ? 1 : -1;
+    const nextIdx =
+      currentIdx === -1
+        ? 0
+        : (currentIdx + delta + filtered.length) % filtered.length;
+    const nextId = filtered[nextIdx]?.id;
+    if (nextId) {
+      setExpandedId(nextId);
+      rowBtnRefs.current[nextId]?.focus();
+    }
+  };
 
   const handleStatusChange = async (
     id: string,
@@ -268,8 +433,74 @@ export const ImprovementsView: React.FC<ImprovementsViewProps> = ({
           </div>
         )}
 
+        {/* Multi-select Bulk Action Bar */}
+        {visibleSelectedIds.length > 0 && (
+          <div
+            className="subcard"
+            role="region"
+            aria-label="Bulk proposal actions"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              flexWrap: 'wrap',
+              padding: '8px 12px',
+              marginBottom: 10,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: '0.82rem' }}>
+              <strong>{visibleSelectedIds.length} selected</strong>
+              <button
+                type="button"
+                className="imp-min-ghost-btn"
+                onClick={() =>
+                  setSelectedIds(
+                    visibleSelectedIds.length === filtered.length ? [] : filtered.map((p) => p.id)
+                  )
+                }
+              >
+                {visibleSelectedIds.length === filtered.length
+                  ? 'Deselect all'
+                  : `Select all (${filtered.length})`}
+              </button>
+              <button
+                type="button"
+                className="imp-min-ghost-btn"
+                onClick={() => setSelectedIds([])}
+              >
+                Clear
+              </button>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <button
+                type="button"
+                className="btn-danger btn-xs btn-with-icon"
+                disabled={bulkUpdating}
+                onClick={() => void handleBulkStatusChange('rejected')}
+              >
+                <X size={12} strokeWidth={2.2} aria-hidden="true" />
+                <span>Dismiss Selected</span>
+              </button>
+              <button
+                type="button"
+                className="btn-primary btn-xs btn-with-icon"
+                disabled={bulkUpdating}
+                onClick={() => void handleBulkStatusChange('accepted')}
+              >
+                <Check size={12} strokeWidth={2.2} aria-hidden="true" />
+                <span>{bulkUpdating ? 'Working...' : 'Apply Selected'}</span>
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Hairline Accordion List */}
-        <div id="improvementsList" className="imp-min-queue">
+        <div
+          id="improvementsList"
+          className="imp-min-queue"
+          onKeyDown={handleListKeyDown}
+        >
           {filtered.length === 0 ? (
             <div className="imp-empty-minimal">
               <div className="imp-empty-icon" aria-hidden="true">
@@ -319,7 +550,18 @@ export const ImprovementsView: React.FC<ImprovementsViewProps> = ({
                   data-expanded={isExpanded ? 'true' : 'false'}
                 >
                   <div className="imp-min-row-head">
+                    <input
+                      type="checkbox"
+                      aria-label={`Select proposal ${p.title}`}
+                      checked={visibleSelectedIds.includes(p.id)}
+                      onChange={() => toggleSelectId(p.id)}
+                      onClick={(e) => e.stopPropagation()}
+                      style={{ marginLeft: 8, cursor: 'pointer', flexShrink: 0 }}
+                    />
                     <button
+                      ref={(el) => {
+                        rowBtnRefs.current[p.id] = el;
+                      }}
                       type="button"
                       className="imp-min-toggle"
                       aria-expanded={isExpanded}
@@ -451,25 +693,81 @@ export const ImprovementsView: React.FC<ImprovementsViewProps> = ({
                       </div>
 
                       {/* Quiet Inline Diff / Proposed Change */}
-                      {p.proposedChange && (
-                        <div className="imp-min-diff-wrap">
-                          <div className="imp-min-diff-head">
-                            <span className="mono">
-                              Proposed {meta.targetKindLabel}
-                              {meta.targetName ? ` → ${meta.targetName}` : ''}
-                            </span>
-                            <button
-                              type="button"
-                              className="imp-min-copy-btn"
-                              onClick={() => void handleCopy(p.id, p.proposedChange)}
-                            >
-                              {copiedId === p.id ? <Check size={12} /> : <Copy size={12} />}
-                              <span>{copiedId === p.id ? 'Copied' : 'Copy'}</span>
-                            </button>
+                      {p.proposedChange && (() => {
+                        const isSkillUpdate = p.skillAction === 'update' && Boolean(p.targetName);
+                        const cached = isSkillUpdate && p.targetName ? skillContentCache[p.targetName] : undefined;
+                        const diffLines =
+                          isSkillUpdate && cached && !cached.loading && cached.content !== undefined && diffViewMode === 'diff'
+                            ? computeUnifiedDiff(cached.content, p.proposedChange)
+                            : null;
+
+                        return (
+                          <div className="imp-min-diff-wrap">
+                            <div className="imp-min-diff-head">
+                              <span className="mono">
+                                Proposed {meta.targetKindLabel}
+                                {meta.targetName ? ` → ${meta.targetName}` : ''}
+                              </span>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                {isSkillUpdate && (
+                                  <button
+                                    type="button"
+                                    className="imp-min-copy-btn"
+                                    onClick={() =>
+                                      setDiffViewMode((m) => (m === 'diff' ? 'proposed' : 'diff'))
+                                    }
+                                  >
+                                    <span>{diffViewMode === 'diff' ? 'Show Proposed Only' : 'Show Unified Diff'}</span>
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className="imp-min-copy-btn"
+                                  onClick={() => void handleCopy(p.id, p.proposedChange)}
+                                >
+                                  {copiedId === p.id ? <Check size={12} /> : <Copy size={12} />}
+                                  <span>{copiedId === p.id ? 'Copied' : 'Copy'}</span>
+                                </button>
+                              </div>
+                            </div>
+                            {isSkillUpdate && cached?.loading && diffViewMode === 'diff' ? (
+                              <div style={{ padding: '10px 12px', fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                                Loading current skill content for diff preview...
+                              </div>
+                            ) : diffLines ? (
+                              <pre className="imp-min-diff-pre mono" style={{ padding: '6px 0' }}>
+                                {diffLines.map((line, lineIdx) => (
+                                  <div
+                                    key={lineIdx}
+                                    style={{
+                                      padding: '0 12px',
+                                      background:
+                                        line.type === 'add'
+                                          ? 'rgba(16, 185, 129, 0.14)'
+                                          : line.type === 'remove'
+                                            ? 'rgba(239, 68, 68, 0.14)'
+                                            : 'transparent',
+                                      color:
+                                        line.type === 'add'
+                                          ? 'var(--status-success-text, #10b981)'
+                                          : line.type === 'remove'
+                                            ? 'var(--status-error-text, #ef4444)'
+                                            : 'inherit',
+                                    }}
+                                  >
+                                    <span style={{ userSelect: 'none', opacity: 0.7, marginRight: 8 }}>
+                                      {line.type === 'add' ? '+' : line.type === 'remove' ? '-' : ' '}
+                                    </span>
+                                    <span>{line.text}</span>
+                                  </div>
+                                ))}
+                              </pre>
+                            ) : (
+                              <pre className="imp-min-diff-pre mono">{p.proposedChange}</pre>
+                            )}
                           </div>
-                          <pre className="imp-min-diff-pre mono">{p.proposedChange}</pre>
-                        </div>
-                      )}
+                        );
+                      })()}
 
                       {p.appliedSkillPath && (
                         <div className="imp-min-applied-note mono">

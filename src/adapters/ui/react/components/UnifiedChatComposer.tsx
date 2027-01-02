@@ -1,7 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { fetchFromHost } from '../transport';
 import {
+  Activity,
   Bot,
+  Database,
   FileCode2,
   FileJson,
   FileSpreadsheet,
@@ -37,6 +39,12 @@ export const DEFAULT_SLASH_COMMANDS: SlashCommandOption[] = [
   { command: '/help', description: 'Show available slash commands and # mentions', template: '/help', category: 'core' },
 ];
 
+export const SALESFORCE_SLASH_COMMANDS: SlashCommandOption[] = [
+  { command: '/soql', description: 'Generate or run a SOQL query against the target org', template: '/soql ', category: 'core' },
+  { command: '/describe', description: 'Describe a Salesforce SObject schema & fields', template: '/describe ', category: 'core' },
+  { command: '/logs', description: 'Inspect recent Apex debug logs from the target org', template: '/logs ', category: 'core' },
+];
+
 interface ContextSuggestion {
   tag: string;
   label: string;
@@ -48,6 +56,12 @@ const BUILTIN_CONTEXT_ITEMS: ContextSuggestion[] = [
   { tag: 'git-diff', label: '#git-diff', hint: 'Current git status & diff', kind: 'builtin' },
   { tag: 'mcp', label: '#mcp', hint: 'Connected MCP servers & tools', kind: 'builtin' },
   { tag: 'config', label: '#config', hint: 'Harness config & capabilities', kind: 'builtin' },
+];
+
+const SALESFORCE_CONTEXT_ITEMS: ContextSuggestion[] = [
+  { tag: 'org-limits', label: '#org-limits', hint: 'Salesforce org API & governor limits', kind: 'builtin' },
+  { tag: 'apex-logs', label: '#apex-logs', hint: 'Recent Apex debug logs', kind: 'builtin' },
+  { tag: 'sobject:', label: '#sobject:', hint: 'Describe SObject schema (e.g. #sobject:Account)', kind: 'builtin' },
 ];
 
 export interface UnifiedChatComposerProps {
@@ -129,7 +143,19 @@ export const UnifiedChatComposer: React.FC<UnifiedChatComposerProps> = ({
     };
   }, [activeProvider, slashCommands]);
 
-  const effectiveSlashCommands = slashCommands ?? fetchedCommands;
+  const baseSlashCommands = slashCommands ?? fetchedCommands;
+  const effectiveSlashCommands = salesforceEnabled
+    ? [
+        ...baseSlashCommands,
+        ...SALESFORCE_SLASH_COMMANDS.filter(
+          (sfCmd) => !baseSlashCommands.some((c) => c.command.toLowerCase() === sfCmd.command.toLowerCase())
+        ),
+      ]
+    : baseSlashCommands;
+
+  const effectiveBuiltinContextItems = salesforceEnabled
+    ? [...BUILTIN_CONTEXT_ITEMS, ...SALESFORCE_CONTEXT_ITEMS]
+    : BUILTIN_CONTEXT_ITEMS;
 
   useEffect(() => {
     if (triggerType !== '#') return;
@@ -163,7 +189,7 @@ export const UnifiedChatComposer: React.FC<UnifiedChatComposerProps> = ({
   const hashItems: ContextSuggestion[] =
     triggerType === '#'
       ? [
-          ...BUILTIN_CONTEXT_ITEMS.filter(
+          ...effectiveBuiltinContextItems.filter(
             (b) =>
               b.tag.toLowerCase().includes(triggerQuery.toLowerCase()) ||
               b.hint.toLowerCase().includes(triggerQuery.toLowerCase())
@@ -242,7 +268,8 @@ export const UnifiedChatComposer: React.FC<UnifiedChatComposerProps> = ({
   const applyHashSelection = (item: ContextSuggestion) => {
     const before = text.slice(0, triggerStartIdx);
     const after = text.slice(triggerStartIdx + 1 + triggerQuery.length);
-    setText(`${before}#${item.tag} ${after.trimStart()}`);
+    const trailingSpace = item.tag.endsWith(':') ? '' : ' ';
+    setText(`${before}#${item.tag}${trailingSpace}${after.trimStart()}`);
     setContextTags((prev) => (prev.includes(item.tag) ? prev : [...prev, item.tag]));
     setTriggerType(null);
     inputRef.current?.focus();
@@ -382,6 +409,10 @@ export const UnifiedChatComposer: React.FC<UnifiedChatComposerProps> = ({
                   <Plug size={12} aria-hidden="true" />
                 ) : item.tag === 'config' ? (
                   <Settings size={12} aria-hidden="true" />
+                ) : item.tag === 'org-limits' || item.tag === 'apex-logs' ? (
+                  <Activity size={12} aria-hidden="true" />
+                ) : item.tag === 'sobject:' ? (
+                  <Database size={12} aria-hidden="true" />
                 ) : (
                   <FileCode2 size={12} aria-hidden="true" />
                 )}

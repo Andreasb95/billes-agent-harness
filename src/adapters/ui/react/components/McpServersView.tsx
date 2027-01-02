@@ -7,9 +7,11 @@ import {
   Plug,
   Plus,
   RefreshCw,
+  Sparkles,
   Terminal,
   Trash2,
   X,
+  Zap,
 } from 'lucide-react';
 import { McpServerConfigItem, SddRole } from '../types';
 import { Select } from './Select';
@@ -27,6 +29,46 @@ const ALL_SDD_ROLES: Array<{ id: SddRole; label: string }> = [
   { id: 'tester', label: 'Tester' },
   { id: 'reviewer', label: 'Reviewer' },
   { id: 'deploy-manager', label: 'Deploy Mgr' },
+];
+
+interface McpPresetTemplate {
+  id: string;
+  label: string;
+  name: string;
+  transport: 'stdio' | 'http';
+  target: string;
+  args: string;
+  pairs: Array<{ key: string; value: string }>;
+}
+
+const MCP_PRESETS: McpPresetTemplate[] = [
+  {
+    id: 'salesforce-dx',
+    label: 'Salesforce DX MCP',
+    name: 'salesforce',
+    transport: 'stdio',
+    target: 'npx',
+    args: '-y @salesforce/mcp --orgs DEFAULT_TARGET_ORG --toolsets all',
+    pairs: [],
+  },
+  {
+    id: 'github',
+    label: 'GitHub MCP',
+    name: 'github',
+    transport: 'stdio',
+    target: 'npx',
+    args: '-y @modelcontextprotocol/server-github',
+    pairs: [{ key: 'GITHUB_PERSONAL_ACCESS_TOKEN', value: '${env:GITHUB_TOKEN}' }],
+  },
+  {
+    id: 'linear',
+    label: 'Linear MCP',
+    name: 'linear',
+    transport: 'http',
+    target: 'https://mcp.linear.app/mcp',
+    args: '',
+    pairs: [{ key: 'Authorization', value: 'Bearer ${env:LINEAR_API_KEY}' }],
+  },
 ];
 
 interface TestResultState {
@@ -248,6 +290,8 @@ export const McpServersView: React.FC<McpServersViewProps> = ({
   const [loading, setLoading] = useState(true);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [testResults, setTestResults] = useState<Record<string, TestResultState>>({});
+  const [testingAll, setTestingAll] = useState(false);
+  const [testAllSummary, setTestAllSummary] = useState<{ passed: number; failed: number; total: number } | null>(null);
   const [showAddForm, setShowAddForm] = useState(false);
 
   // Add server form state
@@ -401,6 +445,88 @@ export const McpServersView: React.FC<McpServersViewProps> = ({
     }
   };
 
+  const applyPreset = (preset: McpPresetTemplate) => {
+    setNewName(preset.name);
+    setNewTransport(preset.transport);
+    setNewTarget(preset.target);
+    setNewArgs(preset.args);
+    setNewPairs(preset.pairs.map((p) => ({ ...p })));
+  };
+
+  const handleTestAll = async () => {
+    const enabledServers = servers.filter((s) => !s.disabled);
+    if (enabledServers.length === 0) {
+      onNotify('No enabled MCP servers to test.', 'info');
+      return;
+    }
+    setTestingAll(true);
+    setTestAllSummary(null);
+    setTestResults((prev) => {
+      const next = { ...prev };
+      for (const s of enabledServers) {
+        next[s.name] = { testing: true };
+      }
+      return next;
+    });
+
+    try {
+      const settled = await Promise.allSettled(
+        enabledServers.map(async (server) => {
+          const data = await fetchFromHost<{ ok?: boolean; toolCount?: number; tools?: string[]; error?: string }>(
+            '/api/mcp/test',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(server),
+            }
+          );
+          return { server, data };
+        })
+      );
+
+      let passed = 0;
+      let failed = 0;
+      const updates: Record<string, TestResultState> = {};
+
+      settled.forEach((outcome, idx) => {
+        const srv = enabledServers[idx];
+        if (outcome.status === 'fulfilled' && outcome.value.data?.ok) {
+          passed++;
+          updates[srv.name] = {
+            testing: false,
+            ok: true,
+            toolCount: outcome.value.data.toolCount ?? 0,
+            tools: outcome.value.data.tools ?? [],
+          };
+        } else {
+          failed++;
+          const errMsg =
+            outcome.status === 'rejected'
+              ? outcome.reason instanceof Error
+                ? outcome.reason.message
+                : 'Connection test failed'
+              : outcome.value.data?.error || 'Connection test failed';
+          updates[srv.name] = {
+            testing: false,
+            ok: false,
+            error: errMsg,
+          };
+        }
+      });
+
+      setTestResults((prev) => ({ ...prev, ...updates }));
+      setTestAllSummary({ passed, failed, total: enabledServers.length });
+      onNotify(
+        failed === 0
+          ? `All ${passed} enabled MCP server(s) connected.`
+          : `MCP Test All: ${passed} passed, ${failed} failed.`,
+        failed === 0 ? 'success' : 'error'
+      );
+    } finally {
+      setTestingAll(false);
+    }
+  };
+
   const connectedCount = servers.filter((s) => !s.disabled).length;
   const pausedCount = servers.filter((s) => s.disabled).length;
   const exposedToolsCount = Object.values(testResults).reduce(
@@ -421,7 +547,28 @@ export const McpServersView: React.FC<McpServersViewProps> = ({
               {connectedCount} enabled · {exposedToolsCount} tools verified · {pausedCount} paused (configured via <code>.mcp.json</code>)
             </p>
           </div>
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            {testAllSummary && (
+              <span
+                className={`pill ${testAllSummary.failed === 0 ? 'pill-completed' : 'pill-failed'}`}
+                style={{ fontSize: '0.72rem', margin: 0 }}
+                role="status"
+              >
+                {testAllSummary.passed}/{testAllSummary.total} passed
+                {testAllSummary.failed > 0 ? ` · ${testAllSummary.failed} failed` : ''}
+              </span>
+            )}
+            <button
+              type="button"
+              id="testAllMcpBtn"
+              className="btn-secondary btn-sm btn-with-icon"
+              onClick={() => void handleTestAll()}
+              disabled={loading || testingAll || connectedCount === 0}
+              title="Test all enabled MCP servers in parallel"
+            >
+              <Zap size={13} strokeWidth={2} aria-hidden="true" />
+              <span>{testingAll ? 'Testing All...' : 'Test All'}</span>
+            </button>
             <button
               type="button"
               className="btn-secondary btn-sm btn-with-icon"
@@ -445,7 +592,26 @@ export const McpServersView: React.FC<McpServersViewProps> = ({
 
         {showAddForm && (
           <form className="subcard mcp-add-form" onSubmit={(e) => void handleAddServer(e)}>
-            <div className="mcp-add-title">Register MCP Server</div>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', marginBottom: 10 }}>
+              <div className="mcp-add-title" style={{ margin: 0 }}>Register MCP Server</div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <Sparkles size={12} strokeWidth={2} aria-hidden="true" />
+                  <span>Presets:</span>
+                </span>
+                {MCP_PRESETS.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    className="btn-secondary btn-xs"
+                    onClick={() => applyPreset(preset)}
+                    title={`Pre-fill ${preset.label} configuration`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            </div>
             <div className="mcp-add-grid">
               <div>
                 <label htmlFor="mcpNewNameInput">Name</label>

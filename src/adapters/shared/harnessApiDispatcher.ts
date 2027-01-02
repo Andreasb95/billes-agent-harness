@@ -71,6 +71,7 @@ import {
 } from '../../core/jobQueue';
 import { getProjectDataDir } from '../../core/harnessPaths';
 import { defaultFlowRegistry, loadWorkspaceFlows, registerBuiltinFlows } from '../../core/flows';
+import { getLastFlowLoadDiagnostics } from '../../core/flows/flowLoader';
 import { type WorkerPoolStatus } from '../../core/workerPool';
 import { FactoryProcessController } from '../../workers/factoryProcessController';
 import {
@@ -94,7 +95,14 @@ import {
   fetchOrgLimits,
   listAuthenticatedOrgs,
 } from '../../tools/sfOrgUtils';
-import { execLocalCommand } from '../../utils/processRunner';
+import {
+  RawSObjectDescribePayload,
+  compressApexDebugLog,
+  compressSoqlResult,
+  describeSObjectWithCache,
+} from '../../tools/sfCliTool';
+import { parseJsonOrText } from '../../tools/sfOutputFormatter';
+import { execLocalCommand, execSf } from '../../utils/processRunner';
 import {
   checkOnePasswordStatus,
   hydrateOnePasswordSecrets,
@@ -153,6 +161,53 @@ const WARM_CHAT_TTL_MS = 10 * 60 * 1000;
 const warmChatSessions = new Map<string, WarmChatSessionEntry>();
 const factoryWorkerPools = new Map<string, FactoryProcessController>();
 const cachedOrgsByWorkspace = new Map<string, SfOrgInfo[]>();
+const sfDescribeCache = new Map<string, RawSObjectDescribePayload>();
+
+const SF_SOBJECT_API_REGEX = /^[A-Za-z][A-Za-z0-9_]{0,80}$/;
+const SF_APEX_LOG_ID_REGEX = /^07L[a-zA-Z0-9]{12,15}$/;
+const SF_METADATA_TYPE_REGEX = /^[A-Za-z][A-Za-z0-9_]{1,63}$/;
+
+function extractApexLogStrings(parsed: unknown): string[] {
+  if (typeof parsed === 'string') {
+    return parsed.trim() ? [parsed] : [];
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    return [];
+  }
+  const obj = parsed as { result?: unknown };
+  const result = obj.result;
+  if (typeof result === 'string') {
+    return result.trim() ? [result] : [];
+  }
+  if (Array.isArray(result)) {
+    const logs: string[] = [];
+    for (const item of result) {
+      if (typeof item === 'string' && item.trim()) {
+        logs.push(item);
+      } else if (item && typeof item === 'object' && typeof (item as { log?: unknown }).log === 'string') {
+        logs.push((item as { log: string }).log);
+      }
+    }
+    return logs;
+  }
+  if (result && typeof result === 'object' && typeof (result as { log?: unknown }).log === 'string') {
+    return [(result as { log: string }).log];
+  }
+  return [];
+}
+
+function extractSfCliErrorMessage(parsed: unknown, fallback: string): string {
+  if (parsed && typeof parsed === 'object') {
+    const obj = parsed as { message?: unknown; stderr?: unknown };
+    if (typeof obj.message === 'string' && obj.message.trim()) {
+      return obj.message.trim();
+    }
+    if (typeof obj.stderr === 'string' && obj.stderr.trim()) {
+      return obj.stderr.trim();
+    }
+  }
+  return fallback;
+}
 
 export async function stopFactoryWorker(workspaceRoot: string): Promise<void> {
   const pool = factoryWorkerPools.get(workspaceRoot);
@@ -356,6 +411,385 @@ export async function dispatchSharedHarnessApi(
         ok: assessment.ok,
       },
     };
+  }
+
+  if (upperMethod === 'POST' && urlPath === '/api/sf/soql') {
+    const targetOrg = typeof body.targetOrg === 'string' ? body.targetOrg.trim() : '';
+    if (!targetOrg || !ORG_ALIAS_REGEX.test(targetOrg)) {
+      return { status: 400, body: { error: 'Valid targetOrg is required.' } };
+    }
+    const rawQuery = typeof body.query === 'string' ? body.query.trim() : '';
+    if (!/^SELECT\s+/i.test(rawQuery)) {
+      return { status: 400, body: { error: 'query must be a read-only SOQL query starting with SELECT.' } };
+    }
+    const withoutStrings = rawQuery.replace(/'(?:\\.|[^'\\])*'/g, "''");
+    if (withoutStrings.includes(';')) {
+      return { status: 400, body: { error: 'query must not contain semicolons (stacked queries are rejected).' } };
+    }
+    const tooling = body.tooling === true;
+    const hasLimit = /\bLIMIT\s+\d+\b/i.test(withoutStrings);
+    const hasAggregate = /\b(?:COUNT|SUM|AVG|MIN|MAX)\s*\(|\bGROUP\s+BY\b/i.test(withoutStrings);
+    const guardedQuery = !hasLimit && !hasAggregate ? `${rawQuery} LIMIT 200` : rawQuery;
+    const cliArgs = [
+      'data',
+      'query',
+      '--query',
+      guardedQuery,
+      '--target-org',
+      targetOrg,
+      ...(tooling ? ['--use-tooling-api'] : []),
+      '--json',
+    ];
+    try {
+      const res = await execSf(cliArgs, currentWorkspaceRoot, 90_000);
+      const parsed = parseJsonOrText(res.stdout, res.stderr, res.exitCode);
+      const compressed = compressSoqlResult(parsed, 100);
+      if (
+        compressed &&
+        typeof compressed === 'object' &&
+        Array.isArray((compressed as { records?: unknown }).records)
+      ) {
+        const c = compressed as {
+          totalSize: number;
+          done: boolean;
+          truncated?: boolean;
+          records: Array<Record<string, unknown>>;
+        };
+        return {
+          status: 200,
+          body: {
+            targetOrg,
+            totalSize: c.totalSize,
+            done: c.done,
+            records: c.records,
+            ...(c.truncated ? { truncated: true } : {}),
+          },
+        };
+      }
+      return {
+        status: res.exitCode === 0 ? 200 : 500,
+        body: {
+          error: extractSfCliErrorMessage(parsed, `sf data query failed (exit ${res.exitCode})`),
+          details: parsed,
+        },
+      };
+    } catch (err: unknown) {
+      return { status: 500, body: { error: err instanceof Error ? err.message : String(err) } };
+    }
+  }
+
+  if (upperMethod === 'POST' && urlPath === '/api/sf/describe') {
+    const targetOrg = typeof body.targetOrg === 'string' ? body.targetOrg.trim() : '';
+    if (!targetOrg || !ORG_ALIAS_REGEX.test(targetOrg)) {
+      return { status: 400, body: { error: 'Valid targetOrg is required.' } };
+    }
+    const sobject = typeof body.sobject === 'string' ? body.sobject.trim() : '';
+    if (!sobject || !SF_SOBJECT_API_REGEX.test(sobject)) {
+      return {
+        status: 400,
+        body: { error: `Valid sobject API name is required (must match ${SF_SOBJECT_API_REGEX.source}).` },
+      };
+    }
+    const customOnly = body.customOnly === true;
+    const fieldFilter =
+      typeof body.fieldFilter === 'string' && body.fieldFilter.trim() ? body.fieldFilter.trim() : undefined;
+    let offset: number | undefined;
+    if (body.offset !== undefined) {
+      if (typeof body.offset !== 'number' || !Number.isInteger(body.offset) || body.offset < 0) {
+        return { status: 400, body: { error: 'offset must be a non-negative integer.' } };
+      }
+      offset = body.offset;
+    }
+    try {
+      let lastExitCode = 0;
+      const result = await describeSObjectWithCache(
+        sfDescribeCache,
+        targetOrg,
+        sobject,
+        async () => {
+          const res = await execSf(
+            ['sobject', 'describe', '--sobject', sobject, '--target-org', targetOrg, '--json'],
+            currentWorkspaceRoot,
+            90_000
+          );
+          lastExitCode = res.exitCode;
+          return parseJsonOrText(res.stdout, res.stderr, res.exitCode) as RawSObjectDescribePayload;
+        },
+        { customOnly, fieldFilter, offset }
+      );
+      if (result && typeof result === 'object' && Array.isArray((result as { fields?: unknown }).fields)) {
+        return {
+          status: 200,
+          body: {
+            targetOrg,
+            ...(result as Record<string, unknown>),
+          },
+        };
+      }
+      return {
+        status: lastExitCode === 0 ? 200 : 500,
+        body: {
+          error: extractSfCliErrorMessage(result, `sf sobject describe failed (exit ${lastExitCode})`),
+          details: result,
+        },
+      };
+    } catch (err: unknown) {
+      return { status: 500, body: { error: err instanceof Error ? err.message : String(err) } };
+    }
+  }
+
+  if (upperMethod === 'GET' && urlPath === '/api/sf/logs') {
+    const targetOrg = (parsedUrl.searchParams.get('targetOrg') ?? '').trim();
+    if (!targetOrg || !ORG_ALIAS_REGEX.test(targetOrg)) {
+      return { status: 400, body: { error: 'Valid targetOrg query parameter is required.' } };
+    }
+    const logIdParam = (parsedUrl.searchParams.get('logId') ?? '').trim();
+    const numberParam = (parsedUrl.searchParams.get('number') ?? '').trim();
+
+    if (logIdParam && !SF_APEX_LOG_ID_REGEX.test(logIdParam)) {
+      return {
+        status: 400,
+        body: { error: `Invalid logId "${logIdParam}". Expected Salesforce ApexLog ID matching ${SF_APEX_LOG_ID_REGEX.source}.` },
+      };
+    }
+
+    let numLogs: number | undefined;
+    if (numberParam) {
+      if (!/^\d+$/.test(numberParam)) {
+        return { status: 400, body: { error: 'number query parameter must be an integer between 1 and 10.' } };
+      }
+      numLogs = Number(numberParam);
+      if (!Number.isInteger(numLogs) || numLogs < 1 || numLogs > 10) {
+        return { status: 400, body: { error: 'number query parameter must be between 1 and 10.' } };
+      }
+    }
+
+    try {
+      if (logIdParam) {
+        const res = await execSf(
+          ['apex', 'get', 'log', '--log-id', logIdParam, '--target-org', targetOrg, '--json'],
+          currentWorkspaceRoot,
+          90_000
+        );
+        const parsed = parseJsonOrText(res.stdout, res.stderr, res.exitCode);
+        const rawLogs = extractApexLogStrings(parsed);
+        if (rawLogs.length > 0) {
+          return {
+            status: 200,
+            body: {
+              targetOrg,
+              logId: logIdParam,
+              log: compressApexDebugLog(rawLogs[0]),
+            },
+          };
+        }
+        return {
+          status: res.exitCode === 0 ? 200 : 500,
+          body: {
+            error: extractSfCliErrorMessage(parsed, `sf apex get log failed (exit ${res.exitCode})`),
+            details: parsed,
+          },
+        };
+      }
+
+      if (numLogs !== undefined) {
+        const res = await execSf(
+          ['apex', 'get', 'log', '--number', String(numLogs), '--target-org', targetOrg, '--json'],
+          currentWorkspaceRoot,
+          90_000
+        );
+        const parsed = parseJsonOrText(res.stdout, res.stderr, res.exitCode);
+        const rawLogs = extractApexLogStrings(parsed);
+        if (rawLogs.length > 0) {
+          const compressedLogs = rawLogs.map((raw) => compressApexDebugLog(raw));
+          return {
+            status: 200,
+            body: {
+              targetOrg,
+              count: compressedLogs.length,
+              log: compressedLogs.join('\n\n---\n\n'),
+              logs: compressedLogs,
+            },
+          };
+        }
+        return {
+          status: res.exitCode === 0 ? 200 : 500,
+          body: {
+            error: extractSfCliErrorMessage(parsed, `sf apex get log failed (exit ${res.exitCode})`),
+            details: parsed,
+          },
+        };
+      }
+
+      const res = await execSf(
+        ['apex', 'list', 'log', '--target-org', targetOrg, '--json'],
+        currentWorkspaceRoot,
+        60_000
+      );
+      const parsed = parseJsonOrText(res.stdout, res.stderr, res.exitCode) as {
+        status?: number;
+        result?: Array<{
+          Id?: string;
+          Operation?: string;
+          Status?: string;
+          StartTime?: string;
+          LogLength?: number;
+          DurationMilliseconds?: number;
+        }>;
+      };
+      if (parsed && typeof parsed === 'object' && Array.isArray(parsed.result)) {
+        const MAX_LOG_LIST = 15;
+        const sorted = [...parsed.result].sort((a, b) =>
+          String(b.StartTime ?? '').localeCompare(String(a.StartTime ?? ''))
+        );
+        const sliced = sorted.slice(0, MAX_LOG_LIST).map((entry) => ({
+          Id: entry.Id,
+          Operation: entry.Operation,
+          Status: entry.Status,
+          StartTime: entry.StartTime,
+          LogLength: entry.LogLength,
+          DurationMilliseconds: entry.DurationMilliseconds,
+        }));
+        return {
+          status: 200,
+          body: {
+            targetOrg,
+            totalLogs: parsed.result.length,
+            truncated: parsed.result.length > MAX_LOG_LIST,
+            logs: sliced,
+          },
+        };
+      }
+      return {
+        status: res.exitCode === 0 ? 200 : 500,
+        body: {
+          error: extractSfCliErrorMessage(parsed, `sf apex list log failed (exit ${res.exitCode})`),
+          details: parsed,
+        },
+      };
+    } catch (err: unknown) {
+      return { status: 500, body: { error: err instanceof Error ? err.message : String(err) } };
+    }
+  }
+
+  if (upperMethod === 'GET' && urlPath === '/api/sf/metadata') {
+    const targetOrg = (parsedUrl.searchParams.get('targetOrg') ?? '').trim();
+    if (!targetOrg || !ORG_ALIAS_REGEX.test(targetOrg)) {
+      return { status: 400, body: { error: 'Valid targetOrg query parameter is required.' } };
+    }
+    const metadataType = (parsedUrl.searchParams.get('metadataType') ?? '').trim();
+    if (!metadataType || !SF_METADATA_TYPE_REGEX.test(metadataType)) {
+      return {
+        status: 400,
+        body: { error: `Valid metadataType query parameter is required (must match ${SF_METADATA_TYPE_REGEX.source}).` },
+      };
+    }
+    const nameFilter = (parsedUrl.searchParams.get('nameFilter') ?? '').trim().toLowerCase();
+    try {
+      const res = await execSf(
+        ['org', 'list', 'metadata', '--metadata-type', metadataType, '--target-org', targetOrg, '--json'],
+        currentWorkspaceRoot,
+        90_000
+      );
+      const parsed = parseJsonOrText(res.stdout, res.stderr, res.exitCode) as {
+        status?: number;
+        result?:
+          | Array<{ fullName?: string; fileName?: string; lastModifiedDate?: string }>
+          | { fullName?: string; fileName?: string; lastModifiedDate?: string };
+      };
+      if (parsed && typeof parsed === 'object' && parsed.result !== undefined) {
+        const MAX_METADATA_ITEMS = 100;
+        const rawItems = Array.isArray(parsed.result)
+          ? parsed.result
+          : parsed.result && typeof parsed.result === 'object'
+            ? [parsed.result]
+            : [];
+        const filtered = nameFilter
+          ? rawItems.filter(
+              (item) =>
+                (item.fullName ?? '').toLowerCase().includes(nameFilter) ||
+                (item.fileName ?? '').toLowerCase().includes(nameFilter)
+            )
+          : rawItems;
+        return {
+          status: 200,
+          body: {
+            targetOrg,
+            metadataType,
+            totalCount: rawItems.length,
+            matchedCount: filtered.length,
+            truncated: filtered.length > MAX_METADATA_ITEMS,
+            items: filtered.slice(0, MAX_METADATA_ITEMS).map((item) => ({
+              fullName: item.fullName,
+              fileName: item.fileName,
+              lastModifiedDate: item.lastModifiedDate,
+            })),
+          },
+        };
+      }
+      return {
+        status: res.exitCode === 0 ? 200 : 500,
+        body: {
+          error: extractSfCliErrorMessage(parsed, `sf org list metadata failed (exit ${res.exitCode})`),
+          details: parsed,
+        },
+      };
+    } catch (err: unknown) {
+      return { status: 500, body: { error: err instanceof Error ? err.message : String(err) } };
+    }
+  }
+
+  if (upperMethod === 'GET' && urlPath === '/api/sf/sobjects') {
+    const targetOrg = (parsedUrl.searchParams.get('targetOrg') ?? '').trim();
+    if (!targetOrg || !ORG_ALIAS_REGEX.test(targetOrg)) {
+      return { status: 400, body: { error: 'Valid targetOrg query parameter is required.' } };
+    }
+    const rawScope = (parsedUrl.searchParams.get('scope') ?? '').trim().toLowerCase();
+    const scope = rawScope || 'custom';
+    if (scope !== 'all' && scope !== 'custom' && scope !== 'standard') {
+      return {
+        status: 400,
+        body: { error: `Invalid scope "${rawScope}". Expected "all", "custom", or "standard".` },
+      };
+    }
+    const nameFilter = (parsedUrl.searchParams.get('nameFilter') ?? '').trim().toLowerCase();
+    try {
+      const res = await execSf(
+        ['sobject', 'list', '--sobject', scope, '--target-org', targetOrg, '--json'],
+        currentWorkspaceRoot,
+        60_000
+      );
+      const parsed = parseJsonOrText(res.stdout, res.stderr, res.exitCode) as {
+        status?: number;
+        result?: string[];
+      };
+      if (parsed && typeof parsed === 'object' && Array.isArray(parsed.result)) {
+        const MAX_SOBJECT_LIST = 150;
+        const filtered = nameFilter
+          ? parsed.result.filter((name) => name.toLowerCase().includes(nameFilter))
+          : parsed.result;
+        return {
+          status: 200,
+          body: {
+            targetOrg,
+            scope,
+            totalCount: parsed.result.length,
+            matchedCount: filtered.length,
+            truncated: filtered.length > MAX_SOBJECT_LIST,
+            sobjects: filtered.slice(0, MAX_SOBJECT_LIST),
+          },
+        };
+      }
+      return {
+        status: res.exitCode === 0 ? 200 : 500,
+        body: {
+          error: extractSfCliErrorMessage(parsed, `sf sobject list failed (exit ${res.exitCode})`),
+          details: parsed,
+        },
+      };
+    } catch (err: unknown) {
+      return { status: 500, body: { error: err instanceof Error ? err.message : String(err) } };
+    }
   }
 
   if (upperMethod === 'POST' && urlPath === '/api/blast-radius') {
@@ -818,7 +1252,10 @@ export async function dispatchSharedHarnessApi(
     const includeHidden = parsedUrl.searchParams.get('includeHidden') === 'true';
     return {
       status: 200,
-      body: { flows: defaultFlowRegistry.list({ includeHidden }) },
+      body: {
+        flows: defaultFlowRegistry.list({ includeHidden }),
+        diagnostics: getLastFlowLoadDiagnostics(),
+      },
     };
   }
 

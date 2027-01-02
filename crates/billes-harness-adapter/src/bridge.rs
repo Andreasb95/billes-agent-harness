@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -13,17 +13,19 @@ use thiserror::Error;
 
 use crate::host_api::{dispatch_host_api_call, HostApiHandler};
 use crate::protocol::{
-    BlastRadiusParams, BlastRadiusReport, BridgeCommand, BridgeEvent, ChatCommandsResponse,
-    ChatMessage, ChatRequestParams, ChatResponse, DockerCheckResult, EvalReplayParams,
+    ApexLogContentResult, ApexLogListResult, BlastRadiusParams, BlastRadiusReport, BridgeCommand,
+    BridgeEvent, ChatCommandsResponse, ChatMessage, ChatRequestParams, ChatResponse,
+    DescribeSObjectParams, DescribeSObjectResult, DockerCheckResult, EvalReplayParams,
     EvalRunParams, EvalRunResult, EvalScenarioSummary, FactoryEnqueueParams,
     FactoryInboxSaveParams, FactoryJob, FactoryJobAction, FactoryWorkerStatus, FlowDescriptor,
     GateResponse, GitBranchList, GitWorktreeInfo, ImprovementProposal, McpServerConfig,
     McpServerTestParams, McpTestResult, ModelsListResponse, MonitoringSnapshot, OnePasswordStatus,
-    OrgLimitsResponse, QuarantineRecord, ReleaseQuarantineParams, ReleaseQuarantineResult,
-    RollbackExecuteParams, RollbackExecuteResult, RollbackSnapshotManifest, RoutingDecision,
-    RoutingSimulateParams, SandboxConflictParams, SandboxConflictResult, SelfHealingParams,
-    SelfHealingResult, SfOrgInfo, SkillContentResponse, SkillSummary, SpecSummary, StartRunParams,
-    StepCheckpoint, UpdateApplyResult, UpdateCheckResult, WorkspaceContext,
+    OrgLimitsResponse, OrgMetadataListResult, QuarantineRecord, ReleaseQuarantineParams,
+    ReleaseQuarantineResult, RollbackExecuteParams, RollbackExecuteResult,
+    RollbackSnapshotManifest, RoutingDecision, RoutingSimulateParams, SObjectListResult,
+    SandboxConflictParams, SandboxConflictResult, SelfHealingParams, SelfHealingResult, SfOrgInfo,
+    SkillContentResponse, SkillSummary, SoqlQueryParams, SoqlQueryResult, SpecSummary,
+    StartRunParams, StepCheckpoint, UpdateApplyResult, UpdateCheckResult, WorkspaceContext,
 };
 
 #[derive(Debug, Error)]
@@ -44,6 +46,7 @@ pub enum BridgeError {
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const STDERR_RING_BUFFER_MAX_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct BridgeConfig {
@@ -96,8 +99,10 @@ pub struct HarnessBridge {
     events_rx: Mutex<Option<mpsc::Receiver<BridgeEvent>>>,
     pending: PendingWaiters,
     disconnected: Arc<AtomicBool>,
+    stderr_buf: Arc<Mutex<String>>,
     next_id: AtomicU64,
     _reader_thread: JoinHandle<()>,
+    _stderr_thread: Option<JoinHandle<()>>,
 }
 
 impl HarnessBridge {
@@ -119,21 +124,41 @@ impl HarnessBridge {
 
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::piped());
 
         let mut child = cmd.spawn()?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or(BridgeError::StdinClosed)?;
+        let stderr = child.stderr.take();
 
         let (tx, rx) = mpsc::channel::<BridgeEvent>();
         let pending: PendingWaiters = Arc::new(Mutex::new(HashMap::new()));
         let pending_clone = Arc::clone(&pending);
         let disconnected = Arc::new(AtomicBool::new(false));
         let disconnected_clone = Arc::clone(&disconnected);
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
 
         let reader_thread = thread::spawn(move || {
             let reader = BufReader::new(stdout);
             run_reader_loop(reader, &pending_clone, &disconnected_clone, &tx);
+        });
+
+        let stderr_thread = stderr.map(|mut stderr_pipe| {
+            let stderr_buf_clone = Arc::clone(&stderr_buf);
+            thread::spawn(move || {
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match stderr_pipe.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let text = String::from_utf8_lossy(&chunk[..n]);
+                            if let Ok(mut buf) = stderr_buf_clone.lock() {
+                                append_ring_buffer(&mut buf, &text, STDERR_RING_BUFFER_MAX_BYTES);
+                            }
+                        }
+                    }
+                }
+            })
         });
 
         Ok(Self {
@@ -142,9 +167,41 @@ impl HarnessBridge {
             events_rx: Mutex::new(Some(rx)),
             pending,
             disconnected,
+            stderr_buf,
             next_id: AtomicU64::new(1),
             _reader_thread: reader_thread,
+            _stderr_thread: stderr_thread,
         })
+    }
+
+    /// Returns up to the most recent 8 KB captured from the bridge child's `stderr`.
+    #[must_use]
+    pub fn recent_stderr(&self) -> String {
+        self.stderr_buf
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns `true` while the bridge child's stdout reader has not yet reached EOF.
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        !self.disconnected.load(Ordering::Acquire)
+    }
+
+    /// Pings the bridge and returns `Ok(true)` on pong, or `Ok(false)` when
+    /// disconnected or timed out.
+    pub fn health_check(&self, timeout: Duration) -> Result<bool, BridgeError> {
+        if !self.is_alive() {
+            return Ok(false);
+        }
+        match self.ping(timeout) {
+            Ok(_) => Ok(true),
+            Err(BridgeError::Timeout | BridgeError::Disconnected | BridgeError::StdinClosed) => {
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Takes ownership of the event receiver channel (can be called once).
@@ -728,6 +785,108 @@ impl HarnessBridge {
         self.api_json("GET", &endpoint, None, timeout)
     }
 
+    // -------------------------------------------------------------------------
+    // Headless Salesforce DX APIs
+    // -------------------------------------------------------------------------
+
+    /// Runs a SOQL (or Tooling API SOQL) query against a target Salesforce org.
+    pub fn query_soql(
+        &self,
+        params: SoqlQueryParams,
+        timeout: Duration,
+    ) -> Result<SoqlQueryResult, BridgeError> {
+        let body = serde_json::to_value(params)?;
+        self.api_json("POST", "/api/sf/soql", Some(body), timeout)
+    }
+
+    /// Describes a Salesforce SObject's schema, fields, and relationships.
+    pub fn describe_sobject(
+        &self,
+        params: DescribeSObjectParams,
+        timeout: Duration,
+    ) -> Result<DescribeSObjectResult, BridgeError> {
+        let body = serde_json::to_value(params)?;
+        self.api_json("POST", "/api/sf/describe", Some(body), timeout)
+    }
+
+    /// Lists recent Apex debug logs in the target Salesforce org.
+    pub fn list_apex_logs(
+        &self,
+        target_org: &str,
+        timeout: Duration,
+    ) -> Result<ApexLogListResult, BridgeError> {
+        let endpoint = format!(
+            "/api/sf/logs?targetOrg={}",
+            encode_query_component(target_org)
+        );
+        self.api_json("GET", &endpoint, None, timeout)
+    }
+
+    /// Fetches Apex debug log content by specific `log_id` or recent count (`number`).
+    pub fn get_apex_log(
+        &self,
+        target_org: &str,
+        log_id: Option<&str>,
+        number: Option<u32>,
+        timeout: Duration,
+    ) -> Result<ApexLogContentResult, BridgeError> {
+        let mut query_parts = vec![format!("targetOrg={}", encode_query_component(target_org))];
+        if let Some(id) = log_id {
+            if !id.is_empty() {
+                query_parts.push(format!("logId={}", encode_query_component(id)));
+            }
+        }
+        if let Some(n) = number {
+            query_parts.push(format!("number={n}"));
+        }
+        let endpoint = format!("/api/sf/logs?{}", query_parts.join("&"));
+        self.api_json("GET", &endpoint, None, timeout)
+    }
+
+    /// Lists org metadata components of a given `metadata_type`, optionally filtered by name.
+    pub fn list_metadata(
+        &self,
+        target_org: &str,
+        metadata_type: &str,
+        name_filter: Option<&str>,
+        timeout: Duration,
+    ) -> Result<OrgMetadataListResult, BridgeError> {
+        let mut query_parts = vec![
+            format!("targetOrg={}", encode_query_component(target_org)),
+            format!("type={}", encode_query_component(metadata_type)),
+        ];
+        if let Some(filter) = name_filter {
+            if !filter.is_empty() {
+                query_parts.push(format!("filter={}", encode_query_component(filter)));
+            }
+        }
+        let endpoint = format!("/api/sf/metadata?{}", query_parts.join("&"));
+        self.api_json("GET", &endpoint, None, timeout)
+    }
+
+    /// Lists SObjects in a target Salesforce org, optionally filtered by `scope` and `name_filter`.
+    pub fn list_sobjects(
+        &self,
+        target_org: &str,
+        scope: Option<&str>,
+        name_filter: Option<&str>,
+        timeout: Duration,
+    ) -> Result<SObjectListResult, BridgeError> {
+        let mut query_parts = vec![format!("targetOrg={}", encode_query_component(target_org))];
+        if let Some(s) = scope {
+            if !s.is_empty() {
+                query_parts.push(format!("scope={}", encode_query_component(s)));
+            }
+        }
+        if let Some(filter) = name_filter {
+            if !filter.is_empty() {
+                query_parts.push(format!("filter={}", encode_query_component(filter)));
+            }
+        }
+        let endpoint = format!("/api/sf/sobjects?{}", query_parts.join("&"));
+        self.api_json("GET", &endpoint, None, timeout)
+    }
+
     /// Lists discovered workspace and bundled skills.
     pub fn list_skills(&self, timeout: Duration) -> Result<Vec<SkillSummary>, BridgeError> {
         let payload: Value = self.api_json("GET", "/api/skills", None, timeout)?;
@@ -1228,6 +1387,20 @@ fn encode_query_component(raw: &str) -> String {
     out
 }
 
+fn append_ring_buffer(buf: &mut String, chunk: &str, max_bytes: usize) {
+    if max_bytes == 0 || chunk.is_empty() {
+        return;
+    }
+    buf.push_str(chunk);
+    if buf.len() > max_bytes {
+        let mut cut = buf.len() - max_bytes;
+        while cut < buf.len() && !buf.is_char_boundary(cut) {
+            cut += 1;
+        }
+        buf.drain(..cut);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1365,5 +1538,56 @@ mod tests {
         let empty: Vec<SfOrgInfo> =
             deserialize_list_or_wrapped(json!({}), "orgs").expect("missing key defaults empty");
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn append_ring_buffer_caps_at_max_bytes_on_utf8_boundaries() {
+        let mut buf = String::new();
+        append_ring_buffer(&mut buf, "hello ", 10);
+        append_ring_buffer(&mut buf, "world!", 10);
+        assert_eq!(buf, "llo world!");
+        assert!(buf.len() <= 10);
+
+        let mut utf8_buf = String::new();
+        // Each 'é' is 2 bytes in UTF-8.
+        append_ring_buffer(&mut utf8_buf, "ééééé", 5);
+        assert!(utf8_buf.len() <= 5);
+        assert_eq!(utf8_buf, "éé");
+    }
+
+    #[test]
+    fn captures_child_stderr_and_reports_dead_after_exit() {
+        let bridge = HarnessBridge::spawn(BridgeConfig {
+            program: "node".to_string(),
+            base_args: vec![
+                "-e".to_string(),
+                "console.error('bridge-stderr-probe'); process.exit(0);".to_string(),
+            ],
+            workspace_root: PathBuf::from("."),
+            provider: None,
+            model: None,
+        })
+        .expect("spawn short-lived node process");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if !bridge.is_alive() && bridge.recent_stderr().contains("bridge-stderr-probe") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        assert!(
+            bridge.recent_stderr().contains("bridge-stderr-probe"),
+            "expected stderr probe to be captured, got: {:?}",
+            bridge.recent_stderr()
+        );
+        assert!(!bridge.is_alive(), "exited child should report not alive");
+        assert!(
+            !bridge
+                .health_check(Duration::from_millis(100))
+                .expect("health_check on dead bridge should return Ok(false)"),
+            "health_check on dead bridge should be false"
+        );
     }
 }

@@ -164,6 +164,7 @@ export const AgentsSkillsView: React.FC<AgentsSkillsViewProps> = ({
 
   // null = Overview Roster Cards; string = Single-Agent Flow Builder
   const [activeAgentId, setActiveAgentId] = useState<string | null>(null);
+  const [pendingAgentTarget, setPendingAgentTarget] = useState<string | null | undefined>(undefined);
   const [skillSearch, setSkillSearch] = useState<string>('');
   const [toolboxFilter, setToolboxFilter] = useState<'all' | 'attached' | 'unassigned'>('all');
   const [draggingSkill, setDraggingSkill] = useState<string | null>(null);
@@ -402,6 +403,52 @@ export const AgentsSkillsView: React.FC<AgentsSkillsViewProps> = ({
     setRoleSkills({ ...defaultRoleSkillsMap });
     setRoleRequiredSkills({});
     setDisabledSkills([]);
+  };
+
+  const discardRoleChanges = (roleId: string) => {
+    setRoleSkills((prev) => ({
+      ...prev,
+      [roleId]: [...(persistedComparableSkills[roleId] || [])],
+    }));
+    setRoleRequiredSkills((prev) => {
+      const persistedReq = qualityConfig?.agents?.roleRequiredSkills?.[roleId];
+      const copy = { ...prev };
+      if (persistedReq && persistedReq.length > 0) {
+        copy[roleId] = [...persistedReq];
+      } else {
+        delete copy[roleId];
+      }
+      return copy;
+    });
+    setRoleInstructions((prev) => {
+      const persistedInstr = qualityConfig?.agents?.roleInstructions?.[roleId];
+      const copy = { ...prev };
+      if (persistedInstr !== undefined) {
+        copy[roleId] = persistedInstr;
+      } else {
+        delete copy[roleId];
+      }
+      return copy;
+    });
+    setRoleModels((prev) => {
+      const persistedModel = qualityConfig?.models?.roles?.[roleId];
+      const copy = { ...prev };
+      if (persistedModel !== undefined) {
+        copy[roleId] = persistedModel;
+      } else {
+        delete copy[roleId];
+      }
+      return copy;
+    });
+  };
+
+  const requestAgentSwitch = (targetId: string | null) => {
+    if (activeAgentId && targetId !== activeAgentId && isRoleModified(activeAgentId)) {
+      setPendingAgentTarget(targetId);
+      return;
+    }
+    setPendingAgentTarget(undefined);
+    setActiveAgentId(targetId);
   };
 
   const handleSave = async () => {
@@ -786,21 +833,49 @@ export const AgentsSkillsView: React.FC<AgentsSkillsViewProps> = ({
           {sk}
         </button>
         {!isLocked && (
-          <button
-            type="button"
-            aria-label={`Remove ${sk}`}
-            onClick={() => detachSkillFromRole(activeRole.id, sk)}
-            style={{
-              background: 'transparent',
-              border: 'none',
-              color: 'var(--text-muted)',
-              padding: 0,
-              cursor: 'pointer',
-              display: 'inline-flex',
-            }}
-          >
-            <X size={12} strokeWidth={2.2} />
-          </button>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3, marginLeft: 2 }}>
+            {zone === 'required' ? (
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                aria-label={`Move ${sk} to Optional`}
+                title={`Move ${sk} to Optional`}
+                onClick={() => assignSkillToZone(activeRole.id, sk, 'optional')}
+                style={{ fontSize: '0.64rem', padding: '1px 5px', lineHeight: 1.2 }}
+              >
+                Opt
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                aria-label={`Move ${sk} to Required`}
+                title={`Move ${sk} to Required`}
+                onClick={() => assignSkillToZone(activeRole.id, sk, 'required')}
+                style={{ fontSize: '0.64rem', padding: '1px 5px', lineHeight: 1.2 }}
+              >
+                Req
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn-secondary btn-xs"
+              aria-label={`Remove ${sk}`}
+              title={`Remove ${sk} from ${activeRole.label}`}
+              onClick={() => detachSkillFromRole(activeRole.id, sk)}
+              style={{
+                fontSize: '0.64rem',
+                padding: '1px 5px',
+                lineHeight: 1.2,
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 2,
+              }}
+            >
+              <X size={10} strokeWidth={2.2} aria-hidden="true" />
+              <span>Remove</span>
+            </button>
+          </span>
         )}
       </span>
     );
@@ -826,7 +901,7 @@ export const AgentsSkillsView: React.FC<AgentsSkillsViewProps> = ({
             <button
               type="button"
               className="btn-secondary btn-sm btn-with-icon"
-              onClick={() => setActiveAgentId(null)}
+              onClick={() => requestAgentSwitch(null)}
             >
               <ArrowLeft size={14} strokeWidth={2.1} />
               <span>All Agents</span>
@@ -838,7 +913,7 @@ export const AgentsSkillsView: React.FC<AgentsSkillsViewProps> = ({
               <Select
                 id="singleAgentFlowSwitcher"
                 value={activeRole.id}
-                onValueChange={(nextRole) => setActiveAgentId(nextRole)}
+                onValueChange={(nextRole) => requestAgentSwitch(nextRole)}
                 options={FLOW_ROLES.map((r) => ({
                   value: r.id,
                   label: `${r.label}${isRoleModified(r.id) ? ' ●' : ''}`,
@@ -878,6 +953,66 @@ export const AgentsSkillsView: React.FC<AgentsSkillsViewProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Unsaved Changes Confirmation Banner */}
+        {pendingAgentTarget !== undefined && (
+          <div
+            role="alert"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+              flexWrap: 'wrap',
+              padding: '10px 14px',
+              marginBottom: 14,
+              borderRadius: 10,
+              background: 'rgba(245, 158, 11, 0.12)',
+              border: '1px solid rgba(245, 158, 11, 0.45)',
+              fontSize: '0.82rem',
+            }}
+          >
+            <span>
+              <strong>Unsaved changes</strong> for <strong>{activeRole.label}</strong>. Save or discard before switching?
+            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <button
+                type="button"
+                className="btn-primary btn-xs"
+                disabled={saving}
+                onClick={async () => {
+                  const target = pendingAgentTarget;
+                  await handleSave();
+                  setPendingAgentTarget(undefined);
+                  setActiveAgentId(target);
+                }}
+              >
+                {saving ? 'Saving...' : 'Save'}
+              </button>
+              <button
+                type="button"
+                className="btn-danger btn-xs"
+                disabled={saving}
+                onClick={() => {
+                  const target = pendingAgentTarget;
+                  discardRoleChanges(activeRole.id);
+                  setPendingAgentTarget(undefined);
+                  setActiveAgentId(target);
+                }}
+              >
+                Discard
+              </button>
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                disabled={saving}
+                onClick={() => setPendingAgentTarget(undefined)}
+              >
+                Stay
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* 3-Column Single-Agent Studio */}
         <div
@@ -1015,11 +1150,12 @@ export const AgentsSkillsView: React.FC<AgentsSkillsViewProps> = ({
                           <Eye size={11} strokeWidth={2} />
                           <span>Inspect</span>
                         </button>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
                           <button
                             type="button"
                             className="btn-secondary btn-xs"
                             disabled={isReq}
+                            aria-label={`Set ${skill.name} as Required`}
                             onClick={() => assignSkillToZone(activeRole.id, skill.name, 'required')}
                             style={{
                               fontSize: '0.67rem',
@@ -1028,12 +1164,13 @@ export const AgentsSkillsView: React.FC<AgentsSkillsViewProps> = ({
                             }}
                             title="Add as Required (always preloaded)"
                           >
-                            {isReq ? '★ Required' : '+ Required'}
+                            {isReq ? '★ Req' : 'Req'}
                           </button>
                           <button
                             type="button"
                             className="btn-secondary btn-xs"
                             disabled={isOpt || isCodeLocked}
+                            aria-label={`Set ${skill.name} as Optional`}
                             onClick={() => assignSkillToZone(activeRole.id, skill.name, 'optional')}
                             style={{
                               fontSize: '0.67rem',
@@ -1042,8 +1179,23 @@ export const AgentsSkillsView: React.FC<AgentsSkillsViewProps> = ({
                             }}
                             title="Add as Optional (on-demand via load_skill)"
                           >
-                            {isOpt ? '⚡ Optional' : '+ Optional'}
+                            {isOpt ? '⚡ Opt' : 'Opt'}
                           </button>
+                          {(isReq || isOpt) && !isCodeLocked && (
+                            <button
+                              type="button"
+                              className="btn-secondary btn-xs"
+                              aria-label={`Remove ${skill.name}`}
+                              onClick={() => detachSkillFromRole(activeRole.id, skill.name)}
+                              style={{
+                                fontSize: '0.67rem',
+                                padding: '2px 7px',
+                              }}
+                              title={`Remove ${skill.name} from ${activeRole.label}`}
+                            >
+                              Remove
+                            </button>
+                          )}
                         </div>
                       </div>
                     </div>

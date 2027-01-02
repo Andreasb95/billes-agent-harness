@@ -25,6 +25,7 @@ import {
 interface FloatingAiChatProps {
   activeProvider: string;
   salesforceEnabled?: boolean;
+  workspaceKey?: string;
   modelOverride?: string;
   availableModels: ProviderModelOption[];
   onNotify: (message: string, variant?: 'info' | 'success' | 'error') => void;
@@ -39,9 +40,55 @@ interface ChatMessageItem {
   toolsUsed?: Array<{ name: string; ok: boolean }>;
 }
 
+const MAX_PERSISTED_MESSAGES = 50;
+
+function getChatStorageKey(workspaceKey: string | undefined, mode: 'ask' | 'agent'): string {
+  const ws =
+    workspaceKey ||
+    (typeof window !== 'undefined' && window.location ? window.location.pathname : 'default');
+  return `billes-floating-chat:${ws}:${mode}`;
+}
+
+function loadPersistedMessages(storageKey: string): ChatMessageItem[] {
+  if (typeof window === 'undefined' || !window.sessionStorage) return [];
+  try {
+    const raw = window.sessionStorage.getItem(storageKey);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is ChatMessageItem =>
+          Boolean(item) &&
+          typeof item === 'object' &&
+          typeof (item as ChatMessageItem).id === 'string' &&
+          ((item as ChatMessageItem).role === 'user' || (item as ChatMessageItem).role === 'assistant') &&
+          typeof (item as ChatMessageItem).content === 'string'
+      )
+      .slice(-MAX_PERSISTED_MESSAGES);
+  } catch {
+    return [];
+  }
+}
+
+function savePersistedMessages(storageKey: string, messages: ChatMessageItem[]): void {
+  if (typeof window === 'undefined' || !window.sessionStorage) return;
+  try {
+    const capped = messages.slice(-MAX_PERSISTED_MESSAGES);
+    if (capped.length === 0) {
+      window.sessionStorage.removeItem(storageKey);
+    } else {
+      window.sessionStorage.setItem(storageKey, JSON.stringify(capped));
+    }
+  } catch {
+    // Ignore storage quota or private-mode errors
+  }
+}
+
 export const FloatingAiChat: React.FC<FloatingAiChatProps> = ({
   activeProvider,
   salesforceEnabled = true,
+  workspaceKey,
   modelOverride,
   availableModels,
   onNotify,
@@ -51,12 +98,36 @@ export const FloatingAiChat: React.FC<FloatingAiChatProps> = ({
   const [mode, setMode] = useState<'ask' | 'agent'>('agent');
   const [selectedAgent, setSelectedAgent] = useState('');
   const [selectedModel, setSelectedModel] = useState(modelOverride || '');
-  const [messages, setMessages] = useState<ChatMessageItem[]>([]);
+  const storageKey = getChatStorageKey(workspaceKey, mode);
+  const [messages, setMessages] = useState<ChatMessageItem[]>(() => loadPersistedMessages(storageKey));
   const [sending, setSending] = useState(false);
   const [sessionUsage, setSessionUsage] = useState<SessionChatUsage>(EMPTY_SESSION_CHAT_USAGE);
   const [slashCommands, setSlashCommands] = useState<SlashCommandOption[]>(DEFAULT_SLASH_COMMANDS);
 
   const listEndRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    savePersistedMessages(storageKey, messages);
+  }, [storageKey, messages]);
+
+  useEffect(() => {
+    if (!open || typeof window === 'undefined') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        setOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open]);
+
+  const handleModeChange = (nextMode: 'ask' | 'agent') => {
+    if (nextMode === mode) return;
+    setMode(nextMode);
+    setMessages(loadPersistedMessages(getChatStorageKey(workspaceKey, nextMode)));
+  };
 
   useEffect(() => {
     setSelectedModel(modelOverride || '');
@@ -236,7 +307,7 @@ export const FloatingAiChat: React.FC<FloatingAiChatProps> = ({
           <button
             type="button"
             className={`floating-mode-pill${mode === 'ask' ? ' active' : ''}`}
-            onClick={() => setMode('ask')}
+            onClick={() => handleModeChange('ask')}
             title="Read-only inspection + MCP tools"
           >
             Ask
@@ -244,7 +315,7 @@ export const FloatingAiChat: React.FC<FloatingAiChatProps> = ({
           <button
             type="button"
             className={`floating-mode-pill${mode === 'agent' ? ' active' : ''}`}
-            onClick={() => setMode('agent')}
+            onClick={() => handleModeChange('agent')}
             title="Can read, edit files & run MCP tools"
           >
             Agent
@@ -279,7 +350,7 @@ export const FloatingAiChat: React.FC<FloatingAiChatProps> = ({
         </div>
       </header>
 
-      <div className="floating-chat-messages">
+      <div className="floating-chat-messages" role="log" aria-live="polite" aria-label="Chat messages">
         {messages.length === 0 ? (
           <div className="floating-chat-empty">
             <p style={{ margin: '0 0 10px', fontWeight: 600 }}>

@@ -28,8 +28,14 @@ In addition to `featureRequest`, `flowMode`, `agentRole`, `resumeSpecId`, `resum
 
 ### `api_request` routes (shared headless API parity)
 All standalone harness endpoints are dispatched via `api_request { requestId, method, endpoint, body }`:
-- **Workspace & Context**: `GET /api/context` (`?includeOrgs=true`), `GET /api/config`, `POST /api/config`, `GET /api/flows`, `GET /api/models`, `GET /api/monitoring`
+- **Workspace & Context**: `GET /api/context` (`?includeOrgs=true`), `GET /api/config`, `POST /api/config`, `GET /api/flows` (returns `{ flows, diagnostics }`, including structured workspace flow-loader diagnostics), `GET /api/models`, `GET /api/monitoring`
 - **Salesforce Orgs & Blast Radius**: `GET /api/orgs` (`?refresh=true`), `GET /api/orgs/limits?targetOrg=<alias>`, `POST /api/blast-radius` (`{ hints, devOrg? }`)
+- **Salesforce DX Read-Only Inspection**:
+  - `POST /api/sf/soql` (`{ targetOrg, query, tooling? }`) — read-only `SELECT` SOQL/Tooling query (rejects `;` stacked queries); returns `{ targetOrg, totalSize, done, records, truncated? }`
+  - `POST /api/sf/describe` (`{ targetOrg, sobject, customOnly?, fieldFilter?, offset? }`) — cached SObject describe with pagination & field filtering
+  - `GET /api/sf/logs?targetOrg=<alias>&logId=<07L...>&number=<1..10>` — lists latest 15 Apex logs (`{ targetOrg, logs }`) or fetches & compresses log(s) via `compressApexDebugLog` (`{ targetOrg, logId?, log }`)
+  - `GET /api/sf/metadata?targetOrg=<alias>&metadataType=<type>&nameFilter=<f>` — lists org metadata components (capped at 100 entries; `{ targetOrg, metadataType, items }`)
+  - `GET /api/sf/sobjects?targetOrg=<alias>&scope=<all|custom|standard>&nameFilter=<f>` — lists org SObjects (default `scope=custom`, capped at 150 entries; `{ targetOrg, scope, sobjects }`)
 - **Skills & Agent Policies**: `GET /api/skills`, `GET /api/skills/content?name=<skill>&file=<subfile>`, `GET /api/agents`
 - **Git & Worktrees**: `GET /api/git/branches`, `GET /api/git/worktrees`, `DELETE /api/git/worktrees` (`?path=<path>` or `{ path }`)
 - **Specs, Checkpoints & Rollback**: `GET /api/specs`, `GET /api/spec?id=<id>`, `DELETE /api/spec?id=<id>`, `GET /api/checkpoints?specId=<id>`, `GET /api/rollback`, `POST /api/rollback`, `POST /api/sandbox/conflicts`

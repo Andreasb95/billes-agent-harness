@@ -211,6 +211,7 @@ pub enum FactoryJobStatus {
     Completed,
     Failed,
     Cancelled,
+    DeadLetter,
     #[serde(other)]
     Unknown,
 }
@@ -331,6 +332,8 @@ pub struct FactoryJobCounts {
     pub failed: usize,
     #[serde(default)]
     pub cancelled: usize,
+    #[serde(default)]
+    pub dead_letter: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -969,6 +972,158 @@ pub struct OrgLimitsResponse {
     pub warnings: Vec<String>,
     pub critical: Vec<String>,
     pub ok: bool,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+/// Parameters for `POST /api/sf/soql`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SoqlQueryParams {
+    pub target_org: String,
+    pub query: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub use_tooling_api: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+/// Response from `POST /api/sf/soql`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SoqlQueryResult {
+    pub target_org: String,
+    pub query: String,
+    pub use_tooling_api: bool,
+    pub total_size: usize,
+    pub done: bool,
+    pub records: Vec<Value>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+/// Parameters for `POST /api/sf/describe`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DescribeSObjectParams {
+    pub target_org: String,
+    pub sobject: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub use_tooling_api: Option<bool>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+/// Response from `POST /api/sf/describe`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DescribeSObjectResult {
+    pub target_org: String,
+    pub sobject: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub custom: bool,
+    pub fields: Vec<Value>,
+    pub child_relationships: Vec<Value>,
+    pub record_type_infos: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub describe: Option<Value>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+/// Summary metadata for a single Salesforce Apex debug log.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ApexLogSummary {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub application: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_milliseconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_length: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+/// Response from `GET /api/sf/logs` when listing recent Apex debug logs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ApexLogListResult {
+    pub target_org: String,
+    pub logs: Vec<ApexLogSummary>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+/// Response from `GET /api/sf/logs` when fetching Apex debug log content.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ApexLogContentResult {
+    pub target_org: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_id: Option<String>,
+    pub log: String,
+    pub logs: Vec<Value>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+/// A single metadata component returned by `GET /api/sf/metadata`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct OrgMetadataItem {
+    pub full_name: String,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub metadata_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_modified_by_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_modified_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manageable_state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub namespace_prefix: Option<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+/// Response from `GET /api/sf/metadata`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct OrgMetadataListResult {
+    pub target_org: String,
+    pub metadata_type: String,
+    pub items: Vec<OrgMetadataItem>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+/// Response from `GET /api/sf/sobjects`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SObjectListResult {
+    pub target_org: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    pub sobjects: Vec<String>,
     #[serde(flatten)]
     pub extra: HashMap<String, Value>,
 }
@@ -2142,5 +2297,123 @@ mod tests {
         assert_eq!(ctx.skills.len(), 1);
         assert_eq!(ctx.available_providers.len(), 1);
         assert!(ctx.extra.contains_key("serverExtra"));
+    }
+
+    #[test]
+    fn round_trips_sf_dx_types_and_dead_letter_status() {
+        let dead_letter: FactoryJobStatus =
+            serde_json::from_str(r#""dead_letter""#).expect("dead_letter status");
+        assert_eq!(dead_letter, FactoryJobStatus::DeadLetter);
+        assert_eq!(
+            serde_json::to_string(&FactoryJobStatus::DeadLetter).expect("ser dead_letter"),
+            r#""dead_letter""#
+        );
+
+        let soql_params = SoqlQueryParams {
+            target_org: "dev-sb".to_string(),
+            query: "SELECT Id, Name FROM Account LIMIT 5".to_string(),
+            use_tooling_api: Some(false),
+            limit: Some(5),
+            ..Default::default()
+        };
+        let soql_json = serde_json::to_string(&soql_params).expect("ser soql params");
+        assert!(soql_json.contains(r#""targetOrg":"dev-sb""#));
+        assert!(soql_json.contains(r#""useToolingApi":false"#));
+
+        let soql_res: SoqlQueryResult = serde_json::from_str(
+            r#"{
+                "targetOrg": "dev-sb",
+                "query": "SELECT Id FROM Account",
+                "useToolingApi": false,
+                "totalSize": 1,
+                "done": true,
+                "records": [{"Id": "001000000000001"}],
+                "nextRecordsUrl": null
+            }"#,
+        )
+        .expect("de soql result");
+        assert_eq!(soql_res.total_size, 1);
+        assert!(soql_res.done);
+        assert!(soql_res.extra.contains_key("nextRecordsUrl"));
+
+        let describe_params = DescribeSObjectParams {
+            target_org: "dev-sb".to_string(),
+            sobject: "Account".to_string(),
+            use_tooling_api: None,
+            ..Default::default()
+        };
+        let desc_json = serde_json::to_string(&describe_params).expect("ser describe params");
+        assert!(desc_json.contains(r#""sobject":"Account""#));
+
+        let describe_res: DescribeSObjectResult = serde_json::from_str(
+            r#"{
+                "targetOrg": "dev-sb",
+                "sobject": "Account",
+                "label": "Account",
+                "custom": false,
+                "fields": [{"name": "Name", "type": "string"}],
+                "childRelationships": [],
+                "recordTypeInfos": [],
+                "keyPrefix": "001"
+            }"#,
+        )
+        .expect("de describe result");
+        assert_eq!(describe_res.sobject, "Account");
+        assert_eq!(describe_res.fields.len(), 1);
+        assert!(describe_res.extra.contains_key("keyPrefix"));
+
+        let log_list: ApexLogListResult = serde_json::from_str(
+            r#"{
+                "targetOrg": "dev-sb",
+                "logs": [{
+                    "id": "07L000000000001AAA",
+                    "application": "Browser",
+                    "durationMilliseconds": 42,
+                    "status": "Success",
+                    "logUser": "dev@example.com"
+                }]
+            }"#,
+        )
+        .expect("de apex log list");
+        assert_eq!(log_list.logs.len(), 1);
+        assert_eq!(log_list.logs[0].id, "07L000000000001AAA");
+        assert!(log_list.logs[0].extra.contains_key("logUser"));
+
+        let log_content: ApexLogContentResult = serde_json::from_str(
+            r#"{
+                "targetOrg": "dev-sb",
+                "logId": "07L000000000001AAA",
+                "log": "59.0 APEX_CODE,DEBUG\nUSER_DEBUG|[1]|Hello"
+            }"#,
+        )
+        .expect("de apex log content");
+        assert_eq!(log_content.log_id.as_deref(), Some("07L000000000001AAA"));
+        assert!(log_content.log.contains("USER_DEBUG"));
+
+        let metadata_list: OrgMetadataListResult = serde_json::from_str(
+            r#"{
+                "targetOrg": "dev-sb",
+                "metadataType": "ApexClass",
+                "items": [{
+                    "fullName": "AccountService",
+                    "type": "ApexClass",
+                    "fileName": "classes/AccountService.cls"
+                }]
+            }"#,
+        )
+        .expect("de org metadata list");
+        assert_eq!(metadata_list.items.len(), 1);
+        assert_eq!(metadata_list.items[0].full_name, "AccountService");
+
+        let sobjects: SObjectListResult = serde_json::from_str(
+            r#"{
+                "targetOrg": "dev-sb",
+                "scope": "custom",
+                "sobjects": ["Invoice__c", "Payment__c"]
+            }"#,
+        )
+        .expect("de sobject list");
+        assert_eq!(sobjects.sobjects.len(), 2);
+        assert_eq!(sobjects.scope.as_deref(), Some("custom"));
     }
 }
