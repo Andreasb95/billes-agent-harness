@@ -2,8 +2,10 @@ import { estimateTokens } from '../core/contextWindow';
 import {
   DEFAULT_HISTORY_COMPACTION_RATIO,
   LoopParams,
+  SseEvent,
   executeAndPrepareToolResult,
   fetchJsonWithRetry,
+  fetchSseOrJsonWithRetry,
   reportTurnTelemetry,
   resolveDiscreteCompactionThreshold,
   toStrictOpenAiJsonSchema,
@@ -71,6 +73,238 @@ interface OpenAiHybridResponse {
   };
 }
 
+async function consumeOpenAiChatCompletionsSse(
+  events: AsyncGenerator<SseEvent>,
+  callbacks: {
+    onTextDelta?: (delta: string) => void;
+    onReasoningDelta?: (delta: string) => void;
+  }
+): Promise<OpenAiHybridResponse> {
+  let content = '';
+  const toolCallsByIndex = new Map<
+    number,
+    { id: string; type: string; function: { name: string; arguments: string } }
+  >();
+  let usage: OpenAiHybridResponse['usage'];
+
+  for await (const evt of events) {
+    const raw = evt.data.trim();
+    if (!raw || raw === '[DONE]') {
+      continue;
+    }
+    let chunk: {
+      choices?: Array<{
+        delta?: {
+          content?: string | null;
+          reasoning_content?: string | null;
+          reasoning?: string | null;
+          tool_calls?: Array<{
+            index?: number;
+            id?: string;
+            type?: string;
+            function?: { name?: string; arguments?: string };
+          }>;
+        };
+      }>;
+      usage?: OpenAiHybridResponse['usage'];
+      error?: { message?: string };
+    };
+    try {
+      chunk = JSON.parse(raw);
+    } catch {
+      continue;
+    }
+
+    if (chunk.error) {
+      throw new Error(`OpenAI stream error: ${chunk.error.message ?? raw}`);
+    }
+    if (chunk.usage) {
+      usage = chunk.usage;
+    }
+
+    const delta = chunk.choices?.[0]?.delta;
+    if (!delta) {
+      continue;
+    }
+
+    const reasoningDelta =
+      typeof delta.reasoning_content === 'string'
+        ? delta.reasoning_content
+        : typeof delta.reasoning === 'string'
+          ? delta.reasoning
+          : '';
+    if (reasoningDelta.length > 0) {
+      callbacks.onReasoningDelta?.(reasoningDelta);
+    }
+
+    if (typeof delta.content === 'string' && delta.content.length > 0) {
+      content += delta.content;
+      callbacks.onTextDelta?.(delta.content);
+    }
+
+    if (Array.isArray(delta.tool_calls)) {
+      for (const tc of delta.tool_calls) {
+        const idx = typeof tc.index === 'number' ? tc.index : toolCallsByIndex.size;
+        let entry = toolCallsByIndex.get(idx);
+        if (!entry) {
+          entry = { id: '', type: 'function', function: { name: '', arguments: '' } };
+          toolCallsByIndex.set(idx, entry);
+        }
+        if (typeof tc.id === 'string' && tc.id.length > 0) {
+          entry.id = tc.id;
+        }
+        if (typeof tc.type === 'string' && tc.type.length > 0) {
+          entry.type = tc.type;
+        }
+        if (typeof tc.function?.name === 'string') {
+          entry.function.name += tc.function.name;
+        }
+        if (typeof tc.function?.arguments === 'string') {
+          entry.function.arguments += tc.function.arguments;
+        }
+      }
+    }
+  }
+
+  const toolCalls = Array.from(toolCallsByIndex.entries())
+    .sort(([a], [b]) => a - b)
+    .map(([, tc]) => tc);
+
+  return {
+    choices: [
+      {
+        message: {
+          role: 'assistant',
+          content: content.length > 0 ? content : null,
+          ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+        },
+      },
+    ],
+    ...(usage ? { usage } : {}),
+  };
+}
+
+async function consumeOpenAiResponsesSse(
+  events: AsyncGenerator<SseEvent>,
+  callbacks: {
+    onTextDelta?: (delta: string) => void;
+    onReasoningDelta?: (delta: string) => void;
+  }
+): Promise<OpenAiHybridResponse> {
+  let completedResponse: OpenAiHybridResponse | undefined;
+  let streamedText = '';
+  const outputItemsByIndex = new Map<number, ResponsesOutputItem>();
+  const fnArgsByIndex = new Map<number, string>();
+  let usage: OpenAiHybridResponse['usage'];
+
+  for await (const evt of events) {
+    const raw = evt.data.trim();
+    if (!raw || raw === '[DONE]') {
+      continue;
+    }
+    let payload: Record<string, unknown>;
+    try {
+      payload = JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+
+    const eventType = (typeof payload.type === 'string' ? payload.type : evt.event) ?? '';
+
+    if (eventType === 'response.failed' || eventType === 'error') {
+      const respErr = (payload.response as { error?: { message?: string } } | undefined)?.error?.message;
+      const topErr = (payload.error as { message?: string } | undefined)?.message;
+      const msg = respErr ?? topErr ?? (typeof payload.message === 'string' ? payload.message : raw);
+      throw new Error(`OpenAI Responses stream error: ${msg}`);
+    }
+
+    if (eventType === 'response.output_text.delta') {
+      const delta = typeof payload.delta === 'string' ? payload.delta : '';
+      if (delta.length > 0) {
+        streamedText += delta;
+        callbacks.onTextDelta?.(delta);
+      }
+      continue;
+    }
+
+    if (
+      eventType === 'response.reasoning_summary_text.delta' ||
+      eventType === 'response.reasoning.delta' ||
+      eventType === 'response.reasoning_text.delta'
+    ) {
+      const delta = typeof payload.delta === 'string' ? payload.delta : '';
+      if (delta.length > 0) {
+        callbacks.onReasoningDelta?.(delta);
+      }
+      continue;
+    }
+
+    if (eventType === 'response.output_item.added' || eventType === 'response.output_item.done') {
+      const idx = typeof payload.output_index === 'number' ? payload.output_index : outputItemsByIndex.size;
+      const item = payload.item as ResponsesOutputItem | undefined;
+      if (item && typeof item === 'object') {
+        outputItemsByIndex.set(idx, { ...item });
+      }
+      continue;
+    }
+
+    if (eventType === 'response.function_call_arguments.delta') {
+      if (typeof payload.output_index === 'number' && typeof payload.delta === 'string') {
+        fnArgsByIndex.set(
+          payload.output_index,
+          (fnArgsByIndex.get(payload.output_index) ?? '') + payload.delta
+        );
+      }
+      continue;
+    }
+
+    if (eventType === 'response.function_call_arguments.done') {
+      if (typeof payload.output_index === 'number' && typeof payload.arguments === 'string') {
+        fnArgsByIndex.set(payload.output_index, payload.arguments);
+      }
+      continue;
+    }
+
+    if (eventType === 'response.completed') {
+      const resp = payload.response as OpenAiHybridResponse | undefined;
+      if (resp && typeof resp === 'object') {
+        completedResponse = resp;
+        if (resp.usage) {
+          usage = resp.usage;
+        }
+      }
+    }
+  }
+
+  if (completedResponse) {
+    if (
+      completedResponse.output_text === undefined &&
+      streamedText.length > 0 &&
+      (!Array.isArray(completedResponse.output) || completedResponse.output.length === 0)
+    ) {
+      return { ...completedResponse, output_text: streamedText };
+    }
+    return completedResponse;
+  }
+
+  for (const [idx, args] of fnArgsByIndex.entries()) {
+    const item = outputItemsByIndex.get(idx);
+    if (item && item.type === 'function_call' && (!item.arguments || item.arguments.length === 0)) {
+      item.arguments = args;
+    }
+  }
+
+  const output = Array.from(outputItemsByIndex.entries())
+    .sort(([a], [b]) => a - b)
+    .map(([, item]) => item);
+
+  return {
+    ...(output.length > 0 ? { output } : {}),
+    ...(streamedText.length > 0 ? { output_text: streamedText } : {}),
+    ...(usage ? { usage } : {}),
+  };
+}
+
 async function runOpenAiChatCompletionsLoop(p: LoopParams): Promise<string> {
   const openAiMessages: Array<Record<string, unknown>> = p.messages.map((m) => ({
     role: m.role,
@@ -108,31 +342,54 @@ async function runOpenAiChatCompletionsLoop(p: LoopParams): Promise<string> {
   let toolResultsTokens = 0;
   const toolResultsByTool: Record<string, number> = {};
 
+  const shouldStream = Boolean(p.meta?.onTextDelta || p.meta?.onReasoningDelta);
+
   for (let turn = 1; turn <= p.maxTurns; turn++) {
-    const data = await fetchJsonWithRetry<OpenAiHybridResponse>({
-      providerLabel: 'OpenAI',
-      url: `${p.baseUrl}/chat/completions`,
-      init: {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${p.apiKey}`,
-        },
-        body: JSON.stringify({
-          model: p.model,
-          messages: openAiMessages,
-          ...(openAiTools.length > 0 ? { tools: openAiTools } : {}),
-          ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
-          ...(promptCacheKey ? { prompt_cache_key: promptCacheKey } : {}),
-          ...(responseFormat ? { response_format: responseFormat } : {}),
-        }),
+    const requestInit: Omit<RequestInit, 'signal'> = {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${p.apiKey}`,
       },
-      timeoutMs: p.timeoutMs,
-      externalSignal: p.meta?.signal ?? p.options.signal,
-      maxRetries: p.options.maxHttpRetries,
-      baseDelayMs: p.options.retryBaseDelayMs,
-      fetchFn: p.fetchFn,
-    });
+      body: JSON.stringify({
+        model: p.model,
+        messages: openAiMessages,
+        ...(shouldStream ? { stream: true, stream_options: { include_usage: true } } : {}),
+        ...(openAiTools.length > 0 ? { tools: openAiTools } : {}),
+        ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+        ...(promptCacheKey ? { prompt_cache_key: promptCacheKey } : {}),
+        ...(responseFormat ? { response_format: responseFormat } : {}),
+      }),
+    };
+
+    const data = shouldStream
+      ? (
+          await fetchSseOrJsonWithRetry<OpenAiHybridResponse>({
+            providerLabel: 'OpenAI',
+            url: `${p.baseUrl}/chat/completions`,
+            init: requestInit,
+            timeoutMs: p.timeoutMs,
+            externalSignal: p.meta?.signal ?? p.options.signal,
+            maxRetries: p.options.maxHttpRetries,
+            baseDelayMs: p.options.retryBaseDelayMs,
+            fetchFn: p.fetchFn,
+            consumeSse: (events) =>
+              consumeOpenAiChatCompletionsSse(events, {
+                onTextDelta: p.meta?.onTextDelta,
+                onReasoningDelta: p.meta?.onReasoningDelta,
+              }),
+          })
+        ).data
+      : await fetchJsonWithRetry<OpenAiHybridResponse>({
+          providerLabel: 'OpenAI',
+          url: `${p.baseUrl}/chat/completions`,
+          init: requestInit,
+          timeoutMs: p.timeoutMs,
+          externalSignal: p.meta?.signal ?? p.options.signal,
+          maxRetries: p.options.maxHttpRetries,
+          baseDelayMs: p.options.retryBaseDelayMs,
+          fetchFn: p.fetchFn,
+        });
 
     const promptTok = data.usage?.prompt_tokens ?? data.usage?.input_tokens ?? 0;
     const cachedTok =
@@ -285,34 +542,60 @@ export async function runOpenAiLoop(p: LoopParams): Promise<string> {
   let toolResultsTokens = 0;
   const toolResultsByTool: Record<string, number> = {};
 
+  const shouldStream = Boolean(p.meta?.onTextDelta || p.meta?.onReasoningDelta);
+
   for (let turn = 1; turn <= p.maxTurns; turn++) {
     let data: OpenAiHybridResponse;
+    let streamed = false;
+    const requestInit: Omit<RequestInit, 'signal'> = {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${p.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: p.model,
+        ...(shouldStream ? { stream: true } : {}),
+        ...(instructions ? { instructions } : {}),
+        input: inputItems,
+        ...(responsesTools.length > 0 ? { tools: responsesTools } : {}),
+        ...(reasoningEffort ? { reasoning: { effort: reasoningEffort } } : {}),
+        ...(promptCacheKey ? { prompt_cache_key: promptCacheKey } : {}),
+        ...(textFormat ? { text: textFormat } : {}),
+      }),
+    };
+
     try {
-      data = await fetchJsonWithRetry<OpenAiHybridResponse>({
-        providerLabel: 'OpenAI',
-        url: `${p.baseUrl}/responses`,
-        init: {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${p.apiKey}`,
-          },
-          body: JSON.stringify({
-            model: p.model,
-            ...(instructions ? { instructions } : {}),
-            input: inputItems,
-            ...(responsesTools.length > 0 ? { tools: responsesTools } : {}),
-            ...(reasoningEffort ? { reasoning: { effort: reasoningEffort } } : {}),
-            ...(promptCacheKey ? { prompt_cache_key: promptCacheKey } : {}),
-            ...(textFormat ? { text: textFormat } : {}),
-          }),
-        },
-        timeoutMs: p.timeoutMs,
-        externalSignal: p.meta?.signal ?? p.options.signal,
-        maxRetries: p.options.maxHttpRetries,
-        baseDelayMs: p.options.retryBaseDelayMs,
-        fetchFn: p.fetchFn,
-      });
+      if (shouldStream) {
+        const res = await fetchSseOrJsonWithRetry<OpenAiHybridResponse>({
+          providerLabel: 'OpenAI',
+          url: `${p.baseUrl}/responses`,
+          init: requestInit,
+          timeoutMs: p.timeoutMs,
+          externalSignal: p.meta?.signal ?? p.options.signal,
+          maxRetries: p.options.maxHttpRetries,
+          baseDelayMs: p.options.retryBaseDelayMs,
+          fetchFn: p.fetchFn,
+          consumeSse: (events) =>
+            consumeOpenAiResponsesSse(events, {
+              onTextDelta: p.meta?.onTextDelta,
+              onReasoningDelta: p.meta?.onReasoningDelta,
+            }),
+        });
+        data = res.data;
+        streamed = res.streamed;
+      } else {
+        data = await fetchJsonWithRetry<OpenAiHybridResponse>({
+          providerLabel: 'OpenAI',
+          url: `${p.baseUrl}/responses`,
+          init: requestInit,
+          timeoutMs: p.timeoutMs,
+          externalSignal: p.meta?.signal ?? p.options.signal,
+          maxRetries: p.options.maxHttpRetries,
+          baseDelayMs: p.options.retryBaseDelayMs,
+          fetchFn: p.fetchFn,
+        });
+      }
     } catch (err: unknown) {
       const status = (err as { status?: number })?.status;
       if (turn === 1 && (status === 404 || status === 405 || status === 501)) {
@@ -361,14 +644,16 @@ export async function runOpenAiLoop(p: LoopParams): Promise<string> {
     }
 
     const fnCalls = outputItems.filter((item) => item.type === 'function_call');
-    for (const item of outputItems) {
-      if (item.type === 'reasoning' && Array.isArray((item as { summary?: Array<{ text?: string }> }).summary)) {
-        const summaryText = ((item as { summary?: Array<{ text?: string }> }).summary ?? [])
-          .map((s) => s.text ?? '')
-          .filter(Boolean)
-          .join('\n');
-        if (summaryText) {
-          p.meta?.onReasoningDelta?.(`${summaryText}\n`);
+    if (!streamed) {
+      for (const item of outputItems) {
+        if (item.type === 'reasoning' && Array.isArray((item as { summary?: Array<{ text?: string }> }).summary)) {
+          const summaryText = ((item as { summary?: Array<{ text?: string }> }).summary ?? [])
+            .map((s) => s.text ?? '')
+            .filter(Boolean)
+            .join('\n');
+          if (summaryText) {
+            p.meta?.onReasoningDelta?.(`${summaryText}\n`);
+          }
         }
       }
     }

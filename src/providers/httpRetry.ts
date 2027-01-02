@@ -236,7 +236,100 @@ async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-export async function fetchJsonWithRetry<T>(params: {
+export interface SseEvent {
+  event?: string;
+  data: string;
+}
+
+/**
+ * Dependency-free Server-Sent Events (SSE) parser for `ReadableStream<Uint8Array>`.
+ * Handles chunk boundaries, CRLF/LF line endings, comments, multi-line `data:` fields,
+ * and final trailing events without a terminating blank line.
+ */
+export async function* iterateSseEvents(
+  body: ReadableStream<Uint8Array>
+): AsyncGenerator<SseEvent> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let currentEvent: string | undefined;
+  let dataLines: string[] = [];
+
+  const flushEvent = (): SseEvent | undefined => {
+    if (dataLines.length === 0) {
+      currentEvent = undefined;
+      return undefined;
+    }
+    const evt: SseEvent = {
+      ...(currentEvent !== undefined ? { event: currentEvent } : {}),
+      data: dataLines.join('\n'),
+    };
+    currentEvent = undefined;
+    dataLines = [];
+    return evt;
+  };
+
+  const processLine = (rawLine: string): SseEvent | undefined => {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (line === '') {
+      return flushEvent();
+    }
+    if (line.startsWith(':')) {
+      return undefined;
+    }
+    const colonIdx = line.indexOf(':');
+    const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
+    let value = colonIdx === -1 ? '' : line.slice(colonIdx + 1);
+    if (value.startsWith(' ')) {
+      value = value.slice(1);
+    }
+    if (field === 'event') {
+      currentEvent = value;
+    } else if (field === 'data') {
+      dataLines.push(value);
+    }
+    return undefined;
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) {
+        break;
+      }
+      buffer += decoder.decode(value, { stream: true });
+      let newlineIdx = buffer.indexOf('\n');
+      while (newlineIdx !== -1) {
+        const line = buffer.slice(0, newlineIdx);
+        buffer = buffer.slice(newlineIdx + 1);
+        const evt = processLine(line);
+        if (evt) {
+          yield evt;
+        }
+        newlineIdx = buffer.indexOf('\n');
+      }
+    }
+
+    buffer += decoder.decode();
+    if (buffer.length > 0) {
+      const remainingLines = buffer.split('\n');
+      for (const line of remainingLines) {
+        const evt = processLine(line);
+        if (evt) {
+          yield evt;
+        }
+      }
+    }
+    const finalEvt = flushEvent();
+    if (finalEvt) {
+      yield finalEvt;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+async function fetchResponseWithRetry(params: {
   providerLabel: string;
   url: string;
   init: Omit<RequestInit, 'signal'>;
@@ -245,7 +338,7 @@ export async function fetchJsonWithRetry<T>(params: {
   maxRetries?: number;
   baseDelayMs?: number;
   fetchFn: typeof fetch;
-}): Promise<T> {
+}): Promise<Response> {
   const maxRetries = Math.max(0, params.maxRetries ?? 3);
   const baseDelayMs = Math.max(0, params.baseDelayMs ?? 1000);
 
@@ -264,7 +357,7 @@ export async function fetchJsonWithRetry<T>(params: {
     try {
       const res = await params.fetchFn(params.url, { ...params.init, signal });
       if (res.ok) {
-        return (await res.json()) as T;
+        return res;
       }
 
       const errBody = await res.text();
@@ -296,6 +389,46 @@ export async function fetchJsonWithRetry<T>(params: {
   }
 
   throw new Error(`${params.providerLabel} API request failed after retries.`);
+}
+
+export async function fetchJsonWithRetry<T>(params: {
+  providerLabel: string;
+  url: string;
+  init: Omit<RequestInit, 'signal'>;
+  timeoutMs: number;
+  externalSignal?: AbortSignal;
+  maxRetries?: number;
+  baseDelayMs?: number;
+  fetchFn: typeof fetch;
+}): Promise<T> {
+  const res = await fetchResponseWithRetry(params);
+  return (await res.json()) as T;
+}
+
+/**
+ * Performs a retry-protected HTTP request that transparently handles either
+ * `text/event-stream` SSE responses (via `consumeSse`) or standard JSON responses
+ * (for backward compatibility with non-streaming proxies and mocked tests).
+ */
+export async function fetchSseOrJsonWithRetry<T>(params: {
+  providerLabel: string;
+  url: string;
+  init: Omit<RequestInit, 'signal'>;
+  timeoutMs: number;
+  externalSignal?: AbortSignal;
+  maxRetries?: number;
+  baseDelayMs?: number;
+  fetchFn: typeof fetch;
+  consumeSse: (events: AsyncGenerator<SseEvent>) => Promise<T>;
+}): Promise<{ data: T; streamed: boolean }> {
+  const res = await fetchResponseWithRetry(params);
+  const contentType = res.headers?.get('content-type')?.toLowerCase() ?? '';
+  if (contentType.includes('text/event-stream') && res.body) {
+    const data = await params.consumeSse(iterateSseEvents(res.body));
+    return { data, streamed: true };
+  }
+  const data = (await res.json()) as T;
+  return { data, streamed: false };
 }
 
 export function reportTurnTelemetry(params: {

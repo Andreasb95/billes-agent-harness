@@ -2,8 +2,10 @@ import { estimateTokens } from '../core/contextWindow';
 import {
   DEFAULT_HISTORY_COMPACTION_RATIO,
   LoopParams,
+  SseEvent,
   executeAndPrepareToolResult,
   fetchJsonWithRetry,
+  fetchSseOrJsonWithRetry,
   reportTurnTelemetry,
   resolveDiscreteCompactionThreshold,
 } from './httpRetry';
@@ -21,6 +23,166 @@ interface AnthropicContentBlock {
   name?: string;
   input?: unknown;
   [key: string]: unknown;
+}
+
+interface AnthropicResponse {
+  content?: AnthropicContentBlock[];
+  stop_reason?: string | null;
+  usage?: {
+    input_tokens?: number;
+    cache_read_input_tokens?: number;
+    cache_creation_input_tokens?: number;
+    output_tokens?: number;
+  };
+}
+
+async function consumeAnthropicSseStream(
+  events: AsyncGenerator<SseEvent>,
+  callbacks: {
+    onTextDelta?: (delta: string) => void;
+    onReasoningDelta?: (delta: string) => void;
+  }
+): Promise<AnthropicResponse> {
+  const blocksByIndex = new Map<number, AnthropicContentBlock>();
+  const toolJsonByIndex = new Map<number, string>();
+  const usage: NonNullable<AnthropicResponse['usage']> = {};
+  let stopReason: string | null | undefined;
+
+  const finalizeToolBlock = (index: number): void => {
+    const block = blocksByIndex.get(index);
+    if (!block || block.type !== 'tool_use') {
+      return;
+    }
+    const rawJson = toolJsonByIndex.get(index);
+    if (rawJson && rawJson.trim().length > 0) {
+      try {
+        block.input = JSON.parse(rawJson);
+      } catch {
+        if (block.input === undefined) {
+          block.input = {};
+        }
+      }
+    } else if (block.input === undefined) {
+      block.input = {};
+    }
+  };
+
+  for await (const evt of events) {
+    const raw = evt.data.trim();
+    if (!raw || raw === '[DONE]') {
+      continue;
+    }
+    let payload: Record<string, unknown>;
+    try {
+      payload = JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+
+    const type = (typeof payload.type === 'string' ? payload.type : evt.event) ?? '';
+
+    if (type === 'error') {
+      const errObj = payload.error as { message?: string } | undefined;
+      throw new Error(`Anthropic stream error: ${errObj?.message ?? raw}`);
+    }
+
+    if (type === 'message_start') {
+      const msg = payload.message as { usage?: AnthropicResponse['usage'] } | undefined;
+      if (msg?.usage) {
+        if (typeof msg.usage.input_tokens === 'number') usage.input_tokens = msg.usage.input_tokens;
+        if (typeof msg.usage.cache_read_input_tokens === 'number') {
+          usage.cache_read_input_tokens = msg.usage.cache_read_input_tokens;
+        }
+        if (typeof msg.usage.cache_creation_input_tokens === 'number') {
+          usage.cache_creation_input_tokens = msg.usage.cache_creation_input_tokens;
+        }
+        if (typeof msg.usage.output_tokens === 'number') usage.output_tokens = msg.usage.output_tokens;
+      }
+      continue;
+    }
+
+    if (type === 'content_block_start') {
+      const index = typeof payload.index === 'number' ? payload.index : blocksByIndex.size;
+      const rawBlock = (payload.content_block as AnthropicContentBlock | undefined) ?? { type: 'text', text: '' };
+      const block: AnthropicContentBlock = { ...rawBlock };
+      blocksByIndex.set(index, block);
+      if (block.type === 'tool_use') {
+        toolJsonByIndex.set(index, '');
+      } else if (block.type === 'text' && typeof block.text === 'string' && block.text.length > 0) {
+        callbacks.onTextDelta?.(block.text);
+      } else if (block.type === 'thinking' && typeof block.thinking === 'string' && block.thinking.length > 0) {
+        callbacks.onReasoningDelta?.(block.thinking);
+      }
+      continue;
+    }
+
+    if (type === 'content_block_delta') {
+      const index = typeof payload.index === 'number' ? payload.index : Math.max(0, blocksByIndex.size - 1);
+      const delta = payload.delta as Record<string, unknown> | undefined;
+      if (!delta) continue;
+      let block = blocksByIndex.get(index);
+      if (!block) {
+        block = { type: delta.type === 'thinking_delta' ? 'thinking' : 'text' };
+        blocksByIndex.set(index, block);
+      }
+
+      if (delta.type === 'text_delta' && typeof delta.text === 'string') {
+        block.text = (block.text ?? '') + delta.text;
+        if (delta.text.length > 0) {
+          callbacks.onTextDelta?.(delta.text);
+        }
+      } else if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string') {
+        block.thinking = (block.thinking ?? '') + delta.thinking;
+        if (delta.thinking.length > 0) {
+          callbacks.onReasoningDelta?.(delta.thinking);
+        }
+      } else if (delta.type === 'signature_delta' && typeof delta.signature === 'string') {
+        block.signature = (block.signature ?? '') + delta.signature;
+      } else if (delta.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
+        toolJsonByIndex.set(index, (toolJsonByIndex.get(index) ?? '') + delta.partial_json);
+      }
+      continue;
+    }
+
+    if (type === 'content_block_stop') {
+      if (typeof payload.index === 'number') {
+        finalizeToolBlock(payload.index);
+      }
+      continue;
+    }
+
+    if (type === 'message_delta') {
+      const delta = payload.delta as { stop_reason?: string | null } | undefined;
+      if (delta && 'stop_reason' in delta) {
+        stopReason = delta.stop_reason;
+      }
+      const deltaUsage = payload.usage as AnthropicResponse['usage'] | undefined;
+      if (deltaUsage) {
+        if (typeof deltaUsage.output_tokens === 'number') usage.output_tokens = deltaUsage.output_tokens;
+        if (typeof deltaUsage.input_tokens === 'number') usage.input_tokens = deltaUsage.input_tokens;
+        if (typeof deltaUsage.cache_read_input_tokens === 'number') {
+          usage.cache_read_input_tokens = deltaUsage.cache_read_input_tokens;
+        }
+        if (typeof deltaUsage.cache_creation_input_tokens === 'number') {
+          usage.cache_creation_input_tokens = deltaUsage.cache_creation_input_tokens;
+        }
+      }
+    }
+  }
+
+  for (const index of toolJsonByIndex.keys()) {
+    finalizeToolBlock(index);
+  }
+
+  const content = Array.from(blocksByIndex.entries())
+    .sort(([a], [b]) => a - b)
+    .map(([, block]) => block);
+
+  return {
+    content,
+    ...(stopReason !== undefined ? { stop_reason: stopReason } : {}),
+    usage,
+  };
 }
 
 function resolveAnthropicThinkingBudget(p: LoopParams): number | undefined {
@@ -165,41 +327,60 @@ export async function runAnthropicLoop(p: LoopParams): Promise<string> {
   let toolResultsTokens = 0;
   const toolResultsByTool: Record<string, number> = {};
 
+  const shouldStream = Boolean(p.meta?.onTextDelta || p.meta?.onReasoningDelta);
+
   for (let turn = 1; turn <= p.maxTurns; turn++) {
     const wireMessages = buildWireMessagesWithRollingCache(convo, p.enableCaching);
-    const data = await fetchJsonWithRetry<{
-      content?: AnthropicContentBlock[];
-      usage?: {
-        input_tokens?: number;
-        cache_read_input_tokens?: number;
-        cache_creation_input_tokens?: number;
-        output_tokens?: number;
-      };
-    }>({
-      providerLabel: 'Anthropic',
-      url: `${p.baseUrl}/v1/messages`,
-      init: {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': p.apiKey,
-          'anthropic-version': '2023-06-01',
-        },
-        body: JSON.stringify({
-          model: p.model,
-          max_tokens: maxTokens,
-          ...(thinkingBudget ? { thinking: { type: 'enabled', budget_tokens: thinkingBudget } } : {}),
-          ...(systemBlocks ? { system: systemBlocks } : {}),
-          ...(anthropicTools.length > 0 ? { tools: anthropicTools } : {}),
-          messages: wireMessages,
-        }),
+    const requestInit: Omit<RequestInit, 'signal'> = {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': p.apiKey,
+        'anthropic-version': '2023-06-01',
       },
-      timeoutMs: p.timeoutMs,
-      externalSignal: p.meta?.signal ?? p.options.signal,
-      maxRetries: p.options.maxHttpRetries,
-      baseDelayMs: p.options.retryBaseDelayMs,
-      fetchFn: p.fetchFn,
-    });
+      body: JSON.stringify({
+        model: p.model,
+        max_tokens: maxTokens,
+        ...(shouldStream ? { stream: true } : {}),
+        ...(thinkingBudget ? { thinking: { type: 'enabled', budget_tokens: thinkingBudget } } : {}),
+        ...(systemBlocks ? { system: systemBlocks } : {}),
+        ...(anthropicTools.length > 0 ? { tools: anthropicTools } : {}),
+        messages: wireMessages,
+      }),
+    };
+
+    let data: AnthropicResponse;
+    let streamed = false;
+    if (shouldStream) {
+      const res = await fetchSseOrJsonWithRetry<AnthropicResponse>({
+        providerLabel: 'Anthropic',
+        url: `${p.baseUrl}/v1/messages`,
+        init: requestInit,
+        timeoutMs: p.timeoutMs,
+        externalSignal: p.meta?.signal ?? p.options.signal,
+        maxRetries: p.options.maxHttpRetries,
+        baseDelayMs: p.options.retryBaseDelayMs,
+        fetchFn: p.fetchFn,
+        consumeSse: (events) =>
+          consumeAnthropicSseStream(events, {
+            onTextDelta: p.meta?.onTextDelta,
+            onReasoningDelta: p.meta?.onReasoningDelta,
+          }),
+      });
+      data = res.data;
+      streamed = res.streamed;
+    } else {
+      data = await fetchJsonWithRetry<AnthropicResponse>({
+        providerLabel: 'Anthropic',
+        url: `${p.baseUrl}/v1/messages`,
+        init: requestInit,
+        timeoutMs: p.timeoutMs,
+        externalSignal: p.meta?.signal ?? p.options.signal,
+        maxRetries: p.options.maxHttpRetries,
+        baseDelayMs: p.options.retryBaseDelayMs,
+        fetchFn: p.fetchFn,
+      });
+    }
 
     const rawIn = data.usage?.input_tokens ?? 0;
     const cacheRead = data.usage?.cache_read_input_tokens ?? 0;
@@ -223,9 +404,11 @@ export async function runAnthropicLoop(p: LoopParams): Promise<string> {
     });
 
     const blocks = data.content ?? [];
-    for (const block of blocks) {
-      if (block.type === 'thinking' && block.thinking) {
-        p.meta?.onReasoningDelta?.(`${block.thinking}\n`);
+    if (!streamed) {
+      for (const block of blocks) {
+        if (block.type === 'thinking' && block.thinking) {
+          p.meta?.onReasoningDelta?.(`${block.thinking}\n`);
+        }
       }
     }
     const toolUses = blocks.filter((b) => b.type === 'tool_use');

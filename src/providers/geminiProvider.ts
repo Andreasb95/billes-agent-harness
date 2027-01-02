@@ -2,8 +2,10 @@ import { estimateTokens } from '../core/contextWindow';
 import {
   DEFAULT_HISTORY_COMPACTION_RATIO,
   LoopParams,
+  SseEvent,
   executeAndPrepareToolResult,
   fetchJsonWithRetry,
+  fetchSseOrJsonWithRetry,
   reportTurnTelemetry,
   resolveDiscreteCompactionThreshold,
 } from './httpRetry';
@@ -48,6 +50,114 @@ function resolveGeminiThinkingBudget(p: LoopParams): number | undefined {
     return map[p.meta.reasoningEffort];
   }
   return undefined;
+}
+
+interface GeminiPart {
+  text?: string;
+  thought?: boolean;
+  thoughtSignature?: string;
+  functionCall?: { name: string; args?: Record<string, unknown> };
+  [key: string]: unknown;
+}
+
+interface GeminiResponse {
+  candidates?: Array<{
+    content?: {
+      parts?: GeminiPart[];
+    };
+  }>;
+  usageMetadata?: {
+    promptTokenCount?: number;
+    cachedContentTokenCount?: number;
+    candidatesTokenCount?: number;
+  };
+}
+
+async function consumeGeminiSseStream(
+  events: AsyncGenerator<SseEvent>,
+  callbacks: {
+    onTextDelta?: (delta: string) => void;
+    onReasoningDelta?: (delta: string) => void;
+  }
+): Promise<GeminiResponse> {
+  const mergedParts: GeminiPart[] = [];
+  let usageMetadata: GeminiResponse['usageMetadata'];
+
+  for await (const evt of events) {
+    const raw = evt.data.trim();
+    if (!raw || raw === '[DONE]') {
+      continue;
+    }
+    let chunk: GeminiResponse & { error?: { message?: string } };
+    try {
+      chunk = JSON.parse(raw);
+    } catch {
+      continue;
+    }
+
+    if (chunk.error) {
+      throw new Error(`Gemini stream error: ${chunk.error.message ?? raw}`);
+    }
+    if (chunk.usageMetadata) {
+      usageMetadata = chunk.usageMetadata;
+    }
+
+    const chunkParts = chunk.candidates?.[0]?.content?.parts ?? [];
+    for (const part of chunkParts) {
+      if (part.thought && typeof part.text === 'string' && part.text.length > 0) {
+        callbacks.onReasoningDelta?.(part.text);
+      } else if (!part.thought && typeof part.text === 'string' && part.text.length > 0) {
+        callbacks.onTextDelta?.(part.text);
+      }
+
+      if (part.functionCall) {
+        mergedParts.push({ ...part });
+        continue;
+      }
+
+      const last = mergedParts[mergedParts.length - 1];
+      if (part.thought && typeof part.text === 'string') {
+        if (
+          last &&
+          last.thought &&
+          typeof last.text === 'string' &&
+          !last.functionCall &&
+          (!last.thoughtSignature || !part.thoughtSignature || last.thoughtSignature === part.thoughtSignature)
+        ) {
+          last.text += part.text;
+          if (part.thoughtSignature) {
+            last.thoughtSignature = part.thoughtSignature;
+          }
+        } else {
+          mergedParts.push({ ...part });
+        }
+        continue;
+      }
+
+      if (!part.thought && typeof part.text === 'string') {
+        if (
+          last &&
+          !last.thought &&
+          typeof last.text === 'string' &&
+          !last.functionCall &&
+          !last.thoughtSignature &&
+          !part.thoughtSignature
+        ) {
+          last.text += part.text;
+        } else {
+          mergedParts.push({ ...part });
+        }
+        continue;
+      }
+
+      mergedParts.push({ ...part });
+    }
+  }
+
+  return {
+    candidates: [{ content: { parts: mergedParts } }],
+    ...(usageMetadata ? { usageMetadata } : {}),
+  };
 }
 
 export async function runGeminiLoop(p: LoopParams): Promise<string> {
@@ -97,44 +207,55 @@ export async function runGeminiLoop(p: LoopParams): Promise<string> {
   let toolResultsTokens = 0;
   const toolResultsByTool: Record<string, number> = {};
 
+  const shouldStream = Boolean(p.meta?.onTextDelta || p.meta?.onReasoningDelta);
+
   for (let turn = 1; turn <= p.maxTurns; turn++) {
-    const endpoint = `${p.baseUrl}/models/${encodeURIComponent(p.model)}:generateContent?key=${encodeURIComponent(p.apiKey)}`;
-    const data = await fetchJsonWithRetry<{
-      candidates?: Array<{
-        content?: {
-          parts?: Array<{
-            text?: string;
-            thought?: boolean;
-            thoughtSignature?: string;
-            functionCall?: { name: string; args?: Record<string, unknown> };
-            [key: string]: unknown;
-          }>;
-        };
-      }>;
-      usageMetadata?: {
-        promptTokenCount?: number;
-        cachedContentTokenCount?: number;
-        candidatesTokenCount?: number;
-      };
-    }>({
-      providerLabel: 'Gemini',
-      url: endpoint,
-      init: {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ...(systemText ? { systemInstruction: { parts: [{ text: systemText }] } } : {}),
-          ...(geminiTools ? { tools: geminiTools } : {}),
-          ...(hasGenerationConfig ? { generationConfig } : {}),
-          contents,
-        }),
-      },
-      timeoutMs: p.timeoutMs,
-      externalSignal: p.meta?.signal ?? p.options.signal,
-      maxRetries: p.options.maxHttpRetries,
-      baseDelayMs: p.options.retryBaseDelayMs,
-      fetchFn: p.fetchFn,
-    });
+    const endpoint = shouldStream
+      ? `${p.baseUrl}/models/${encodeURIComponent(p.model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(p.apiKey)}`
+      : `${p.baseUrl}/models/${encodeURIComponent(p.model)}:generateContent?key=${encodeURIComponent(p.apiKey)}`;
+    const requestInit: Omit<RequestInit, 'signal'> = {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...(systemText ? { systemInstruction: { parts: [{ text: systemText }] } } : {}),
+        ...(geminiTools ? { tools: geminiTools } : {}),
+        ...(hasGenerationConfig ? { generationConfig } : {}),
+        contents,
+      }),
+    };
+
+    let data: GeminiResponse;
+    let streamed = false;
+    if (shouldStream) {
+      const res = await fetchSseOrJsonWithRetry<GeminiResponse>({
+        providerLabel: 'Gemini',
+        url: endpoint,
+        init: requestInit,
+        timeoutMs: p.timeoutMs,
+        externalSignal: p.meta?.signal ?? p.options.signal,
+        maxRetries: p.options.maxHttpRetries,
+        baseDelayMs: p.options.retryBaseDelayMs,
+        fetchFn: p.fetchFn,
+        consumeSse: (events) =>
+          consumeGeminiSseStream(events, {
+            onTextDelta: p.meta?.onTextDelta,
+            onReasoningDelta: p.meta?.onReasoningDelta,
+          }),
+      });
+      data = res.data;
+      streamed = res.streamed;
+    } else {
+      data = await fetchJsonWithRetry<GeminiResponse>({
+        providerLabel: 'Gemini',
+        url: endpoint,
+        init: requestInit,
+        timeoutMs: p.timeoutMs,
+        externalSignal: p.meta?.signal ?? p.options.signal,
+        maxRetries: p.options.maxHttpRetries,
+        baseDelayMs: p.options.retryBaseDelayMs,
+        fetchFn: p.fetchFn,
+      });
+    }
 
     const promptTok = data.usageMetadata?.promptTokenCount ?? 0;
     const cachedTok = data.usageMetadata?.cachedContentTokenCount ?? 0;
@@ -157,9 +278,11 @@ export async function runGeminiLoop(p: LoopParams): Promise<string> {
     });
 
     const parts = data.candidates?.[0]?.content?.parts ?? [];
-    for (const part of parts) {
-      if (part.thought && typeof part.text === 'string' && part.text) {
-        p.meta?.onReasoningDelta?.(`${part.text}\n`);
+    if (!streamed) {
+      for (const part of parts) {
+        if (part.thought && typeof part.text === 'string' && part.text) {
+          p.meta?.onReasoningDelta?.(`${part.text}\n`);
+        }
       }
     }
     const fnCalls = parts.filter((part) => Boolean(part.functionCall));
