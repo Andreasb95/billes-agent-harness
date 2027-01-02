@@ -1,13 +1,17 @@
 import * as crypto from 'node:crypto';
+import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as http from 'node:http';
 import * as path from 'node:path';
 import * as readline from 'node:readline';
 import { SddRole } from '../../config/agentPolicies';
 import { loadHarnessConfig } from '../../config/schemas/qualityConfig';
+import { listStepCheckpoints } from '../../core/checkpointStore';
 import { buildCodebaseFingerprint } from '../../core/codebaseFingerprint';
+import { analyzeFeatureBlastRadius, formatBlastRadiusForPrompt } from '../../core/dependencyGraph';
 import { runLocalMetadataPreflightGate } from '../../core/gates/localMetadataPreflightGate';
 import { runSalesforceValidationGate } from '../../core/gates/salesforceValidationGate';
+import { listRollbackSnapshots } from '../../core/rollbackSnapshot';
 import { listSpecSessions, loadSpecSession } from '../../core/specStore';
 import { readRoleMd } from '../../core/stages/pipelineHelpers';
 import { getLegacyRepoHarnessDir, getProjectDataDir } from '../../core/harnessPaths';
@@ -22,9 +26,48 @@ import {
   validateLocalRequestOriginAndHost,
 } from '../shared/httpSecurity';
 import { assertNotProductionOrg, isProductionOrg, listAuthenticatedOrgs } from '../../tools/sfCliTool';
+import { fetchOrgLimits } from '../../tools/sfOrgUtils';
+import { loadSfdxProjectInfo } from '../../utils/sfdxProject';
 
 export const MCP_LATEST_PROTOCOL_VERSION = '2025-06-18';
 export const MCP_SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'] as const;
+
+let cachedServerVersion: string | undefined;
+
+function getMcpServerVersion(): string {
+  if (cachedServerVersion !== undefined) {
+    return cachedServerVersion;
+  }
+  const candidateDirs: string[] = [];
+  let dir = __dirname;
+  for (let i = 0; i < 6; i++) {
+    candidateDirs.push(dir);
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  candidateDirs.push(process.cwd());
+
+  for (const candidate of candidateDirs) {
+    const pkgPath = path.join(candidate, 'package.json');
+    if (!fsSync.existsSync(pkgPath)) continue;
+    try {
+      const pkg = JSON.parse(fsSync.readFileSync(pkgPath, 'utf-8')) as {
+        name?: string;
+        version?: string;
+      };
+      if (pkg.name === 'billes-agent-harness' && typeof pkg.version === 'string' && pkg.version.trim()) {
+        cachedServerVersion = pkg.version.trim();
+        return cachedServerVersion;
+      }
+    } catch {
+      // ignore malformed package.json
+    }
+  }
+
+  cachedServerVersion = '0.1.0';
+  return cachedServerVersion;
+}
 
 export interface JsonRpcRequest {
   jsonrpc?: string;
@@ -223,21 +266,30 @@ const MCP_TOOLS: McpToolDef[] = [
     handler: async (args, defaultWorkspace) => {
       const root = typeof args.workspaceRoot === 'string' && args.workspaceRoot ? args.workspaceRoot : defaultWorkspace;
       const targetOrg = String(args.targetOrg ?? '');
-      await assertNotProductionOrg(root, targetOrg);
       const sourceDirs = Array.isArray(args.sourceDirs)
         ? args.sourceDirs.map((s) => String(s).trim()).filter(Boolean)
         : [];
       if (sourceDirs.length === 0) {
         throw new Error(
-          'VALIDATION BLOCKED: sourceDirs is required and must contain at least one worked-on file (refusing to fall back to "force-app").'
+          'VALIDATION BLOCKED: sourceDirs is required and must contain at least one worked-on file (refusing to fall back to a package root directory).'
         );
       }
-      const hasBareRoot = sourceDirs.some((s) => s.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '') === 'force-app');
-      if (hasBareRoot) {
+      const sfdxInfo = await loadSfdxProjectInfo(root);
+      const blockedRoots = new Set<string>([
+        'force-app',
+        ...sfdxInfo.packageDirs.map((d) =>
+          d.trim().replace(/\\/g, '/').replace(/^\.\/+/, '').replace(/^\/+|\/+$/g, '')
+        ),
+      ]);
+      const matchedRoot = sourceDirs
+        .map((s) => s.replace(/\\/g, '/').replace(/^\.\/+/, '').replace(/^\/+|\/+$/g, ''))
+        .find((norm) => norm === '' || norm === '.' || blockedRoots.has(norm));
+      if (matchedRoot !== undefined) {
         throw new Error(
-          'VALIDATION BLOCKED: Refusing to validate the entire "force-app" folder. Pass only the specific worked-on files in sourceDirs.'
+          `VALIDATION BLOCKED: Refusing to validate the entire "${matchedRoot || '.'}" package directory. Pass only the specific worked-on files in sourceDirs.`
         );
       }
+      await assertNotProductionOrg(root, targetOrg);
       return runSalesforceValidationGate(root, targetOrg, {
         sourceDirs,
         testClasses: Array.isArray(args.testClasses) ? args.testClasses.map(String) : undefined,
@@ -268,6 +320,140 @@ const MCP_TOOLS: McpToolDef[] = [
     handler: async (args, defaultWorkspace) => {
       const root = typeof args.workspaceRoot === 'string' && args.workspaceRoot ? args.workspaceRoot : defaultWorkspace;
       return listSpecSessions(root);
+    },
+  },
+  {
+    name: 'billes_blast_radius',
+    title: 'Analyze Metadata Blast Radius',
+    description:
+      'Analyze local Salesforce metadata dependency graph and blast radius (callers, triggers, flows, validation rules, permission sets, impacted test classes) for feature hints.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        hints: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Component names, SObjects, or feature text hints to analyze blast radius for.',
+        },
+        devOrg: {
+          type: 'string',
+          description: 'Optional non-production Salesforce org alias or username for Tooling API enrichment.',
+        },
+        workspaceRoot: { type: 'string' },
+      },
+      required: ['hints'],
+    },
+    annotations: {
+      title: 'Analyze Metadata Blast Radius',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    handler: async (args, defaultWorkspace) => {
+      const root = typeof args.workspaceRoot === 'string' && args.workspaceRoot ? args.workspaceRoot : defaultWorkspace;
+      const hints = Array.isArray(args.hints) ? args.hints.map((h) => String(h).trim()).filter(Boolean) : [];
+      const devOrg = typeof args.devOrg === 'string' && args.devOrg.trim() ? args.devOrg.trim() : undefined;
+      const blast = await analyzeFeatureBlastRadius(root, hints, devOrg);
+      const formatted = formatBlastRadiusForPrompt(blast);
+      return {
+        ...blast,
+        formatted,
+      };
+    },
+  },
+  {
+    name: 'billes_org_limits',
+    title: 'Inspect Salesforce Org Limits',
+    description:
+      'Fetch Salesforce org governor and storage limits via sf CLI and evaluate health warnings and critical thresholds.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        targetOrg: {
+          type: 'string',
+          description: 'Salesforce org alias or username to inspect limits for.',
+        },
+        workspaceRoot: { type: 'string' },
+      },
+      required: ['targetOrg'],
+    },
+    annotations: {
+      title: 'Inspect Salesforce Org Limits',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    handler: async (args, defaultWorkspace) => {
+      const root = typeof args.workspaceRoot === 'string' && args.workspaceRoot ? args.workspaceRoot : defaultWorkspace;
+      const targetOrg = typeof args.targetOrg === 'string' ? args.targetOrg.trim() : '';
+      if (!targetOrg) {
+        throw new Error('targetOrg is required.');
+      }
+      return fetchOrgLimits(targetOrg, root);
+    },
+  },
+  {
+    name: 'billes_list_checkpoints',
+    title: 'List SDD Step Checkpoints',
+    description: 'List saved deterministic step checkpoints for a given SDD SpecSession ID.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        specId: {
+          type: 'string',
+          description: 'SpecSession ID to list step checkpoints for.',
+        },
+        workspaceRoot: { type: 'string' },
+      },
+      required: ['specId'],
+    },
+    annotations: {
+      title: 'List SDD Step Checkpoints',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    handler: async (args, defaultWorkspace) => {
+      const root = typeof args.workspaceRoot === 'string' && args.workspaceRoot ? args.workspaceRoot : defaultWorkspace;
+      const specId = typeof args.specId === 'string' ? args.specId.trim() : '';
+      if (!specId) {
+        throw new Error('specId is required.');
+      }
+      const checkpoints = await listStepCheckpoints(root, specId);
+      return {
+        specId,
+        count: checkpoints.length,
+        checkpoints,
+      };
+    },
+  },
+  {
+    name: 'billes_list_rollback_snapshots',
+    title: 'List Rollback Snapshots',
+    description: 'List saved pre-deploy rollback snapshot manifests for the workspace.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspaceRoot: { type: 'string' },
+      },
+    },
+    annotations: {
+      title: 'List Rollback Snapshots',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    handler: async (args, defaultWorkspace) => {
+      const root = typeof args.workspaceRoot === 'string' && args.workspaceRoot ? args.workspaceRoot : defaultWorkspace;
+      const snapshots = await listRollbackSnapshots(root);
+      return {
+        count: snapshots.length,
+        snapshots,
+      };
     },
   },
 ];
@@ -411,7 +597,7 @@ export async function handleMcpRequest(
             resources: { listChanged: false },
             prompts: { listChanged: false },
           },
-          serverInfo: { name: 'billes-agent-harness', version: '0.1.0' },
+          serverInfo: { name: 'billes-agent-harness', version: getMcpServerVersion() },
         },
       };
     }

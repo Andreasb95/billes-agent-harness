@@ -46,6 +46,32 @@ function getFlagValue(args: string[], flag: string): string | undefined {
   return undefined;
 }
 
+export function parseCliJsonFlag(args: string[]): boolean {
+  return args.includes('--json');
+}
+
+export function formatCliSubcommandJson(payload: unknown): string {
+  return JSON.stringify(payload, null, 2);
+}
+
+export function getConfigValueByPath(
+  config: Record<string, unknown>,
+  keyPath: string
+): { found: boolean; value: unknown } {
+  const parts = keyPath.split('.').filter(Boolean);
+  if (parts.length === 0) {
+    return { found: false, value: undefined };
+  }
+  let cur: unknown = config;
+  for (const part of parts) {
+    if (cur === null || cur === undefined || typeof cur !== 'object' || !(part in (cur as Record<string, unknown>))) {
+      return { found: false, value: undefined };
+    }
+    cur = (cur as Record<string, unknown>)[part];
+  }
+  return { found: true, value: cur };
+}
+
 async function main() {
   const args = process.argv.slice(2);
   if (args.includes('--help') || args.includes('-h')) {
@@ -151,12 +177,17 @@ async function main() {
   }
 
   if (args[0] === 'mcp') {
+    const jsonMode = parseCliJsonFlag(args);
     const targetDir = getFlagValue(args, '--project') ?? getFlagValue(args, '--cwd');
     const workspaceRoot = targetDir ? path.resolve(process.cwd(), targetDir) : process.cwd();
     const sub = args[1];
 
     if (sub === 'list') {
       const servers = await loadAllMcpServerConfigs(workspaceRoot, { interpolate: false });
+      if (jsonMode) {
+        console.log(formatCliSubcommandJson({ servers }));
+        return;
+      }
       if (servers.length === 0) {
         console.log('No MCP servers configured in .mcp.json or .vscode/mcp.json.');
         return;
@@ -281,9 +312,10 @@ async function main() {
   }
 
   if (args[0] === 'jobs') {
+    const jsonMode = parseCliJsonFlag(args);
     const targetDir = getFlagValue(args, '--project') ?? getFlagValue(args, '--cwd');
     const ws = targetDir ? path.resolve(process.cwd(), targetDir) : process.cwd();
-    const sub = args[1];
+    const sub = args[1] && !args[1].startsWith('-') ? args[1] : undefined;
 
     if (sub === 'ingest') {
       const cfg = await loadHarnessConfig(ws).catch(() => undefined);
@@ -317,6 +349,10 @@ async function main() {
     }
 
     const jobs = await listJobs(ws);
+    if (jsonMode) {
+      console.log(formatCliSubcommandJson({ jobs }));
+      return;
+    }
     if (jobs.length === 0) {
       console.log('No factory jobs in queue.');
       return;
@@ -365,8 +401,13 @@ async function main() {
   }
 
   if (args[0] === 'specs') {
+    const jsonMode = parseCliJsonFlag(args);
     const targetDir = getFlagValue(args, '--project') ?? getFlagValue(args, '--cwd');
     const specs = await listSpecSessions(targetDir ? path.resolve(process.cwd(), targetDir) : process.cwd());
+    if (jsonMode) {
+      console.log(formatCliSubcommandJson({ specs }));
+      return;
+    }
     if (specs.length === 0) {
       console.log('No saved specs found in this workspace.');
       return;
@@ -378,11 +419,16 @@ async function main() {
   }
 
   if (args[0] === 'rollback') {
+    const jsonMode = parseCliJsonFlag(args);
     const targetDir = getFlagValue(args, '--project') ?? getFlagValue(args, '--cwd');
     const ws = targetDir ? path.resolve(process.cwd(), targetDir) : process.cwd();
     const runId = args[1] && !args[1].startsWith('-') ? args[1] : undefined;
     if (!runId) {
       const manifests = await listRollbackSnapshots(ws);
+      if (jsonMode) {
+        console.log(formatCliSubcommandJson({ snapshots: manifests }));
+        return;
+      }
       if (manifests.length === 0) {
         console.log('No rollback snapshots found in .harness/rollback/.');
         return;
@@ -401,17 +447,46 @@ async function main() {
   }
 
   if (args[0] === 'blast-radius') {
+    const jsonMode = parseCliJsonFlag(args);
     const targetDir = getFlagValue(args, '--project') ?? getFlagValue(args, '--cwd');
     const ws = targetDir ? path.resolve(process.cwd(), targetDir) : process.cwd();
     const devOrgArg = getFlagValue(args, '--dev-org') ?? getFlagValue(args, '--org');
-    const hints = args.slice(1).filter((a) => !a.startsWith('-'));
+    const valueFlags = new Set(['--project', '--cwd', '--dev-org', '--org']);
+    const hints: string[] = [];
+    for (let i = 1; i < args.length; i++) {
+      if (valueFlags.has(args[i])) {
+        i += 1;
+        continue;
+      }
+      if (!args[i].startsWith('-')) {
+        hints.push(args[i]);
+      }
+    }
     const blast = await analyzeFeatureBlastRadius(ws, hints, devOrgArg);
+    if (jsonMode) {
+      console.log(formatCliSubcommandJson(blast));
+      return;
+    }
     console.log(formatBlastRadiusForPrompt(blast) || 'No matching metadata dependencies found.');
     return;
   }
 
   if (args[0] === 'eval') {
+    const jsonMode = parseCliJsonFlag(args);
     if (args.includes('--list')) {
+      if (jsonMode) {
+        console.log(
+          formatCliSubcommandJson({
+            scenarios: EVAL_SCENARIOS.map((s) => ({
+              id: s.id,
+              domain: s.domain,
+              title: s.title,
+              featureRequest: s.featureRequest,
+            })),
+          })
+        );
+        return;
+      }
       console.log("Available Bille's Agent Harness Benchmark Scenarios:\n");
       for (const s of EVAL_SCENARIOS) {
         console.log(`  - ${s.id} [${s.domain}]: ${s.title}`);
@@ -512,9 +587,25 @@ async function main() {
   }
 
   if (args[0] === 'config') {
+    const jsonMode = parseCliJsonFlag(args);
     const targetDir = getFlagValue(args, '--project') ?? getFlagValue(args, '--cwd');
     const workspaceRoot = targetDir ? path.resolve(process.cwd(), targetDir) : process.cwd();
     const cfg = await loadHarnessConfig(workspaceRoot);
+    if (args[1] === 'get' && args[2] && !args[2].startsWith('-')) {
+      const key = args[2];
+      const { found, value } = getConfigValueByPath(cfg as unknown as Record<string, unknown>, key);
+      if (jsonMode) {
+        console.log(formatCliSubcommandJson({ key, found, value: found ? value : null }));
+        return;
+      }
+      if (!found) {
+        console.error(`Config key "${key}" not found.`);
+        process.exitCode = 1;
+        return;
+      }
+      console.log(typeof value === 'object' && value !== null ? JSON.stringify(value, null, 2) : String(value));
+      return;
+    }
     if (args[1] === 'set' && args[2] && args[3] !== undefined) {
       const key = args[2];
       const rawVal = args[3];
@@ -528,11 +619,15 @@ async function main() {
       }
       cur[parts[parts.length - 1]] = parsedVal;
       const saved = await saveHarnessConfig(workspaceRoot, next);
+      if (jsonMode) {
+        console.log(formatCliSubcommandJson({ key, value: parsedVal, features: saved.features, provider: saved.provider }));
+        return;
+      }
       console.log(`Saved ${key} = ${JSON.stringify(parsedVal)}`);
       console.log(JSON.stringify({ features: saved.features, provider: saved.provider }, null, 2));
       return;
     }
-    console.log(JSON.stringify(cfg, null, 2));
+    console.log(formatCliSubcommandJson(cfg));
     return;
   }
 
@@ -778,7 +873,15 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error('\x1b[31mError:\x1b[0m', err instanceof Error ? err.message : err);
-  process.exit(1);
-});
+const isDirectCliExecution =
+  typeof require !== 'undefined' &&
+  typeof module !== 'undefined' &&
+  require.main === module &&
+  !process.argv.some((a) => /\.test\.[cm]?js$/i.test(a));
+
+if (isDirectCliExecution) {
+  main().catch((err) => {
+    console.error('\x1b[31mError:\x1b[0m', err instanceof Error ? err.message : err);
+    process.exit(1);
+  });
+}

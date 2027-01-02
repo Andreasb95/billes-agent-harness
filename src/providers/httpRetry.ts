@@ -307,6 +307,7 @@ export function reportTurnTelemetry(params: {
   messages: ChatMessage[];
   tools: ToolDefinition[];
   toolResultsTokens: number;
+  toolResultsByTool?: Record<string, number>;
   inputTokens: number;
   cacheReadTokens: number;
   cacheWriteTokens: number;
@@ -333,6 +334,7 @@ export function reportTurnTelemetry(params: {
       messages: params.messages,
       tools: params.tools,
       toolResultsTokens: params.toolResultsTokens,
+      toolResultsByTool: params.toolResultsByTool,
       actualInputTokens: params.inputTokens > 0 ? params.inputTokens : undefined,
       maxPromptTokens,
     })

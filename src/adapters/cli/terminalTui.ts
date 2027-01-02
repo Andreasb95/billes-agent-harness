@@ -1,34 +1,23 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { SddRole } from '../../config/agentPolicies';
-import { loadHarnessConfig } from '../../config/schemas/qualityConfig';
-import { execCommandWithSandbox } from '../../core/dockerSandbox';
 import { runHarnessPipeline } from '../../core/harnessOrchestrator';
 import { ToolDefinition } from '../../core/hostAdapter';
-import { discoverSkills } from '../../core/skillLoader';
 import { normalizeAgentRole } from '../../core/specStore';
-import { UsageTracker } from '../../core/usageTracker';
-import { createUnifiedLlmProvider, resolveProviderName } from '../../providers/providerFactory';
-import { createScopedTools } from '../../tools/scopedFileTools';
-import { hydrateOnePasswordSecrets } from '../../utils/onePassword';
-import { execLocalCommand, toSchemaJson } from '../../utils/processRunner';
-import { McpClientManager } from '../mcp/mcpClient';
+import { createUnifiedLlmProvider } from '../../providers/providerFactory';
 import { CliHostAdapter } from './cliHostAdapter';
+import { applySuggestionToBuffer, LiveSuggestionItem } from './terminalPrompt';
+import { describeToolAction, formatCompactTokens, stripAnsi } from './terminalRenderer';
 import {
-  listChatSessions,
-  listWorkspaceFilesForCompletion,
+  buildTerminalSystemPrompt,
+  createTerminalCandidateTools,
+  createTerminalShellTool,
+  getTerminalLiveSuggestions,
+  initializeTerminalSession,
   resolveTerminalChatContextBlocks,
   saveChatSession,
   TerminalChatOptions,
-} from './terminalChat';
-import { applySuggestionToBuffer, LiveSuggestionItem } from './terminalPrompt';
-import { describeToolAction, formatCompactTokens, stripAnsi } from './terminalRenderer';
-import { z } from 'zod';
-
-const ShellInputSchema = z.object({
-  command: z.string().min(1),
-  args: z.array(z.string()).default([]),
-});
+} from './terminalSessionCore';
 
 // 24-bit TrueColor palette matching Claw TUI
 const C = {
@@ -463,67 +452,30 @@ export function renderTuiFrame(state: TuiState, cols: number, rows: number): str
 
 export async function runTerminalTui(options: TerminalChatOptions): Promise<void> {
   const { workspaceRoot } = options;
-  const harnessConfig = await loadHarnessConfig(workspaceRoot).catch(() => undefined);
-  if (harnessConfig?.onePassword?.enabled) {
-    await hydrateOnePasswordSecrets(harnessConfig.onePassword, workspaceRoot).catch(() => {});
-  }
+  const session = await initializeTerminalSession(options);
+  const {
+    harnessConfig,
+    providerName,
+    mcpManager,
+    mcpTools,
+    gitBranch,
+    sfEnabled,
+    allSlashCommands,
+    maxContextTokens,
+    usageTracker,
+  } = session;
 
-  const providerName = resolveProviderName(options.providerFlag, harnessConfig?.provider);
-  const mcpManager = new McpClientManager(workspaceRoot, {
-    sandbox: harnessConfig?.sandbox,
-    timeoutMs: 8000,
-  });
-  const mcpTools = await mcpManager.start().catch(() => []);
-
-  const branchRes = await execLocalCommand('git', ['rev-parse', '--abbrev-ref', 'HEAD'], workspaceRoot, 2500).catch(
-    () => undefined
-  );
-  const gitBranch = branchRes?.exitCode === 0 ? branchRes.stdout.trim() : undefined;
-
-  const skills = await discoverSkills(workspaceRoot).catch(() => []);
-  const sfEnabled = harnessConfig?.features?.salesforce ?? true;
-  const coreCommands = [
-    '/plan',
-    '/explain',
-    '/fix',
-    '/test',
-    '/review',
-    '/sdd',
-    '/mcp',
-    '/compact',
-    '/mode',
-    '/agent',
-    '/model',
-    '/clear',
-    '/help',
-    '/exit',
-  ];
-  const allSlashCommands = [...coreCommands, ...skills.map((s) => `/skill:${s.name}`)];
-
-  let sessionId = `chat-${Date.now().toString(36)}`;
-  let history: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+  let sessionId = session.sessionId;
+  let history = session.history;
   let alwaysApproveMutations = Boolean(options.autoApprove);
-  const maxContextTokens = harnessConfig?.budgets?.maxTokensPerRun ?? 128_000;
-  const usageTracker = new UsageTracker({
-    maxCreditsPerRun: harnessConfig?.budgets?.maxCreditsPerRun,
-    maxTokensPerRun: harnessConfig?.budgets?.maxTokensPerRun,
-  });
-
-  if (options.continueLast) {
-    const recent = await listChatSessions(workspaceRoot);
-    if (recent.length > 0) {
-      sessionId = recent[0].id;
-      history = [...recent[0].messages];
-    }
-  }
 
   const state: TuiState = {
     workspaceName: path.basename(workspaceRoot) || workspaceRoot,
     gitBranch,
     provider: providerName,
     model: options.modelOverride,
-    mode: options.initialMode ?? 'agent',
-    activeAgent: options.initialAgent,
+    mode: session.mode,
+    activeAgent: session.activeAgent,
     sessionId,
     mcpCount: mcpTools.length,
     contextTokens: Math.ceil(history.reduce((a, m) => a + m.content.length, 0) / 4),
@@ -590,34 +542,8 @@ export async function runTerminalTui(options: TerminalChatOptions): Promise<void
   };
 
   const refreshSuggestions = async () => {
-    const buf = state.inputBuffer;
-    const mentionMatch = buf.match(/(?:^|\s)([#@])([A-Za-z0-9_./-]*)$/);
-    if (mentionMatch) {
-      const prefix = mentionMatch[1];
-      const q = mentionMatch[2] || '';
-      const builtins: LiveSuggestionItem[] = [
-        { label: `${prefix}git-diff`, insertText: `${prefix}git-diff `, hint: 'git status & diff' },
-        { label: `${prefix}mcp`, insertText: `${prefix}mcp `, hint: 'MCP tools' },
-        { label: `${prefix}config`, insertText: `${prefix}config `, hint: 'harness config' },
-      ].filter((b) => b.label.slice(1).startsWith(q));
-      const files = await listWorkspaceFilesForCompletion(workspaceRoot, q);
-      state.suggestions = [
-        ...builtins,
-        ...files.map((f) => ({ label: `${prefix}${f}`, insertText: `${prefix}${f} `, hint: 'file' })),
-      ].slice(0, 6);
-      state.suggestionIdx = 0;
-    } else if (/^\/[^\s]*$/.test(buf)) {
-      state.suggestions = allSlashCommands
-        .filter((c) => c.startsWith(buf))
-        .slice(0, 6)
-        .map((c) => ({
-          label: c,
-          insertText: c === '/clear' || c === '/help' || c === '/exit' || c === '/compact' ? c : `${c} `,
-        }));
-      state.suggestionIdx = 0;
-    } else {
-      state.suggestions = [];
-    }
+    state.suggestions = await getTerminalLiveSuggestions(workspaceRoot, state.inputBuffer, allSlashCommands, 6);
+    state.suggestionIdx = 0;
     paint();
   };
 
@@ -655,28 +581,11 @@ export async function runTerminalTui(options: TerminalChatOptions): Promise<void
     );
     pendingFiles = [];
 
-    const READ_ONLY_NAMES = new Set(['read_project_file', 'search_project_files', 'list_project_files']);
-    const baseTools = createScopedTools(
-      workspaceRoot,
-      state.mode === 'agent' ? ['**/*'] : [],
-      undefined,
-      state.mode === 'agent' ? { allowCreateUnderPrefixes: ['.'] } : undefined
-    ).filter((t) => state.mode === 'agent' || READ_ONLY_NAMES.has(t.name));
-
-    const shellTool: ToolDefinition = {
-      name: 'run_shell_command',
-      description: 'Execute a shell command inside the workspace.',
-      inputSchema: toSchemaJson(ShellInputSchema),
-      execute: async (rawArgs: unknown) => {
-        const { command, args } = ShellInputSchema.parse(rawArgs);
-        const choice = await requestApproval(`bash ${command}`, `${command} ${args.join(' ')}`);
-        if (choice === 'no') throw new Error('User declined shell command.');
-        const res = await execCommandWithSandbox(harnessConfig?.sandbox, workspaceRoot, command, args, 60_000);
-        return { exitCode: res.exitCode, stdout: res.stdout.slice(0, 8000), stderr: res.stderr.slice(0, 4000) };
-      },
-    };
-
-    const candidateTools = state.mode === 'agent' ? [...baseTools, shellTool, ...mcpTools] : [...baseTools, ...mcpTools];
+    const shellTool = createTerminalShellTool(workspaceRoot, harnessConfig?.sandbox, async (command, args) => {
+      const choice = await requestApproval(`bash ${command}`, `${command} ${args.join(' ')}`);
+      return choice !== 'no';
+    });
+    const candidateTools = createTerminalCandidateTools(workspaceRoot, state.mode, mcpTools, shellTool);
     const wrappedTools: ToolDefinition[] = candidateTools.map((tool) => ({
       ...tool,
       execute: async (rawArgs: unknown) => {
@@ -746,16 +655,14 @@ export async function runTerminalTui(options: TerminalChatOptions): Promise<void
       },
     }));
 
-    const systemPrompt = [
-      "You are the Bille's Agent Harness Terminal AI Assistant.",
-      `Workspace: ${workspaceRoot}`,
-      `Mode: ${state.mode}.`,
-      sfEnabled ? 'Salesforce features are enabled.' : 'General software/Git repository mode.',
-      'Answer concisely in Markdown.',
-      contextBlocks.length > 0 ? `\nAttached Context:\n${contextBlocks.join('\n\n')}` : '',
-    ]
-      .filter(Boolean)
-      .join('\n');
+    const systemPrompt = buildTerminalSystemPrompt({
+      workspaceRoot,
+      mode: state.mode,
+      sfEnabled,
+      activeAgent: state.activeAgent,
+      contextBlocks,
+      compact: true,
+    });
 
     history.push({ role: 'user', content: userText });
     const messages = [{ role: 'system' as const, content: systemPrompt }, ...history.slice(-24)];

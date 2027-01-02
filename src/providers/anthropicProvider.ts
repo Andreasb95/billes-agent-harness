@@ -163,6 +163,7 @@ export async function runAnthropicLoop(p: LoopParams): Promise<string> {
   );
 
   let toolResultsTokens = 0;
+  const toolResultsByTool: Record<string, number> = {};
 
   for (let turn = 1; turn <= p.maxTurns; turn++) {
     const wireMessages = buildWireMessagesWithRollingCache(convo, p.enableCaching);
@@ -214,6 +215,7 @@ export async function runAnthropicLoop(p: LoopParams): Promise<string> {
       messages: p.messages,
       tools: p.tools,
       toolResultsTokens,
+      toolResultsByTool: { ...toolResultsByTool },
       inputTokens: rawIn + cacheRead + cacheWrite,
       cacheReadTokens: cacheRead,
       cacheWriteTokens: cacheWrite,
@@ -259,8 +261,12 @@ export async function runAnthropicLoop(p: LoopParams): Promise<string> {
           };
         }
         const callId = call.id ?? `ant-t${turn}-${idx}`;
-        const executed = await executeAndPrepareToolResult(p, callId, call.name ?? '', call.input);
+        const toolName = call.name ?? '';
+        const executed = await executeAndPrepareToolResult(p, callId, toolName, call.input);
         toolResultsTokens += executed.tokens;
+        if (toolName) {
+          toolResultsByTool[toolName] = (toolResultsByTool[toolName] ?? 0) + executed.tokens;
+        }
         return {
           type: 'tool_result',
           tool_use_id: call.id,
@@ -300,7 +306,14 @@ export async function runAnthropicLoop(p: LoopParams): Promise<string> {
         },
         ...tailTurns
       );
+      const prevToolTokens = toolResultsTokens;
       toolResultsTokens = estimateTokens(JSON.stringify(tailTurns));
+      if (prevToolTokens > 0) {
+        const ratio = toolResultsTokens / prevToolTokens;
+        for (const key of Object.keys(toolResultsByTool)) {
+          toolResultsByTool[key] = Math.round(toolResultsByTool[key] * ratio);
+        }
+      }
     }
   }
 

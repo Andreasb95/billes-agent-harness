@@ -45,22 +45,27 @@ export interface RoutingDecision {
   timestamp: string;
 }
 
+export const DEFAULT_MAX_DECISION_HISTORY = 500;
+
 export interface CircuitBreakerState {
   state: 'closed' | 'open' | 'half-open';
   failures: number;
   openedAt?: number;
   nextRetryAt?: number;
+  probeInFlight?: boolean;
 }
 
 export interface ModelRouterOptions {
   profile?: string;
   nowFn?: () => number;
   onDecision?: (decision: RoutingDecision) => void;
+  maxDecisionHistory?: number;
 }
 
 interface InternalCircuitRecord {
   failures: number;
   openedAt?: number;
+  probeInFlight?: boolean;
 }
 
 const ROLE_ALIASES: Record<string, string[]> = {
@@ -162,6 +167,7 @@ export class ModelRouter {
   private activeProfileName: string;
   private readonly nowFn: () => number;
   private readonly onDecision?: (decision: RoutingDecision) => void;
+  private readonly maxDecisionHistory: number;
   private readonly circuits = new Map<string, InternalCircuitRecord>();
   private readonly decisionHistory: RoutingDecision[] = [];
 
@@ -169,6 +175,7 @@ export class ModelRouter {
     this.config = config;
     this.nowFn = options?.nowFn ?? (() => Date.now());
     this.onDecision = options?.onDecision;
+    this.maxDecisionHistory = Math.max(0, Math.floor(options?.maxDecisionHistory ?? DEFAULT_MAX_DECISION_HISTORY));
 
     const requestedProfile = options?.profile?.trim() || config.defaultProfile;
     if (!config.profiles[requestedProfile]) {
@@ -211,7 +218,7 @@ export class ModelRouter {
     const cb = this.config.circuitBreaker;
     const rec = this.circuits.get(model);
     if (!rec || !cb.enabled) {
-      return { state: 'closed', failures: rec?.failures ?? 0 };
+      return { state: 'closed', failures: rec?.failures ?? 0, probeInFlight: false };
     }
     if (rec.openedAt !== undefined) {
       const elapsed = this.nowFn() - rec.openedAt;
@@ -221,6 +228,7 @@ export class ModelRouter {
           failures: rec.failures,
           openedAt: rec.openedAt,
           nextRetryAt: rec.openedAt + cb.cooldownMs,
+          probeInFlight: Boolean(rec.probeInFlight),
         };
       }
       return {
@@ -228,13 +236,40 @@ export class ModelRouter {
         failures: rec.failures,
         openedAt: rec.openedAt,
         nextRetryAt: rec.openedAt + cb.cooldownMs,
+        probeInFlight: false,
       };
     }
-    return { state: 'closed', failures: rec.failures };
+    return { state: 'closed', failures: rec.failures, probeInFlight: false };
   }
 
   isCircuitOpen(model: string): boolean {
     return this.getCircuitState(model).state === 'open';
+  }
+
+  private isModelUnavailable(model: string): boolean {
+    const state = this.getCircuitState(model);
+    return state.state === 'open' || (state.state === 'half-open' && Boolean(state.probeInFlight));
+  }
+
+  private acquireHalfOpenProbe(model: string): boolean {
+    const cb = this.config.circuitBreaker;
+    if (!cb.enabled) return false;
+    const rec = this.circuits.get(model);
+    if (!rec || rec.openedAt === undefined || rec.probeInFlight) {
+      return false;
+    }
+    if (this.nowFn() - rec.openedAt >= cb.cooldownMs) {
+      rec.probeInFlight = true;
+      return true;
+    }
+    return false;
+  }
+
+  private releaseHalfOpenProbe(model: string): void {
+    const rec = this.circuits.get(model);
+    if (rec && rec.probeInFlight) {
+      rec.probeInFlight = false;
+    }
   }
 
   recordSuccess(model: string): void {
@@ -247,7 +282,7 @@ export class ModelRouter {
     const failures = existing.failures + 1;
     const openedAt =
       cb.enabled && failures >= cb.failureThreshold ? this.nowFn() : existing.openedAt;
-    this.circuits.set(model, { failures, openedAt });
+    this.circuits.set(model, { failures, openedAt, probeInFlight: false });
     return this.getCircuitState(model);
   }
 
@@ -425,7 +460,7 @@ export class ModelRouter {
     let fallbackFrom: string | undefined = fallbackUsed ? primary.model : undefined;
 
     if (candidates.length > 0) {
-      const healthy = candidates.find((m) => !this.isCircuitOpen(m));
+      const healthy = candidates.find((m) => !this.isModelUnavailable(m));
       if (healthy) {
         selectedModel = healthy;
         if (healthy !== primary.model) {
@@ -433,7 +468,7 @@ export class ModelRouter {
           fallbackFrom = primary.model;
         }
       } else {
-        // All candidates have open circuits; pick the first non-excluded candidate as a probe
+        // All candidates have open circuits or active half-open probes; pick the first non-excluded candidate
         selectedModel = candidates[0];
         if (selectedModel !== primary.model) {
           fallbackUsed = true;
@@ -462,7 +497,12 @@ export class ModelRouter {
       timestamp: new Date(this.nowFn()).toISOString(),
     };
 
-    this.decisionHistory.push(decision);
+    if (this.maxDecisionHistory > 0) {
+      this.decisionHistory.push(decision);
+      if (this.decisionHistory.length > this.maxDecisionHistory) {
+        this.decisionHistory.splice(0, this.decisionHistory.length - this.maxDecisionHistory);
+      }
+    }
     this.onDecision?.(decision);
     return decision;
   }
@@ -485,17 +525,19 @@ export class ModelRouter {
 
     let currentDecision = firstDecision;
     for (let idx = 0; idx < maxCandidates; idx++) {
+      const probedModel = currentDecision.selectedModel;
+      const acquiredProbe = this.acquireHalfOpenProbe(probedModel);
       try {
         const result = await fn(currentDecision);
-        this.recordSuccess(currentDecision.selectedModel);
+        this.recordSuccess(probedModel);
         return { result, decision: currentDecision };
       } catch (err: unknown) {
         lastError = err;
         if (!isRetryableProviderError(err)) {
           throw err;
         }
-        this.recordFailure(currentDecision.selectedModel, err);
-        excludedModels.push(currentDecision.selectedModel);
+        this.recordFailure(probedModel, err);
+        excludedModels.push(probedModel);
         if (idx + 1 >= maxCandidates) {
           break;
         }
@@ -504,6 +546,10 @@ export class ModelRouter {
           break;
         }
         currentDecision = nextDecision;
+      } finally {
+        if (acquiredProbe) {
+          this.releaseHalfOpenProbe(probedModel);
+        }
       }
     }
 

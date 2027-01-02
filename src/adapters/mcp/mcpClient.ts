@@ -655,11 +655,30 @@ class StdioMcpConnection implements McpTransportConnection {
   }
 }
 
+export interface McpToolApprovalRequest {
+  serverName: string;
+  toolName: string;
+  args: Record<string, unknown>;
+}
+
+export type McpToolApprovalCallback = (info: McpToolApprovalRequest) => Promise<boolean>;
+
+export interface McpServerConnectionDiagnostic {
+  name: string;
+  transport: 'stdio' | 'http';
+  connected: boolean;
+  toolCount: number;
+  durationMs: number;
+  error?: string;
+}
+
 export interface McpClientManagerOptions {
   sandbox?: CopilotSandboxConfig;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   serversOverride?: McpServerConfigEntry[];
+  onRequireApproval?: McpToolApprovalCallback;
+  allowUnattendedApproval?: boolean;
 }
 
 function isHttpHostPermittedBySandbox(urlStr: string, sandbox?: CopilotSandboxConfig): boolean {
@@ -720,10 +739,14 @@ export function isMcpToolAllowedForRole(
  */
 export class McpClientManager {
   private readonly connections: McpTransportConnection[] = [];
+  private readonly diagnostics = new Map<string, McpServerConnectionDiagnostic>();
   private discoveredTools: ToolDefinition[] = [];
   private discoveredToolEntries: Array<{
     tool: ToolDefinition;
     serverName: string;
+    remoteToolName: string;
+    toolPermissions: McpToolPermissionMode;
+    conn: McpTransportConnection;
     agentScope?: SddRole[];
   }> = [];
   private started = false;
@@ -733,6 +756,215 @@ export class McpClientManager {
     private readonly options?: McpClientManagerOptions
   ) {}
 
+  private buildToolExecutor(
+    serverName: string,
+    remoteToolName: string,
+    toolPermissions: McpToolPermissionMode,
+    conn: McpTransportConnection,
+    overrideOptions?: { onRequireApproval?: McpToolApprovalCallback; allowUnattendedApproval?: boolean }
+  ): (args: unknown) => Promise<unknown> {
+    const approvalCallback = overrideOptions?.onRequireApproval ?? this.options?.onRequireApproval;
+    const allowUnattended =
+      overrideOptions?.allowUnattendedApproval ?? this.options?.allowUnattendedApproval ?? false;
+
+    return async (args: unknown) => {
+      if (toolPermissions === 'require-approval') {
+        const normalizedArgs =
+          args && typeof args === 'object' && !Array.isArray(args)
+            ? (args as Record<string, unknown>)
+            : {};
+        if (approvalCallback) {
+          const approved = await approvalCallback({
+            serverName,
+            toolName: remoteToolName,
+            args: normalizedArgs,
+          });
+          if (!approved) {
+            throw new Error(
+              `MCP tool "${remoteToolName}" on server "${serverName}" was denied by approval policy.`
+            );
+          }
+        } else if (!allowUnattended) {
+          throw new Error(
+            `MCP tool "${remoteToolName}" on server "${serverName}" requires explicit approval (toolPermissions: "require-approval"), but no approval callback is configured.`
+          );
+        }
+      }
+      return conn.callTool(remoteToolName, args);
+    };
+  }
+
+  private async connectSingleServer(
+    cfg: McpServerConfigEntry,
+    timeoutMs: number,
+    fetchFn: typeof fetch
+  ): Promise<{
+    diagnostic: McpServerConnectionDiagnostic;
+    conn?: McpTransportConnection;
+    entries: Array<{
+      tool: ToolDefinition;
+      serverName: string;
+      remoteToolName: string;
+      toolPermissions: McpToolPermissionMode;
+      conn: McpTransportConnection;
+      agentScope?: SddRole[];
+    }>;
+  }> {
+    const startedAt = Date.now();
+    const toolPermissions: McpToolPermissionMode = cfg.toolPermissions ?? 'auto-allow';
+
+    if (cfg.transport === 'http') {
+      if (!cfg.url) {
+        return {
+          diagnostic: {
+            name: cfg.name,
+            transport: 'http',
+            connected: false,
+            toolCount: 0,
+            durationMs: Date.now() - startedAt,
+            error: 'Missing HTTP URL.',
+          },
+          entries: [],
+        };
+      }
+      if (!isHttpHostPermittedBySandbox(cfg.url, this.options?.sandbox)) {
+        return {
+          diagnostic: {
+            name: cfg.name,
+            transport: 'http',
+            connected: false,
+            toolCount: 0,
+            durationMs: Date.now() - startedAt,
+            error: `Host blocked by sandbox allowedHosts policy: ${cfg.url}`,
+          },
+          entries: [],
+        };
+      }
+
+      const conn = new StreamableHttpMcpConnection(
+        cfg.name,
+        cfg.url,
+        cfg.headers ?? {},
+        fetchFn,
+        timeoutMs
+      );
+      try {
+        const remoteTools = await conn.listTools();
+        const entries = remoteTools.map((rt) => {
+          const namespaced = `mcp_${sanitizeMcpNameSegment(cfg.name)}_${sanitizeMcpNameSegment(rt.name)}`;
+          const tool: ToolDefinition = {
+            name: namespaced,
+            description: rt.description
+              ? `[MCP:${cfg.name}] ${rt.description}`
+              : `[MCP:${cfg.name}] Invoke ${rt.name}`,
+            inputSchema:
+              rt.inputSchema && typeof rt.inputSchema === 'object'
+                ? rt.inputSchema
+                : { type: 'object', properties: {} },
+            execute: this.buildToolExecutor(cfg.name, rt.name, toolPermissions, conn),
+          };
+          return {
+            tool,
+            serverName: cfg.name,
+            remoteToolName: rt.name,
+            toolPermissions,
+            conn,
+            agentScope: cfg.agentScope,
+          };
+        });
+        return {
+          diagnostic: {
+            name: cfg.name,
+            transport: 'http',
+            connected: true,
+            toolCount: remoteTools.length,
+            durationMs: Date.now() - startedAt,
+          },
+          conn,
+          entries,
+        };
+      } catch (err: unknown) {
+        await conn.close().catch(() => {});
+        return {
+          diagnostic: {
+            name: cfg.name,
+            transport: 'http',
+            connected: false,
+            toolCount: 0,
+            durationMs: Date.now() - startedAt,
+            error: err instanceof Error ? err.message : String(err),
+          },
+          entries: [],
+        };
+      }
+    }
+
+    if (!cfg.command) {
+      return {
+        diagnostic: {
+          name: cfg.name,
+          transport: 'stdio',
+          connected: false,
+          toolCount: 0,
+          durationMs: Date.now() - startedAt,
+          error: 'Missing stdio command.',
+        },
+        entries: [],
+      };
+    }
+
+    const conn = new StdioMcpConnection(cfg.name, cfg, timeoutMs);
+    try {
+      const remoteTools = await conn.listTools();
+      const entries = remoteTools.map((rt) => {
+        const namespaced = `mcp_${sanitizeMcpNameSegment(cfg.name)}_${sanitizeMcpNameSegment(rt.name)}`;
+        const tool: ToolDefinition = {
+          name: namespaced,
+          description: rt.description
+            ? `[MCP:${cfg.name}] ${rt.description}`
+            : `[MCP:${cfg.name}] Invoke ${rt.name}`,
+          inputSchema:
+            rt.inputSchema && typeof rt.inputSchema === 'object'
+              ? rt.inputSchema
+              : { type: 'object', properties: {} },
+          execute: this.buildToolExecutor(cfg.name, rt.name, toolPermissions, conn),
+        };
+        return {
+          tool,
+          serverName: cfg.name,
+          remoteToolName: rt.name,
+          toolPermissions,
+          conn,
+          agentScope: cfg.agentScope,
+        };
+      });
+      return {
+        diagnostic: {
+          name: cfg.name,
+          transport: 'stdio',
+          connected: true,
+          toolCount: remoteTools.length,
+          durationMs: Date.now() - startedAt,
+        },
+        conn,
+        entries,
+      };
+    } catch (err: unknown) {
+      await conn.close().catch(() => {});
+      return {
+        diagnostic: {
+          name: cfg.name,
+          transport: 'stdio',
+          connected: false,
+          toolCount: 0,
+          durationMs: Date.now() - startedAt,
+          error: err instanceof Error ? err.message : String(err),
+        },
+        entries: [],
+      };
+    }
+  }
+
   async start(): Promise<ToolDefinition[]> {
     if (this.started) {
       return this.discoveredTools;
@@ -740,76 +972,49 @@ export class McpClientManager {
     this.started = true;
 
     const configs = this.options?.serversOverride ?? (await loadMcpServerConfigs(this.workspaceRoot));
+    const enabledConfigs = configs.filter((cfg) => !cfg.disabled);
     const timeoutMs = this.options?.timeoutMs ?? 15_000;
     const fetchFn = this.options?.fetchImpl ?? fetch;
-    const tools: ToolDefinition[] = [];
-    const entries: Array<{ tool: ToolDefinition; serverName: string; agentScope?: SddRole[] }> = [];
 
-    for (const cfg of configs) {
-      if (cfg.disabled) continue;
-      if (cfg.transport === 'http' && cfg.url) {
-        if (!isHttpHostPermittedBySandbox(cfg.url, this.options?.sandbox)) {
-          continue;
-        }
-        const conn = new StreamableHttpMcpConnection(
-          cfg.name,
-          cfg.url,
-          cfg.headers ?? {},
-          fetchFn,
-          timeoutMs
-        );
-        try {
-          const remoteTools = await conn.listTools();
+    const settled = await Promise.allSettled(
+      enabledConfigs.map((cfg) => this.connectSingleServer(cfg, timeoutMs, fetchFn))
+    );
+
+    const tools: ToolDefinition[] = [];
+    const entries: typeof this.discoveredToolEntries = [];
+
+    for (let i = 0; i < settled.length; i++) {
+      const cfg = enabledConfigs[i];
+      const outcome = settled[i];
+      if (outcome.status === 'fulfilled') {
+        const { diagnostic, conn, entries: serverEntries } = outcome.value;
+        this.diagnostics.set(cfg.name, diagnostic);
+        if (conn) {
           this.connections.push(conn);
-          for (const rt of remoteTools) {
-            const namespaced = `mcp_${sanitizeMcpNameSegment(cfg.name)}_${sanitizeMcpNameSegment(rt.name)}`;
-            const tool: ToolDefinition = {
-              name: namespaced,
-              description: rt.description
-                ? `[MCP:${cfg.name}] ${rt.description}`
-                : `[MCP:${cfg.name}] Invoke ${rt.name}`,
-              inputSchema:
-                rt.inputSchema && typeof rt.inputSchema === 'object'
-                  ? rt.inputSchema
-                  : { type: 'object', properties: {} },
-              execute: (args) => conn.callTool(rt.name, args),
-            };
-            tools.push(tool);
-            entries.push({ tool, serverName: cfg.name, agentScope: cfg.agentScope });
-          }
-        } catch {
-          await conn.close().catch(() => {});
         }
-      } else if (cfg.transport === 'stdio' && cfg.command) {
-        const conn = new StdioMcpConnection(cfg.name, cfg, timeoutMs);
-        try {
-          const remoteTools = await conn.listTools();
-          this.connections.push(conn);
-          for (const rt of remoteTools) {
-            const namespaced = `mcp_${sanitizeMcpNameSegment(cfg.name)}_${sanitizeMcpNameSegment(rt.name)}`;
-            const tool: ToolDefinition = {
-              name: namespaced,
-              description: rt.description
-                ? `[MCP:${cfg.name}] ${rt.description}`
-                : `[MCP:${cfg.name}] Invoke ${rt.name}`,
-              inputSchema:
-                rt.inputSchema && typeof rt.inputSchema === 'object'
-                  ? rt.inputSchema
-                  : { type: 'object', properties: {} },
-              execute: (args) => conn.callTool(rt.name, args),
-            };
-            tools.push(tool);
-            entries.push({ tool, serverName: cfg.name, agentScope: cfg.agentScope });
-          }
-        } catch {
-          await conn.close().catch(() => {});
+        for (const entry of serverEntries) {
+          tools.push(entry.tool);
+          entries.push(entry);
         }
+      } else {
+        this.diagnostics.set(cfg.name, {
+          name: cfg.name,
+          transport: cfg.transport,
+          connected: false,
+          toolCount: 0,
+          durationMs: 0,
+          error: outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason),
+        });
       }
     }
 
     this.discoveredTools = tools;
     this.discoveredToolEntries = entries;
     return tools;
+  }
+
+  getConnectionDiagnostics(): McpServerConnectionDiagnostic[] {
+    return Array.from(this.diagnostics.values());
   }
 
   getTools(role?: SddRole): ToolDefinition[] {
@@ -821,6 +1026,31 @@ export class McpClientManager {
         isMcpToolAllowedForRole(entry.tool.name, entry.serverName, role, entry.agentScope)
       )
       .map((entry) => entry.tool);
+  }
+
+  getToolsForRole(
+    role: SddRole,
+    options?: { onRequireApproval?: McpToolApprovalCallback; allowUnattendedApproval?: boolean }
+  ): ToolDefinition[] {
+    return this.discoveredToolEntries
+      .filter((entry) =>
+        isMcpToolAllowedForRole(entry.tool.name, entry.serverName, role, entry.agentScope)
+      )
+      .map((entry) => {
+        if (!options?.onRequireApproval && options?.allowUnattendedApproval === undefined) {
+          return entry.tool;
+        }
+        return {
+          ...entry.tool,
+          execute: this.buildToolExecutor(
+            entry.serverName,
+            entry.remoteToolName,
+            entry.toolPermissions,
+            entry.conn,
+            options
+          ),
+        };
+      });
   }
 
   async close(): Promise<void> {

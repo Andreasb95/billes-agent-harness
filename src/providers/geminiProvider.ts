@@ -95,6 +95,7 @@ export async function runGeminiLoop(p: LoopParams): Promise<string> {
   );
   const toolsJsonLen = geminiTools ? JSON.stringify(geminiTools).length : 0;
   let toolResultsTokens = 0;
+  const toolResultsByTool: Record<string, number> = {};
 
   for (let turn = 1; turn <= p.maxTurns; turn++) {
     const endpoint = `${p.baseUrl}/models/${encodeURIComponent(p.model)}:generateContent?key=${encodeURIComponent(p.apiKey)}`;
@@ -148,6 +149,7 @@ export async function runGeminiLoop(p: LoopParams): Promise<string> {
       messages: p.messages,
       tools: p.tools,
       toolResultsTokens,
+      toolResultsByTool: { ...toolResultsByTool },
       inputTokens: promptTok,
       cacheReadTokens: cachedTok,
       cacheWriteTokens: 0,
@@ -179,6 +181,9 @@ export async function runGeminiLoop(p: LoopParams): Promise<string> {
         const callId = `gem-t${turn}-${idx}-${fc.name}`;
         const executed = await executeAndPrepareToolResult(p, callId, fc.name, fc.args ?? {});
         toolResultsTokens += executed.tokens;
+        if (fc.name) {
+          toolResultsByTool[fc.name] = (toolResultsByTool[fc.name] ?? 0) + executed.tokens;
+        }
         let responseObj: Record<string, unknown>;
         try {
           const parsed = JSON.parse(executed.text);
@@ -223,7 +228,14 @@ export async function runGeminiLoop(p: LoopParams): Promise<string> {
         },
         ...tailTurns
       );
+      const prevToolTokens = toolResultsTokens;
       toolResultsTokens = estimateTokens(JSON.stringify(tailTurns));
+      if (prevToolTokens > 0) {
+        const ratio = toolResultsTokens / prevToolTokens;
+        for (const key of Object.keys(toolResultsByTool)) {
+          toolResultsByTool[key] = Math.round(toolResultsByTool[key] * ratio);
+        }
+      }
     }
   }
 

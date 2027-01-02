@@ -106,6 +106,7 @@ async function runOpenAiChatCompletionsLoop(p: LoopParams): Promise<string> {
   );
   const toolsJsonLen = JSON.stringify(openAiTools).length;
   let toolResultsTokens = 0;
+  const toolResultsByTool: Record<string, number> = {};
 
   for (let turn = 1; turn <= p.maxTurns; turn++) {
     const data = await fetchJsonWithRetry<OpenAiHybridResponse>({
@@ -149,6 +150,7 @@ async function runOpenAiChatCompletionsLoop(p: LoopParams): Promise<string> {
       messages: p.messages,
       tools: p.tools,
       toolResultsTokens,
+      toolResultsByTool: { ...toolResultsByTool },
       inputTokens: promptTok,
       cacheReadTokens: cachedTok,
       cacheWriteTokens: 0,
@@ -181,13 +183,17 @@ async function runOpenAiChatCompletionsLoop(p: LoopParams): Promise<string> {
           parsedArgs = {};
         }
         const callId = call.id || `oai-t${turn}-${idx}`;
-        const executed = await executeAndPrepareToolResult(p, callId, call.function.name, parsedArgs);
-        return { callId: call.id, executed };
+        const toolName = call.function.name;
+        const executed = await executeAndPrepareToolResult(p, callId, toolName, parsedArgs);
+        return { callId: call.id, toolName, executed };
       },
     });
 
     for (const item of executedResults) {
       toolResultsTokens += item.executed.tokens;
+      if (item.toolName) {
+        toolResultsByTool[item.toolName] = (toolResultsByTool[item.toolName] ?? 0) + item.executed.tokens;
+      }
       openAiMessages.push({
         role: 'tool',
         tool_call_id: item.callId,
@@ -217,7 +223,14 @@ async function runOpenAiChatCompletionsLoop(p: LoopParams): Promise<string> {
           },
           ...tail
         );
+        const prevToolTokens = toolResultsTokens;
         toolResultsTokens = estimateTokens(JSON.stringify(tail));
+        if (prevToolTokens > 0) {
+          const ratio = toolResultsTokens / prevToolTokens;
+          for (const key of Object.keys(toolResultsByTool)) {
+            toolResultsByTool[key] = Math.round(toolResultsByTool[key] * ratio);
+          }
+        }
       }
     }
   }
@@ -270,6 +283,7 @@ export async function runOpenAiLoop(p: LoopParams): Promise<string> {
   );
   const toolsJsonLen = JSON.stringify(responsesTools).length;
   let toolResultsTokens = 0;
+  const toolResultsByTool: Record<string, number> = {};
 
   for (let turn = 1; turn <= p.maxTurns; turn++) {
     let data: OpenAiHybridResponse;
@@ -323,6 +337,7 @@ export async function runOpenAiLoop(p: LoopParams): Promise<string> {
       messages: p.messages,
       tools: p.tools,
       toolResultsTokens,
+      toolResultsByTool: { ...toolResultsByTool },
       inputTokens: inputTok,
       cacheReadTokens: cachedTok,
       cacheWriteTokens: 0,
@@ -390,13 +405,17 @@ export async function runOpenAiLoop(p: LoopParams): Promise<string> {
           parsedArgs = {};
         }
         const callId = call.call_id ?? call.id ?? `resp-t${turn}-${idx}`;
-        const executed = await executeAndPrepareToolResult(p, callId, call.name ?? '', parsedArgs);
-        return { callId, executed };
+        const toolName = call.name ?? '';
+        const executed = await executeAndPrepareToolResult(p, callId, toolName, parsedArgs);
+        return { callId, toolName, executed };
       },
     });
 
     for (const out of toolOutputs) {
       toolResultsTokens += out.executed.tokens;
+      if (out.toolName) {
+        toolResultsByTool[out.toolName] = (toolResultsByTool[out.toolName] ?? 0) + out.executed.tokens;
+      }
       inputItems.push({
         type: 'function_call_output',
         call_id: out.callId,
@@ -423,7 +442,14 @@ export async function runOpenAiLoop(p: LoopParams): Promise<string> {
           },
           ...tail
         );
+        const prevToolTokens = toolResultsTokens;
         toolResultsTokens = estimateTokens(JSON.stringify(tail));
+        if (prevToolTokens > 0) {
+          const ratio = toolResultsTokens / prevToolTokens;
+          for (const key of Object.keys(toolResultsByTool)) {
+            toolResultsByTool[key] = Math.round(toolResultsByTool[key] * ratio);
+          }
+        }
       }
     }
   }
