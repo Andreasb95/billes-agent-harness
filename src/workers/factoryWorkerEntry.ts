@@ -6,8 +6,9 @@ import { getProjectDataDir } from '../core/harnessPaths';
 import { FactoryWorkerPool } from '../core/workerPool';
 
 interface WorkerInboundCommand {
-  type: 'wakeup' | 'abort_job' | 'stop' | 'get_status';
+  type: 'wakeup' | 'abort_job' | 'stop' | 'get_status' | 'ping';
   jobId?: string;
+  id?: string;
 }
 
 function getFlagValue(args: string[], flag: string): string | undefined {
@@ -98,6 +99,13 @@ async function main(): Promise<void> {
         pool.abortJob(cmd.jobId);
       } else if (cmd.type === 'get_status') {
         emitEvent({ type: 'status', status: pool.getStatus() });
+      } else if (cmd.type === 'ping') {
+        emitEvent({
+          type: 'pong',
+          ...(cmd.id !== undefined ? { id: cmd.id } : {}),
+          pid: process.pid,
+          timestamp: new Date().toISOString(),
+        });
       } else if (cmd.type === 'stop') {
         void shutdown();
       }

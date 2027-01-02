@@ -7,6 +7,33 @@ import { FlowRunOptions } from '../core/flows/flowRegistry';
 import { ChatMessage, CompletionMeta, ToolDefinition } from '../core/hostAdapter';
 import { PipelineAbortedError } from '../core/telemetry';
 
+export const MAX_STDERR_BYTES = 8192;
+export const DEFAULT_TOOL_CALL_TIMEOUT_MS = 5 * 60 * 1000;
+
+/**
+ * Appends a stderr chunk into a bounded UTF-8 ring buffer, keeping the last `maxBytes` bytes.
+ */
+export function appendStderrRingBuffer(
+  current: string,
+  chunk: string,
+  maxBytes: number = MAX_STDERR_BYTES
+): string {
+  if (maxBytes <= 0) {
+    return '';
+  }
+  const combined = current + chunk;
+  const buf = Buffer.from(combined, 'utf8');
+  if (buf.length <= maxBytes) {
+    return combined;
+  }
+  let start = buf.length - maxBytes;
+  // Advance past any UTF-8 continuation bytes (10xxxxxx) to avoid splitting a multi-byte character
+  while (start < buf.length && (buf[start] & 0xc0) === 0x80) {
+    start++;
+  }
+  return buf.subarray(start).toString('utf8');
+}
+
 export interface FlowProcessBridgeOptions {
   flowId: string;
   userRequest: string;
@@ -24,6 +51,7 @@ export interface FlowProcessBridgeOptions {
     meta?: CompletionMeta
   ) => Promise<string>;
   workerEntryPath?: string;
+  toolCallTimeoutMs?: number;
 }
 
 export interface FlowProcessHandle {
@@ -70,6 +98,17 @@ export function launchFlowProcessBridge(opts: FlowProcessBridgeOptions): FlowPro
   });
   child.stdin.on('error', () => {});
 
+  let stderrBuffer = '';
+  if (child.stderr) {
+    child.stderr.on('data', (chunk: Buffer | string) => {
+      stderrBuffer = appendStderrRingBuffer(
+        stderrBuffer,
+        typeof chunk === 'string' ? chunk : chunk.toString('utf8'),
+        MAX_STDERR_BYTES
+      );
+    });
+  }
+
   const send = (msg: Record<string, unknown>) => {
     if (child.killed || child.exitCode !== null || !child.stdin.writable) return;
     try {
@@ -79,14 +118,22 @@ export function launchFlowProcessBridge(opts: FlowProcessBridgeOptions): FlowPro
     }
   };
 
+  const toolCallTimeoutMs = opts.toolCallTimeoutMs ?? DEFAULT_TOOL_CALL_TIMEOUT_MS;
   let callCounter = 0;
   const pendingToolCalls = new Map<
     string,
-    { resolve: (result: string) => void; reject: (err: Error) => void }
+    {
+      resolve: (result: string) => void;
+      reject: (err: Error) => void;
+      timer?: NodeJS.Timeout;
+    }
   >();
 
   const rejectPendingToolCalls = (err: Error) => {
     for (const [id, pending] of pendingToolCalls.entries()) {
+      if (pending.timer) {
+        clearTimeout(pending.timer);
+      }
       pendingToolCalls.delete(id);
       pending.reject(err);
     }
@@ -130,6 +177,11 @@ export function launchFlowProcessBridge(opts: FlowProcessBridgeOptions): FlowPro
       reject(err);
     };
     const cleanup = () => {
+      for (const pending of pendingToolCalls.values()) {
+        if (pending.timer) {
+          clearTimeout(pending.timer);
+        }
+      }
       opts.abortSignal.removeEventListener('abort', onAbort);
       rl.close();
     };
@@ -167,6 +219,9 @@ export function launchFlowProcessBridge(opts: FlowProcessBridgeOptions): FlowPro
       if (msg.type === 'tool_call_response' && msg.callId) {
         const pending = pendingToolCalls.get(msg.callId);
         if (!pending) return;
+        if (pending.timer) {
+          clearTimeout(pending.timer);
+        }
         pendingToolCalls.delete(msg.callId);
         if (msg.error) {
           pending.reject(new Error(msg.error));
@@ -188,7 +243,21 @@ export function launchFlowProcessBridge(opts: FlowProcessBridgeOptions): FlowPro
             }
             const callId = `tc-${++callCounter}`;
             return new Promise<string>((res, rej) => {
-              pendingToolCalls.set(callId, { resolve: res, reject: rej });
+              const timer =
+                toolCallTimeoutMs > 0
+                  ? setTimeout(() => {
+                      const entry = pendingToolCalls.get(callId);
+                      if (!entry) return;
+                      pendingToolCalls.delete(callId);
+                      entry.reject(
+                        new Error(
+                          `Tool call "${t.name}" (${callId}) timed out after ${toolCallTimeoutMs}ms.`
+                        )
+                      );
+                    }, toolCallTimeoutMs)
+                  : undefined;
+              timer?.unref?.();
+              pendingToolCalls.set(callId, { resolve: res, reject: rej, timer });
               send({
                 type: 'tool_call_request',
                 requestId,
@@ -251,11 +320,22 @@ export function launchFlowProcessBridge(opts: FlowProcessBridgeOptions): FlowPro
     });
 
     child.once('close', (code) => {
+      const stderrTail = stderrBuffer.trim();
+      if (stderrTail) {
+        opts.emitEvent({
+          type: 'status',
+          message: `[flow-worker stderr] ${stderrTail}`,
+          stageIndex: -1,
+        });
+      }
       if (!settled) {
         if (opts.abortSignal.aborted) {
           finishErr(new PipelineAbortedError('Workflow aborted by user.'));
         } else {
-          finishErr(new Error(`Flow worker exited unexpectedly with code ${code ?? 'unknown'}.`));
+          const detail = stderrTail ? ` Stderr:\n${stderrTail}` : '';
+          finishErr(
+            new Error(`Flow worker exited unexpectedly with code ${code ?? 'unknown'}.${detail}`)
+          );
         }
       }
     });

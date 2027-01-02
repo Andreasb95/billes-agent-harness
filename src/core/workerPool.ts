@@ -18,7 +18,9 @@ import { listImprovementProposals, type ImprovementProposal } from './improvemen
 import {
   appendJobLog,
   claimNextJob,
+  DEFAULT_MAX_ATTEMPTS,
   ingestInboxSpecs,
+  isTransientJobError,
   listJobs,
   renewJobLease,
   updateJobStatus,
@@ -62,6 +64,7 @@ export interface FactoryWorkerPoolOptions {
   concurrency?: number;
   autoScale?: boolean;
   pollIntervalMs?: number;
+  retryBaseDelayMs?: number;
   defaultDevOrg?: string;
   providerOverride?: string;
   modelOverride?: string;
@@ -82,6 +85,7 @@ export class FactoryWorkerPool {
   private readonly autoScale: boolean;
   private currentQueuedCount = 0;
   private readonly pollIntervalMs: number;
+  private readonly retryBaseDelayMs: number;
   private readonly defaultDevOrg?: string;
   private readonly providerOverride?: string;
   private readonly modelOverride?: string;
@@ -107,6 +111,7 @@ export class FactoryWorkerPool {
     this.autoScale = options.autoScale ?? true;
     this.concurrency = Math.max(1, options.concurrency ?? (this.autoScale ? 8 : 2));
     this.pollIntervalMs = Math.max(200, options.pollIntervalMs ?? 5000);
+    this.retryBaseDelayMs = Math.max(0, options.retryBaseDelayMs ?? 5000);
     this.defaultDevOrg = options.defaultDevOrg?.trim() || undefined;
     this.providerOverride = options.providerOverride;
     this.modelOverride = options.modelOverride;
@@ -254,6 +259,17 @@ export class FactoryWorkerPool {
           ? await this.jobRunner(job, controller.signal)
           : await this.executePipelineJob(job, controller.signal, harnessConfig);
 
+        if (result.status === 'failed') {
+          await this.handleJobFailure(
+            job,
+            result.error ?? 'Job failed',
+            controller.signal,
+            harnessConfig,
+            result
+          );
+          return;
+        }
+
         const updated = await updateJobStatus(this.workspaceRoot, job.id, {
           status: result.status,
           specId: result.specId,
@@ -264,8 +280,10 @@ export class FactoryWorkerPool {
           costUsd: result.costUsd,
           usageSummary: result.usageSummary,
           error: result.error,
+          lastError: result.error,
           finishedAt: new Date().toISOString(),
           leaseExpiresAt: undefined,
+          nextRetryAt: undefined,
         });
 
         this.processedCount += 1;
@@ -277,24 +295,80 @@ export class FactoryWorkerPool {
           `Finished job ${job.id} -> ${result.status}${result.prUrl ? ` (${result.prUrl})` : ''}`
         );
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
-        const updated = await updateJobStatus(this.workspaceRoot, job.id, {
-          status: 'failed',
-          error: msg,
-          finishedAt: new Date().toISOString(),
-          leaseExpiresAt: undefined,
-        });
-        this.processedCount += 1;
-        if (updated) {
-          this.onJobUpdated?.(updated);
-          await notifyJobFinished(updated, harnessConfig?.factory).catch(() => {});
-        }
-        this.log(`Job ${job.id} failed: ${msg}`);
+        await this.handleJobFailure(job, err, controller.signal, harnessConfig);
       } finally {
         clearInterval(leaseTimer);
         this.activeJobs.delete(job.id);
       }
     })();
+  }
+
+  private async handleJobFailure(
+    job: FactoryJob,
+    errOrMessage: unknown,
+    signal: AbortSignal,
+    harnessConfig?: HarnessConfig,
+    partialResult?: Partial<JobExecutionResult>
+  ): Promise<void> {
+    const msg =
+      errOrMessage instanceof Error ? errOrMessage.message : String(errOrMessage ?? 'Unknown job error');
+    const attemptCount = job.attemptCount ?? 1;
+    const maxAttempts = job.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
+    const isTransient = !signal.aborted && isTransientJobError(errOrMessage);
+
+    const commonFields: Partial<Omit<FactoryJob, 'id' | 'createdAt'>> = {
+      ...(partialResult?.specId ? { specId: partialResult.specId } : {}),
+      ...(partialResult?.currentStage ? { currentStage: partialResult.currentStage } : {}),
+      ...(partialResult?.stageTimingsMs ? { stageTimingsMs: partialResult.stageTimingsMs } : {}),
+      ...(partialResult?.branchName ? { branchName: partialResult.branchName } : {}),
+      ...(typeof partialResult?.costUsd === 'number' ? { costUsd: partialResult.costUsd } : {}),
+      ...(partialResult?.usageSummary ? { usageSummary: partialResult.usageSummary } : {}),
+    };
+
+    if (isTransient && attemptCount < maxAttempts) {
+      const delayMs = this.retryBaseDelayMs * Math.pow(2, Math.max(0, attemptCount - 1));
+      const nextRetryAt = new Date(Date.now() + delayMs).toISOString();
+      const updated = await updateJobStatus(this.workspaceRoot, job.id, {
+        ...commonFields,
+        status: 'queued',
+        workerId: undefined,
+        leaseExpiresAt: undefined,
+        nextRetryAt,
+        error: msg,
+        lastError: msg,
+        progressMessage: `Transient error (attempt ${attemptCount}/${maxAttempts}); retrying at ${nextRetryAt}`,
+      });
+      if (updated) {
+        this.onJobUpdated?.(updated);
+      }
+      this.log(
+        `Job ${job.id} hit transient error (attempt ${attemptCount}/${maxAttempts}); re-queued for retry at ${nextRetryAt}: ${msg}`
+      );
+      return;
+    }
+
+    const finalStatus = isTransient && attemptCount >= maxAttempts ? 'dead_letter' : 'failed';
+    const updated = await updateJobStatus(this.workspaceRoot, job.id, {
+      ...commonFields,
+      status: finalStatus,
+      error: msg,
+      lastError: msg,
+      finishedAt: new Date().toISOString(),
+      leaseExpiresAt: undefined,
+      nextRetryAt: undefined,
+    });
+    this.processedCount += 1;
+    if (updated) {
+      this.onJobUpdated?.(updated);
+      await notifyJobFinished(updated, harnessConfig?.factory).catch(() => {});
+    }
+    if (finalStatus === 'dead_letter') {
+      this.log(
+        `Job ${job.id} exhausted ${attemptCount}/${maxAttempts} attempt(s); moved to dead_letter: ${msg}`
+      );
+    } else {
+      this.log(`Job ${job.id} failed: ${msg}`);
+    }
   }
 
   private async executePipelineJob(

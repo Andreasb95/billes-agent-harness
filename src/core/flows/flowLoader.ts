@@ -14,6 +14,7 @@ import {
   defaultFlowRegistry,
   FlowDefinition,
   FlowKind,
+  FlowLoadDiagnostic,
   FlowMetadata,
   FlowRegistry,
   FlowRunOptions,
@@ -185,52 +186,129 @@ function createDeclarativeFlowDefinition(
   };
 }
 
-function isValidFlowDefinition(candidate: unknown): candidate is FlowDefinition {
-  if (!candidate || typeof candidate !== 'object') {
-    return false;
+type ModuleExtractionResult =
+  | { ok: true; flow: FlowDefinition }
+  | { ok: false; diagnostic: FlowLoadDiagnostic };
+
+function extractModuleFlowDefinition(exported: unknown, filePath: string): ModuleExtractionResult {
+  if (!exported || typeof exported !== 'object' || Array.isArray(exported)) {
+    const kind = exported === null ? 'null' : Array.isArray(exported) ? 'array' : typeof exported;
+    return {
+      ok: false,
+      diagnostic: {
+        filePath,
+        severity: 'error',
+        code: 'invalid_export',
+        message: `Flow module must export an object (received ${kind}).`,
+      },
+    };
   }
-  const flow = candidate as Partial<FlowDefinition>;
-  if (!flow.metadata || typeof flow.metadata !== 'object') {
-    return false;
+
+  const rec = exported as Record<string, unknown>;
+  if (Object.keys(rec).length === 0) {
+    return {
+      ok: false,
+      diagnostic: {
+        filePath,
+        severity: 'error',
+        code: 'invalid_export',
+        message: 'Flow module has no default or named "flow" export.',
+      },
+    };
   }
-  if (typeof flow.metadata.id !== 'string' || flow.metadata.id.trim().length === 0) {
-    return false;
+
+  let candidate: Record<string, unknown>;
+  if ('flow' in rec && rec.flow !== undefined) {
+    if (!rec.flow || typeof rec.flow !== 'object' || Array.isArray(rec.flow)) {
+      return {
+        ok: false,
+        diagnostic: {
+          filePath,
+          severity: 'error',
+          code: 'invalid_export',
+          message: 'Named export "flow" must be an object.',
+        },
+      };
+    }
+    candidate = rec.flow as Record<string, unknown>;
+  } else if ('default' in rec && rec.default !== undefined) {
+    if (!rec.default || typeof rec.default !== 'object' || Array.isArray(rec.default)) {
+      return {
+        ok: false,
+        diagnostic: {
+          filePath,
+          severity: 'error',
+          code: 'invalid_export',
+          message: 'Default export must be an object.',
+        },
+      };
+    }
+    candidate = rec.default as Record<string, unknown>;
+  } else {
+    candidate = rec;
   }
-  if (typeof flow.metadata.name !== 'string' || flow.metadata.name.trim().length === 0) {
-    return false;
+
+  if (!candidate.metadata || typeof candidate.metadata !== 'object' || Array.isArray(candidate.metadata)) {
+    return {
+      ok: false,
+      diagnostic: {
+        filePath,
+        severity: 'error',
+        code: 'missing_metadata',
+        message: 'Flow definition is missing required "metadata" object.',
+      },
+    };
   }
-  if (typeof flow.metadata.description !== 'string') {
-    return false;
+
+  const meta = candidate.metadata as Record<string, unknown>;
+  const flowId = typeof meta.id === 'string' && meta.id.trim().length > 0 ? meta.id.trim() : undefined;
+  const missingFields: string[] = [];
+
+  if (!flowId) {
+    missingFields.push('metadata.id');
   }
-  if (!FLOW_KINDS.includes(flow.metadata.kind)) {
-    return false;
+  if (typeof meta.name !== 'string' || meta.name.trim().length === 0) {
+    missingFields.push('metadata.name');
   }
-  if (typeof flow.run !== 'function') {
-    return false;
+  if (typeof meta.description !== 'string') {
+    missingFields.push('metadata.description');
   }
-  return true;
+  if (!FLOW_KINDS.includes(meta.kind as FlowKind)) {
+    missingFields.push('metadata.kind');
+  }
+  if (typeof candidate.run !== 'function') {
+    missingFields.push('run');
+  }
+
+  if (missingFields.length > 0) {
+    return {
+      ok: false,
+      diagnostic: {
+        flowId,
+        filePath,
+        severity: 'error',
+        code: 'missing_metadata',
+        message: `Flow definition is missing or has invalid required fields: ${missingFields.join(', ')}.`,
+      },
+    };
+  }
+
+  return { ok: true, flow: candidate as unknown as FlowDefinition };
 }
 
-function extractModuleFlowDefinition(exported: unknown): FlowDefinition | undefined {
-  if (isValidFlowDefinition(exported)) {
-    return exported;
-  }
-  if (exported && typeof exported === 'object') {
-    const rec = exported as Record<string, unknown>;
-    if (isValidFlowDefinition(rec.flow)) {
-      return rec.flow;
-    }
-    if (isValidFlowDefinition(rec.default)) {
-      return rec.default;
-    }
-  }
-  return undefined;
+let lastFlowLoadDiagnostics: FlowLoadDiagnostic[] = [];
+
+/**
+ * Returns the diagnostics recorded during the most recent `loadWorkspaceFlows` invocation.
+ */
+export function getLastFlowLoadDiagnostics(): FlowLoadDiagnostic[] {
+  return lastFlowLoadDiagnostics.map((d) => ({ ...d }));
 }
 
 /**
  * Scans `<workspaceRoot>/.harness/flows/` for `.json` declarative flow files and
- * `.cjs`/`.js` custom flow modules, gracefully skipping malformed files, and
- * registers valid flows into `registry`.
+ * `.cjs`/`.js` custom flow modules, records structured diagnostics for malformed
+ * or colliding flows, and registers valid flows into `registry`.
  */
 export async function loadWorkspaceFlows(
   workspaceRoot: string,
@@ -241,6 +319,12 @@ export async function loadWorkspaceFlows(
     getProjectDataDir(workspaceRoot, 'flows'),
   ];
   const loaded: FlowMetadata[] = [];
+  const diagnostics: FlowLoadDiagnostic[] = [];
+
+  const recordDiagnostic = (diag: FlowLoadDiagnostic): void => {
+    diagnostics.push(diag);
+    registry.addDiagnostic(diag);
+  };
 
   for (const flowsDir of candidateDirs) {
     let entries;
@@ -262,16 +346,47 @@ export async function loadWorkspaceFlows(
       if (ext === '.json') {
         try {
           const raw = await fs.readFile(fullPath, 'utf-8');
-          const parsed = JSON.parse(raw);
+          const parsed: unknown = JSON.parse(raw);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            recordDiagnostic({
+              filePath: fullPath,
+              severity: 'error',
+              code: 'invalid_export',
+              message: 'Declarative flow JSON must be an object.',
+            });
+            continue;
+          }
           const validated = DeclarativeFlowConfigSchema.safeParse(parsed);
           if (!validated.success) {
+            const rawId = (parsed as Record<string, unknown>).id;
+            const flowId = typeof rawId === 'string' && rawId.trim().length > 0 ? rawId.trim() : undefined;
+            const issueSummary = validated.error.issues
+              .map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`)
+              .join('; ');
+            recordDiagnostic({
+              flowId,
+              filePath: fullPath,
+              severity: 'error',
+              code: 'missing_metadata',
+              message: `Invalid declarative flow metadata: ${issueSummary}`,
+            });
             continue;
           }
           const flowDef = createDeclarativeFlowDefinition(validated.data, registry);
-          registry.register(flowDef);
-          loaded.push(flowDef.metadata);
-        } catch {
-          // Gracefully skip malformed JSON flow files
+          const beforeCount = registry.getDiagnostics().length;
+          const registered = registry.register(flowDef, { sourcePath: fullPath });
+          const added = registry.getDiagnostics().slice(beforeCount);
+          diagnostics.push(...added);
+          if (registered) {
+            loaded.push(flowDef.metadata);
+          }
+        } catch (err) {
+          recordDiagnostic({
+            filePath: fullPath,
+            severity: 'error',
+            code: 'load_error',
+            message: `Failed to load JSON flow file: ${err instanceof Error ? err.message : String(err)}`,
+          });
         }
       } else if (ext === '.cjs' || ext === '.js') {
         try {
@@ -281,18 +396,30 @@ export async function loadWorkspaceFlows(
             delete nodeRequire.cache[resolvedPath];
           }
           const mod: unknown = nodeRequire(resolvedPath);
-          const flowDef = extractModuleFlowDefinition(mod);
-          if (!flowDef) {
+          const extracted = extractModuleFlowDefinition(mod, fullPath);
+          if (!extracted.ok) {
+            recordDiagnostic(extracted.diagnostic);
             continue;
           }
-          registry.register(flowDef);
-          loaded.push(flowDef.metadata);
-        } catch {
-          // Gracefully skip malformed JS/CJS custom flow modules
+          const beforeCount = registry.getDiagnostics().length;
+          const registered = registry.register(extracted.flow, { sourcePath: fullPath });
+          const added = registry.getDiagnostics().slice(beforeCount);
+          diagnostics.push(...added);
+          if (registered) {
+            loaded.push(extracted.flow.metadata);
+          }
+        } catch (err) {
+          recordDiagnostic({
+            filePath: fullPath,
+            severity: 'error',
+            code: 'load_error',
+            message: `Failed to load flow module: ${err instanceof Error ? err.message : String(err)}`,
+          });
         }
       }
     }
   }
 
+  lastFlowLoadDiagnostics = diagnostics.map((d) => ({ ...d }));
   return loaded;
 }

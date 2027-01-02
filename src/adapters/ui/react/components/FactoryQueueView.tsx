@@ -48,6 +48,7 @@ const STATUS_COLORS: Record<FactoryJob['status'], string> = {
   completed: 'var(--status-success, #22c55e)',
   draft_pr: 'var(--status-warn, #f59e0b)',
   failed: 'var(--status-danger, #ef4444)',
+  dead_letter: 'var(--status-danger, #dc2626)',
   cancelled: 'var(--text-muted, #64748b)',
 };
 

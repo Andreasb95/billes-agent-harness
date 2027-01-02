@@ -19,6 +19,10 @@ export interface FactoryProcessControllerOptions {
   detached?: boolean;
   isolateJobs?: boolean;
   workerEntryPath?: string;
+  autoRestart?: boolean;
+  maxRestartsInWindow?: number;
+  restartWindowMs?: number;
+  restartBaseDelayMs?: number;
   onLog?: (message: string) => void;
   onJobUpdated?: (job: FactoryJob) => void;
   onStatusUpdated?: (status: WorkerPoolStatus) => void;
@@ -107,6 +111,13 @@ export class FactoryProcessController {
   private rl?: readline.Interface;
   private stopping = false;
   private cachedStatus: WorkerPoolStatus;
+  private pingCounter = 0;
+  private readonly pendingPings = new Map<
+    string,
+    { resolve: (ok: boolean) => void; timer: NodeJS.Timeout }
+  >();
+  private restartTimestamps: number[] = [];
+  private restartTimer?: NodeJS.Timeout;
 
   constructor(options: FactoryProcessControllerOptions) {
     this.options = options;
@@ -130,6 +141,7 @@ export class FactoryProcessController {
     if (this.child && !this.child.killed) {
       return;
     }
+    this.clearRestartTimer();
     this.stopping = false;
     const entryPath = resolveFactoryWorkerEntry(
       this.options.workspaceRoot,
@@ -193,12 +205,22 @@ export class FactoryProcessController {
       try {
         const msg = JSON.parse(trimmed) as {
           type?: string;
+          id?: string;
           status?: WorkerPoolStatus;
           job?: FactoryJob;
           proposals?: ImprovementProposal[];
           message?: string;
           error?: string;
         };
+        if (msg.type === 'pong' && msg.id) {
+          const pending = this.pendingPings.get(msg.id);
+          if (pending) {
+            clearTimeout(pending.timer);
+            this.pendingPings.delete(msg.id);
+            pending.resolve(true);
+          }
+          return;
+        }
         if (msg.status) {
           const prev = this.cachedStatus;
           const changed =
@@ -228,10 +250,14 @@ export class FactoryProcessController {
       this.options.onLog?.(chunk.toString('utf-8'));
     });
 
-    child.once('exit', () => {
+    child.once('exit', (code, signal) => {
+      if (this.child && this.child !== child) {
+        return;
+      }
       this.rl?.close();
       this.rl = undefined;
       this.child = undefined;
+      this.resolvePendingPings(false);
       const wasStopping = this.stopping;
       this.cachedStatus = {
         ...this.cachedStatus,
@@ -240,7 +266,32 @@ export class FactoryProcessController {
       };
       if (!wasStopping) {
         this.options.onStatusUpdated?.(this.cachedStatus);
+        if (this.options.autoRestart && !this.options.once) {
+          this.scheduleAutoRestart(code, signal);
+        }
       }
+    });
+  }
+
+  ping(timeoutMs: number = 3000): Promise<boolean> {
+    if (
+      !this.child ||
+      this.child.exitCode !== null ||
+      this.child.killed ||
+      this.stopping ||
+      !this.child.stdin.writable
+    ) {
+      return Promise.resolve(false);
+    }
+    const id = `ping-${++this.pingCounter}`;
+    return new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingPings.delete(id);
+        resolve(false);
+      }, Math.max(1, timeoutMs));
+      timer.unref?.();
+      this.pendingPings.set(id, { resolve, timer });
+      this.sendCommand({ type: 'ping', id });
     });
   }
 
@@ -257,13 +308,15 @@ export class FactoryProcessController {
   }
 
   async stop(): Promise<void> {
+    this.stopping = true;
+    this.clearRestartTimer();
+    this.resolvePendingPings(false);
     const child = this.child;
     if (!child || child.exitCode !== null) {
       this.child = undefined;
       this.cachedStatus = { ...this.cachedStatus, running: false, activeJobIds: [] };
       return;
     }
-    this.stopping = true;
     this.sendCommand({ type: 'stop' });
 
     await new Promise<void>((resolve) => {
@@ -289,6 +342,8 @@ export class FactoryProcessController {
   forceKill(): void {
     const child = this.child;
     this.stopping = true;
+    this.clearRestartTimer();
+    this.resolvePendingPings(false);
     this.rl?.close();
     this.rl = undefined;
     this.child = undefined;
@@ -313,6 +368,52 @@ export class FactoryProcessController {
   async restart(): Promise<void> {
     await this.stop();
     this.start();
+  }
+
+  private clearRestartTimer(): void {
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = undefined;
+    }
+  }
+
+  private resolvePendingPings(ok: boolean): void {
+    for (const [id, pending] of this.pendingPings.entries()) {
+      clearTimeout(pending.timer);
+      this.pendingPings.delete(id);
+      pending.resolve(ok);
+    }
+  }
+
+  private scheduleAutoRestart(code: number | null, signal: NodeJS.Signals | null): void {
+    const now = Date.now();
+    const maxRestarts = this.options.maxRestartsInWindow ?? 3;
+    const windowMs = this.options.restartWindowMs ?? 5 * 60 * 1000;
+    const baseDelayMs = this.options.restartBaseDelayMs ?? 1000;
+    this.restartTimestamps = this.restartTimestamps.filter((ts) => now - ts < windowMs);
+
+    const exitDesc = signal ? `signal ${signal}` : `code ${code ?? 'unknown'}`;
+    if (this.restartTimestamps.length >= maxRestarts) {
+      this.options.onLog?.(
+        `[factory-worker] Exited unexpectedly (${exitDesc}). Auto-restart limit (${maxRestarts} within ${windowMs}ms) reached; not restarting.\n`
+      );
+      return;
+    }
+
+    const attempt = this.restartTimestamps.length + 1;
+    this.restartTimestamps.push(now);
+    const delayMs = baseDelayMs * Math.pow(2, attempt - 1);
+    this.options.onLog?.(
+      `[factory-worker] Exited unexpectedly (${exitDesc}). Scheduling auto-restart ${attempt}/${maxRestarts} in ${delayMs}ms.\n`
+    );
+
+    this.clearRestartTimer();
+    this.restartTimer = setTimeout(() => {
+      this.restartTimer = undefined;
+      if (this.stopping) return;
+      this.start();
+    }, delayMs);
+    this.restartTimer.unref?.();
   }
 
   private sendCommand(cmd: Record<string, unknown>): void {

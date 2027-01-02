@@ -402,6 +402,8 @@ async function runFlowInWorker(
 }
 
 async function main(): Promise<void> {
+  process.stdout.on('error', () => {});
+  process.stdin.on('error', () => {});
   registerBuiltinFlows();
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   const abortController = new AbortController();
@@ -475,6 +477,12 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
+  const message = err instanceof Error ? err.stack ?? err.message : String(err);
+  try {
+    process.stderr.write(`[flow-worker fatal] ${message}\n`);
+  } catch {
+    // Ignore broken stderr
+  }
   emit({
     type: 'flow_finished',
     success: false,

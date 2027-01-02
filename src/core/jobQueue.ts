@@ -12,7 +12,24 @@ export type FactoryJobStatus =
   | 'draft_pr'
   | 'completed'
   | 'failed'
-  | 'cancelled';
+  | 'cancelled'
+  | 'dead_letter';
+
+export const TERMINAL_JOB_STATUSES: ReadonlySet<FactoryJobStatus> = new Set<FactoryJobStatus>([
+  'cancelled',
+  'completed',
+  'pr_opened',
+  'draft_pr',
+  'dead_letter',
+]);
+
+export function isTerminalJobStatus(status: FactoryJobStatus): boolean {
+  return TERMINAL_JOB_STATUSES.has(status);
+}
+
+export interface UpdateJobStatusOptions {
+  allowFromTerminal?: boolean;
+}
 
 export interface FactoryJobToolEntry {
   id: string;
@@ -68,7 +85,11 @@ export interface FactoryJob {
   usageSummary?: WorkflowUsageSummary;
   telemetry?: FactoryJobTelemetry;
   error?: string;
+  lastError?: string;
   logsPath?: string;
+  attemptCount?: number;
+  maxAttempts?: number;
+  nextRetryAt?: string;
 }
 
 export interface EnqueueJobInput {
@@ -82,10 +103,74 @@ export interface EnqueueJobInput {
   model?: string;
   autoApproveSpec?: boolean;
   priority?: number;
+  maxAttempts?: number;
 }
 
 const DEFAULT_LEASE_MS = 15 * 60 * 1000;
 const LOCK_STALE_MS = 30 * 1000;
+export const DEFAULT_MAX_ATTEMPTS = 3;
+const LIST_JOBS_BATCH_SIZE = 32;
+const DEFAULT_PRUNE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+const TRANSIENT_ERROR_PATTERN =
+  /\b(429|502|503|504)\b|rate[\s_-]?limit|ETIMEDOUT|ECONNRESET|EAI_AGAIN|socket hang up|timeout|timed out/i;
+
+/**
+ * Returns true if the error looks like a transient infrastructure/rate-limit failure
+ * that is safe to retry with exponential backoff.
+ */
+export function isTransientJobError(err: unknown): boolean {
+  if (err == null) return false;
+  const parts: string[] = [];
+  if (typeof err === 'string') {
+    parts.push(err);
+  } else if (err instanceof Error) {
+    if (err.message) parts.push(err.message);
+    const code = (err as NodeJS.ErrnoException).code;
+    if (typeof code === 'string') parts.push(code);
+    const status = (err as { status?: unknown; statusCode?: unknown }).status ??
+      (err as { statusCode?: unknown }).statusCode;
+    if (typeof status === 'number' || typeof status === 'string') parts.push(String(status));
+    if (err.cause && err.cause !== err) {
+      if (isTransientJobError(err.cause)) return true;
+    }
+  } else if (typeof err === 'object') {
+    const rec = err as Record<string, unknown>;
+    for (const key of ['message', 'code', 'status', 'statusCode', 'error']) {
+      const val = rec[key];
+      if (typeof val === 'string' || typeof val === 'number') {
+        parts.push(String(val));
+      }
+    }
+  } else {
+    parts.push(String(err));
+  }
+  return parts.some((p) => TRANSIENT_ERROR_PATTERN.test(p));
+}
+
+const jobMutationQueues = new Map<string, Promise<unknown>>();
+
+async function withJobMutationLock<T>(
+  workspaceRoot: string,
+  jobId: string,
+  fn: () => Promise<T>
+): Promise<T> {
+  const key = getJobFilePath(workspaceRoot, jobId);
+  const prev = jobMutationQueues.get(key) ?? Promise.resolve();
+  const next = prev.catch(() => undefined).then(() => fn());
+  const sentinel = next.then(
+    () => undefined,
+    () => undefined
+  );
+  jobMutationQueues.set(key, sentinel);
+  try {
+    return await next;
+  } finally {
+    if (jobMutationQueues.get(key) === sentinel) {
+      jobMutationQueues.delete(key);
+    }
+  }
+}
 
 export function getJobsDir(workspaceRoot: string): string {
   return getProjectDataDir(workspaceRoot, 'jobs');
@@ -212,6 +297,8 @@ export async function enqueueJob(
     autoApproveSpec: input.autoApproveSpec ?? true,
     status: 'queued',
     priority: input.priority ?? 0,
+    attemptCount: 0,
+    maxAttempts: Math.max(1, input.maxAttempts ?? DEFAULT_MAX_ATTEMPTS),
     createdAt: now,
     updatedAt: now,
     logsPath: path.posix.join('.harness', 'jobs', 'logs', `${id}.log`),
@@ -236,22 +323,34 @@ export async function listJobs(
 ): Promise<FactoryJob[]> {
   const jobsDir = getJobsDir(workspaceRoot);
   const entries = await fs.readdir(jobsDir, { withFileTypes: true }).catch(() => []);
+  const jsonEntries = entries.filter(
+    (entry) => entry.isFile() && entry.name.endsWith('.json') && !entry.name.startsWith('.')
+  );
+  const allowedStatuses = filter?.status
+    ? Array.isArray(filter.status)
+      ? filter.status
+      : [filter.status]
+    : undefined;
+
   const jobs: FactoryJob[] = [];
 
-  for (const entry of entries) {
-    if (!entry.isFile() || !entry.name.endsWith('.json') || entry.name.startsWith('.')) {
-      continue;
-    }
-    try {
-      const raw = await fs.readFile(path.join(jobsDir, entry.name), 'utf-8');
-      const job = JSON.parse(raw) as FactoryJob;
-      if (filter?.status) {
-        const allowed = Array.isArray(filter.status) ? filter.status : [filter.status];
-        if (!allowed.includes(job.status)) continue;
-      }
+  for (let i = 0; i < jsonEntries.length; i += LIST_JOBS_BATCH_SIZE) {
+    const batch = jsonEntries.slice(i, i + LIST_JOBS_BATCH_SIZE);
+    const results = await Promise.all(
+      batch.map(async (entry) => {
+        try {
+          const raw = await fs.readFile(path.join(jobsDir, entry.name), 'utf-8');
+          return JSON.parse(raw) as FactoryJob;
+        } catch {
+          // Ignore malformed job files
+          return undefined;
+        }
+      })
+    );
+    for (const job of results) {
+      if (!job) continue;
+      if (allowedStatuses && !allowedStatuses.includes(job.status)) continue;
       jobs.push(job);
-    } catch {
-      // Ignore malformed job files
     }
   }
 
@@ -262,13 +361,18 @@ export async function listJobs(
   return jobs;
 }
 
-export async function updateJobStatus(
+async function applyJobStatusUpdateUnlocked(
   workspaceRoot: string,
   jobId: string,
-  patch: Partial<Omit<FactoryJob, 'id' | 'createdAt'>>
+  patch: Partial<Omit<FactoryJob, 'id' | 'createdAt'>>,
+  options?: UpdateJobStatusOptions
 ): Promise<FactoryJob | undefined> {
   const existing = await getJob(workspaceRoot, jobId);
   if (!existing) return undefined;
+
+  if (isTerminalJobStatus(existing.status) && !options?.allowFromTerminal) {
+    return existing;
+  }
 
   const updated: FactoryJob = {
     ...existing,
@@ -281,9 +385,21 @@ export async function updateJobStatus(
   return updated;
 }
 
+export async function updateJobStatus(
+  workspaceRoot: string,
+  jobId: string,
+  patch: Partial<Omit<FactoryJob, 'id' | 'createdAt'>>,
+  options?: UpdateJobStatusOptions
+): Promise<FactoryJob | undefined> {
+  return withJobMutationLock(workspaceRoot, jobId, () =>
+    applyJobStatusUpdateUnlocked(workspaceRoot, jobId, patch, options)
+  );
+}
+
 /**
  * Atomically claims the next eligible queued job (highest priority, then FIFO by createdAt).
- * Also reclaims running jobs whose worker lease has expired.
+ * Also reclaims running jobs whose worker lease has expired, transitioning them to
+ * `dead_letter` once `attemptCount >= maxAttempts`.
  */
 export async function claimNextJob(
   workspaceRoot: string,
@@ -293,13 +409,46 @@ export async function claimNextJob(
   return withClaimLock(workspaceRoot, async () => {
     const all = await listJobs(workspaceRoot);
     const nowMs = Date.now();
-    const eligible = all.filter((j) => {
-      if (j.status === 'queued') return true;
-      if (j.status === 'running' && j.leaseExpiresAt) {
-        return Date.parse(j.leaseExpiresAt) < nowMs;
+    const nowIso = new Date(nowMs).toISOString();
+    const eligible: FactoryJob[] = [];
+
+    for (const j of all) {
+      if (j.status === 'queued') {
+        if (j.nextRetryAt) {
+          const retryAtMs = Date.parse(j.nextRetryAt);
+          if (!Number.isNaN(retryAtMs) && retryAtMs > nowMs) {
+            continue;
+          }
+        }
+        eligible.push(j);
+        continue;
       }
-      return false;
-    });
+
+      if (j.status === 'running' && j.leaseExpiresAt && Date.parse(j.leaseExpiresAt) < nowMs) {
+        const attempts = j.attemptCount ?? 1;
+        const maxAttempts = j.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
+        if (attempts >= maxAttempts) {
+          const deadLetterReason = `Job lease expired after ${attempts}/${maxAttempts} attempt(s); moved to dead_letter queue.`;
+          await withJobMutationLock(workspaceRoot, j.id, async () => {
+            const latest = await getJob(workspaceRoot, j.id);
+            if (!latest || latest.status !== 'running') return;
+            const deadLettered: FactoryJob = {
+              ...latest,
+              status: 'dead_letter',
+              error: deadLetterReason,
+              lastError: deadLetterReason,
+              finishedAt: nowIso,
+              leaseExpiresAt: undefined,
+              nextRetryAt: undefined,
+              updatedAt: nowIso,
+            };
+            await writeJsonAtomic(getJobFilePath(workspaceRoot, j.id), deadLettered);
+          });
+          continue;
+        }
+        eligible.push(j);
+      }
+    }
 
     if (eligible.length === 0) return undefined;
 
@@ -309,19 +458,33 @@ export async function claimNextJob(
       return a.createdAt.localeCompare(b.createdAt);
     });
 
-    const chosen = eligible[0];
-    const nowIso = new Date(nowMs).toISOString();
-    const leaseIso = new Date(nowMs + leaseMs).toISOString();
-    const claimed: FactoryJob = {
-      ...chosen,
-      status: 'running',
-      workerId,
-      startedAt: chosen.startedAt ?? nowIso,
-      leaseExpiresAt: leaseIso,
-      updatedAt: nowIso,
-    };
-    await writeJsonAtomic(getJobFilePath(workspaceRoot, chosen.id), claimed);
-    return claimed;
+    for (const candidate of eligible) {
+      const claimed = await withJobMutationLock(workspaceRoot, candidate.id, async () => {
+        const latest = await getJob(workspaceRoot, candidate.id);
+        if (!latest || isTerminalJobStatus(latest.status)) {
+          return undefined;
+        }
+        const leaseIso = new Date(nowMs + leaseMs).toISOString();
+        const prevAttempts =
+          latest.status === 'running' ? (latest.attemptCount ?? 1) : (latest.attemptCount ?? 0);
+        const nextJob: FactoryJob = {
+          ...latest,
+          status: 'running',
+          workerId,
+          attemptCount: prevAttempts + 1,
+          maxAttempts: latest.maxAttempts ?? DEFAULT_MAX_ATTEMPTS,
+          startedAt: latest.startedAt ?? nowIso,
+          leaseExpiresAt: leaseIso,
+          nextRetryAt: undefined,
+          updatedAt: nowIso,
+        };
+        await writeJsonAtomic(getJobFilePath(workspaceRoot, latest.id), nextJob);
+        return nextJob;
+      });
+      if (claimed) return claimed;
+    }
+
+    return undefined;
   });
 }
 
@@ -331,56 +494,114 @@ export async function renewJobLease(
   workerId: string,
   leaseMs: number = DEFAULT_LEASE_MS
 ): Promise<void> {
-  const existing = await getJob(workspaceRoot, jobId);
-  if (!existing || existing.status !== 'running' || existing.workerId !== workerId) {
-    return;
-  }
-  await updateJobStatus(workspaceRoot, jobId, {
-    leaseExpiresAt: new Date(Date.now() + leaseMs).toISOString(),
+  await withJobMutationLock(workspaceRoot, jobId, async () => {
+    const existing = await getJob(workspaceRoot, jobId);
+    if (!existing || existing.status !== 'running' || existing.workerId !== workerId) {
+      return;
+    }
+    await applyJobStatusUpdateUnlocked(workspaceRoot, jobId, {
+      leaseExpiresAt: new Date(Date.now() + leaseMs).toISOString(),
+    });
   });
 }
 
 export async function cancelJob(workspaceRoot: string, jobId: string): Promise<FactoryJob | undefined> {
-  const existing = await getJob(workspaceRoot, jobId);
-  if (!existing) return undefined;
-  if (existing.status !== 'queued' && existing.status !== 'running') {
-    return existing;
-  }
-  return updateJobStatus(workspaceRoot, jobId, {
-    status: 'cancelled',
-    finishedAt: new Date().toISOString(),
+  return withJobMutationLock(workspaceRoot, jobId, async () => {
+    const existing = await getJob(workspaceRoot, jobId);
+    if (!existing) return undefined;
+    if (existing.status !== 'queued' && existing.status !== 'running') {
+      return existing;
+    }
+    return applyJobStatusUpdateUnlocked(workspaceRoot, jobId, {
+      status: 'cancelled',
+      finishedAt: new Date().toISOString(),
+      leaseExpiresAt: undefined,
+      nextRetryAt: undefined,
+    });
   });
 }
 
 export async function retryJob(workspaceRoot: string, jobId: string): Promise<FactoryJob | undefined> {
-  const existing = await getJob(workspaceRoot, jobId);
-  if (!existing) return undefined;
-  return updateJobStatus(workspaceRoot, jobId, {
-    status: 'queued',
-    workerId: undefined,
-    leaseExpiresAt: undefined,
-    startedAt: undefined,
-    finishedAt: undefined,
-    specId: undefined,
-    currentStage: undefined,
-    stageTimingsMs: undefined,
-    progressMessage: undefined,
-    prUrl: undefined,
-    branchName: undefined,
-    usageSummary: undefined,
-    telemetry: undefined,
-    costUsd: undefined,
-    error: undefined,
+  return withJobMutationLock(workspaceRoot, jobId, async () => {
+    const existing = await getJob(workspaceRoot, jobId);
+    if (!existing) return undefined;
+    return applyJobStatusUpdateUnlocked(
+      workspaceRoot,
+      jobId,
+      {
+        status: 'queued',
+        workerId: undefined,
+        leaseExpiresAt: undefined,
+        startedAt: undefined,
+        finishedAt: undefined,
+        specId: undefined,
+        currentStage: undefined,
+        stageTimingsMs: undefined,
+        progressMessage: undefined,
+        prUrl: undefined,
+        branchName: undefined,
+        usageSummary: undefined,
+        telemetry: undefined,
+        costUsd: undefined,
+        error: undefined,
+        lastError: undefined,
+        attemptCount: 0,
+        nextRetryAt: undefined,
+      },
+      { allowFromTerminal: true }
+    );
   });
 }
 
 export async function deleteJob(workspaceRoot: string, jobId: string): Promise<boolean> {
-  try {
-    await fs.unlink(getJobFilePath(workspaceRoot, jobId));
-    return true;
-  } catch {
-    return false;
+  return withJobMutationLock(workspaceRoot, jobId, async () => {
+    try {
+      await fs.unlink(getJobFilePath(workspaceRoot, jobId));
+      return true;
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
+ * Deletes terminal/finished jobs older than `maxAgeMs` (default 7 days) along with their log files.
+ * Active jobs (`queued`, `running`) are never pruned.
+ */
+export async function pruneOldTerminalJobs(
+  workspaceRoot: string,
+  maxAgeMs: number = DEFAULT_PRUNE_MAX_AGE_MS
+): Promise<number> {
+  const jobs = await listJobs(workspaceRoot);
+  const nowMs = Date.now();
+  let pruned = 0;
+
+  for (const job of jobs) {
+    if (!isTerminalJobStatus(job.status) && job.status !== 'failed') {
+      continue;
+    }
+    const refTime = Date.parse(job.finishedAt ?? job.updatedAt ?? job.createdAt);
+    if (Number.isNaN(refTime) || nowMs - refTime < maxAgeMs) {
+      continue;
+    }
+    const removed = await withJobMutationLock(workspaceRoot, job.id, async () => {
+      const latest = await getJob(workspaceRoot, job.id);
+      if (!latest || (!isTerminalJobStatus(latest.status) && latest.status !== 'failed')) {
+        return false;
+      }
+      try {
+        await fs.unlink(getJobFilePath(workspaceRoot, latest.id));
+        const safeId = latest.id.replace(/[^a-zA-Z0-9_-]/g, '');
+        await fs.unlink(path.join(getJobLogsDir(workspaceRoot), `${safeId}.log`)).catch(() => {});
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    if (removed) pruned += 1;
   }
+
+  return pruned;
 }
 
 export async function appendJobLog(
