@@ -933,6 +933,341 @@ pub struct McpTestResult {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SfOrgInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    pub username: String,
+    #[serde(rename = "type")]
+    pub org_type: String,
+    pub is_default: bool,
+    pub is_sandbox: bool,
+    pub is_scratch: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_url: Option<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SfOrgLimit {
+    pub name: String,
+    pub max: i64,
+    pub remaining: i64,
+    pub used_pct: f64,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct OrgLimitsResponse {
+    pub target_org: String,
+    pub limits: Vec<SfOrgLimit>,
+    pub warnings: Vec<String>,
+    pub critical: Vec<String>,
+    pub ok: bool,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SkillSummary {
+    pub name: String,
+    pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dir_path: Option<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SkillContentResponse {
+    pub name: String,
+    pub file: String,
+    pub content: String,
+    pub resources: Vec<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct FlowUiHints {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub launcher_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub banner_label: Option<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct FlowDescriptor {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub kind: String,
+    pub supports_worktrees: bool,
+    pub supports_resume: bool,
+    pub supports_spec_to_pr: bool,
+    pub hidden_from_launcher: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ui_hints: Option<FlowUiHints>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GitBranchList {
+    pub is_git_repo: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_branch: Option<String>,
+    pub branches: Vec<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GitWorktreeInfo {
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub bare: bool,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub release_url: String,
+    pub release_notes: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset_download_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset_api_url: Option<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UpdateApplyResult {
+    pub updated: bool,
+    pub previous_version: String,
+    pub new_version: String,
+    pub dependencies_updated: bool,
+    pub restart_required: bool,
+    pub message: String,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DockerCheckResult {
+    pub available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct OnePasswordStatus {
+    pub installed: bool,
+    pub signed_in: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    pub message: String,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ProviderModelOption {
+    pub id: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tier_hint: Option<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ConfiguredProviderOption {
+    pub id: String,
+    pub label: String,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ModelsListResponse {
+    pub provider: String,
+    pub models: Vec<ProviderModelOption>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct EvalScenarioSummary {
+    pub id: String,
+    pub title: String,
+    pub domain: String,
+    pub feature_request: String,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct EvalRunResult {
+    /// Nested suite report when returned from `/api/eval/run` or `/api/eval/replay`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report: Option<Box<EvalRunResult>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub json_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub markdown_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recording_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feature_request: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_scenario_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_override: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trials: Option<u32>,
+    pub total_scenarios: usize,
+    pub passed_scenarios: usize,
+    pub average_score: f64,
+    pub total_duration_ms: u64,
+    pub total_input_tokens: u64,
+    pub total_cache_read_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_ai_credits: f64,
+    pub scenarios: Vec<Value>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+impl EvalRunResult {
+    /// Returns the inner `report` when this value is an envelope from `/api/eval/run`
+    /// or `/api/eval/replay`, or `self` when already a flat suite report.
+    #[must_use]
+    pub fn effective_report(&self) -> &Self {
+        self.report.as_deref().unwrap_or(self)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ImprovementProposalSource {
+    pub run_id: String,
+    pub flow_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feature_title: Option<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ImprovementProposal {
+    pub id: String,
+    pub title: String,
+    pub summary: String,
+    pub target_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill_action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub applied_skill_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub applied_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<ImprovementProposalSource>,
+    pub problem_description: String,
+    pub proposed_change: String,
+    pub friction_moments: Vec<Value>,
+    pub status: String,
+    pub priority: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rejection_note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eval_gate_result: Option<Value>,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WorkspaceContext {
+    pub workspace_root: String,
+    pub is_salesforce_project: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quality_config: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub features: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_override: Option<String>,
+    pub orgs: Vec<SfOrgInfo>,
+    pub branches: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_branch: Option<String>,
+    pub specs: Vec<SpecSummary>,
+    pub specs_count: usize,
+    pub skills: Vec<SkillSummary>,
+    pub available_skills: Vec<SkillSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role_policies: Option<Value>,
+    pub available_providers: Vec<ConfiguredProviderOption>,
+    pub available_models: Vec<ProviderModelOption>,
+    pub eval_scenarios: Vec<EvalScenarioSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_eval_report: Option<EvalRunResult>,
+    pub improvements: Vec<ImprovementProposal>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BridgeEvent {
@@ -1598,5 +1933,214 @@ mod tests {
         };
         let start_json = serde_json::to_string(&start).expect("serialize start");
         assert!(start_json.contains(r#""recordRun":true"#));
+    }
+
+    #[test]
+    fn round_trips_typed_bridge_response_structs_with_forward_compat() {
+        let org: SfOrgInfo = serde_json::from_str(
+            r#"{"alias":"dev-sb","username":"dev@example.com","type":"sandbox","isDefault":true,"isSandbox":true,"futureField":123}"#,
+        )
+        .expect("SfOrgInfo");
+        assert_eq!(org.alias.as_deref(), Some("dev-sb"));
+        assert_eq!(org.org_type, "sandbox");
+        assert!(org.is_default);
+        assert!(org.extra.contains_key("futureField"));
+        let org_back: SfOrgInfo =
+            serde_json::from_str(&serde_json::to_string(&org).expect("ser org")).expect("de org");
+        assert_eq!(org, org_back);
+
+        let limits: OrgLimitsResponse = serde_json::from_str(
+            r#"{
+                "targetOrg": "dev-sb",
+                "limits": [{"name": "DailyApiRequests", "max": 100000, "remaining": 95000, "usedPct": 5.0}],
+                "warnings": [],
+                "critical": [],
+                "ok": true,
+                "extraMeta": "v2"
+            }"#,
+        )
+        .expect("OrgLimitsResponse");
+        assert_eq!(limits.target_org, "dev-sb");
+        assert_eq!(limits.limits.len(), 1);
+        assert_eq!(limits.limits[0].name, "DailyApiRequests");
+        assert!(limits.ok);
+        assert!(limits.extra.contains_key("extraMeta"));
+
+        let skill: SkillSummary = serde_json::from_str(
+            r#"{"name":"triggers","description":"Apex trigger standards","dirPath":".agent/skills/triggers","newFlag":true}"#,
+        )
+        .expect("SkillSummary");
+        assert_eq!(skill.name, "triggers");
+        assert!(skill.extra.contains_key("newFlag"));
+
+        let skill_content: SkillContentResponse = serde_json::from_str(
+            r##"{"name":"triggers","file":"SKILL.md","content":"# Triggers","resources":["examples.md"]}"##,
+        )
+        .expect("SkillContentResponse");
+        assert_eq!(skill_content.file, "SKILL.md");
+        assert_eq!(skill_content.resources, vec!["examples.md"]);
+
+        let flow: FlowDescriptor = serde_json::from_str(
+            r#"{
+                "id": "sdd",
+                "name": "Spec-Driven Development",
+                "description": "Full 6-agent SDD pipeline",
+                "kind": "pipeline",
+                "supportsWorktrees": true,
+                "supportsResume": true,
+                "supportsSpecToPr": true,
+                "uiHints": {"launcherTitle": "SDD Pipeline"}
+            }"#,
+        )
+        .expect("FlowDescriptor");
+        assert_eq!(flow.id, "sdd");
+        assert!(flow.supports_worktrees);
+        assert_eq!(
+            flow.ui_hints
+                .as_ref()
+                .and_then(|h| h.launcher_title.as_deref()),
+            Some("SDD Pipeline")
+        );
+
+        let branches: GitBranchList = serde_json::from_str(
+            r#"{"isGitRepo":true,"currentBranch":"main","branches":["main","feat/s7"]}"#,
+        )
+        .expect("GitBranchList");
+        assert!(branches.is_git_repo);
+        assert_eq!(branches.current_branch.as_deref(), Some("main"));
+        assert_eq!(branches.branches.len(), 2);
+
+        let wt: GitWorktreeInfo = serde_json::from_str(
+            r#"{"path":"/repo/.worktrees/feat","head":"abc123","branch":"feat/s7","bare":false}"#,
+        )
+        .expect("GitWorktreeInfo");
+        assert_eq!(wt.branch.as_deref(), Some("feat/s7"));
+
+        let upd_check: UpdateCheckResult = serde_json::from_str(
+            r#"{
+                "currentVersion": "0.1.9",
+                "latestVersion": "0.1.10",
+                "updateAvailable": true,
+                "releaseUrl": "https://example.com/release",
+                "releaseNotes": "Bug fixes",
+                "assetName": "harness.tar.gz"
+            }"#,
+        )
+        .expect("UpdateCheckResult");
+        assert!(upd_check.update_available);
+        assert_eq!(upd_check.latest_version, "0.1.10");
+
+        let upd_apply: UpdateApplyResult = serde_json::from_str(
+            r#"{
+                "updated": true,
+                "previousVersion": "0.1.9",
+                "newVersion": "0.1.10",
+                "dependenciesUpdated": false,
+                "restartRequired": true,
+                "message": "Updated successfully"
+            }"#,
+        )
+        .expect("UpdateApplyResult");
+        assert!(upd_apply.updated);
+        assert!(upd_apply.restart_required);
+
+        let docker: DockerCheckResult =
+            serde_json::from_str(r#"{"available":true,"version":"27.1.1"}"#)
+                .expect("DockerCheckResult");
+        assert!(docker.available);
+        assert_eq!(docker.version.as_deref(), Some("27.1.1"));
+
+        let op: OnePasswordStatus = serde_json::from_str(
+            r#"{"installed":true,"signedIn":true,"account":"dev@example.com","message":"ready"}"#,
+        )
+        .expect("OnePasswordStatus");
+        assert!(op.signed_in);
+        assert_eq!(op.account.as_deref(), Some("dev@example.com"));
+
+        let models: ModelsListResponse = serde_json::from_str(
+            r#"{"provider":"copilot","models":[{"id":"gpt-4.1","label":"GPT-4.1","tierHint":"standard"}]}"#,
+        )
+        .expect("ModelsListResponse");
+        assert_eq!(models.provider, "copilot");
+        assert_eq!(models.models.len(), 1);
+        assert_eq!(models.models[0].id, "gpt-4.1");
+
+        let scenario: EvalScenarioSummary = serde_json::from_str(
+            r#"{"id":"s1","title":"Trigger Handler","domain":"apex","featureRequest":"Build trigger"}"#,
+        )
+        .expect("EvalScenarioSummary");
+        assert_eq!(scenario.id, "s1");
+
+        let eval_run: EvalRunResult = serde_json::from_str(
+            r#"{
+                "report": {
+                    "timestamp": "2027-01-02T00:00:00Z",
+                    "provider": "copilot",
+                    "totalScenarios": 2,
+                    "passedScenarios": 2,
+                    "averageScore": 96.5,
+                    "totalDurationMs": 4200,
+                    "scenarios": []
+                },
+                "jsonPath": ".harness/evals/eval.json",
+                "markdownPath": ".harness/evals/eval.md"
+            }"#,
+        )
+        .expect("EvalRunResult");
+        assert_eq!(eval_run.effective_report().passed_scenarios, 2);
+        assert_eq!(
+            eval_run.markdown_path.as_deref(),
+            Some(".harness/evals/eval.md")
+        );
+
+        let proposal: ImprovementProposal = serde_json::from_str(
+            r#"{
+                "id": "prop-1",
+                "title": "Tighten SOQL rule",
+                "summary": "Add selectivity guidance",
+                "targetType": "skill",
+                "targetName": "platform-soql-query",
+                "source": {"runId": "run-7", "flowType": "SDD", "stage": "review"},
+                "problemDescription": "Non-selective query",
+                "proposedChange": "Add indexed filter check",
+                "frictionMoments": [],
+                "status": "new",
+                "priority": "high",
+                "createdAt": "2027-01-02T00:00:00Z",
+                "updatedAt": "2027-01-02T00:00:00Z"
+            }"#,
+        )
+        .expect("ImprovementProposal");
+        assert_eq!(proposal.id, "prop-1");
+        assert_eq!(
+            proposal.source.as_ref().map(|s| s.run_id.as_str()),
+            Some("run-7")
+        );
+
+        let ctx: WorkspaceContext = serde_json::from_str(
+            r#"{
+                "workspaceRoot": "/repo",
+                "isSalesforceProject": true,
+                "orgs": [{"alias": "dev-sb", "username": "dev@example.com", "type": "sandbox"}],
+                "branches": ["main"],
+                "currentBranch": "main",
+                "specs": [],
+                "specsCount": 0,
+                "skills": [{"name": "triggers", "description": "Triggers"}],
+                "availableSkills": [{"name": "triggers", "description": "Triggers"}],
+                "availableProviders": [{"id": "copilot", "label": "GitHub Copilot CLI"}],
+                "availableModels": [{"id": "gpt-4.1", "label": "GPT-4.1"}],
+                "evalScenarios": [{"id": "s1", "title": "Trigger", "domain": "apex", "featureRequest": "Build"}],
+                "latestEvalReport": null,
+                "improvements": [],
+                "serverExtra": "ignored-safely"
+            }"#,
+        )
+        .expect("WorkspaceContext");
+        assert!(ctx.is_salesforce_project);
+        assert_eq!(ctx.orgs.len(), 1);
+        assert_eq!(ctx.skills.len(), 1);
+        assert_eq!(ctx.available_providers.len(), 1);
+        assert!(ctx.extra.contains_key("serverExtra"));
     }
 }

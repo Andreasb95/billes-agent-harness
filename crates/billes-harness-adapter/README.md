@@ -107,20 +107,67 @@ let heal = bridge.run_self_healing(
 let improvements = bridge.list_improvements(Duration::from_secs(5))?;
 ```
 
+## Implementing `HostApiHandler` (Protocol 1.2)
+
+When `StartRunParams::use_host_fs` or `StartRunParams::use_host_terminal` is enabled, the harness emits `BridgeEvent::HostRequest` frames for buffer-aware file IO, IDE diagnostics, terminal execution, permission prompts, and inline diff proposals. Implement `HostApiHandler` (overriding only the methods your IDE supports) and delegate via `HarnessBridge::dispatch_host_request`:
+
+```rust
+use billes_harness_adapter::{
+    BridgeEvent, FsReadParams, FsReadResult, FsWriteParams, FsWriteResult, HostApiHandler,
+    PermissionRequestParams, PermissionRequestResult,
+};
+
+struct MyIdeHost;
+
+impl HostApiHandler for MyIdeHost {
+    fn fs_read(&self, params: FsReadParams) -> Result<FsReadResult, String> {
+        let content = std::fs::read_to_string(&params.path).map_err(|e| e.to_string())?;
+        Ok(FsReadResult {
+            content,
+            dirty: false,
+            ..Default::default()
+        })
+    }
+
+    fn fs_write(&self, params: FsWriteParams) -> Result<FsWriteResult, String> {
+        std::fs::write(&params.path, &params.content).map_err(|e| e.to_string())?;
+        Ok(FsWriteResult {
+            ok: true,
+            ..Default::default()
+        })
+    }
+
+    fn permission_request(
+        &self,
+        params: PermissionRequestParams,
+    ) -> Result<PermissionRequestResult, String> {
+        Ok(PermissionRequestResult {
+            granted: params.action != "dangerous",
+            ..Default::default()
+        })
+    }
+}
+
+// Inside your event loop:
+// BridgeEvent::HostRequest { request_id, method, params } => {
+//     bridge.dispatch_host_request(&host, &request_id, &method, params)?;
+// }
+```
+
 ## Complete API Overview
 
-`HarnessBridge` provides typed parity with all standalone harness capabilities over the NDJSON stdio bridge:
+`HarnessBridge` provides typed parity with all standalone harness capabilities over the NDJSON stdio bridge. All typed response structs are forward-compatible (`#[serde(default)]` with `extra: HashMap<String, Value>`):
 
 | Domain | `HarnessBridge` Methods | Key Protocol Types |
 |---|---|---|
-| **Pipeline & Gates** | `start_run`, `cancel_run`, `respond_gate`, `respond_host`, `set_workspace`, `ping`, `shutdown` | `StartRunParams`, `GateResponse`, `HostMethod`, `BridgeCommand`, `BridgeEvent` |
+| **Pipeline, Gates & Host API** | `start_run`, `cancel_run`, `respond_gate`, `respond_host`, `dispatch_host_request`, `set_workspace`, `ping`, `shutdown` | `StartRunParams`, `GateResponse`, `HostMethod`, `HostApiHandler`, `FsReadParams`/`FsReadResult`, `FsWriteParams`/`FsWriteResult`, `DiagnosticsGetParams`/`DiagnosticsGetResult`, `TerminalRunParams`/`TerminalRunResult`, `PermissionRequestParams`/`PermissionRequestResult`, `ChangeProposeParams`/`ChangeProposeResult`, `DiffHunk`, `BridgeCommand`, `BridgeEvent` |
 | **General AI Chat** | `chat`, `compact_chat`, `list_chat_commands`, `search_chat_files` | `ChatMessage`, `ChatMode`, `ChatRequestParams`, `ChatResponse`, `ChatToolUsed`, `ChatUsage`, `ChatSlashCommand`, `ChatCommandsResponse` |
-| **Workspace, Orgs, Skills, Flows & Git** | `get_context`, `get_monitoring`, `list_orgs`, `get_org_limits`, `list_skills`, `get_skill_content`, `list_agent_policies`, `list_flows`, `list_git_branches`, `list_git_worktrees`, `remove_git_worktree` | `MonitoringSnapshot`, `ActiveRunSummary`, `MonitoringUsageStats` |
+| **Workspace, Orgs, Skills, Flows & Git** | `get_context`, `get_monitoring`, `list_orgs`, `get_org_limits`, `list_skills`, `get_skill_content`, `list_agent_policies`, `list_flows`, `list_git_branches`, `list_git_worktrees`, `remove_git_worktree` | `WorkspaceContext`, `SfOrgInfo`, `SfOrgLimit`, `OrgLimitsResponse`, `SkillSummary`, `SkillContentResponse`, `FlowDescriptor`, `FlowUiHints`, `GitBranchList`, `GitWorktreeInfo`, `MonitoringSnapshot`, `ActiveRunSummary`, `MonitoringUsageStats` |
 | **Specs & Factory Queue** | `list_specs`, `get_spec`, `delete_spec`, `list_factory_jobs`, `enqueue_factory_job`, `ingest_factory_inbox`, `save_factory_inbox`, `factory_job_action`, `get_factory_job_log`, `get_factory_job_detail`, `start_factory_worker`, `stop_factory_worker` | `SpecSummary`, `SpecsOverview`, `FactoryEnqueueParams`, `FactoryInboxSaveParams`, `FactoryJob`, `FactoryJobStatus`, `FactoryJobAction`, `FactoryWorkerStatus`, `FactoryOverview` |
 | **Salesforce Enterprise Safety** | `analyze_blast_radius`, `list_checkpoints`, `list_rollback_snapshots`, `execute_rollback`, `check_sandbox_conflicts` | `BlastRadiusParams`, `BlastRadiusReport`, `StepCheckpoint`, `RollbackSnapshotManifest`, `RollbackFileEntry`, `RollbackExecuteParams`, `RollbackExecuteResult`, `SandboxConflictParams`, `SandboxConflictResult` |
 | **Quarantine Overrides** | `list_quarantine`, `release_quarantine` | `QuarantineAction`, `QuarantineStatus`, `QuarantineRecord`, `ReleaseQuarantineParams`, `ReleaseQuarantineResult`, `BridgeEvent::QuarantineTriggered` |
-| **Settings, Sandbox, 1Password & Models** | `get_config`, `save_config`, `list_models`, `check_docker`, `save_allowed_hosts`, `save_write_paths`, `get_onepassword_status`, `test_onepassword_ref` | — |
+| **Settings, Sandbox, 1Password & Models** | `get_config`, `save_config`, `list_models`, `check_docker`, `save_allowed_hosts`, `save_write_paths`, `get_onepassword_status`, `test_onepassword_ref` | `ModelsListResponse`, `ProviderModelOption`, `ConfiguredProviderOption`, `DockerCheckResult`, `OnePasswordStatus` |
 | **Model Routing** | `get_routing_config`, `save_routing_config`, `simulate_routing` | `RoutingSimulateParams`, `RoutingDecision` |
 | **MCP Servers** | `list_mcp_servers`, `upsert_mcp_server`, `delete_mcp_server`, `test_mcp_server` | `McpTransport`, `McpServerConfig`, `McpServerTestParams`, `McpTestResult` |
-| **Evals, Self-Healing & Improvements** | `list_eval_scenarios`, `get_latest_eval`, `run_eval`, `replay_eval`, `run_self_healing`, `list_improvements`, `update_improvement`, `evaluate_run_improvements`, `run_improvement_eval_gate` | `EvalScenarioMeta`, `EvalRunParams`, `EvalReplayParams`, `SelfHealingParams`, `SelfHealingResult` |
-| **Self-Update** | `check_update`, `apply_update` | — |
+| **Evals, Self-Healing & Improvements** | `list_eval_scenarios`, `get_latest_eval`, `run_eval`, `replay_eval`, `run_self_healing`, `list_improvements`, `update_improvement`, `evaluate_run_improvements`, `run_improvement_eval_gate` | `EvalScenarioSummary`, `EvalScenarioMeta`, `EvalRunParams`, `EvalReplayParams`, `EvalRunResult`, `SelfHealingParams`, `SelfHealingResult`, `ImprovementProposal`, `ImprovementProposalSource` |
+| **Self-Update** | `check_update`, `apply_update` | `UpdateCheckResult`, `UpdateApplyResult` |

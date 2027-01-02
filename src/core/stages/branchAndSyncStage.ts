@@ -18,6 +18,8 @@ import {
   isProductionOrg,
   listAuthenticatedOrgs,
 } from '../../tools/sfCliTool';
+import { assessOrgConnectionAndVersion, SfOrgInfo } from '../../tools/sfOrgUtils';
+import { loadSfdxProjectInfo } from '../../utils/sfdxProject';
 import { retrieveExistingFilesFromSharedSandbox } from '../gates/sharedSandboxRetrieveGate';
 import { isSpecToPrMode } from '../autonomy';
 import { PipelineContext, STAGE_ORDER, persistSession } from './pipelineHelpers';
@@ -214,6 +216,7 @@ export async function runBranchAndSandboxSyncStage(
   const orgStrategy = ctx.harnessConfig.orgStrategy ?? 'shared-sandbox';
   let devOrg = sfEnabled ? (session.devOrg ?? adapter.devOrg) : undefined;
   let createdFreshScratchOrg = false;
+  let cachedOrgs: SfOrgInfo[] | undefined;
   if (!sfEnabled && !resumedPastBranchSync) {
     adapter.streamText(
       '\nSalesforce features disabled in settings — running in local Git repository mode (skipping org selection and retrieve).\n'
@@ -221,6 +224,7 @@ export async function runBranchAndSandboxSyncStage(
   }
   if (sfEnabled && !resumedPastBranchSync && !devOrg) {
     const allOrgs = await listAuthenticatedOrgs(adapter.workspaceRoot);
+    cachedOrgs = allOrgs;
     const nonProdOrgs = allOrgs.filter((o) => !isProductionOrg(o));
     const orgLabels = nonProdOrgs.map((o) => (o.alias ? `${o.alias} (${o.type}: ${o.username})` : o.username));
     const choices = [
@@ -354,18 +358,30 @@ export async function runBranchAndSandboxSyncStage(
 
   if (sfEnabled && devOrg) {
     adapter.reportProgress(`Checking org health & governor/storage limits for "${devOrg}"...`);
-    const orgHealth = await fetchOrgLimits(devOrg, adapter.workspaceRoot).catch(() => ({
-      ok: true,
-      warnings: [] as string[],
-      critical: [] as string[],
-      limits: [],
-    }));
-    if (orgHealth.critical.length > 0 || orgHealth.warnings.length > 0) {
+    const [orgHealth, sfdxInfo, orgs] = await Promise.all([
+      fetchOrgLimits(devOrg, adapter.workspaceRoot).catch(() => ({
+        ok: true,
+        warnings: [] as string[],
+        critical: [] as string[],
+        limits: [],
+      })),
+      loadSfdxProjectInfo(adapter.workspaceRoot).catch(() => undefined),
+      cachedOrgs && !createdFreshScratchOrg
+        ? Promise.resolve(cachedOrgs)
+        : listAuthenticatedOrgs(adapter.workspaceRoot).catch(() => [] as SfOrgInfo[]),
+    ]);
+    const matchedOrg = orgs.find((o) => o.alias === devOrg || o.username === devOrg);
+    const connAndVersion = matchedOrg
+      ? assessOrgConnectionAndVersion(matchedOrg, sfdxInfo?.sourceApiVersion)
+      : { warnings: [] as string[], critical: [] as string[] };
+    const allCritical = [...connAndVersion.critical, ...orgHealth.critical];
+    const allWarnings = [...connAndVersion.warnings, ...orgHealth.warnings];
+    if (allCritical.length > 0 || allWarnings.length > 0) {
       const lines: string[] = [`\n> [!WARNING]\n> **Org Health & Limits Pre-Check (${devOrg}):**`];
-      for (const c of orgHealth.critical) {
+      for (const c of allCritical) {
         lines.push(`> - **CRITICAL:** ${c}`);
       }
-      for (const w of orgHealth.warnings) {
+      for (const w of allWarnings) {
         lines.push(`> - **WARNING:** ${w}`);
       }
       adapter.streamText(`${lines.join('\n')}\n`);

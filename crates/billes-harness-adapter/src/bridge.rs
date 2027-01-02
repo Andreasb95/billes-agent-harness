@@ -11,15 +11,19 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use thiserror::Error;
 
+use crate::host_api::{dispatch_host_api_call, HostApiHandler};
 use crate::protocol::{
     BlastRadiusParams, BlastRadiusReport, BridgeCommand, BridgeEvent, ChatCommandsResponse,
-    ChatMessage, ChatRequestParams, ChatResponse, EvalReplayParams, EvalRunParams,
-    EvalScenarioMeta, FactoryEnqueueParams, FactoryInboxSaveParams, FactoryJob, FactoryJobAction,
-    FactoryWorkerStatus, GateResponse, McpServerConfig, McpServerTestParams, McpTestResult,
-    MonitoringSnapshot, QuarantineRecord, ReleaseQuarantineParams, ReleaseQuarantineResult,
+    ChatMessage, ChatRequestParams, ChatResponse, DockerCheckResult, EvalReplayParams,
+    EvalRunParams, EvalRunResult, EvalScenarioSummary, FactoryEnqueueParams,
+    FactoryInboxSaveParams, FactoryJob, FactoryJobAction, FactoryWorkerStatus, FlowDescriptor,
+    GateResponse, GitBranchList, GitWorktreeInfo, ImprovementProposal, McpServerConfig,
+    McpServerTestParams, McpTestResult, ModelsListResponse, MonitoringSnapshot, OnePasswordStatus,
+    OrgLimitsResponse, QuarantineRecord, ReleaseQuarantineParams, ReleaseQuarantineResult,
     RollbackExecuteParams, RollbackExecuteResult, RollbackSnapshotManifest, RoutingDecision,
     RoutingSimulateParams, SandboxConflictParams, SandboxConflictResult, SelfHealingParams,
-    SelfHealingResult, SpecSummary, StartRunParams, StepCheckpoint,
+    SelfHealingResult, SfOrgInfo, SkillContentResponse, SkillSummary, SpecSummary, StartRunParams,
+    StepCheckpoint, UpdateApplyResult, UpdateCheckResult, WorkspaceContext,
 };
 
 #[derive(Debug, Error)]
@@ -211,6 +215,19 @@ impl HarnessBridge {
             result,
             error,
         })
+    }
+
+    /// Dispatches an incoming `BridgeEvent::HostRequest` to a [`HostApiHandler`]
+    /// implementation and automatically sends the corresponding `host_response`.
+    pub fn dispatch_host_request(
+        &self,
+        handler: &dyn HostApiHandler,
+        request_id: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<(), BridgeError> {
+        let outcome = dispatch_host_api_call(handler, method, params);
+        self.respond_host(request_id, outcome)
     }
 
     pub fn set_workspace(&self, workspace_root: impl Into<String>) -> Result<(), BridgeError> {
@@ -505,24 +522,28 @@ impl HarnessBridge {
     pub fn list_eval_scenarios(
         &self,
         timeout: Duration,
-    ) -> Result<Vec<EvalScenarioMeta>, BridgeError> {
-        #[derive(serde::Deserialize)]
-        struct ScenariosEnvelope {
-            #[serde(default)]
-            scenarios: Vec<EvalScenarioMeta>,
-        }
-        let env: ScenariosEnvelope = self.api_json("GET", "/api/eval/scenarios", None, timeout)?;
-        Ok(env.scenarios)
+    ) -> Result<Vec<EvalScenarioSummary>, BridgeError> {
+        let payload: Value = self.api_json("GET", "/api/eval/scenarios", None, timeout)?;
+        deserialize_list_or_wrapped(payload, "scenarios")
     }
 
     /// Fetches the latest persisted eval report from `.harness/evals`, if any.
-    pub fn get_latest_eval(&self, timeout: Duration) -> Result<Option<Value>, BridgeError> {
+    pub fn get_latest_eval(&self, timeout: Duration) -> Result<Option<EvalRunResult>, BridgeError> {
         let payload: Value = self.api_json("GET", "/api/eval/latest", None, timeout)?;
-        Ok(payload.get("report").cloned().filter(|v| !v.is_null()))
+        match payload.get("report") {
+            Some(v) if !v.is_null() => serde_json::from_value(v.clone())
+                .map(Some)
+                .map_err(BridgeError::from),
+            _ => Ok(None),
+        }
     }
 
     /// Runs the benchmark eval suite and returns `{ report, jsonPath, markdownPath }`.
-    pub fn run_eval(&self, params: EvalRunParams, timeout: Duration) -> Result<Value, BridgeError> {
+    pub fn run_eval(
+        &self,
+        params: EvalRunParams,
+        timeout: Duration,
+    ) -> Result<EvalRunResult, BridgeError> {
         let body = serde_json::to_value(params)?;
         self.api_json("POST", "/api/eval/run", Some(body), timeout)
     }
@@ -532,7 +553,7 @@ impl HarnessBridge {
         &self,
         params: EvalReplayParams,
         timeout: Duration,
-    ) -> Result<Value, BridgeError> {
+    ) -> Result<EvalRunResult, BridgeError> {
         let body = serde_json::to_value(params)?;
         self.api_json("POST", "/api/eval/replay", Some(body), timeout)
     }
@@ -548,14 +569,12 @@ impl HarnessBridge {
     }
 
     /// Lists agent skill improvement proposals stored in `.harness/improvements`.
-    pub fn list_improvements(&self, timeout: Duration) -> Result<Vec<Value>, BridgeError> {
-        #[derive(serde::Deserialize)]
-        struct ImprovementsEnvelope {
-            #[serde(default)]
-            proposals: Vec<Value>,
-        }
-        let env: ImprovementsEnvelope = self.api_json("GET", "/api/improvements", None, timeout)?;
-        Ok(env.proposals)
+    pub fn list_improvements(
+        &self,
+        timeout: Duration,
+    ) -> Result<Vec<ImprovementProposal>, BridgeError> {
+        let payload: Value = self.api_json("GET", "/api/improvements", None, timeout)?;
+        deserialize_list_or_wrapped(payload, "proposals")
     }
 
     /// Approves, applies, or rejects a skill improvement proposal by ID.
@@ -677,18 +696,23 @@ impl HarnessBridge {
     // -------------------------------------------------------------------------
 
     /// Fetches the full workspace context payload (orgs, branches, specs, config, skills, policies).
-    pub fn get_context(&self, timeout: Duration) -> Result<Value, BridgeError> {
+    pub fn get_context(&self, timeout: Duration) -> Result<WorkspaceContext, BridgeError> {
         self.api_json("GET", "/api/context", None, timeout)
     }
 
     /// Lists authenticated Salesforce orgs (optionally forcing a live refresh).
-    pub fn list_orgs(&self, refresh: bool, timeout: Duration) -> Result<Value, BridgeError> {
+    pub fn list_orgs(
+        &self,
+        refresh: bool,
+        timeout: Duration,
+    ) -> Result<Vec<SfOrgInfo>, BridgeError> {
         let endpoint = if refresh {
             "/api/orgs?refresh=true"
         } else {
             "/api/orgs"
         };
-        self.api_json("GET", endpoint, None, timeout)
+        let payload: Value = self.api_json("GET", endpoint, None, timeout)?;
+        deserialize_list_or_wrapped(payload, "orgs")
     }
 
     /// Fetches Salesforce governor/API limits for a target org alias or username.
@@ -696,7 +720,7 @@ impl HarnessBridge {
         &self,
         target_org: &str,
         timeout: Duration,
-    ) -> Result<Value, BridgeError> {
+    ) -> Result<OrgLimitsResponse, BridgeError> {
         let endpoint = format!(
             "/api/orgs/limits?targetOrg={}",
             encode_query_component(target_org)
@@ -705,8 +729,9 @@ impl HarnessBridge {
     }
 
     /// Lists discovered workspace and bundled skills.
-    pub fn list_skills(&self, timeout: Duration) -> Result<Value, BridgeError> {
-        self.api_json("GET", "/api/skills", None, timeout)
+    pub fn list_skills(&self, timeout: Duration) -> Result<Vec<SkillSummary>, BridgeError> {
+        let payload: Value = self.api_json("GET", "/api/skills", None, timeout)?;
+        deserialize_list_or_wrapped(payload, "skills")
     }
 
     /// Reads a skill's `SKILL.md` (or a named resource file within that skill).
@@ -715,7 +740,7 @@ impl HarnessBridge {
         name: &str,
         file: Option<&str>,
         timeout: Duration,
-    ) -> Result<Value, BridgeError> {
+    ) -> Result<SkillContentResponse, BridgeError> {
         let endpoint = match file {
             Some(f) if !f.is_empty() => format!(
                 "/api/skills/content?name={}&file={}",
@@ -737,23 +762,28 @@ impl HarnessBridge {
         &self,
         include_hidden: bool,
         timeout: Duration,
-    ) -> Result<Value, BridgeError> {
+    ) -> Result<Vec<FlowDescriptor>, BridgeError> {
         let endpoint = if include_hidden {
             "/api/flows?includeHidden=true"
         } else {
             "/api/flows"
         };
-        self.api_json("GET", endpoint, None, timeout)
+        let payload: Value = self.api_json("GET", endpoint, None, timeout)?;
+        deserialize_list_or_wrapped(payload, "flows")
     }
 
     /// Lists Git branches in the active workspace.
-    pub fn list_git_branches(&self, timeout: Duration) -> Result<Value, BridgeError> {
+    pub fn list_git_branches(&self, timeout: Duration) -> Result<GitBranchList, BridgeError> {
         self.api_json("GET", "/api/git/branches", None, timeout)
     }
 
     /// Lists active Git worktrees for the workspace repository.
-    pub fn list_git_worktrees(&self, timeout: Duration) -> Result<Value, BridgeError> {
-        self.api_json("GET", "/api/git/worktrees", None, timeout)
+    pub fn list_git_worktrees(
+        &self,
+        timeout: Duration,
+    ) -> Result<Vec<GitWorktreeInfo>, BridgeError> {
+        let payload: Value = self.api_json("GET", "/api/git/worktrees", None, timeout)?;
+        deserialize_list_or_wrapped(payload, "worktrees")
     }
 
     /// Removes a Git worktree at `path`.
@@ -878,7 +908,7 @@ impl HarnessBridge {
         provider: Option<&str>,
         live: bool,
         timeout: Duration,
-    ) -> Result<Value, BridgeError> {
+    ) -> Result<ModelsListResponse, BridgeError> {
         let mut query_parts = Vec::new();
         if let Some(p) = provider {
             if !p.is_empty() {
@@ -897,7 +927,7 @@ impl HarnessBridge {
     }
 
     /// Checks whether Docker is installed and reachable for sandboxed execution.
-    pub fn check_docker(&self, timeout: Duration) -> Result<Value, BridgeError> {
+    pub fn check_docker(&self, timeout: Duration) -> Result<DockerCheckResult, BridgeError> {
         self.api_json("GET", "/api/sandbox/docker-check", None, timeout)
     }
 
@@ -930,7 +960,10 @@ impl HarnessBridge {
     }
 
     /// Checks 1Password CLI availability and sign-in status.
-    pub fn get_onepassword_status(&self, timeout: Duration) -> Result<Value, BridgeError> {
+    pub fn get_onepassword_status(
+        &self,
+        timeout: Duration,
+    ) -> Result<OnePasswordStatus, BridgeError> {
         self.api_json("GET", "/api/onepassword/status", None, timeout)
     }
 
@@ -1041,12 +1074,12 @@ impl HarnessBridge {
     // -------------------------------------------------------------------------
 
     /// Checks GitHub Releases for a newer harness version.
-    pub fn check_update(&self, timeout: Duration) -> Result<Value, BridgeError> {
+    pub fn check_update(&self, timeout: Duration) -> Result<UpdateCheckResult, BridgeError> {
         self.api_json("GET", "/api/update/check", None, timeout)
     }
 
     /// Applies an available GitHub Release self-update.
-    pub fn apply_update(&self, timeout: Duration) -> Result<Value, BridgeError> {
+    pub fn apply_update(&self, timeout: Duration) -> Result<UpdateApplyResult, BridgeError> {
         self.api_json("POST", "/api/update/apply", Some(json!({})), timeout)
     }
 
@@ -1166,6 +1199,19 @@ fn extract_request_id(event: &BridgeEvent) -> Option<&str> {
         | BridgeEvent::BridgeError { request_id, .. } => request_id.as_deref(),
         BridgeEvent::ApiResponse { request_id, .. } => Some(request_id.as_str()),
         _ => None,
+    }
+}
+
+fn deserialize_list_or_wrapped<T: DeserializeOwned>(
+    payload: Value,
+    field: &str,
+) -> Result<Vec<T>, BridgeError> {
+    if payload.is_array() {
+        serde_json::from_value(payload).map_err(BridgeError::from)
+    } else if let Some(inner) = payload.get(field).cloned() {
+        serde_json::from_value(inner).map_err(BridgeError::from)
+    } else {
+        Ok(Vec::new())
     }
 }
 
@@ -1293,5 +1339,31 @@ mod tests {
             .expect("try_wait after clean exit should succeed")
             .expect("child process should have exited");
         assert!(status.success(), "child should have exited cleanly");
+    }
+
+    #[test]
+    fn deserialize_list_or_wrapped_handles_envelopes_and_bare_arrays() {
+        let wrapped = json!({
+            "orgs": [
+                { "alias": "dev-sb", "username": "dev@example.com", "type": "sandbox" }
+            ],
+            "cached": true
+        });
+        let from_wrapped: Vec<SfOrgInfo> =
+            deserialize_list_or_wrapped(wrapped, "orgs").expect("wrapped orgs");
+        assert_eq!(from_wrapped.len(), 1);
+        assert_eq!(from_wrapped[0].alias.as_deref(), Some("dev-sb"));
+
+        let bare = json!([
+            { "alias": "scratch-1", "username": "s@example.com", "type": "scratch" }
+        ]);
+        let from_bare: Vec<SfOrgInfo> =
+            deserialize_list_or_wrapped(bare, "orgs").expect("bare orgs array");
+        assert_eq!(from_bare.len(), 1);
+        assert_eq!(from_bare[0].alias.as_deref(), Some("scratch-1"));
+
+        let empty: Vec<SfOrgInfo> =
+            deserialize_list_or_wrapped(json!({}), "orgs").expect("missing key defaults empty");
+        assert!(empty.is_empty());
     }
 }

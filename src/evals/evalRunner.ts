@@ -10,7 +10,8 @@ import { createReplayAdapter, RunRecording } from '../core/runRecorder';
 import { listSpecSessions, loadSpecSession, SpecSession } from '../core/specStore';
 import { UsageTracker, WorkflowUsageSummary } from '../core/usageTracker';
 import { createUnifiedLlmProvider } from '../providers/providerFactory';
-import { analyzeApexAst } from '../utils/apexAst';
+import { analyzeApexAst, stripApexCommentsAndStrings } from '../utils/apexAst';
+import { loadSfdxProjectInfo } from '../utils/sfdxProject';
 import { EVAL_SCENARIOS, EvalScenario, ScenarioAssertionResult } from './scenarios';
 
 export interface EvalRubricBreakdown {
@@ -19,6 +20,13 @@ export interface EvalRubricBreakdown {
   bestPracticesPoints: number; // max 25
   scenarioAssertionsPoints: number; // max 20
 }
+
+export const EVAL_RUBRIC_MAX_WEIGHTS: Readonly<EvalRubricBreakdown> = {
+  pipelineAndReviewPoints: 30,
+  metadataPreflightPoints: 25,
+  bestPracticesPoints: 25,
+  scenarioAssertionsPoints: 20,
+};
 
 export interface MinMaxMeanStats {
   min: number;
@@ -152,8 +160,171 @@ async function collectWorkspaceFiles(dir: string, root = dir, out: string[] = []
 }
 
 /**
- * Audits generated Salesforce Apex files using structural AST comment/string-stripping
- * and loop-scope lexing so comments and string literals never trigger false positives.
+ * Discovers all files across every `packageDirectories` entry configured in `sfdx-project.json`,
+ * falling back to `force-app` when no package directories are configured.
+ */
+export async function collectSfdxPackageFiles(workspaceRoot: string): Promise<string[]> {
+  const sfdxInfo = await loadSfdxProjectInfo(workspaceRoot);
+  const packageDirs = sfdxInfo.packageDirs.length > 0 ? sfdxInfo.packageDirs : ['force-app'];
+  const seen = new Set<string>();
+  const out: string[] = [];
+
+  for (const pkgDir of packageDirs) {
+    const files = await collectWorkspaceFiles(path.join(workspaceRoot, pkgDir), workspaceRoot);
+    for (const file of files) {
+      if (!seen.has(file)) {
+        seen.add(file);
+        out.push(file);
+      }
+    }
+  }
+  return out;
+}
+
+const FLOW_DML_SOQL_TAGS = new Set([
+  'recordLookups',
+  'recordUpdates',
+  'recordCreates',
+  'recordDeletes',
+]);
+
+const FLOW_ELEMENT_TAGS = [
+  'loops',
+  'recordLookups',
+  'recordUpdates',
+  'recordCreates',
+  'recordDeletes',
+  'assignments',
+  'decisions',
+  'actionCalls',
+  'subflows',
+  'screens',
+  'collectionProcessors',
+  'transforms',
+  'waits',
+  'customErrors',
+];
+
+function extractFlowTagText(xml: string, tagName: string): string | undefined {
+  const m = xml.match(new RegExp(`<${tagName}>([\\s\\S]*?)<\\/${tagName}>`));
+  return m ? m[1].trim() : undefined;
+}
+
+function extractFlowTargetReferences(xmlBlock: string): string[] {
+  const withoutFault = xmlBlock.replace(/<faultConnector>[\s\S]*?<\/faultConnector>/g, '');
+  const targets: string[] = [];
+  for (const m of withoutFault.matchAll(/<targetReference>\s*([^<\s][^<]*?)\s*<\/targetReference>/g)) {
+    const ref = m[1].trim();
+    if (ref) targets.push(ref);
+  }
+  return targets;
+}
+
+function findFlowLoopDataOperation(
+  xml: string
+): { loopName: string; elementTag: string; elementName: string } | undefined {
+  if (!/<loops[\s>]/i.test(xml)) {
+    return undefined;
+  }
+
+  // Direct nested check (synthetic or malformed Flow XML embedding data ops inside <loops>)
+  for (const loopMatch of xml.matchAll(/<loops(?:\s[^>]*)?>([\s\S]*?)<\/loops>/g)) {
+    const body = loopMatch[1];
+    const loopName = extractFlowTagText(body, 'name') ?? 'unnamed_loop';
+    for (const tag of FLOW_DML_SOQL_TAGS) {
+      const nestedMatch = body.match(new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tag}>`));
+      if (nestedMatch) {
+        return {
+          loopName,
+          elementTag: tag,
+          elementName: extractFlowTagText(nestedMatch[1], 'name') ?? tag,
+        };
+      }
+    }
+  }
+
+  // Graph-based traversal from <loops><nextValueConnector> before returning to the loop
+  interface FlowNode {
+    name: string;
+    tag: string;
+    isDataOp: boolean;
+    targets: string[];
+    nextValueTargets: string[];
+  }
+
+  const nodes = new Map<string, FlowNode>();
+  const loops: FlowNode[] = [];
+
+  for (const tag of FLOW_ELEMENT_TAGS) {
+    const blockRegex = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tag}>`, 'g');
+    for (const match of xml.matchAll(blockRegex)) {
+      const body = match[1];
+      const name = extractFlowTagText(body, 'name');
+      if (!name) continue;
+
+      const isDataOp = FLOW_DML_SOQL_TAGS.has(tag);
+      let nextValueTargets: string[] = [];
+      if (tag === 'loops') {
+        const nextValMatch = body.match(/<nextValueConnector>([\s\S]*?)<\/nextValueConnector>/);
+        if (nextValMatch) {
+          nextValueTargets = extractFlowTargetReferences(nextValMatch[1]);
+        }
+      }
+
+      const node: FlowNode = {
+        name,
+        tag,
+        isDataOp,
+        targets: extractFlowTargetReferences(body),
+        nextValueTargets,
+      };
+      nodes.set(name, node);
+      if (tag === 'loops') {
+        loops.push(node);
+      }
+    }
+  }
+
+  for (const loop of loops) {
+    const visited = new Set<string>([loop.name]);
+    const queue = [...loop.nextValueTargets];
+
+    while (queue.length > 0) {
+      const currentName = queue.shift()!;
+      if (visited.has(currentName)) continue;
+      visited.add(currentName);
+
+      const node = nodes.get(currentName);
+      if (!node) continue;
+
+      if (node.isDataOp) {
+        return {
+          loopName: loop.name,
+          elementTag: node.tag,
+          elementName: node.name,
+        };
+      }
+
+      for (const nextTarget of node.targets) {
+        if (!visited.has(nextTarget)) {
+          queue.push(nextTarget);
+        }
+      }
+    }
+  }
+
+  return undefined;
+}
+
+function extractTriggerBody(strippedTriggerSource: string): string {
+  const braceIdx = strippedTriggerSource.indexOf('{');
+  return braceIdx >= 0 ? strippedTriggerSource.slice(braceIdx + 1) : strippedTriggerSource;
+}
+
+/**
+ * Audits generated Salesforce Apex (.cls), Trigger (.trigger), and Flow (.flow-meta.xml) files
+ * using structural AST comment/string-stripping, loop-scope lexing, and Flow graph traversal
+ * so comments and string literals never trigger false positives.
  */
 export async function auditSalesforceBestPractices(
   workspaceRoot: string,
@@ -166,6 +337,8 @@ export async function auditSalesforceBestPractices(
   const apexFiles = allFiles.filter((f) => f.endsWith('.cls'));
   const prodApex = apexFiles.filter((f) => !/Test\.cls$/i.test(f) && !f.endsWith('fflib_ApexMocks.cls'));
   const testApex = apexFiles.filter((f) => /Test\.cls$/i.test(f) && !f.endsWith('ExistingServiceTest.cls'));
+  const triggerFiles = allFiles.filter((f) => f.endsWith('.trigger'));
+  const flowFiles = allFiles.filter((f) => f.endsWith('.flow-meta.xml'));
 
   for (const rel of prodApex) {
     const txt = await fs.readFile(path.join(workspaceRoot, rel), 'utf-8').catch(() => '');
@@ -183,6 +356,35 @@ export async function auditSalesforceBestPractices(
       points -= 10;
       findings.push(
         `${rel}: Potential SOQL query inside loop detected on line(s) ${ast.soqlInLoopLines.join(', ')}.`
+      );
+    }
+  }
+
+  for (const rel of triggerFiles) {
+    const txt = await fs.readFile(path.join(workspaceRoot, rel), 'utf-8').catch(() => '');
+    const stripped = stripApexCommentsAndStrings(txt);
+    const body = extractTriggerBody(stripped);
+    if (/\[\s*SELECT\b/i.test(body) || /\bDatabase\.query\s*\(/i.test(body)) {
+      points -= 8;
+      findings.push(
+        `${rel}: Trigger contains SOQL query directly inside trigger body; delegate logic to a Trigger Handler class.`
+      );
+    }
+    if (/\b(?:insert|update|delete|upsert)\b/i.test(body)) {
+      points -= 8;
+      findings.push(
+        `${rel}: Trigger contains DML statement directly inside trigger body; delegate logic to a Trigger Handler class.`
+      );
+    }
+  }
+
+  for (const rel of flowFiles) {
+    const xml = await fs.readFile(path.join(workspaceRoot, rel), 'utf-8').catch(() => '');
+    const loopViolation = findFlowLoopDataOperation(xml);
+    if (loopViolation) {
+      points -= 10;
+      findings.push(
+        `${rel}: Flow executes DML/SOQL (<${loopViolation.elementTag}> "${loopViolation.elementName}") inside loop "${loopViolation.loopName}". Move data operations outside the loop.`
       );
     }
   }
@@ -378,15 +580,15 @@ async function runSingleScenarioTrial(
 
     const pipelineAndReviewPoints = (pipelineCompleted ? 15 : 0) + (reviewerApproved ? 15 : 0);
 
-    const allForceAppFiles = await collectWorkspaceFiles(path.join(tmpWorkspace, 'force-app'), tmpWorkspace);
-    const preflight = await runLocalMetadataPreflightGate(tmpWorkspace, allForceAppFiles, {
+    const allPackageFiles = await collectSfdxPackageFiles(tmpWorkspace);
+    const preflight = await runLocalMetadataPreflightGate(tmpWorkspace, allPackageFiles, {
       requireCompanionMeta: true,
     });
     const preflightFailures = preflight.failures.map((f) => `${f.filePath}: ${f.problem}`);
     const metadataPreflightPoints =
-      pipelineError || allForceAppFiles.length === 0 ? 0 : Math.max(0, 25 - preflightFailures.length * 10);
+      pipelineError || allPackageFiles.length === 0 ? 0 : Math.max(0, 25 - preflightFailures.length * 10);
 
-    const bp = await auditSalesforceBestPractices(tmpWorkspace, allForceAppFiles, latestSpec);
+    const bp = await auditSalesforceBestPractices(tmpWorkspace, allPackageFiles, latestSpec);
     const assertions = await scenario.verifyWorkspace(tmpWorkspace);
     const passedAssertions = assertions.filter((a) => a.passed).length;
     const scenarioAssertionsPoints = pipelineError

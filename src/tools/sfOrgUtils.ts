@@ -1,3 +1,4 @@
+import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { ToolDefinition } from '../core/hostAdapter';
 import { execSf } from '../utils/processRunner';
@@ -12,6 +13,80 @@ export interface SfOrgInfo {
   isSandbox?: boolean;
   isScratch?: boolean;
   instanceUrl?: string;
+  expirationDate?: string;
+  status?: string;
+  connectedStatus?: string;
+  apiVersion?: string;
+  isExpired?: boolean;
+}
+
+const TWO_DAYS_MS = 2 * 24 * 60 * 60 * 1000;
+
+function parseExpirationTimestampMs(expirationDate?: string): number | undefined {
+  if (!expirationDate || typeof expirationDate !== 'string') return undefined;
+  const trimmed = expirationDate.trim();
+  if (!trimmed) return undefined;
+  // Date-only strings (YYYY-MM-DD) are treated as end-of-day UTC to avoid timezone false positives
+  const normalized = /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? `${trimmed}T23:59:59.999Z` : trimmed;
+  const parsed = Date.parse(normalized);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function isExpirationDatePast(expirationDate?: string, nowMs = Date.now()): boolean {
+  const expiryMs = parseExpirationTimestampMs(expirationDate);
+  return expiryMs !== undefined && expiryMs < nowMs;
+}
+
+/**
+ * Pure, testable evaluator for org connection status, scratch org expiration,
+ * and project vs. target org API version alignment.
+ */
+export function assessOrgConnectionAndVersion(
+  org: SfOrgInfo,
+  projectApiVersion?: string,
+  nowMs = Date.now()
+): { warnings: string[]; critical: string[] } {
+  const warnings: string[] = [];
+  const critical: string[] = [];
+  const orgLabel = org.alias || org.username;
+
+  const statusLower = (org.status ?? '').trim().toLowerCase();
+  const expiryMs = parseExpirationTimestampMs(org.expirationDate);
+  const expired =
+    org.isExpired === true ||
+    statusLower === 'expired' ||
+    (expiryMs !== undefined && expiryMs < nowMs);
+
+  if (expired) {
+    const dateSuffix = org.expirationDate ? ` (expirationDate: ${org.expirationDate})` : '';
+    critical.push(
+      `Scratch org "${orgLabel}" is expired${dateSuffix}. Create or select an active org before deploying or validating.`
+    );
+  } else if (expiryMs !== undefined && expiryMs - nowMs <= TWO_DAYS_MS) {
+    const remainingHours = Math.max(1, Math.round((expiryMs - nowMs) / (60 * 60 * 1000)));
+    warnings.push(
+      `Scratch org "${orgLabel}" expires soon (${org.expirationDate}, ~${remainingHours}h remaining). Retrieve any needed metadata or create a fresh scratch org.`
+    );
+  }
+
+  const connectedStatus = (org.connectedStatus ?? '').trim();
+  if (connectedStatus && connectedStatus.toLowerCase() !== 'connected') {
+    critical.push(
+      `Org "${orgLabel}" is disconnected or has an authentication error (connectedStatus: "${connectedStatus}"). Re-authenticate with \`sf org login web\`.`
+    );
+  }
+
+  if (projectApiVersion && org.apiVersion) {
+    const projVer = Number.parseFloat(projectApiVersion);
+    const orgVer = Number.parseFloat(org.apiVersion);
+    if (Number.isFinite(projVer) && Number.isFinite(orgVer) && projVer > orgVer) {
+      warnings.push(
+        `API version mismatch: project sourceApiVersion (${projectApiVersion}) is higher than org "${orgLabel}" API version (${org.apiVersion}). Metadata may fail to deploy.`
+      );
+    }
+  }
+
+  return { warnings, critical };
 }
 
 export interface SfOrgLimit {
@@ -180,26 +255,39 @@ export async function createEphemeralScratchOrg(
     alias: string;
     definitionFile?: string;
     durationDays?: number;
+    devHub?: string;
   }
 ): Promise<{ alias: string; username?: string }> {
   const defFile = sanitizeScratchDefPath(workspaceRoot, options.definitionFile ?? 'config/project-scratch-def.json');
+  const resolvedDefFile = path.resolve(workspaceRoot, defFile);
+  try {
+    await fs.access(resolvedDefFile);
+  } catch {
+    throw new Error(
+      `Scratch org definition file not found at "${defFile}". Create "${defFile}" (or configure scratchOrg.definitionFile) before creating a scratch org.`
+    );
+  }
+
+  const devHub = options.devHub?.trim();
+  if (devHub && !ORG_ALIAS_REGEX.test(devHub)) {
+    throw new Error(`Invalid Dev Hub alias or username: "${options.devHub}".`);
+  }
+
   const duration = Math.max(1, Math.min(30, options.durationDays ?? 7));
-  const res = await execSf(
-    [
-      'org',
-      'create',
-      'scratch',
-      '--definition-file',
-      defFile,
-      '--duration-days',
-      String(duration),
-      '--alias',
-      options.alias,
-      '--json',
-    ],
-    workspaceRoot,
-    240_000
-  );
+  const args = [
+    'org',
+    'create',
+    'scratch',
+    '--definition-file',
+    defFile,
+    '--duration-days',
+    String(duration),
+    '--alias',
+    options.alias,
+    ...(devHub ? ['--target-dev-hub', devHub] : []),
+    '--json',
+  ];
+  const res = await execSf(args, workspaceRoot, 240_000);
   if (res.exitCode !== 0) {
     throw new Error(`Failed to create scratch org "${options.alias}": ${(res.stderr || res.stdout).slice(0, 600)}`);
   }
@@ -238,6 +326,12 @@ export async function listAuthenticatedOrgs(workspaceRoot: string): Promise<SfOr
           isScratch?: boolean;
           orgEdition?: string;
           instanceUrl?: string;
+          expirationDate?: string;
+          status?: string;
+          connectedStatus?: string;
+          apiVersion?: string;
+          instanceApiVersion?: string;
+          isExpired?: boolean;
         }>
       >;
     };
@@ -271,6 +365,11 @@ export async function listAuthenticatedOrgs(workspaceRoot: string): Promise<SfOr
           !isScratch && !isSandbox && key !== 'devHubs' && isDeveloperEdition
             ? 'Developer Edition'
             : label;
+        const apiVersion = item.apiVersion ?? item.instanceApiVersion;
+        const isExpired =
+          item.isExpired === true ||
+          (item.status ?? '').trim().toLowerCase() === 'expired' ||
+          isExpirationDatePast(item.expirationDate);
         orgs.push({
           alias: item.alias,
           username: item.username,
@@ -279,6 +378,11 @@ export async function listAuthenticatedOrgs(workspaceRoot: string): Promise<SfOr
           isSandbox,
           isScratch,
           instanceUrl: item.instanceUrl,
+          ...(item.expirationDate ? { expirationDate: item.expirationDate } : {}),
+          ...(item.status ? { status: item.status } : {}),
+          ...(item.connectedStatus ? { connectedStatus: item.connectedStatus } : {}),
+          ...(apiVersion ? { apiVersion } : {}),
+          ...(isScratch || isExpired ? { isExpired } : {}),
         });
       }
     }
