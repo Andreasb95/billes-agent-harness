@@ -1,6 +1,6 @@
 [package]
 name = "billes-harness-adapter"
-version = "0.1.10"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Rust IDE adapter and NDJSON bridge client for Bille's Agent Harness"
