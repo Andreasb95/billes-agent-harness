@@ -114,10 +114,10 @@ export async function runCompletedSpecContinuationChat(
   const { adapter, session } = ctx;
   const sessionKey = `continue-${session.id}`;
   const contextParts: string[] = [];
-  if (session.brief) contextParts.push(`Architect Brief:\n${JSON.stringify(session.brief, null, 2)}`);
-  if (session.plan) contextParts.push(`Swarm Plan:\n${JSON.stringify(session.plan, null, 2)}`);
+  if (session.brief) contextParts.push(`Architect Brief:\n${JSON.stringify(session.brief)}`);
+  if (session.plan) contextParts.push(`Swarm Plan:\n${JSON.stringify(session.plan)}`);
   if (session.createdFiles?.length) contextParts.push(`Created/Modified Files:\n${session.createdFiles.join('\n')}`);
-  if (session.reviewVerdict) contextParts.push(`Review Verdict:\n${JSON.stringify(session.reviewVerdict, null, 2)}`);
+  if (session.reviewVerdict) contextParts.push(`Review Verdict:\n${JSON.stringify(session.reviewVerdict)}`);
 
   try {
     await runInteractiveCodingLoop(ctx, effectiveRequest, {

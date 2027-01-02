@@ -28,6 +28,7 @@ export interface DirectApiProviderOptions {
   workingDirectory?: string;
   maxInlineToolResultChars?: number;
   compactionThresholdRatio?: number;
+  maxCompactionTokens?: number;
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
   onModelSelected?: (event: ModelSelectionEvent) => void;
@@ -57,6 +58,126 @@ export const MAX_PROMPT_TOKENS_BY_PROVIDER: Record<DirectApiProviderKind, number
 };
 
 export const DEFAULT_HISTORY_COMPACTION_RATIO = 0.65;
+export const MAX_DISCRETE_COMPACTION_TOKENS = 80_000;
+
+export interface CompactionToolLedgerEntry {
+  toolName: string;
+  keyArg?: string;
+  ok: boolean;
+}
+
+const COMPACTION_LEDGER_ARG_KEYS = [
+  'path',
+  'filePath',
+  'file',
+  'targetPath',
+  'command',
+  'action',
+  'subcommand',
+  'query',
+  'soql',
+  'pattern',
+  'dir',
+  'directory',
+  'testName',
+  'name',
+  'id',
+] as const;
+
+const PATH_LIKE_ARG_KEYS = new Set(['path', 'filePath', 'file', 'targetPath']);
+
+/**
+ * Extracts a short, deterministic key argument label for the compaction tool ledger
+ * (e.g., `AccountService.cls` for file paths, `validate` for `sf_cli` commands).
+ */
+export function extractToolKeyArg(toolName: string, args: unknown): string | undefined {
+  if (!args || typeof args !== 'object') {
+    return undefined;
+  }
+  const obj = args as Record<string, unknown>;
+  for (const key of COMPACTION_LEDGER_ARG_KEYS) {
+    const val = obj[key];
+    if (typeof val === 'string') {
+      const cleaned = val.replace(/\s+/g, ' ').trim();
+      if (!cleaned) continue;
+      let display = cleaned;
+      if (PATH_LIKE_ARG_KEYS.has(key)) {
+        const segments = cleaned.split(/[\\/]/).filter(Boolean);
+        if (segments.length > 0) {
+          display = segments[segments.length - 1];
+        }
+      }
+      return display.length > 60 ? `${display.slice(0, 57)}...` : display;
+    }
+  }
+  if (Array.isArray(obj.args)) {
+    const parts = obj.args
+      .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      .slice(0, 3);
+    if (parts.length > 0) {
+      const joined = parts.join(' ').replace(/\s+/g, ' ').trim();
+      return joined.length > 60 ? `${joined.slice(0, 57)}...` : joined;
+    }
+  }
+  if (toolName === 'sf_cli' && typeof obj.cmd === 'string' && obj.cmd.trim().length > 0) {
+    const cleaned = obj.cmd.replace(/\s+/g, ' ').trim();
+    return cleaned.length > 60 ? `${cleaned.slice(0, 57)}...` : cleaned;
+  }
+  return undefined;
+}
+
+/**
+ * Formats a compact, 0-cost deterministic ledger of dropped tool actions for discrete
+ * context checkpoint resets so the model knows what it already read, edited, and validated.
+ */
+export function buildCompactionToolLedger(
+  entries: Array<{ toolName: string; keyArg?: string; ok: boolean }>,
+  maxEntries = 30
+): string {
+  if (!entries || entries.length === 0) {
+    return '';
+  }
+
+  const effectiveMax = Math.max(1, Math.floor(maxEntries));
+  // Deduplicate repeated identical (toolName, keyArg, ok) actions, preserving latest chronological position
+  const dedupedReversed: CompactionToolLedgerEntry[] = [];
+  const seen = new Set<string>();
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const raw = entries[i];
+    const toolName = (raw.toolName ?? '').trim();
+    if (!toolName) continue;
+    const keyArg = raw.keyArg ? raw.keyArg.replace(/\s+/g, ' ').trim() : undefined;
+    const normalizedArg = keyArg && keyArg.length > 60 ? `${keyArg.slice(0, 57)}...` : keyArg;
+    const sig = `${toolName}\0${normalizedArg ?? ''}\0${raw.ok ? '1' : '0'}`;
+    if (seen.has(sig)) continue;
+    seen.add(sig);
+    dedupedReversed.push({
+      toolName,
+      ...(normalizedArg ? { keyArg: normalizedArg } : {}),
+      ok: Boolean(raw.ok),
+    });
+  }
+
+  const deduped = dedupedReversed.reverse();
+  if (deduped.length === 0) {
+    return '';
+  }
+
+  const omitted = Math.max(0, deduped.length - effectiveMax);
+  const visible = omitted > 0 ? deduped.slice(-effectiveMax) : deduped;
+
+  const lines: string[] = [
+    'Compacted tool ledger (already completed — do not re-read unchanged files):',
+  ];
+  if (omitted > 0) {
+    lines.push(`... (+${omitted} earlier action(s) omitted)`);
+  }
+  for (const item of visible) {
+    const call = item.keyArg ? `${item.toolName}(${item.keyArg})` : item.toolName;
+    lines.push(`- ${call} -> ${item.ok ? 'ok' : 'err'}`);
+  }
+  return lines.join('\n');
+}
 
 const RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 504, 529]);
 
@@ -74,17 +195,28 @@ export function compactToolResultText(text: string, maxChars = 600): string {
 /**
  * Computes the discrete token threshold (default 65% of maxPromptTokens) above which
  * a single checkpoint-reset compaction is triggered instead of per-turn history mutation.
+ * When `maxCompactionTokens` is supplied (e.g. `MAX_DISCRETE_COMPACTION_TOKENS = 80_000`),
+ * caps the threshold so 1M-window models still compact at a practical ceiling.
  */
 export function resolveDiscreteCompactionThreshold(
   provider: DirectApiProviderKind,
   model: string,
-  ratio = DEFAULT_HISTORY_COMPACTION_RATIO
+  ratio = DEFAULT_HISTORY_COMPACTION_RATIO,
+  maxCompactionTokens?: number
 ): number {
   const modelWindow = getModelContextWindow(model);
   const providerCap = MAX_PROMPT_TOKENS_BY_PROVIDER[provider];
   const effectiveMax = Math.max(16_000, Math.min(modelWindow || providerCap, providerCap));
   const clampedRatio = Math.min(0.95, Math.max(0.3, ratio));
-  return Math.floor(effectiveMax * clampedRatio);
+  const computed = Math.floor(effectiveMax * clampedRatio);
+  if (
+    typeof maxCompactionTokens === 'number' &&
+    Number.isFinite(maxCompactionTokens) &&
+    maxCompactionTokens > 0
+  ) {
+    return Math.min(computed, Math.floor(maxCompactionTokens));
+  }
+  return computed;
 }
 
 /**

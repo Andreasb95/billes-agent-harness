@@ -532,17 +532,18 @@ async function readMcpResource(
     return {
       uri,
       mimeType: 'application/json',
-      text: JSON.stringify(session.brief, null, 2),
+      text: JSON.stringify(session.brief),
     };
   }
 
   const specMatch = uri.match(/^billes:\/\/specs\/([a-zA-Z0-9_-]+)$/);
   if (specMatch) {
     const session = await loadSpecSession(defaultWorkspace, specMatch[1]);
+    const { transcript: _transcript, routingDecisions: _routingDecisions, ...leanSession } = session;
     return {
       uri,
       mimeType: 'application/json',
-      text: JSON.stringify(session, null, 2),
+      text: JSON.stringify(leanSession),
     };
   }
 
@@ -566,7 +567,7 @@ async function readMcpResource(
     return {
       uri,
       mimeType: 'application/json',
-      text: JSON.stringify(latestEval, null, 2),
+      text: JSON.stringify(latestEval),
     };
   }
 
@@ -642,7 +643,7 @@ export async function handleMcpRequest(
         jsonrpc: '2.0',
         id: req.id,
         result: {
-          content: [{ type: 'text', text: JSON.stringify(out, null, 2) }],
+          content: [{ type: 'text', text: JSON.stringify(out) }],
           structuredContent: out && typeof out === 'object' && !Array.isArray(out) ? out : { result: out },
         },
       };

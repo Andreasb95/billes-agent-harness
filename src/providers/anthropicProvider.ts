@@ -1,9 +1,13 @@
 import { estimateTokens } from '../core/contextWindow';
 import {
+  CompactionToolLedgerEntry,
   DEFAULT_HISTORY_COMPACTION_RATIO,
   LoopParams,
+  MAX_DISCRETE_COMPACTION_TOKENS,
   SseEvent,
+  buildCompactionToolLedger,
   executeAndPrepareToolResult,
+  extractToolKeyArg,
   fetchJsonWithRetry,
   fetchSseOrJsonWithRetry,
   reportTurnTelemetry,
@@ -275,12 +279,17 @@ export async function runAnthropicLoop(p: LoopParams): Promise<string> {
     .join('\n\n')
     .trim();
 
+  const hasSlowSfTool = p.tools.some((t) => t.name === 'sf_cli' || t.name === 'sf_deploy');
+  const staticCacheControl: { type: 'ephemeral'; ttl?: '1h' } = hasSlowSfTool
+    ? { type: 'ephemeral', ttl: '1h' }
+    : { type: 'ephemeral' };
+
   const systemBlocks = systemText
     ? [
         {
           type: 'text',
           text: systemText,
-          ...(p.enableCaching ? { cache_control: { type: 'ephemeral' } } : {}),
+          ...(p.enableCaching ? { cache_control: staticCacheControl } : {}),
         },
       ]
     : undefined;
@@ -305,7 +314,7 @@ export async function runAnthropicLoop(p: LoopParams): Promise<string> {
 
   const anthropicTools = rawToolDefs.map((t, idx) => ({
     ...t,
-    ...(p.enableCaching && idx === rawToolDefs.length - 1 ? { cache_control: { type: 'ephemeral' } } : {}),
+    ...(p.enableCaching && idx === rawToolDefs.length - 1 ? { cache_control: staticCacheControl } : {}),
   }));
   const toolsJsonLen = JSON.stringify(anthropicTools).length;
 
@@ -321,11 +330,14 @@ export async function runAnthropicLoop(p: LoopParams): Promise<string> {
   const compactionThreshold = resolveDiscreteCompactionThreshold(
     'anthropic',
     p.model,
-    p.options.compactionThresholdRatio ?? DEFAULT_HISTORY_COMPACTION_RATIO
+    p.options.compactionThresholdRatio ?? DEFAULT_HISTORY_COMPACTION_RATIO,
+    p.options.maxCompactionTokens ?? MAX_DISCRETE_COMPACTION_TOKENS
   );
 
   let toolResultsTokens = 0;
   const toolResultsByTool: Record<string, number> = {};
+  const turnEntriesHistory: CompactionToolLedgerEntry[][] = [];
+  const compactedLedgerEntries: CompactionToolLedgerEntry[] = [];
 
   const shouldStream = Boolean(p.meta?.onTextDelta || p.meta?.onReasoningDelta);
 
@@ -430,6 +442,7 @@ export async function runAnthropicLoop(p: LoopParams): Promise<string> {
     convo.push({ role: 'assistant', content: blocks });
 
     let structuredPayloadFromBatch: string | undefined;
+    const currentTurnEntries: CompactionToolLedgerEntry[] = [];
     const toolResults = await executeToolBatch(toolUses, {
       getToolName: (call) => call.name ?? '',
       maxParallelToolCalls: p.options.maxParallelToolCalls,
@@ -449,6 +462,11 @@ export async function runAnthropicLoop(p: LoopParams): Promise<string> {
         toolResultsTokens += executed.tokens;
         if (toolName) {
           toolResultsByTool[toolName] = (toolResultsByTool[toolName] ?? 0) + executed.tokens;
+          currentTurnEntries.push({
+            toolName,
+            keyArg: extractToolKeyArg(toolName, call.input),
+            ok: !executed.isError,
+          });
         }
         return {
           type: 'tool_result',
@@ -463,7 +481,9 @@ export async function runAnthropicLoop(p: LoopParams): Promise<string> {
       return structuredPayloadFromBatch;
     }
 
-    // Append-only between turns; ONLY reset once if cumulative estimated prompt tokens exceed 65% of maxPromptTokens
+    turnEntriesHistory.push(currentTurnEntries);
+
+    // Append-only between turns; ONLY reset once if cumulative estimated prompt tokens exceed threshold
     convo.push({ role: 'user', content: toolResults });
 
     const estimatedPromptTokens = estimateAnthropicConvoTokens(systemText, toolsJsonLen, convo);
@@ -471,6 +491,14 @@ export async function runAnthropicLoop(p: LoopParams): Promise<string> {
       const removedCount = convo.length - 3;
       const headUser = convo[0];
       const tailTurns = convo.slice(-2);
+      if (turnEntriesHistory.length > 1) {
+        compactedLedgerEntries.push(...turnEntriesHistory.slice(0, -1).flat());
+        turnEntriesHistory.splice(0, turnEntriesHistory.length - 1);
+      }
+      const ledger = buildCompactionToolLedger(compactedLedgerEntries);
+      const checkpointText = ledger
+        ? `[Discrete context checkpoint reset: compacted ${removedCount} intermediate turn(s) to reclaim context window.]\n${ledger}`
+        : `[Discrete context checkpoint reset: compacted ${removedCount} intermediate turn(s) to reclaim context window.]`;
       convo.length = 0;
       convo.push(
         headUser,
@@ -479,7 +507,7 @@ export async function runAnthropicLoop(p: LoopParams): Promise<string> {
           content: [
             {
               type: 'text',
-              text: `[Discrete 65% context checkpoint reset: compacted ${removedCount} intermediate turn(s) to reclaim context window.]`,
+              text: checkpointText,
             },
           ],
         },

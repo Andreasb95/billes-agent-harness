@@ -16,6 +16,8 @@ import { ChatMessage, CompletionMeta, ToolDefinition } from '../core/hostAdapter
 import { DEFAULT_MAX_INLINE_TOOL_RESULT_CHARS, maybeOffloadToolResult } from '../core/scratchpad';
 import { PipelineAbortedError } from '../core/telemetry';
 
+export const COPILOT_TOOL_SEARCH_DEFER_THRESHOLD = 7;
+
 export interface ModelSelectionEvent {
   tier: 'fast' | 'standard' | 'reasoning';
   model: string;
@@ -549,7 +551,9 @@ export function createCopilotCliProvider(options?: CopilotCliProviderOptions): C
         enableConfigDiscovery: false,
         enableOnDemandInstructionDiscovery: false,
         instructionDirectories: [],
-        ...(params.tools.length > 10 ? { toolSearch: { enabled: true, deferThreshold: 10 } } : {}),
+        ...(params.tools.length > COPILOT_TOOL_SEARCH_DEFER_THRESHOLD
+          ? { toolSearch: { enabled: true, deferThreshold: COPILOT_TOOL_SEARCH_DEFER_THRESHOLD } }
+          : {}),
         availableTools: params.tools.map((t) => t.name),
         infiniteSessions: { enabled: false },
         onPermissionRequest: approveAll,

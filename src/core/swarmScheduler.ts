@@ -22,6 +22,7 @@ import { createWorkspaceCommandTool } from '../tools/workspaceCommandTool';
 import type { WorkspaceCommandsConfig } from '../config/schemas/qualityConfig';
 import { toCompactPromptSchemaJson } from '../utils/processRunner';
 import { loadSfdxProjectInfo } from '../utils/sfdxProject';
+import { getRoleScopedFingerprint } from './codebaseFingerprint';
 import { runLocalMetadataPreflightGate } from './gates/localMetadataPreflightGate';
 import { runSalesforceValidationGate } from './gates/salesforceValidationGate';
 import { IdeHostAdapter, ToolDefinition } from './hostAdapter';
@@ -758,6 +759,78 @@ async function runSpeculativeBestOfNDeveloperPackage(params: {
   }
 }
 
+export interface DeveloperPromptParams {
+  pkg: WorkPackage;
+  orgContext: string;
+  skillIndexSection: string;
+  upstreamSection: string;
+  feedbackSection: string;
+  existingFilesToRetrieve: string[];
+  isRetry: boolean;
+}
+
+/**
+ * Builds the Developer WorkPackage user prompt with static-first ordering so initial
+ * and retry invocations share an identical KV-cache prefix (retry/feedback always at tail).
+ */
+export function buildDeveloperPackageUserPrompt(params: DeveloperPromptParams): string {
+  const { pkg, orgContext, skillIndexSection, upstreamSection, feedbackSection, existingFilesToRetrieve, isRetry } = params;
+  return [
+    orgContext,
+    skillIndexSection,
+    `WORK PACKAGE (${pkg.id} / ${pkg.specialty}): ${pkg.title}`,
+    `INSTRUCTIONS:\n${pkg.instructions}`,
+    `ALLOWED FILES:\n${pkg.allowedFiles.map((f) => `- ${f}`).join('\n')}`,
+    existingFilesToRetrieve.length > 0
+      ? `PRE-EXISTING FILES FLAGGED FOR SHARED SANDBOX RETRIEVAL:\n${existingFilesToRetrieve.join(', ')}`
+      : '',
+    upstreamSection,
+    isRetry
+      ? `RETRY / FIX FOR WORK PACKAGE (${pkg.id} / ${pkg.specialty}): ${pkg.title}\nRead the existing files on disk, preserve all existing requirements above, and apply the targeted fix for the reported issues below.`
+      : '',
+    feedbackSection,
+    `When finished (or if blocked), respond EXCLUSIVELY with valid JSON matching DeveloperHandover (packageId="${pkg.id}").`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+export interface TesterPromptParams {
+  testPkg: TestPackage;
+  orgContext: string;
+  skillIndexSection: string;
+  handoverSections: string[];
+  modifiedWorkspaceSection: string;
+  feedbackSection: string;
+  isRetry: boolean;
+}
+
+/**
+ * Builds the Tester TestPackage user prompt with static-first ordering so initial
+ * and retry invocations share an identical KV-cache prefix (retry/feedback always at tail).
+ */
+export function buildTesterPackageUserPrompt(params: TesterPromptParams): string {
+  const { testPkg, orgContext, skillIndexSection, handoverSections, modifiedWorkspaceSection, feedbackSection, isRetry } = params;
+  return [
+    orgContext,
+    skillIndexSection,
+    `TEST PACKAGE (${testPkg.id}): ${testPkg.title}`,
+    `TEST CLASSES: ${testPkg.testClassNames.join(', ')}`,
+    `INSTRUCTIONS:\n${testPkg.instructions}`,
+    `ALLOWED FILES:\n${testPkg.allowedFiles.map((f) => `- ${f}`).join('\n')}`,
+    '=== TECHNICAL IMPLEMENTATION HANDOVER (FROM DEVELOPER — ORIENTATION ONLY, NOT REQUIREMENTS) ===',
+    handoverSections.join('\n\n'),
+    modifiedWorkspaceSection,
+    isRetry
+      ? `RETRY / FIX FOR TEST PACKAGE (${testPkg.id}): ${testPkg.title}\nRead existing test/production files, preserve full AC coverage above, and fix the reported issues below.`
+      : '',
+    feedbackSection,
+    `Respond EXCLUSIVELY with valid JSON matching TesterReport (with packageId="${testPkg.id}").`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+}
+
 async function runSingleDeveloperPackage(params: {
   pkg: WorkPackage;
   brief: ArchitectBrief;
@@ -892,40 +965,15 @@ async function runSingleDeveloperPackage(params: {
 
   const skillIndexSection = await indexRoleSkills(adapter.workspaceRoot, suggestedSkills, { role: 'developer' });
   const isRetry = feedbackList.length > 0 || cycle > 1;
-  const writeStepInstruction = options.fastApplyEnabled
-    ? 'Turn 2: batch ALL edit_project_file (preferred for existing files), fast_apply_file (only for broader edits using "// ... existing code ..."), or write_project_file (new/small files only) calls in parallel in ONE turn.'
-    : 'Turn 2: batch ALL edit_project_file (preferred for existing files) or write_project_file (new/small files) calls in parallel in ONE turn.';
-
-  const userPrompt = (
-    isRetry
-      ? [
-          `RETRY / FIX FOR WORK PACKAGE (${pkg.id} / ${pkg.specialty}): ${pkg.title}`,
-          orgContext,
-          feedbackSection,
-          upstreamSection,
-          `ORIGINAL PACKAGE INSTRUCTIONS (preserve all existing requirements while fixing the reported issues):\n${pkg.instructions}`,
-          `ALLOWED FILES:\n${pkg.allowedFiles.map((f) => `- ${f}`).join('\n')}`,
-          `TURN EFFICIENCY (TARGET 2-3 TURNS TOTAL): Turn 1: batch ALL read_project_file, search_project_files, and (only if needed) load_skill calls in parallel in ONE turn. ${writeStepInstruction} Turn 3: return your DeveloperHandover JSON immediately (skip redundant re-reads after writing).`,
-          skillIndexSection,
-          `Read the existing files on disk, apply the targeted fix, and respond EXCLUSIVELY with valid JSON matching DeveloperHandover (packageId="${pkg.id}").`,
-        ]
-      : [
-          orgContext,
-          upstreamSection,
-          feedbackSection,
-          skillIndexSection,
-          `WORK PACKAGE (${pkg.id} / ${pkg.specialty}): ${pkg.title}`,
-          `INSTRUCTIONS:\n${pkg.instructions}`,
-          `ALLOWED FILES:\n${pkg.allowedFiles.map((f) => `- ${f}`).join('\n')}`,
-          `TURN EFFICIENCY (TARGET 2-3 TURNS TOTAL): Turn 1: batch ALL read_project_file, search_project_files, and (only if needed) load_skill calls in parallel in ONE turn. ${writeStepInstruction} Turn 3: return your DeveloperHandover JSON immediately (skip redundant re-reads after writing).`,
-          plan.existingFilesToRetrieve.length > 0
-            ? `PRE-EXISTING FILES FLAGGED FOR SHARED SANDBOX RETRIEVAL:\n${plan.existingFilesToRetrieve.join(', ')}`
-            : '',
-          `When finished (or if blocked), respond EXCLUSIVELY with valid JSON matching DeveloperHandover (packageId="${pkg.id}").`,
-        ]
-  )
-    .filter(Boolean)
-    .join('\n\n');
+  const userPrompt = buildDeveloperPackageUserPrompt({
+    pkg,
+    orgContext,
+    skillIndexSection,
+    upstreamSection,
+    feedbackSection,
+    existingFilesToRetrieve: plan.existingFilesToRetrieve,
+    isRetry,
+  });
 
   const effectiveTier = resolveEffectiveTier('developer', {
     complexity: plan.complexity,
@@ -1045,10 +1093,16 @@ export async function runDeveloperSwarm(
   };
   const running = new Set<Promise<SwarmTaskOutcome>>();
   const sfdxInfo = await loadSfdxProjectInfo(adapter.workspaceRoot);
+  const sfEnabled = options.features?.salesforce ?? true;
+  const shouldInlineSharedSandbox =
+    Boolean(options.devOrg) && (options.orgStrategy ?? 'shared-sandbox') === 'shared-sandbox' && sfEnabled;
+  const devInlineRefs = shouldInlineSharedSandbox
+    ? ROLE_POLICIES.developer.inlineReferences
+    : (ROLE_POLICIES.developer.inlineReferences ?? []).filter((r) => r !== 'shared-sandbox');
   const roleReferences = await loadRoleReferences(
     adapter.workspaceRoot,
     ROLE_POLICIES.developer.references,
-    ROLE_POLICIES.developer.inlineReferences
+    devInlineRefs
   );
   const designSection = formatDesignDecisionsSection(
     brief.designDecisions,
@@ -1059,11 +1113,27 @@ export async function runDeveloperSwarm(
   const scopeInstruction = options.salesforceScope
     ? buildSalesforceScopePromptInstruction(options.salesforceScope)
     : '';
+  const devScopeHints = [
+    brief.featureTitle,
+    ...brief.affectedDomains,
+    ...activePackages.flatMap((p) => [p.specialty, ...p.allowedFiles]),
+  ];
+  const roleFingerprint = getRoleScopedFingerprint(
+    adapter.workspaceRoot,
+    'developer',
+    options.projectFingerprint,
+    devScopeHints
+  );
+  const writeStepInstruction = options.fastApplyEnabled
+    ? 'Turn 2: batch ALL edit_project_file (preferred for existing files), fast_apply_file (only for broader edits using "// ... existing code ..."), or write_project_file (new/small files only) calls in parallel in ONE turn.'
+    : 'Turn 2: batch ALL edit_project_file (preferred for existing files) or write_project_file (new/small files) calls in parallel in ONE turn.';
+  const devTurnEfficiency = `TURN EFFICIENCY (TARGET 2-3 TURNS TOTAL): Turn 1: batch ALL read_project_file, search_project_files, and (only if needed) load_skill calls in parallel in ONE turn. ${writeStepInstruction} Turn 3: return your DeveloperHandover JSON immediately (skip redundant re-reads after writing).`;
   const sharedDeveloperSystemPrompt = [
     developerRoleMd,
     roleReferences,
-    options.projectFingerprint,
+    roleFingerprint,
     scopeInstruction,
+    devTurnEfficiency,
     `FEATURE: ${brief.featureTitle}`,
     `ACCEPTANCE CRITERIA:\n${brief.acceptanceCriteria.map((c) => `- ${c}`).join('\n')}`,
     `ARCHITECTURE SUMMARY: ${plan.architectureSummary}`,
@@ -1330,6 +1400,7 @@ async function runSingleTesterPackage(params: {
     salesforceScope: options.salesforceScope,
   });
 
+  const handoverListedFiles = new Set<string>();
   const handoverSections = testPkg.targetDeveloperPackages.map((devId) => {
     const devPkg = plan.developerPackages.find((p) => p.id === devId);
     const summary = options.developerSummaries.get(devId) ?? '(No summary provided)';
@@ -1339,14 +1410,18 @@ async function runSingleTesterPackage(params: {
         ...(options.developerWorkedFilesByPackage?.get(devId) ?? []),
       ])
     );
+    for (const f of devPkgFiles) {
+      handoverListedFiles.add(f);
+    }
     const files = devPkgFiles.length > 0 ? devPkgFiles.join(', ') : 'unknown';
-    const devSpecInstructions = devPkg?.instructions ? `\nPackage Spec Instructions: ${devPkg.instructions}` : '';
-    return `### Developer Package: ${devId}\nFiles: ${files}${devSpecInstructions}\nHandover:\n${summary}`;
+    return `### Developer Package: ${devId}\nFiles: ${files}\nHandover:\n${summary}`;
   });
-  const uniqueDevSpecFiles = Array.from(new Set(allDevSpecFiles));
+  const additionalDevSpecFiles = Array.from(new Set(allDevSpecFiles)).filter(
+    (f) => !handoverListedFiles.has(f)
+  );
   const modifiedWorkspaceSection =
-    uniqueDevSpecFiles.length > 0
-      ? `MODIFIED / CREATED DEVELOPER FILES (automatically bundled with your test validation):\n${uniqueDevSpecFiles.map((f) => `- ${f}`).join('\n')}`
+    additionalDevSpecFiles.length > 0
+      ? `ADDITIONAL MODIFIED / CREATED DEVELOPER FILES (automatically bundled with your test validation):\n${additionalDevSpecFiles.map((f) => `- ${f}`).join('\n')}`
       : '';
 
   const feedbackList = options.feedbackByPackage?.get(testPkg.id) ?? [];
@@ -1363,43 +1438,33 @@ async function runSingleTesterPackage(params: {
     ? `Connected Sandbox Org: ${options.devOrg} (Always inspect local workspace files first. Local Apex/metadata files not yet on the org are valid test targets — write complete unit tests against them and ALWAYS use sf_cli validate_with_tests — NOT run_apex_tests — so all local Developer-modified classes/fields/metadata are validated together with your tests. If an allowed test file in ALLOWED FILES does not exist locally yet, it is a NEW test class to CREATE directly with write_project_file + companion -meta.xml — do NOT fail or abort because retrieving it from the org returns "not found").`
     : 'Offline Workspace Mode (no org connected; set cliValidationExecuted=false, write complete Apex tests, and set passed=true if all tests are written with no code defects — do NOT set passed=false solely because org compilation/execution is unavailable offline).';
 
-  const testerSkills = Array.from(new Set([...policy.requiredSkills, ...policy.allowedOptionalSkills]));
+  const sfEnabled = options.features?.salesforce ?? true;
+  const agentforceEnabled = sfEnabled && (options.features?.agentforce ?? true);
+  const SF_SKILLS = new Set([
+    'agentforce-dx',
+    'automation-flow-generate',
+    'dx-code-analyzer-run',
+    'experience-lwc-generate',
+    'flows',
+    'triggers',
+  ]);
+  const testerSkills = Array.from(new Set([...policy.requiredSkills, ...policy.allowedOptionalSkills])).filter((s) => {
+    if (!sfEnabled && (SF_SKILLS.has(s) || s.startsWith('platform-'))) return false;
+    if (!agentforceEnabled && s === 'agentforce-dx') return false;
+    return true;
+  });
   const skillIndexSection = await indexRoleSkills(adapter.workspaceRoot, testerSkills, { role: 'tester' });
 
   const isRetry = feedbackList.length > 0 || cycle > 1;
-  const userPrompt = (
-    isRetry
-      ? [
-          `RETRY / FIX FOR TEST PACKAGE (${testPkg.id}): ${testPkg.title}`,
-          orgContext,
-          feedbackSection,
-          '=== TECHNICAL IMPLEMENTATION HANDOVER (FROM DEVELOPER — ORIENTATION ONLY, NOT REQUIREMENTS) ===',
-          handoverSections.join('\n\n'),
-          modifiedWorkspaceSection,
-          `TEST CLASSES: ${testPkg.testClassNames.join(', ')}`,
-          `ORIGINAL TEST PACKAGE INSTRUCTIONS (preserve full AC coverage while fixing the issues):\n${testPkg.instructions}`,
-          `ALLOWED FILES:\n${testPkg.allowedFiles.map((f) => `- ${f}`).join('\n')}`,
-          `TURN EFFICIENCY (TARGET 2-3 TURNS TOTAL): Turn 1: batch ALL read_project_file, search_project_files, and (only if needed) load_skill calls in parallel in ONE turn. Turn 2: batch ALL write_project_file / edit_project_file calls for your test files in parallel in ONE turn. Turn 3: run verification if connected to an org, then return your TesterReport JSON immediately.`,
-          skillIndexSection,
-          `Read existing test/production files, fix the issues, and respond EXCLUSIVELY with valid JSON matching TesterReport (packageId="${testPkg.id}").`,
-        ]
-      : [
-          orgContext,
-          '=== TECHNICAL IMPLEMENTATION HANDOVER (FROM DEVELOPER — ORIENTATION ONLY, NOT REQUIREMENTS) ===',
-          handoverSections.join('\n\n'),
-          modifiedWorkspaceSection,
-          feedbackSection,
-          skillIndexSection,
-          `TEST PACKAGE (${testPkg.id}): ${testPkg.title}`,
-          `TEST CLASSES: ${testPkg.testClassNames.join(', ')}`,
-          `INSTRUCTIONS:\n${testPkg.instructions}`,
-          `ALLOWED FILES:\n${testPkg.allowedFiles.map((f) => `- ${f}`).join('\n')}`,
-          `TURN EFFICIENCY (TARGET 2-3 TURNS TOTAL): Turn 1: batch ALL read_project_file, search_project_files, and (only if needed) load_skill calls in parallel in ONE turn. Turn 2: batch ALL write_project_file / edit_project_file calls for your test files in parallel in ONE turn. Turn 3: run verification if connected to an org, then return your TesterReport JSON immediately.`,
-          `Respond EXCLUSIVELY with valid JSON matching TesterReport (with packageId="${testPkg.id}").`,
-        ]
-  )
-    .filter(Boolean)
-    .join('\n\n');
+  const userPrompt = buildTesterPackageUserPrompt({
+    testPkg,
+    orgContext,
+    skillIndexSection,
+    handoverSections,
+    modifiedWorkspaceSection,
+    feedbackSection,
+    isRetry,
+  });
 
   const effectiveTier = resolveEffectiveTier('tester', {
     complexity: plan.complexity,
@@ -1516,11 +1581,22 @@ export async function runTesterSwarm(
   const scopeInstruction = options.salesforceScope
     ? buildSalesforceScopePromptInstruction(options.salesforceScope)
     : '';
+  const roleFingerprint = getRoleScopedFingerprint(
+    adapter.workspaceRoot,
+    'tester',
+    options.projectFingerprint
+  );
+  const testerTurnEfficiency =
+    'TURN EFFICIENCY (TARGET 2-3 TURNS TOTAL): Turn 1: batch ALL read_project_file, search_project_files, and (only if needed) load_skill calls in parallel in ONE turn. Turn 2: batch ALL write_project_file / edit_project_file calls for your test files in parallel in ONE turn. Turn 3: run verification if connected to an org, then return your TesterReport JSON immediately.';
+  const attachedSummary = options.attachedSection
+    ? 'ATTACHED REFERENCE FILES: Stakeholder reference attachments were incorporated into the ArchitectBrief specification above.'
+    : '';
   const sharedTesterSystemPrompt = [
     testerRoleMd,
     roleReferences,
-    options.projectFingerprint,
+    roleFingerprint,
     scopeInstruction,
+    testerTurnEfficiency,
     '=== AUTHORITATIVE SPECIFICATION (FROM BUSINESS DEVELOPER — SOLE SOURCE OF TRUTH) ===',
     `FEATURE: ${brief.featureTitle}`,
     `BUSINESS SUMMARY: ${brief.businessSummary}`,
@@ -1534,7 +1610,7 @@ export async function runTesterSwarm(
     brief.assumptions.length > 0
       ? `ASSUMPTIONS:\n${brief.assumptions.map((a) => `- ${a}`).join('\n')}`
       : '',
-    options.attachedSection ?? '',
+    attachedSummary,
     `ARCHITECTURE SUMMARY: ${plan.architectureSummary}`,
     `DETECTED CODEBASE MOCKING PATTERN (MUST FOLLOW): ${plan.detectedMockingPattern}`,
     designSection,

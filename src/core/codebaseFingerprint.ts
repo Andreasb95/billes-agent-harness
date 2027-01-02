@@ -53,6 +53,256 @@ function formatCappedList(items: string[], maxItems: number): string {
   return items.length > maxItems ? `${shown}, ... (+${items.length - maxItems} more)` : shown;
 }
 
+function capConventionsText(text: string | undefined, maxChars: number): string | undefined {
+  if (!text) return undefined;
+  return text.length > maxChars ? `${text.slice(0, maxChars)}\n... [truncated]` : text;
+}
+
+export type FingerprintRole = 'business-developer' | 'architect' | 'developer' | 'tester' | 'reviewer';
+
+const LAST_FINGERPRINT_BY_ROOT = new Map<string, CodebaseFingerprint>();
+
+function extractScopeHintTokens(scopeHints?: string[]): { lowerText: string; tokens: Set<string> } {
+  const combined = (scopeHints ?? []).join(' ');
+  const lowerText = combined.toLowerCase();
+  const tokens = new Set<string>();
+  for (const m of combined.matchAll(/[A-Za-z][A-Za-z0-9_]{2,}/g)) {
+    tokens.add(m[0].toLowerCase());
+  }
+  return { lowerText, tokens };
+}
+
+function matchesScopeHints(name: string, scope: { lowerText: string; tokens: Set<string> }): boolean {
+  const lower = name.toLowerCase();
+  if (scope.tokens.has(lower)) return true;
+  if (lower.length >= 4 && scope.lowerText.includes(lower)) return true;
+  const stem = lower.replace(/__(?:c|mdt|e|b)$/, '');
+  if (stem.length >= 4 && (scope.tokens.has(stem) || scope.lowerText.includes(stem))) return true;
+  return false;
+}
+
+/**
+ * Formats a `CodebaseFingerprint` tailored to a specific SDD role and optional scope hints,
+ * reducing prompt tokens by omitting irrelevant categories and filtering triggers/flows to scoped SObjects.
+ */
+export function formatCodebaseFingerprintForRole(
+  fp: Omit<CodebaseFingerprint, 'promptSection'>,
+  role: FingerprintRole,
+  scopeHints?: string[]
+): string {
+  const lines: string[] = [];
+  lines.push('## Pre-Flight Project Architecture Fingerprint');
+  lines.push(`- **SFDX Package Directories**: ${fp.packageDirs.join(', ')} (sourceApiVersion: ${fp.sourceApiVersion})`);
+
+  const totalAgentforce =
+    fp.agentforceAssets.planners +
+    fp.agentforceAssets.plugins +
+    fp.agentforceAssets.functions +
+    fp.agentforceAssets.promptTemplates;
+
+  if (role === 'business-developer') {
+    const lwcCount = fp.lwcComponentsCount ?? 0;
+    if (lwcCount > 0) {
+      lines.push(`- **LWC Components**: ${lwcCount}`);
+    }
+    if (totalAgentforce > 0) {
+      lines.push(
+        `- **Agentforce DX Assets**: ${fp.agentforceAssets.planners} planner(s), ${fp.agentforceAssets.plugins} topic(s), ${fp.agentforceAssets.functions} action(s), ${fp.agentforceAssets.promptTemplates} prompt template(s)`
+      );
+    }
+    const conciseConventions = capConventionsText(fp.projectConventions, 600);
+    if (conciseConventions) {
+      lines.push(`\n### Project-Specific Conventions\n${conciseConventions}`);
+    }
+    return lines.join('\n');
+  }
+
+  if (role === 'tester') {
+    if (fp.detectedMockingPatterns.length > 0) {
+      lines.push(`- **Detected Mocking Patterns**: ${fp.detectedMockingPatterns.join(', ')}`);
+    }
+    if (fp.testUtilityClasses.length > 0) {
+      lines.push(`- **Existing Test Utilities / Factories**: ${formatCappedList(fp.testUtilityClasses, 15)}`);
+    }
+    const lwcCount = fp.lwcComponentsCount ?? 0;
+    const lwcJestCount = fp.lwcWithJestCount ?? 0;
+    if (lwcCount > 0 || lwcJestCount > 0) {
+      lines.push(`- **LWC Jest Coverage**: ${lwcJestCount} of ${lwcCount} LWC component(s) have Jest tests`);
+    }
+    return lines.join('\n');
+  }
+
+  if (fp.detectedMockingPatterns.length > 0) {
+    lines.push(`- **Detected Mocking Patterns**: ${fp.detectedMockingPatterns.join(', ')}`);
+  }
+  if (fp.detectedTriggerFrameworks.length > 0) {
+    lines.push(`- **Detected Trigger Framework**: ${fp.detectedTriggerFrameworks.join(', ')}`);
+  }
+  if (fp.detectedArchitectureLayers.length > 0) {
+    lines.push(`- **Detected Architecture Layers**: ${fp.detectedArchitectureLayers.join(', ')}`);
+  }
+  if (fp.detectedLoggingFrameworks.length > 0) {
+    lines.push(`- **Detected Logging Framework**: ${fp.detectedLoggingFrameworks.join(', ')}`);
+  }
+  if (totalAgentforce > 0) {
+    lines.push(
+      `- **Agentforce DX Assets**: ${fp.agentforceAssets.planners} planner(s), ${fp.agentforceAssets.plugins} topic(s), ${fp.agentforceAssets.functions} action(s), ${fp.agentforceAssets.promptTemplates} prompt template(s)`
+    );
+  }
+
+  const hasScopeHints = Boolean(scopeHints && scopeHints.some((h) => h.trim().length > 0));
+  const scope = hasScopeHints ? extractScopeHintTokens(scopeHints) : undefined;
+  const triggerCap = role === 'architect' ? 35 : 20;
+  const flowCap = role === 'architect' ? 25 : 15;
+  const secondaryCap = role === 'architect' ? 15 : 10;
+
+  const allTriggerEntries = Object.entries(fp.triggersBySObject).sort(([a], [b]) => a.localeCompare(b));
+  if (allTriggerEntries.length > 0) {
+    const filteredTriggers =
+      role !== 'architect' && scope
+        ? allTriggerEntries.filter(([obj, trgs]) => matchesScopeHints(obj, scope) || trgs.some((t) => matchesScopeHints(t.split(' ')[0], scope)))
+        : allTriggerEntries;
+    const shownTriggers = filteredTriggers.slice(0, triggerCap);
+    if (shownTriggers.length > 0) {
+      const formatted = shownTriggers
+        .map(([obj, trgs]) => `${obj}: ${trgs.map((t) => t.split(' ')[0]).join(', ')}`)
+        .join('; ');
+      const omitted = allTriggerEntries.length - shownTriggers.length;
+      const suffix = omitted > 0 ? `; ... (+${omitted} more)` : '';
+      lines.push(`- **Existing SObject Triggers (maintain one-trigger-per-object)**: ${formatted}${suffix}`);
+    } else if (role !== 'architect' && scope) {
+      lines.push(`- **Existing SObject Triggers**: none for scoped SObjects (${allTriggerEntries.length} other SObject trigger(s) in repo)`);
+    }
+  }
+
+  const allFlowEntries = Object.entries(fp.recordTriggeredFlowsBySObject ?? {}).sort(([a], [b]) => a.localeCompare(b));
+  if (allFlowEntries.length > 0) {
+    const filteredFlows =
+      role !== 'architect' && scope
+        ? allFlowEntries.filter(([obj, flows]) => matchesScopeHints(obj, scope) || flows.some((f) => matchesScopeHints(f.split(' ')[0], scope)))
+        : allFlowEntries;
+    const shownFlows = filteredFlows.slice(0, flowCap);
+    if (shownFlows.length > 0) {
+      const formatted = shownFlows
+        .map(([obj, flows]) => `${obj}: ${formatCappedList(flows, 5)}`)
+        .join('; ');
+      const omitted = allFlowEntries.length - shownFlows.length;
+      const suffix = omitted > 0 ? `; ... (+${omitted} more)` : '';
+      lines.push(`- **Existing Record-Triggered Flows by SObject**: ${formatted}${suffix}`);
+    }
+  }
+
+  const lwcCount = fp.lwcComponentsCount ?? 0;
+  const lwcJestCount = fp.lwcWithJestCount ?? 0;
+  const messageChannels = fp.messageChannels ?? [];
+  const includeMessageChannels =
+    role === 'architect' ||
+    (scope
+      ? /\b(?:lwc|messagechannel|lms|publish|subscribe)\b/.test(scope.lowerText) ||
+        messageChannels.some((mc) => matchesScopeHints(mc, scope))
+      : false);
+  if (lwcCount > 0 || (includeMessageChannels && messageChannels.length > 0)) {
+    const parts: string[] = [];
+    if (lwcCount > 0) {
+      parts.push(`${lwcCount} component(s) (${lwcJestCount} with Jest tests)`);
+    }
+    if (includeMessageChannels && messageChannels.length > 0) {
+      const matchingMc = role !== 'architect' && scope
+        ? messageChannels.filter((mc) => matchesScopeHints(mc, scope))
+        : messageChannels;
+      const list = matchingMc.length > 0 ? matchingMc : messageChannels;
+      parts.push(`Message Channels: ${formatCappedList(list, secondaryCap)}`);
+    }
+    lines.push(`- **LWC Inventory**: ${parts.join('; ')}`);
+  }
+
+  const cmdts = fp.customMetadataTypes ?? [];
+  if (cmdts.length > 0) {
+    if (role === 'architect') {
+      lines.push(`- **Custom Metadata Types (__mdt)**: ${formatCappedList(cmdts, secondaryCap)}`);
+    } else if (scope) {
+      const relevant = cmdts.filter((c) => matchesScopeHints(c, scope));
+      if (relevant.length > 0 || /\b(?:__mdt|cmdt|custom\s*metadata)\b/.test(scope.lowerText)) {
+        lines.push(`- **Custom Metadata Types (__mdt)**: ${formatCappedList(relevant.length > 0 ? relevant : cmdts, secondaryCap)}`);
+      }
+    }
+  }
+
+  const events = fp.platformEvents ?? [];
+  if (events.length > 0) {
+    if (role === 'architect') {
+      lines.push(`- **Platform Events (__e)**: ${formatCappedList(events, secondaryCap)}`);
+    } else if (scope) {
+      const relevant = events.filter((e) => matchesScopeHints(e, scope));
+      if (relevant.length > 0 || /\b(?:__e|platform\s*event|eventbus)\b/.test(scope.lowerText)) {
+        lines.push(`- **Platform Events (__e)**: ${formatCappedList(relevant.length > 0 ? relevant : events, secondaryCap)}`);
+      }
+    }
+  }
+
+  const creds = fp.namedCredentials ?? [];
+  if (creds.length > 0) {
+    if (role === 'architect') {
+      lines.push(`- **Named / External Credentials**: ${formatCappedList(creds, secondaryCap)}`);
+    } else if (scope) {
+      const relevant = creds.filter((c) => matchesScopeHints(c, scope));
+      if (relevant.length > 0 || /\b(?:callout|namedcredential|externalcredential|http|rest|integration)\b/.test(scope.lowerText)) {
+        lines.push(`- **Named / External Credentials**: ${formatCappedList(relevant.length > 0 ? relevant : creds, secondaryCap)}`);
+      }
+    }
+  }
+
+  const permSets = fp.permissionSets ?? [];
+  if (permSets.length > 0) {
+    if (role === 'architect') {
+      lines.push(`- **Permission Sets**: ${formatCappedList(permSets, secondaryCap)}`);
+    } else if (scope) {
+      const relevant = permSets.filter((p) => matchesScopeHints(p, scope));
+      if (relevant.length > 0 || /\b(?:permissionset|permission\s*set|fls|crud|security)\b/.test(scope.lowerText)) {
+        lines.push(`- **Permission Sets**: ${formatCappedList(relevant.length > 0 ? relevant : permSets, secondaryCap)}`);
+      }
+    }
+  }
+
+  if (role === 'architect' && fp.testUtilityClasses.length > 0) {
+    lines.push(`- **Existing Test Utilities / Factories**: ${formatCappedList(fp.testUtilityClasses, secondaryCap)}`);
+  }
+
+  if (fp.atlasIndexed) {
+    const countLabel = fp.atlasSymbolCount && fp.atlasSymbolCount > 0 ? ` (${fp.atlasSymbolCount} indexed symbols)` : '';
+    lines.push(`- **Salesforce AI Atlas Index**: Available (.vscode/sf-intelligence-index.json)${countLabel}`);
+  }
+
+  const conventions =
+    role === 'architect'
+      ? fp.projectConventions
+      : capConventionsText(fp.projectConventions, 1200);
+  if (conventions) {
+    lines.push(`\n### Project-Specific Conventions\n${conventions}`);
+  }
+  return lines.join('\n');
+}
+
+/**
+ * Resolves a role-scoped fingerprint string from the most recently built `CodebaseFingerprint`
+ * for `workspaceRoot`, falling back cleanly to `fallbackPromptSection` if a custom string was supplied.
+ */
+export function getRoleScopedFingerprint(
+  workspaceRoot: string,
+  role: FingerprintRole,
+  fallbackPromptSection?: string,
+  scopeHints?: string[]
+): string | undefined {
+  if (!fallbackPromptSection) {
+    return undefined;
+  }
+  const cached = LAST_FINGERPRINT_BY_ROOT.get(path.resolve(workspaceRoot));
+  if (cached && cached.promptSection === fallbackPromptSection) {
+    return formatCodebaseFingerprintForRole(cached, role, scopeHints);
+  }
+  return fallbackPromptSection;
+}
+
 /**
  * Formats a `CodebaseFingerprint` into a compact, capped Markdown prompt section
  * for Architect, Developer, and Reviewer agents.
@@ -487,8 +737,12 @@ export async function buildCodebaseFingerprint(workspaceRoot: string): Promise<C
     atlasIndexed ||
     Boolean(projectConventions);
 
-  return {
+  const result: CodebaseFingerprint = {
     ...baseFingerprint,
     promptSection: hasProjectContent ? formatCodebaseFingerprintForPrompt(baseFingerprint) : '',
   };
+  if (hasProjectContent) {
+    LAST_FINGERPRINT_BY_ROOT.set(path.resolve(workspaceRoot), result);
+  }
+  return result;
 }

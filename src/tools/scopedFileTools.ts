@@ -102,6 +102,8 @@ export interface ScopedFileToolOptions {
   salesforceScope?: SalesforceScope;
   /** File IO backend (defaults to local disk; IDE hosts route through the Host API). */
   fileBackend?: FileBackend;
+  /** Disable per-session unchanged-file re-read deduplication when raw re-reads are required. */
+  disableReadDedupe?: boolean;
 }
 
 const fileWriteLockQueues = new Map<string, Promise<void>>();
@@ -177,6 +179,18 @@ async function searchWithRipgrep(params: {
     '!.sfdx',
     '-g',
     '!coverage',
+    '-g',
+    '!package-lock.json',
+    '-g',
+    '!yarn.lock',
+    '-g',
+    '!pnpm-lock.yaml',
+    '-g',
+    '!*.min.js',
+    '-g',
+    '!*.min.css',
+    '-g',
+    '!*.map',
   ];
   if (!params.isRegex) {
     args.push('-F');
@@ -222,6 +236,7 @@ async function searchWithRipgrep(params: {
     const abs = path.isAbsolute(absOrRel) ? absOrRel : path.resolve(params.workspaceRoot, absOrRel);
     const relFile = path.relative(resolvedRoot, abs).replace(/\\/g, '/');
     if (relFile.startsWith('..')) continue;
+    if (isIgnoredSearchFile(relFile)) continue;
     if (patternLower && !relFile.toLowerCase().includes(patternLower)) continue;
 
     if (matches.length >= params.maxMatches) {
@@ -298,9 +313,21 @@ const FastApplyInputSchema = z.object({
 
 const MAX_FULL_READ_LINES = 300;
 const MAX_FULL_READ_CHARS = 8_000;
+const MAX_SLICE_READ_CHARS = 12_000;
 const MAX_SEARCH_FILE_BYTES = 1_500_000;
 const DEFAULT_OVERWRITE_LINE_THRESHOLD = 60;
 const IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', '.harness', '.sfdx', 'coverage']);
+const IGNORED_SEARCH_FILENAMES = new Set(['package-lock.json', 'yarn.lock', 'pnpm-lock.yaml']);
+const IGNORED_SEARCH_SUFFIXES = ['.min.js', '.min.css', '.map'];
+
+function isIgnoredSearchFile(relPath: string): boolean {
+  const normalized = relPath.replace(/\\/g, '/').toLowerCase();
+  const base = normalized.split('/').pop() ?? normalized;
+  if (IGNORED_SEARCH_FILENAMES.has(base)) {
+    return true;
+  }
+  return IGNORED_SEARCH_SUFFIXES.some((suffix) => base.endsWith(suffix));
+}
 
 function stripMarkdownCodeFences(text: string): string {
   const trimmed = text.trim();
@@ -501,6 +528,17 @@ export function createScopedTools(
   const salesforceScope = options?.salesforceScope;
   const writePrerequisites = options?.writePrerequisites;
   const quarantineHook = options?.quarantine;
+  const disableReadDedupe = options?.disableReadDedupe ?? false;
+  const readDedupeCache = new Map<string, { mtimeMs: number; size: number }>();
+
+  function invalidateReadCacheForPath(cleanRel: string): void {
+    const prefix = `${cleanRel}:`;
+    for (const key of Array.from(readDedupeCache.keys())) {
+      if (key.startsWith(prefix)) {
+        readDedupeCache.delete(key);
+      }
+    }
+  }
 
   async function runWithQuarantine(cleanRel: string, proposedContent: string, guardCheck: () => void): Promise<void> {
     try {
@@ -733,6 +771,7 @@ export function createScopedTools(
               const secondColon = firstColon !== -1 ? rawLine.indexOf(':', firstColon + 1) : -1;
               if (firstColon <= 0 || secondColon <= firstColon) continue;
               const relFile = rawLine.slice(0, firstColon).replace(/\\/g, '/');
+              if (isIgnoredSearchFile(relFile)) continue;
               if (patternLower && !relFile.toLowerCase().includes(patternLower)) continue;
               const lineNum = Number(rawLine.slice(firstColon + 1, secondColon)) || 1;
               const preview = rawLine.slice(secondColon + 1).trim().slice(0, 220);
@@ -756,9 +795,10 @@ export function createScopedTools(
         await collectFilesRecursively(fullPath, resolvedRoot, candidateFiles, 25_000);
 
         const patternLower = filePattern?.trim().toLowerCase();
-        const filteredFiles = patternLower
-          ? candidateFiles.filter((f) => f.toLowerCase().includes(patternLower))
-          : candidateFiles;
+        const filteredFiles = candidateFiles.filter((f) => {
+          if (isIgnoredSearchFile(f)) return false;
+          return patternLower ? f.toLowerCase().includes(patternLower) : true;
+        });
 
         const flags = caseSensitive ? '' : 'i';
         const matcher = isRegex
@@ -822,8 +862,32 @@ export function createScopedTools(
       inputSchema: toSchemaJson(ReadInputSchema),
       execute: async (rawArgs) => {
         const { filePath, startLine, endLine } = ReadInputSchema.parse(rawArgs);
-        const { fullPath } = resolveSafeWorkspacePath(workspaceRoot, filePath);
+        const { cleanRel, fullPath } = resolveSafeWorkspacePath(workspaceRoot, filePath);
+        const dedupeKey = `${cleanRel}:${startLine ?? 0}:${endLine ?? 0}`;
+
+        let fileStat: { mtimeMs: number; size: number } | undefined;
+        if (!disableReadDedupe) {
+          fileStat = await fs
+            .stat(fullPath)
+            .then((s) => ({ mtimeMs: s.mtimeMs, size: s.size }))
+            .catch(() => undefined);
+          if (fileStat) {
+            const prev = readDedupeCache.get(dedupeKey);
+            if (prev && prev.mtimeMs === fileStat.mtimeMs && prev.size === fileStat.size) {
+              const rangeLabel =
+                startLine !== undefined || endLine !== undefined
+                  ? ` (lines ${startLine ?? 1}-${endLine ?? 'end'})`
+                  : '';
+              return `[UNCHANGED: ${cleanRel}${rangeLabel} is unchanged since your earlier read in this session.]`;
+            }
+          }
+        }
+
         const content = await fileBackend.readFile(fullPath);
+        if (!disableReadDedupe && fileStat) {
+          readDedupeCache.set(dedupeKey, fileStat);
+        }
+
         if (startLine === undefined && endLine === undefined) {
           const lines = content.split(/\r?\n/);
           if (lines.length <= MAX_FULL_READ_LINES && content.length <= MAX_FULL_READ_CHARS) {
@@ -840,7 +904,15 @@ export function createScopedTools(
         const lines = content.split(/\r?\n/);
         const startIdx = Math.max(0, (startLine ?? 1) - 1);
         const endIdx = endLine !== undefined ? Math.min(lines.length, endLine) : lines.length;
-        return lines.slice(startIdx, endIdx).join('\n');
+        const sliceText = lines.slice(startIdx, endIdx).join('\n');
+        if (sliceText.length <= MAX_SLICE_READ_CHARS) {
+          return sliceText;
+        }
+        const capped = sliceText.slice(0, MAX_SLICE_READ_CHARS);
+        const shownSliceLines = capped.split(/\r?\n/).length;
+        const actualStart = startIdx + 1;
+        const actualEnd = actualStart + shownSliceLines - 1;
+        return `${capped}\n... [truncated: showing lines ${actualStart}-${actualEnd} of requested ${actualStart}-${endIdx} (${MAX_SLICE_READ_CHARS} char slice cap). Pass a narrower startLine/endLine range to read further.]`;
       },
     },
     {
@@ -891,6 +963,7 @@ export function createScopedTools(
           });
 
           await fileBackend.writeFile(fullPath, updated);
+          invalidateReadCacheForPath(cleanRel);
           writtenFiles?.add(cleanRel);
           sharedSandboxGuard?.retrievedFiles.add(cleanRel);
 
@@ -941,6 +1014,7 @@ export function createScopedTools(
                 });
 
                 await fileBackend.writeFile(fullPath, mergedContent);
+                invalidateReadCacheForPath(cleanRel);
                 writtenFiles?.add(cleanRel);
                 sharedSandboxGuard?.retrievedFiles.add(cleanRel);
 
@@ -999,6 +1073,7 @@ export function createScopedTools(
 
           await fs.mkdir(path.dirname(fullPath), { recursive: true });
           await fileBackend.writeFile(fullPath, content);
+          invalidateReadCacheForPath(cleanRel);
           if (!fileExists) {
             createdFiles.add(cleanRel);
           }

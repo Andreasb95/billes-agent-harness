@@ -237,7 +237,7 @@ export async function preloadRoleSkills(
  * Compacts a verbose SKILL.md description into a concise single-line summary
  * suitable for lazy-load skill indexes.
  */
-export function compactSkillDescription(description: string, maxChars = 140): string {
+export function compactSkillDescription(description: string, maxChars = 80): string {
   const normalized = description.replace(/\s+/g, ' ').trim();
   if (!normalized) {
     return '';

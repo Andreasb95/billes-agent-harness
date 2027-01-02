@@ -3,8 +3,8 @@ import * as path from 'node:path';
 
 export const DEFAULT_MAX_INLINE_TOOL_RESULT_CHARS = 8_000;
 export const DEFAULT_SCRATCHPAD_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-const HEAD_SLICE_CHARS = 4_000;
-const TAIL_SLICE_CHARS = 2_000;
+const HEAD_SLICE_CHARS = 2_000;
+const TAIL_SLICE_CHARS = 1_000;
 const MAX_JSON_SUMMARY_ITEMS = 5;
 
 export interface OffloadToolResultOptions {
@@ -177,7 +177,7 @@ export function extractJsonStructuralSummary(rawText: string, maxChars: number):
     return undefined;
   }
 
-  const serialized = JSON.stringify(summaryObj, null, 2);
+  const serialized = JSON.stringify(summaryObj);
   return serialized.length <= maxChars ? serialized : truncateString(serialized, maxChars);
 }
 

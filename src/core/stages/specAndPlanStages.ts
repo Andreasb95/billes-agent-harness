@@ -9,6 +9,7 @@ import { createScopedTools } from '../../tools/scopedFileTools';
 import { createSfCliTool, createSfOrgListTool } from '../../tools/sfCliTool';
 import { toCompactPromptSchemaJson } from '../../utils/processRunner';
 import { loadSfdxProjectInfo } from '../../utils/sfdxProject';
+import { getRoleScopedFingerprint } from '../codebaseFingerprint';
 import { analyzeFeatureBlastRadius, formatBlastRadiusForPrompt } from '../dependencyGraph';
 import { ChatMessage } from '../hostAdapter';
 import { loadRoleReferences } from '../referenceLoader';
@@ -75,7 +76,12 @@ export async function runBusinessDeveloperStage(
   const bdComplexity =
     effectiveRequest.length < 400 && ctx.attachedSection.length === 0 ? 'low' : 'medium';
 
-  const bdSystemPrompt = [rolePrompts['business-developer'], projectFingerprint].filter(Boolean).join('\n\n');
+  const bdFingerprint = getRoleScopedFingerprint(
+    adapter.workspaceRoot,
+    'business-developer',
+    projectFingerprint
+  );
+  const bdSystemPrompt = [rolePrompts['business-developer'], bdFingerprint].filter(Boolean).join('\n\n');
   const bdMessages: ChatMessage[] = [
     { role: 'system', content: bdSystemPrompt },
     {
@@ -156,10 +162,17 @@ export async function runArchitectStage(
 ): Promise<SwarmPlan | undefined> {
   const { adapter, session, rolePrompts, harnessConfig, skillIndex, projectFingerprint, emitText } = ctx;
   const archPolicy = ROLE_POLICIES.architect;
+  const sfEnabled = harnessConfig.features?.salesforce ?? true;
+  const agentforceEnabled = sfEnabled && (harnessConfig.features?.agentforce ?? true);
+  const shouldInlineSharedSandbox =
+    Boolean(adapter.devOrg) && (harnessConfig.orgStrategy ?? 'shared-sandbox') === 'shared-sandbox' && sfEnabled;
+  const archInlineRefs = shouldInlineSharedSandbox
+    ? archPolicy.inlineReferences
+    : (archPolicy.inlineReferences ?? []).filter((r) => r !== 'shared-sandbox');
   const archReferences = await loadRoleReferences(
     adapter.workspaceRoot,
     archPolicy.references,
-    archPolicy.inlineReferences
+    archInlineRefs
   );
   const archTools = wrapToolsWithTelemetry(
     adapter,
@@ -178,8 +191,7 @@ export async function runArchitectStage(
     )
   );
 
-  const sfEnabled = harnessConfig.features?.salesforce ?? true;
-  const agentforceEnabled = sfEnabled && (harnessConfig.features?.agentforce ?? true);
+  const activeScope = ctx.salesforceScope ?? session.salesforceScope ?? 'apex';
   const SALESFORCE_ONLY_SKILLS = new Set([
     'agentforce-dx',
     'automation-flow-generate',
@@ -188,9 +200,19 @@ export async function runArchitectStage(
     'flows',
     'triggers',
   ]);
+  const APEX_CODE_ONLY_SKILLS = new Set([
+    'platform-apex-generate',
+    'platform-apex-test-generate',
+    'platform-apex-test-run',
+    'platform-soql-query',
+    'triggers',
+    'trigger-handler-one-per-object',
+    'experience-lwc-generate',
+  ]);
   const isSkillEnabled = (s: string): boolean => {
     if (!sfEnabled && (SALESFORCE_ONLY_SKILLS.has(s) || s.startsWith('platform-'))) return false;
     if (!agentforceEnabled && s === 'agentforce-dx') return false;
+    if (activeScope === 'declarative' && APEX_CODE_ONLY_SKILLS.has(s)) return false;
     return true;
   };
 
@@ -227,7 +249,9 @@ export async function runArchitectStage(
     ],
     adapter.devOrg
   ).catch(() => undefined);
-  const blastRadiusSection = blastRadius ? formatBlastRadiusForPrompt(blastRadius) : '';
+  const blastRadiusSection = blastRadius
+    ? formatBlastRadiusForPrompt(blastRadius, { maxPerCategory: 20, maxImpactedFiles: 25 })
+    : '';
   const sfdxDirsLine = sfEnabled
     ? `SFDX Package Directories: ${sfdxInfo.packagePrefixes.join(', ')} (sourceApiVersion: ${sfdxInfo.sourceApiVersion})`
     : 'Repository Mode: General Git repository (Salesforce features disabled in settings).';
@@ -240,13 +264,12 @@ export async function runArchitectStage(
   ]
     .filter(Boolean)
     .join('\n');
-  const scopeInstruction = buildSalesforceScopePromptInstruction(
-    ctx.salesforceScope ?? session.salesforceScope ?? 'apex'
-  );
+  const scopeInstruction = buildSalesforceScopePromptInstruction(activeScope);
+  const archFingerprint = getRoleScopedFingerprint(adapter.workspaceRoot, 'architect', projectFingerprint);
   const archSystemPrompt = [
     rolePrompts.architect,
     archReferences,
-    projectFingerprint ?? sfdxDirsLine,
+    archFingerprint ?? sfdxDirsLine,
     featureConstraints,
     scopeInstruction,
     `Available skills:\n${filteredSkillIndex}`,

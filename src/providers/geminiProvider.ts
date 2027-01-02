@@ -1,9 +1,13 @@
 import { estimateTokens } from '../core/contextWindow';
 import {
+  CompactionToolLedgerEntry,
   DEFAULT_HISTORY_COMPACTION_RATIO,
   LoopParams,
+  MAX_DISCRETE_COMPACTION_TOKENS,
   SseEvent,
+  buildCompactionToolLedger,
   executeAndPrepareToolResult,
+  extractToolKeyArg,
   fetchJsonWithRetry,
   fetchSseOrJsonWithRetry,
   reportTurnTelemetry,
@@ -201,11 +205,14 @@ export async function runGeminiLoop(p: LoopParams): Promise<string> {
   const compactionThreshold = resolveDiscreteCompactionThreshold(
     'gemini',
     p.model,
-    p.options.compactionThresholdRatio ?? DEFAULT_HISTORY_COMPACTION_RATIO
+    p.options.compactionThresholdRatio ?? DEFAULT_HISTORY_COMPACTION_RATIO,
+    p.options.maxCompactionTokens ?? MAX_DISCRETE_COMPACTION_TOKENS
   );
   const toolsJsonLen = geminiTools ? JSON.stringify(geminiTools).length : 0;
   let toolResultsTokens = 0;
   const toolResultsByTool: Record<string, number> = {};
+  const turnEntriesHistory: CompactionToolLedgerEntry[][] = [];
+  const compactedLedgerEntries: CompactionToolLedgerEntry[] = [];
 
   const shouldStream = Boolean(p.meta?.onTextDelta || p.meta?.onReasoningDelta);
 
@@ -296,6 +303,7 @@ export async function runGeminiLoop(p: LoopParams): Promise<string> {
     // Preserve all model parts verbatim (including `thought` and `thoughtSignature`) across tool turns
     contents.push({ role: 'model', parts: parts.map((part) => ({ ...part })) });
 
+    const currentTurnEntries: CompactionToolLedgerEntry[] = [];
     const responseParts = await executeToolBatch(fnCalls, {
       getToolName: (callPart) => callPart.functionCall!.name,
       maxParallelToolCalls: p.options.maxParallelToolCalls,
@@ -306,6 +314,11 @@ export async function runGeminiLoop(p: LoopParams): Promise<string> {
         toolResultsTokens += executed.tokens;
         if (fc.name) {
           toolResultsByTool[fc.name] = (toolResultsByTool[fc.name] ?? 0) + executed.tokens;
+          currentTurnEntries.push({
+            toolName: fc.name,
+            keyArg: extractToolKeyArg(fc.name, fc.args ?? {}),
+            ok: !executed.isError,
+          });
         }
         let responseObj: Record<string, unknown>;
         try {
@@ -323,8 +336,9 @@ export async function runGeminiLoop(p: LoopParams): Promise<string> {
         };
       },
     });
+    turnEntriesHistory.push(currentTurnEntries);
 
-    // Append-only between turns; ONLY reset once if estimated tokens exceed 65% of maxPromptTokens
+    // Append-only between turns; ONLY reset once if estimated tokens exceed threshold
     contents.push({ role: 'user', parts: responseParts });
 
     const estimatedTokens = Math.ceil(
@@ -334,6 +348,14 @@ export async function runGeminiLoop(p: LoopParams): Promise<string> {
       const headUser = contents[0];
       const tailTurns = contents.slice(-2);
       const removedCount = contents.length - 3;
+      if (turnEntriesHistory.length > 1) {
+        compactedLedgerEntries.push(...turnEntriesHistory.slice(0, -1).flat());
+        turnEntriesHistory.splice(0, turnEntriesHistory.length - 1);
+      }
+      const ledger = buildCompactionToolLedger(compactedLedgerEntries);
+      const checkpointText = ledger
+        ? `[Discrete context checkpoint reset: compacted ${removedCount} intermediate turn(s).]\n${ledger}`
+        : `[Discrete context checkpoint reset: compacted ${removedCount} intermediate turn(s).]`;
       contents.length = 0;
       contents.push(
         headUser,
@@ -341,7 +363,7 @@ export async function runGeminiLoop(p: LoopParams): Promise<string> {
           role: 'model',
           parts: [
             {
-              text: `[Discrete 65% context checkpoint reset: compacted ${removedCount} intermediate turn(s).]`,
+              text: checkpointText,
             },
           ],
         },

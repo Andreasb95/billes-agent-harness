@@ -101,13 +101,13 @@ test('maybeOffloadToolResult extracts structure-aware JSON summary for oversized
     assert.ok(res.scratchRelativePath?.includes('.harness/scratch/pkg-deploy/sf-deploy-1.txt'));
     assert.match(res.text, /OFF-CONTEXT SCRATCHPAD/);
     assert.match(res.text, /"topLevelKeys"/);
-    assert.match(res.text, /"status": 1/);
-    assert.match(res.text, /"name": "DeployFailed"/);
-    assert.match(res.text, /"success": false/);
-    assert.match(res.text, /"numberComponentsTotal": 25/);
-    assert.match(res.text, /"numberComponentErrors": 12/);
-    assert.match(res.text, /"componentFailureCount": 12/);
-    assert.match(res.text, /"outcome": "Failed"/);
+    assert.match(res.text, /"status":\s*1/);
+    assert.match(res.text, /"name":\s*"DeployFailed"/);
+    assert.match(res.text, /"success":\s*false/);
+    assert.match(res.text, /"numberComponentsTotal":\s*25/);
+    assert.match(res.text, /"numberComponentErrors":\s*12/);
+    assert.match(res.text, /"componentFailureCount":\s*12/);
+    assert.match(res.text, /"outcome":\s*"Failed"/);
     assert.match(res.text, /AccountHelper_0/);
     // Should be capped to first 5 failures rather than dumping all 12
     assert.doesNotMatch(res.text, /AccountHelper_11/);

@@ -1027,6 +1027,17 @@ export function computeBlastRadius(
   };
 }
 
+const AMBIGUOUS_ENGLISH_SOBJECTS = new Set([
+  'Case',
+  'Order',
+  'Lead',
+  'Task',
+  'Event',
+  'User',
+  'Contract',
+]);
+const TECHNICAL_CONTEXT_REGEX = /(?:__c|__mdt|__e|__b|\b[A-Z][a-z0-9]+[A-Z][A-Za-z0-9_]*\b)/;
+
 /**
  * Extracts candidate component/SObject names from a feature request or brief text
  * and computes the project blast radius (optionally enriched via Tooling API).
@@ -1043,16 +1054,31 @@ export async function analyzeFeatureBlastRadius(
   }
 
   const tokens = new Set<string>();
-  const combined = textHints.join(' ');
-  for (const m of combined.matchAll(/\b([A-Z][A-Za-z0-9_]{2,})\b/g)) {
-    const candidate = m[1];
-    const matched = knownGraphNames.get(candidate.toLowerCase());
-    if (matched) {
+  for (const hint of textHints) {
+    const trimmedHint = hint.trim();
+    if (!trimmedHint) continue;
+    const isShortDomainHint = trimmedHint.split(/\s+/).length <= 2;
+    const hasTechnicalContext = TECHNICAL_CONTEXT_REGEX.test(trimmedHint);
+
+    for (const m of trimmedHint.matchAll(/\b([A-Z][A-Za-z0-9_]{2,})\b/g)) {
+      const candidate = m[1];
+      const matched = knownGraphNames.get(candidate.toLowerCase());
+      if (!matched) continue;
+      if (AMBIGUOUS_ENGLISH_SOBJECTS.has(matched)) {
+        const idx = m.index ?? 0;
+        const inBackticks =
+          idx > 0 &&
+          trimmedHint[idx - 1] === '`' &&
+          trimmedHint[idx + candidate.length] === '`';
+        if (!isShortDomainHint && !inBackticks && !hasTechnicalContext) {
+          continue;
+        }
+      }
       tokens.add(matched);
     }
-  }
-  for (const m of combined.matchAll(/\b([A-Za-z][A-Za-z0-9_]*__(?:c|mdt|e|b))\b/g)) {
-    tokens.add(m[1]);
+    for (const m of trimmedHint.matchAll(/\b([A-Za-z][A-Za-z0-9_]*__(?:c|mdt|e|b))\b/g)) {
+      tokens.add(m[1]);
+    }
   }
 
   let toolingEdgesCount = 0;
@@ -1081,7 +1107,37 @@ function formatCappedList(items: string[], max = 40): string {
   return `${items.slice(0, max).join(', ')}, ... (+${items.length - max} more)`;
 }
 
-export function formatBlastRadiusForPrompt(blast: BlastRadiusResult): string {
+function extractFileComponentKeys(filePath: string): string[] {
+  const norm = filePath.replace(/\\/g, '/');
+  const keys: string[] = [];
+  const base = path.posix.basename(norm);
+  const stem = base.replace(
+    /\.(cls|trigger|flow-meta\.xml|validationRule-meta\.xml|permissionset-meta\.xml|profile-meta\.xml|field-meta\.xml|genAi[A-Za-z]*-meta\.xml|js|html|css)(-meta\.xml)?$/i,
+    ''
+  );
+  if (stem) {
+    keys.push(stem.toLowerCase());
+  }
+  const vrMatch = norm.match(/\/objects\/([^/]+)\/validationRules\/([^/]+)\.validationRule-meta\.xml$/i);
+  if (vrMatch) {
+    keys.push(`${vrMatch[1]}.${vrMatch[2]}`.toLowerCase());
+  }
+  const lwcMatch = norm.match(/\/lwc\/([^/]+)\//i);
+  if (lwcMatch) {
+    keys.push(lwcMatch[1].toLowerCase());
+  }
+  return keys;
+}
+
+export interface FormatBlastRadiusOptions {
+  maxPerCategory?: number;
+  maxImpactedFiles?: number;
+}
+
+export function formatBlastRadiusForPrompt(
+  blast: BlastRadiusResult,
+  options?: FormatBlastRadiusOptions
+): string {
   if (
     blast.seedComponents.length === 0 &&
     blast.impactedFiles.length === 0 &&
@@ -1089,30 +1145,52 @@ export function formatBlastRadiusForPrompt(blast: BlastRadiusResult): string {
   ) {
     return '';
   }
+  const maxPerCategory = options?.maxPerCategory ?? 40;
+  const maxTestClasses = options?.maxPerCategory ?? 50;
+  const maxImpactedFiles = options?.maxImpactedFiles ?? 60;
+
+  const shownComponents = new Set<string>();
+  const registerShown = (items: string[], limit: number) => {
+    for (const item of items.slice(0, limit)) {
+      const clean = item.includes(':') ? item.split(':').slice(1).join(':') : item;
+      shownComponents.add(clean.toLowerCase());
+    }
+  };
+
   const lines = ['METADATA BLAST RADIUS & DEPENDENCY GRAPH:'];
   if (blast.seedComponents.length > 0) {
-    lines.push(`- Matched Components: ${formatCappedList(blast.seedComponents, 40)}`);
+    registerShown(blast.seedComponents, maxPerCategory);
+    lines.push(`- Matched Components: ${formatCappedList(blast.seedComponents, maxPerCategory)}`);
   }
   if (blast.callers.length > 0) {
-    lines.push(`- Direct Callers / Dependents: ${formatCappedList(blast.callers, 40)}`);
+    registerShown(blast.callers, maxPerCategory);
+    lines.push(`- Direct Callers / Dependents: ${formatCappedList(blast.callers, maxPerCategory)}`);
   }
   if (blast.impactedTriggers.length > 0) {
-    lines.push(`- Impacted Triggers: ${formatCappedList(blast.impactedTriggers, 40)}`);
+    registerShown(blast.impactedTriggers, maxPerCategory);
+    lines.push(`- Impacted Triggers: ${formatCappedList(blast.impactedTriggers, maxPerCategory)}`);
   }
   if (blast.impactedFlows.length > 0) {
-    lines.push(`- Impacted Flows: ${formatCappedList(blast.impactedFlows, 40)}`);
+    registerShown(blast.impactedFlows, maxPerCategory);
+    lines.push(`- Impacted Flows: ${formatCappedList(blast.impactedFlows, maxPerCategory)}`);
   }
   if (blast.impactedValidationRules.length > 0) {
-    lines.push(`- Impacted Validation Rules: ${formatCappedList(blast.impactedValidationRules, 40)}`);
+    registerShown(blast.impactedValidationRules, maxPerCategory);
+    lines.push(`- Impacted Validation Rules: ${formatCappedList(blast.impactedValidationRules, maxPerCategory)}`);
   }
   if (blast.impactedPermissionSets.length > 0) {
-    lines.push(`- Impacted Permission Sets: ${formatCappedList(blast.impactedPermissionSets, 40)}`);
+    registerShown(blast.impactedPermissionSets, maxPerCategory);
+    lines.push(`- Impacted Permission Sets: ${formatCappedList(blast.impactedPermissionSets, maxPerCategory)}`);
   }
   if (blast.impactedTestClasses.length > 0) {
-    lines.push(`- Impacted Apex Test Classes (for RunSpecifiedTests): ${formatCappedList(blast.impactedTestClasses, 50)}`);
+    registerShown(blast.impactedTestClasses, maxTestClasses);
+    lines.push(`- Impacted Apex Test Classes (for RunSpecifiedTests): ${formatCappedList(blast.impactedTestClasses, maxTestClasses)}`);
   }
-  if (blast.impactedFiles.length > 0) {
-    lines.push(`- Existing Impacted Files (include in allowedFiles if modified or inspected): ${formatCappedList(blast.impactedFiles, 60)}`);
+  const dedupedImpactedFiles = blast.impactedFiles.filter(
+    (filePath) => !extractFileComponentKeys(filePath).some((k) => shownComponents.has(k))
+  );
+  if (dedupedImpactedFiles.length > 0) {
+    lines.push(`- Existing Impacted Files (include in allowedFiles if modified or inspected): ${formatCappedList(dedupedImpactedFiles, maxImpactedFiles)}`);
   }
   if (blast.toolingEdgesCount > 0) {
     lines.push(`- Tooling API MetadataComponentDependency edges merged: ${blast.toolingEdgesCount}`);

@@ -1,9 +1,13 @@
 import { estimateTokens } from '../core/contextWindow';
 import {
+  CompactionToolLedgerEntry,
   DEFAULT_HISTORY_COMPACTION_RATIO,
   LoopParams,
+  MAX_DISCRETE_COMPACTION_TOKENS,
   SseEvent,
+  buildCompactionToolLedger,
   executeAndPrepareToolResult,
+  extractToolKeyArg,
   fetchJsonWithRetry,
   fetchSseOrJsonWithRetry,
   reportTurnTelemetry,
@@ -29,13 +33,12 @@ function resolveOpenAiReasoningEffort(p: LoopParams): 'low' | 'medium' | 'high' 
   return undefined;
 }
 
-function resolvePromptCacheKey(p: LoopParams): string | undefined {
+export function resolvePromptCacheKey(p: LoopParams): string | undefined {
   if (p.enableCaching === false) return undefined;
   return (
     p.meta?.promptCacheKey ??
     p.options.promptCacheKey ??
-    p.meta?.sessionKey ??
-    `billes:${p.role}:${p.meta?.packageId ?? 'main'}`
+    (p.role ? `billes:${p.role}` : p.meta?.sessionKey ?? 'billes:main')
   );
 }
 
@@ -336,11 +339,14 @@ async function runOpenAiChatCompletionsLoop(p: LoopParams): Promise<string> {
   const compactionThreshold = resolveDiscreteCompactionThreshold(
     'openai',
     p.model,
-    p.options.compactionThresholdRatio ?? DEFAULT_HISTORY_COMPACTION_RATIO
+    p.options.compactionThresholdRatio ?? DEFAULT_HISTORY_COMPACTION_RATIO,
+    p.options.maxCompactionTokens ?? MAX_DISCRETE_COMPACTION_TOKENS
   );
   const toolsJsonLen = JSON.stringify(openAiTools).length;
   let toolResultsTokens = 0;
   const toolResultsByTool: Record<string, number> = {};
+  const turnEntriesHistory: CompactionToolLedgerEntry[][] = [];
+  const compactedLedgerEntries: CompactionToolLedgerEntry[] = [];
 
   const shouldStream = Boolean(p.meta?.onTextDelta || p.meta?.onReasoningDelta);
 
@@ -442,14 +448,20 @@ async function runOpenAiChatCompletionsLoop(p: LoopParams): Promise<string> {
         const callId = call.id || `oai-t${turn}-${idx}`;
         const toolName = call.function.name;
         const executed = await executeAndPrepareToolResult(p, callId, toolName, parsedArgs);
-        return { callId: call.id, toolName, executed };
+        return { callId: call.id, toolName, parsedArgs, executed };
       },
     });
 
+    const currentTurnEntries: CompactionToolLedgerEntry[] = [];
     for (const item of executedResults) {
       toolResultsTokens += item.executed.tokens;
       if (item.toolName) {
         toolResultsByTool[item.toolName] = (toolResultsByTool[item.toolName] ?? 0) + item.executed.tokens;
+        currentTurnEntries.push({
+          toolName: item.toolName,
+          keyArg: extractToolKeyArg(item.toolName, item.parsedArgs),
+          ok: !item.executed.isError,
+        });
       }
       openAiMessages.push({
         role: 'tool',
@@ -457,8 +469,9 @@ async function runOpenAiChatCompletionsLoop(p: LoopParams): Promise<string> {
         content: item.executed.text,
       });
     }
+    turnEntriesHistory.push(currentTurnEntries);
 
-    // Discrete 65% threshold checkpoint-reset (append-only on all normal turns)
+    // Discrete threshold checkpoint-reset (append-only on all normal turns)
     const estimatedTokens = Math.ceil((JSON.stringify(openAiMessages).length + toolsJsonLen) / 4);
     if (estimatedTokens > compactionThreshold && openAiMessages.length > 6) {
       const head = openAiMessages.slice(0, 2);
@@ -471,12 +484,20 @@ async function runOpenAiChatCompletionsLoop(p: LoopParams): Promise<string> {
       const tail = openAiMessages.slice(lastAssistantIdx);
       const removed = lastAssistantIdx - 2;
       if (removed > 0) {
+        if (turnEntriesHistory.length > 1) {
+          compactedLedgerEntries.push(...turnEntriesHistory.slice(0, -1).flat());
+          turnEntriesHistory.splice(0, turnEntriesHistory.length - 1);
+        }
+        const ledger = buildCompactionToolLedger(compactedLedgerEntries);
+        const checkpointText = ledger
+          ? `[Discrete context checkpoint reset: compacted ${removed} intermediate message(s).]\n${ledger}`
+          : `[Discrete context checkpoint reset: compacted ${removed} intermediate message(s).]`;
         openAiMessages.length = 0;
         openAiMessages.push(
           ...head,
           {
             role: 'user',
-            content: `[Discrete 65% context checkpoint reset: compacted ${removed} intermediate message(s).]`,
+            content: checkpointText,
           },
           ...tail
         );
@@ -536,11 +557,14 @@ export async function runOpenAiLoop(p: LoopParams): Promise<string> {
   const compactionThreshold = resolveDiscreteCompactionThreshold(
     'openai',
     p.model,
-    p.options.compactionThresholdRatio ?? DEFAULT_HISTORY_COMPACTION_RATIO
+    p.options.compactionThresholdRatio ?? DEFAULT_HISTORY_COMPACTION_RATIO,
+    p.options.maxCompactionTokens ?? MAX_DISCRETE_COMPACTION_TOKENS
   );
   const toolsJsonLen = JSON.stringify(responsesTools).length;
   let toolResultsTokens = 0;
   const toolResultsByTool: Record<string, number> = {};
+  const turnEntriesHistory: CompactionToolLedgerEntry[][] = [];
+  const compactedLedgerEntries: CompactionToolLedgerEntry[] = [];
 
   const shouldStream = Boolean(p.meta?.onTextDelta || p.meta?.onReasoningDelta);
 
@@ -692,14 +716,20 @@ export async function runOpenAiLoop(p: LoopParams): Promise<string> {
         const callId = call.call_id ?? call.id ?? `resp-t${turn}-${idx}`;
         const toolName = call.name ?? '';
         const executed = await executeAndPrepareToolResult(p, callId, toolName, parsedArgs);
-        return { callId, toolName, executed };
+        return { callId, toolName, parsedArgs, executed };
       },
     });
 
+    const currentTurnEntries: CompactionToolLedgerEntry[] = [];
     for (const out of toolOutputs) {
       toolResultsTokens += out.executed.tokens;
       if (out.toolName) {
         toolResultsByTool[out.toolName] = (toolResultsByTool[out.toolName] ?? 0) + out.executed.tokens;
+        currentTurnEntries.push({
+          toolName: out.toolName,
+          keyArg: extractToolKeyArg(out.toolName, out.parsedArgs),
+          ok: !out.executed.isError,
+        });
       }
       inputItems.push({
         type: 'function_call_output',
@@ -707,8 +737,9 @@ export async function runOpenAiLoop(p: LoopParams): Promise<string> {
         output: out.executed.text,
       });
     }
+    turnEntriesHistory.push(currentTurnEntries);
 
-    // Discrete 65% threshold checkpoint-reset (append-only on all normal turns)
+    // Discrete threshold checkpoint-reset (append-only on all normal turns)
     const estimatedTokens = Math.ceil(
       (instructions.length + JSON.stringify(inputItems).length + toolsJsonLen) / 4
     );
@@ -718,12 +749,20 @@ export async function runOpenAiLoop(p: LoopParams): Promise<string> {
       const tail = inputItems.slice(latestTurnStart);
       const removed = latestTurnStart - 1;
       if (removed > 0) {
+        if (turnEntriesHistory.length > 1) {
+          compactedLedgerEntries.push(...turnEntriesHistory.slice(0, -1).flat());
+          turnEntriesHistory.splice(0, turnEntriesHistory.length - 1);
+        }
+        const ledger = buildCompactionToolLedger(compactedLedgerEntries);
+        const checkpointText = ledger
+          ? `[Discrete context checkpoint reset: compacted ${removed} intermediate item(s).]\n${ledger}`
+          : `[Discrete context checkpoint reset: compacted ${removed} intermediate item(s).]`;
         inputItems.length = 0;
         inputItems.push(
           firstUser,
           {
             role: 'user',
-            content: `[Discrete 65% context checkpoint reset: compacted ${removed} intermediate item(s).]`,
+            content: checkpointText,
           },
           ...tail
         );

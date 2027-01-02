@@ -56,7 +56,12 @@ export interface CommandResult {
  * even when refinements (.superRefine) are attached.
  */
 export function toSchemaJson(schema: z.ZodType): Record<string, unknown> {
-  return z.toJSONSchema(schema, { unrepresentable: 'any' }) as Record<string, unknown>;
+  const json = z.toJSONSchema(schema, { unrepresentable: 'any' }) as Record<string, unknown>;
+  if ('$schema' in json) {
+    const { $schema: _ignored, ...rest } = json;
+    return rest;
+  }
+  return json;
 }
 
 function stripPromptSchemaNoise(node: unknown): unknown {

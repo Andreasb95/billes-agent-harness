@@ -15,6 +15,7 @@ import { createScopedTools } from '../../tools/scopedFileTools';
 import { analyzeApexAst } from '../../utils/apexAst';
 import { toCompactPromptSchemaJson } from '../../utils/processRunner';
 import { recordCheckpointFailures } from '../checkpointStore';
+import { getRoleScopedFingerprint } from '../codebaseFingerprint';
 import { buildLocalDependencyGraph } from '../dependencyGraph';
 import {
   evaluateValidationQuarantine,
@@ -450,6 +451,22 @@ export async function runReviewerRoundLoop(
   let previousFileHashes: Map<string, string> | undefined;
   let currentModifiedFiles = allModifiedFiles;
 
+  // Keep reviewerSystemPrompt static across review rounds to preserve KV-cache prefix stability.
+  const initialScopeMode = session.salesforceScope ?? (requiresUnitTests(allModifiedFiles) ? 'apex' : 'declarative');
+  const reviewerFingerprint = getRoleScopedFingerprint(
+    adapter.workspaceRoot,
+    'reviewer',
+    ctx.projectFingerprint,
+    [brief.featureTitle, ...brief.affectedDomains, ...allModifiedFiles]
+  );
+  const reviewerSystemPrompt = [
+    rolePrompts.reviewer,
+    reviewerFingerprint,
+    buildSalesforceScopePromptInstruction(initialScopeMode),
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
   for (let reviewCycle = 1; reviewCycle <= retryLimits.reviewRounds; reviewCycle++) {
     assertNotAborted(adapter);
     const currentFileHashes = await computePerFileHashes(adapter.workspaceRoot, currentModifiedFiles);
@@ -503,15 +520,11 @@ export async function runReviewerRoundLoop(
           ].join('\n')
         : '';
 
-    const scopeMode = session.salesforceScope ?? (requiresUnitTests(currentModifiedFiles) ? 'apex' : 'declarative');
     const testsRequiredForReview = requiresUnitTests(currentModifiedFiles);
-    const scopeReviewNote = !testsRequiredForReview
+    const testStepStatusNote = !testsRequiredForReview
       ? `DECLARATIVE-ONLY CHANGE (testStepStatus=${session.testStepStatus ?? 'skipped'}): No Apex classes or triggers were modified. Do NOT request Apex unit tests or code coverage; focus strictly on metadata validity, security/FLS, and acceptance criteria.`
-      : buildSalesforceScopePromptInstruction(scopeMode);
+      : '';
 
-    const reviewerSystemPrompt = [rolePrompts.reviewer, ctx.projectFingerprint, scopeReviewNote]
-      .filter(Boolean)
-      .join('\n\n');
     const rawVerdict = await generateValidatedJson(
       adapter,
       [
@@ -522,17 +535,18 @@ export async function runReviewerRoundLoop(
             `Review BOTH Developer and Tester changes for feature: ${brief.featureTitle}`,
             `ACCEPTANCE CRITERIA:\n${brief.acceptanceCriteria.map((c) => `- ${c}`).join('\n')}`,
             designSection,
+            `DETECTED CODEBASE MOCKING PATTERN: ${plan.detectedMockingPattern}`,
+            `MODIFIED / CREATED FILES:\n${currentModifiedFiles.map((f) => `- ${f}`).join('\n')}`,
+            'Use git_diff (or read_project_file with startLine/endLine for specific sections) and run_quality_tool (if configured) to inspect changes without duplicating full-file reads.',
+            `Respond EXCLUSIVELY with valid JSON matching ReviewVerdict:\n${reviewJsonSchema}`,
+            testStepStatusNote,
+            qualitySection,
             handoverWarningSection,
             builtInScanSection,
             priorIssuesSection,
-            `DETECTED CODEBASE MOCKING PATTERN: ${plan.detectedMockingPattern}`,
-            `MODIFIED / CREATED FILES:\n${currentModifiedFiles.map((f) => `- ${f}`).join('\n')}`,
-            qualitySection,
             reviewCycle === 1 && ctx.resumeFailureContext
               ? `PREVIOUS RUN FAILURE CONTEXT (address this root cause on resume):\n${ctx.resumeFailureContext}`
               : '',
-            'Use git_diff (or read_project_file with startLine/endLine for specific sections) and run_quality_tool (if configured) to inspect changes without duplicating full-file reads.',
-            `Respond EXCLUSIVELY with valid JSON matching ReviewVerdict:\n${reviewJsonSchema}`,
           ]
             .filter(Boolean)
             .join('\n\n'),

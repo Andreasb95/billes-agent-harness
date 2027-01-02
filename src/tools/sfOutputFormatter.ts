@@ -212,6 +212,156 @@ interface SummarizedCodeCoverage {
   uncoveredRanges: string;
 }
 
+function projectComponentFailure(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object') return raw;
+  const f = raw as Record<string, unknown>;
+  const fileName = f.fileName ?? f.filePath;
+  return {
+    ...(fileName !== undefined ? { fileName } : {}),
+    ...(f.fullName !== undefined ? { fullName: f.fullName } : {}),
+    ...(f.lineNumber !== undefined ? { lineNumber: f.lineNumber } : {}),
+    ...(f.columnNumber !== undefined ? { columnNumber: f.columnNumber } : {}),
+    ...(f.problem !== undefined ? { problem: f.problem } : {}),
+    ...(f.problemType !== undefined ? { problemType: f.problemType } : {}),
+  };
+}
+
+function projectDeployTestFailure(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object') return raw;
+  const t = raw as Record<string, unknown>;
+  return {
+    ...(t.name !== undefined ? { name: t.name } : {}),
+    ...(t.methodName !== undefined ? { methodName: t.methodName } : {}),
+    ...(t.message !== undefined ? { message: t.message } : {}),
+    ...(t.stackTrace !== undefined ? { stackTrace: t.stackTrace } : {}),
+  };
+}
+
+const APEX_TEST_SUMMARY_KEYS = [
+  'outcome',
+  'testsRan',
+  'passing',
+  'failing',
+  'passRate',
+  'testRunCoverage',
+  'orgWideCoverage',
+] as const;
+
+function projectApexTestSummary(raw: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const out: Record<string, unknown> = {};
+  for (const key of APEX_TEST_SUMMARY_KEYS) {
+    if (raw[key] !== undefined) {
+      out[key] = raw[key];
+    }
+  }
+  return out;
+}
+
+function projectApexTestFailure(raw: Record<string, unknown>): Record<string, unknown> {
+  const fullName = raw.FullName ?? raw.fullName;
+  const methodName = raw.MethodName ?? raw.methodName;
+  const message = raw.Message ?? raw.message;
+  const stackTrace = raw.StackTrace ?? raw.stackTrace;
+  const projected: Record<string, unknown> = {
+    ...(fullName !== undefined ? { fullName } : {}),
+    ...(methodName !== undefined ? { methodName } : {}),
+    ...(message !== undefined ? { message } : {}),
+    ...(stackTrace !== undefined ? { stackTrace } : {}),
+  };
+  if (fullName !== undefined) {
+    // Non-enumerable backward-compatibility alias so JSON serialization emits only `fullName`
+    Object.defineProperty(projected, 'FullName', {
+      value: fullName,
+      enumerable: false,
+      configurable: true,
+    });
+  }
+  return projected;
+}
+
+export function compressAgentTestResult(parsed: unknown): unknown {
+  if (!parsed || typeof parsed !== 'object') {
+    return parsed;
+  }
+  const obj = parsed as {
+    status?: number;
+    message?: string;
+    result?: Record<string, unknown>;
+  };
+  if (!obj.result || typeof obj.result !== 'object') {
+    return parsed;
+  }
+  const r = obj.result;
+  const rawCases = Array.isArray(r.testCases)
+    ? r.testCases
+    : Array.isArray(r.tests)
+      ? r.tests
+      : undefined;
+  if (!rawCases && !r.summary) {
+    return parsed;
+  }
+
+  const cases = rawCases ?? [];
+  let passed = 0;
+  let failed = 0;
+  const failedTestCases: Array<Record<string, unknown>> = [];
+
+  for (const item of cases) {
+    if (!item || typeof item !== 'object') continue;
+    const tc = item as Record<string, unknown>;
+    const rawStatus = String(tc.status ?? tc.result ?? tc.outcome ?? '').toLowerCase();
+    const isPass = rawStatus === 'pass' || rawStatus === 'passed' || rawStatus === 'completed';
+    if (isPass) {
+      passed += 1;
+      continue;
+    }
+    failed += 1;
+    if (failedTestCases.length < 25) {
+      const inputs = tc.inputs && typeof tc.inputs === 'object' ? (tc.inputs as Record<string, unknown>) : undefined;
+      const utterance = inputs?.utterance ?? tc.utterance;
+      const rawResults = Array.isArray(tc.testResults) ? tc.testResults : [];
+      const failedAssertions = rawResults
+        .filter((ar) => {
+          if (!ar || typeof ar !== 'object') return false;
+          const resVal = String((ar as Record<string, unknown>).result ?? (ar as Record<string, unknown>).status ?? '').toLowerCase();
+          return resVal !== 'pass' && resVal !== 'passed';
+        })
+        .slice(0, 10)
+        .map((ar) => {
+          const a = ar as Record<string, unknown>;
+          return {
+            ...(a.name !== undefined ? { name: a.name } : {}),
+            ...(a.result !== undefined ? { result: a.result } : {}),
+            ...(a.expectedValue !== undefined ? { expectedValue: a.expectedValue } : {}),
+            ...(a.actualValue !== undefined ? { actualValue: a.actualValue } : {}),
+            ...(a.explanation !== undefined ? { explanation: String(a.explanation).slice(0, 300) } : {}),
+          };
+        });
+      failedTestCases.push({
+        ...(tc.testNumber !== undefined ? { testNumber: tc.testNumber } : {}),
+        ...(tc.status !== undefined ? { status: tc.status } : {}),
+        ...(utterance !== undefined ? { utterance: String(utterance).slice(0, 300) } : {}),
+        ...(tc.errorMessage !== undefined ? { errorMessage: String(tc.errorMessage).slice(0, 400) } : {}),
+        ...(failedAssertions.length > 0 ? { failedAssertions } : {}),
+      });
+    }
+  }
+
+  return {
+    status: obj.status,
+    ...(obj.message ? { message: obj.message } : {}),
+    ...(r.runId !== undefined ? { runId: r.runId } : {}),
+    ...(r.subjectName !== undefined ? { subjectName: r.subjectName } : {}),
+    ...(r.status !== undefined ? { testStatus: r.status } : {}),
+    summary:
+      cases.length > 0
+        ? { total: cases.length, passed, failed }
+        : r.summary,
+    ...(failedTestCases.length > 0 ? { failedTestCases } : {}),
+  };
+}
+
 function summarizeCodeCoverageEntries(
   rawCov: unknown,
   matchers?: ReturnType<typeof buildScopeMatchers>
@@ -258,6 +408,11 @@ function summarizeCodeCoverageEntries(
     } else if (numLocations && numLocations > 0 && numNotCovered !== undefined) {
       coveragePct = Math.round(((numLocations - numNotCovered) / numLocations) * 100);
     } else {
+      continue;
+    }
+
+    const isScoped = Boolean(matchers?.hasScope && matchers.prodApexStems.has(name.toLowerCase()));
+    if (coveragePct >= 100 && !isScoped) {
       continue;
     }
 
@@ -383,12 +538,12 @@ export function compressDeployValidationResult(
     numberComponentErrors: r.numberComponentErrors ?? 0,
     numberTestErrors: r.numberTestErrors ?? 0,
     ...scopeMetadata,
-    componentFailures: compList.slice(0, 30),
+    componentFailures: compList.slice(0, 30).map(projectComponentFailure),
     testSummary: r.details?.runTestResult
       ? {
           numTestsRun: r.details.runTestResult.numTestsRun,
           numFailures: r.details.runTestResult.numFailures,
-          failures: testFailList.slice(0, 30),
+          failures: testFailList.slice(0, 30).map(projectDeployTestFailure),
           codeCoverage: summarizeCodeCoverageEntries(r.details.runTestResult.codeCoverage, matchers),
           codeCoverageWarnings: covWarnList.slice(0, 20),
         }
@@ -455,8 +610,8 @@ export function compressApexTestResult(
     status: obj.status,
     message: obj.message,
     ...scopeMetadata,
-    summary: obj.result.summary,
-    failedTests: failures.slice(0, 30),
+    summary: projectApexTestSummary(obj.result.summary),
+    failedTests: failures.slice(0, 30).map((f) => projectApexTestFailure(f as Record<string, unknown>)),
     ...(codeCoverage.length > 0 ? { codeCoverage } : {}),
     ...(remediationHints.length > 0 ? { remediationHints } : {}),
   };

@@ -730,35 +730,52 @@ export async function createGitWorktree(
   return { worktreePath: absWorktree, branch: featureBranch };
 }
 
+const GIT_DIFF_EXCLUDES = [
+  ':(exclude)package-lock.json',
+  ':(exclude)yarn.lock',
+  ':(exclude)pnpm-lock.yaml',
+  ':(exclude)*.min.js',
+  ':(exclude)*.map',
+];
+
 export async function getGitDiff(
   workspaceRoot: string,
   baseBranch?: string,
   options?: { statOnly?: boolean; filePath?: string }
 ): Promise<string> {
-  const pathSuffix = options?.filePath ? ['--', options.filePath] : [];
-  const statFlag = options?.statOnly ? ['--stat'] : [];
+  const pathSuffix = options?.filePath
+    ? ['--', options.filePath]
+    : ['--', '.', ...GIT_DIFF_EXCLUDES];
+  const diffFlags = options?.statOnly ? ['--stat'] : ['-U2'];
   const [status, unstaged, staged, branchDiff] = await Promise.all([
     execGit(['status', '--short'], workspaceRoot),
-    execGit(['diff', ...statFlag, ...pathSuffix], workspaceRoot),
-    execGit(['diff', '--cached', ...statFlag, ...pathSuffix], workspaceRoot),
+    execGit(['diff', ...diffFlags, ...pathSuffix], workspaceRoot),
+    execGit(['diff', '--cached', ...diffFlags, ...pathSuffix], workspaceRoot),
     baseBranch
-      ? execGit(['diff', ...statFlag, `${baseBranch}...HEAD`, ...pathSuffix], workspaceRoot)
+      ? execGit(['diff', ...diffFlags, `${baseBranch}...HEAD`, ...pathSuffix], workspaceRoot)
       : Promise.resolve({ stdout: '' }),
   ]);
 
-  const combined = [
+  const sections: string[] = [
     '=== GIT STATUS ===',
     status.stdout.trim() || '(clean)',
-    '',
-    '=== WORKING TREE DIFF ===',
-    unstaged.stdout.trim() || '(none)',
-    '',
-    '=== STAGED DIFF ===',
-    staged.stdout.trim() || '(none)',
-    baseBranch ? `\n=== COMMITTED DIFF vs ${baseBranch} ===\n${branchDiff.stdout.trim() || '(none)'}` : '',
-  ].join('\n');
+  ];
+  const unstagedText = unstaged.stdout.trim();
+  if (unstagedText) {
+    sections.push('', '=== WORKING TREE DIFF ===', unstagedText);
+  }
+  const stagedText = staged.stdout.trim();
+  if (stagedText) {
+    sections.push('', '=== STAGED DIFF ===', stagedText);
+  }
+  const branchText = branchDiff.stdout.trim();
+  if (baseBranch && branchText) {
+    sections.push('', `=== COMMITTED DIFF vs ${baseBranch} ===`, branchText);
+  }
 
-  const MAX_GIT_DIFF_CHARS = 16_000;
+  const combined = sections.join('\n');
+
+  const MAX_GIT_DIFF_CHARS = 7_500;
   if (combined.length <= MAX_GIT_DIFF_CHARS) {
     return combined;
   }

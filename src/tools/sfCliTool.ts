@@ -16,6 +16,7 @@ import {
   isProductionOrg,
 } from './sfOrgUtils';
 import {
+  compressAgentTestResult,
   compressApexTestResult,
   compressDeployValidationResult,
   compressSoqlResult,
@@ -40,6 +41,7 @@ export {
   type SfOrgLimit,
 } from './sfOrgUtils';
 export {
+  compressAgentTestResult,
   compressApexTestResult,
   compressDeployValidationResult,
   compressSoqlResult,
@@ -174,21 +176,23 @@ export interface SfDeployToolOptions {
   allowDestructiveChanges?: boolean;
 }
 
+const ALL_SF_CLI_OPERATIONS = [
+  'retrieve',
+  'soql_query',
+  'describe_sobject',
+  'validate',
+  'validate_with_tests',
+  'run_apex_tests',
+  'run_agent_tests',
+  'org_limits',
+  'apex_logs',
+  'apex_run',
+  'list_metadata',
+  'sobject_list',
+] as const;
+
 const SfCliInputSchema = z.object({
-  operation: z.enum([
-    'retrieve',
-    'soql_query',
-    'describe_sobject',
-    'validate',
-    'validate_with_tests',
-    'run_apex_tests',
-    'run_agent_tests',
-    'org_limits',
-    'apex_logs',
-    'apex_run',
-    'list_metadata',
-    'sobject_list',
-  ]),
+  operation: z.enum(ALL_SF_CLI_OPERATIONS),
   targetOrg: z.string().regex(ORG_ALIAS_REGEX).optional(),
   sourceDir: z.string().optional(),
   sourceDirs: z.array(z.string()).optional(),
@@ -206,6 +210,66 @@ const SfCliInputSchema = z.object({
   metadataType: z.string().optional(),
   nameFilter: z.string().optional(),
 });
+
+/**
+ * Builds a role-scoped Zod schema for `sf_cli` containing only permitted operations
+ * and the optional parameters applicable to those operations, reducing per-turn tool schema tokens.
+ */
+export function buildScopedSfCliSchema(
+  allowedOps: ReadonlyArray<SfCliOperation | 'org_limits'>
+): z.ZodObject<Record<string, z.ZodTypeAny>> {
+  const uniqueOps = Array.from(new Set(allowedOps));
+  if (uniqueOps.length === 0) {
+    return SfCliInputSchema as unknown as z.ZodObject<Record<string, z.ZodTypeAny>>;
+  }
+  const opSet = new Set<string>(uniqueOps);
+  const shape: Record<string, z.ZodTypeAny> = {
+    operation: z.enum(uniqueOps as [string, ...string[]]),
+    targetOrg: z.string().regex(ORG_ALIAS_REGEX).optional(),
+  };
+
+  const hasRetrieve = opSet.has('retrieve');
+  const hasValidate = opSet.has('validate') || opSet.has('validate_with_tests');
+  if (hasRetrieve || hasValidate) {
+    shape.sourceDir = z.string().optional();
+    shape.sourceDirs = z.array(z.string()).optional();
+  }
+  if (hasRetrieve) {
+    shape.metadataSpecs = z.array(z.string()).optional();
+  }
+  if (opSet.has('soql_query')) {
+    shape.query = z.string().optional();
+  }
+  if (opSet.has('describe_sobject') || opSet.has('sobject_list')) {
+    shape.sobject = z.string().optional();
+  }
+  if (opSet.has('describe_sobject')) {
+    shape.fieldFilter = z.string().optional();
+    shape.customOnly = z.boolean().optional();
+    shape.offset = z.number().int().min(0).optional();
+  }
+  if (opSet.has('validate_with_tests') || opSet.has('run_apex_tests')) {
+    shape.testClasses = z.array(z.string().regex(TEST_NAME_REGEX)).optional();
+  }
+  if (opSet.has('run_agent_tests')) {
+    shape.agentTestApiName = z.string().regex(/^[A-Za-z][A-Za-z0-9_]*$/).optional();
+  }
+  if (opSet.has('apex_logs')) {
+    shape.logId = z.string().optional();
+    shape.number = z.number().int().min(1).max(10).optional();
+  }
+  if (opSet.has('apex_run')) {
+    shape.apexCode = z.string().optional();
+  }
+  if (opSet.has('list_metadata')) {
+    shape.metadataType = z.string().optional();
+  }
+  if (opSet.has('list_metadata') || opSet.has('sobject_list')) {
+    shape.nameFilter = z.string().optional();
+  }
+
+  return z.object(shape);
+}
 
 const SfDeployInputSchema = z.object({
   targetOrg: z.string().regex(ORG_ALIAS_REGEX),
@@ -368,7 +432,7 @@ async function attachValidationScopeMetadata(params: {
       : [];
   return {
     ...payload,
-    validationScope: params.validationScope,
+    ...(payload.success === true ? {} : { validationScope: params.validationScope }),
     ...(params.addedDependencies.length > 0 ? { addedDependencies: params.addedDependencies } : {}),
     ...(localDependencyHints.length > 0 ? { localDependencyHints } : {}),
   };
@@ -567,7 +631,7 @@ export function createSfCliTool(
 ): ToolDefinition {
   const allowedSet = new Set<string>(allowedOperations);
   const describeCache = new Map<string, RawSObjectDescribePayload>();
-  const effectiveOperations =
+  const effectiveOperations: Array<SfCliOperation | 'org_limits'> =
     allowedOperations.length > 0 && !allowedSet.has('org_limits')
       ? [...allowedOperations, 'org_limits']
       : allowedOperations;
@@ -575,7 +639,7 @@ export function createSfCliTool(
   return {
     name: 'sf_cli',
     description: `Execute permitted Salesforce CLI operations (${effectiveOperations.join(', ')}) without performing actual deployments. Retrieve and validation operations are strictly scoped to specific files/components (broad "force-app" root retrieves are blocked; omit sourceDir/sourceDirs to target scoped worked-on files).`,
-    inputSchema: toSchemaJson(SfCliInputSchema),
+    inputSchema: toSchemaJson(buildScopedSfCliSchema(effectiveOperations)),
     execute: async (rawArgs) => {
       const args = SfCliInputSchema.parse(rawArgs);
       const isPermitted =
@@ -689,18 +753,26 @@ export function createSfCliTool(
           }
           if (parsed && typeof parsed === 'object' && parsed.result?.files) {
             const MAX_RETRIEVE_FILES = 60;
+            const resolvedRoot = path.resolve(workspaceRoot);
             const allFiles = parsed.result.files;
             const truncated = allFiles.length > MAX_RETRIEVE_FILES;
             return {
               status: parsed.status ?? res.exitCode,
               totalFiles: allFiles.length,
               ...(truncated ? { truncated: true } : {}),
-              files: allFiles.slice(0, MAX_RETRIEVE_FILES).map((f) => ({
-                fullName: f.fullName,
-                type: f.type,
-                filePath: f.filePath,
-                state: f.state,
-              })),
+              files: allFiles.slice(0, MAX_RETRIEVE_FILES).map((f) => {
+                let filePath = f.filePath;
+                if (filePath) {
+                  const rel = path.isAbsolute(filePath) ? path.relative(resolvedRoot, filePath) : filePath;
+                  filePath = rel.replace(/\\/g, '/').replace(/^\/+/, '');
+                }
+                return {
+                  fullName: f.fullName,
+                  type: f.type,
+                  filePath,
+                  state: f.state,
+                };
+              }),
             };
           }
           return parsed;
@@ -881,7 +953,7 @@ export function createSfCliTool(
             '10',
           ];
           const res = await execSf(cliArgs, workspaceRoot, 240_000);
-          return parseJsonOrText(res.stdout, res.stderr, res.exitCode);
+          return compressAgentTestResult(parseJsonOrText(res.stdout, res.stderr, res.exitCode));
         }
 
         case 'org_limits': {
@@ -1081,8 +1153,7 @@ export function createSfCliTool(
               truncated: filtered.length > MAX_METADATA_ITEMS,
               items: filtered.slice(0, MAX_METADATA_ITEMS).map((item) => ({
                 fullName: item.fullName,
-                fileName: item.fileName,
-                lastModifiedDate: item.lastModifiedDate,
+                ...(item.fileName && item.fileName !== item.fullName ? { fileName: item.fileName } : {}),
               })),
             };
           }

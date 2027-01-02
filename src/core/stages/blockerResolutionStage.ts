@@ -329,6 +329,23 @@ export async function replanAffectedWorkPackages(
     })
     .join('\n\n');
 
+  const compactBrief = {
+    featureTitle: brief.featureTitle,
+    businessSummary: brief.businessSummary,
+    affectedDomains: brief.affectedDomains,
+    functionalRequirements: brief.functionalRequirements,
+    acceptanceCriteria: brief.acceptanceCriteria,
+    ...(brief.designDecisions?.length ? { designDecisions: brief.designDecisions } : {}),
+  };
+  const compactPlan = {
+    complexity: currentPlan.complexity,
+    architectureSummary: currentPlan.architectureSummary,
+    suggestedBranchName: currentPlan.suggestedBranchName,
+    detectedMockingPattern: currentPlan.detectedMockingPattern,
+    developerPackages: currentPlan.developerPackages,
+    testPackages: currentPlan.testPackages,
+  };
+
   try {
     const replanned = await generateValidatedJson(
       adapter,
@@ -343,8 +360,8 @@ export async function replanAffectedWorkPackages(
             'CRITICAL SCOPE INVARIANT: NEVER drop, remove, defer, or descope ANY planned deliverables, classes, triggers, flows, LWCs, or metadata files from the SwarmPlan (for example, NEVER reduce 8 planned classes down to 2) to work around org validation errors or external dependencies. Keep 100% of the approved ArchitectBrief scope in developerPackages.',
             'Preserve unaffected already-completed packages unless their allowedFiles must be adjusted to eliminate file conflicts.',
             `Respond EXCLUSIVELY with valid JSON matching SwarmPlan:\n${planSchemaJson}`,
-            `APPROVED ARCHITECT BRIEF:\n${JSON.stringify(brief)}`,
-            `CURRENT SWARM PLAN:\n${JSON.stringify(currentPlan)}`,
+            `APPROVED ARCHITECT BRIEF:\n${JSON.stringify(compactBrief)}`,
+            `CURRENT SWARM PLAN:\n${JSON.stringify(compactPlan)}`,
             `STRUCTURAL BLOCKERS TO RESOLVE:\n${blockerSummary}`,
             architectAnalysis ? `ARCHITECT ANALYSIS:\n${architectAnalysis}` : '',
           ]
