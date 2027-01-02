@@ -82,7 +82,9 @@ import {
   resolveProviderName,
 } from '../../providers/providerFactory';
 import {
+  getChangedFilesBetweenBranches,
   getCurrentBranch,
+  getDeletedFilesBetweenBranches,
   isGitRepo,
   listGitBranches,
   listGitWorktrees,
@@ -103,6 +105,7 @@ import {
 } from '../../tools/sfCliTool';
 import { parseJsonOrText } from '../../tools/sfOutputFormatter';
 import { execLocalCommand, execSf } from '../../utils/processRunner';
+import { generateManifestSummary } from '../../utils/sfdxProject';
 import {
   checkOnePasswordStatus,
   hydrateOnePasswordSecrets,
@@ -786,6 +789,57 @@ export async function dispatchSharedHarnessApi(
           error: extractSfCliErrorMessage(parsed, `sf sobject list failed (exit ${res.exitCode})`),
           details: parsed,
         },
+      };
+    } catch (err: unknown) {
+      return { status: 500, body: { error: err instanceof Error ? err.message : String(err) } };
+    }
+  }
+
+  if (upperMethod === 'POST' && urlPath === '/api/sf/manifest') {
+    if (body.changedFiles !== undefined && !Array.isArray(body.changedFiles)) {
+      return { status: 400, body: { error: 'changedFiles must be an array of file paths.' } };
+    }
+    if (body.deletedFiles !== undefined && !Array.isArray(body.deletedFiles)) {
+      return { status: 400, body: { error: 'deletedFiles must be an array of file paths.' } };
+    }
+
+    const baseBranch =
+      typeof body.baseBranch === 'string' && body.baseBranch.trim() ? body.baseBranch.trim() : undefined;
+    if (baseBranch && (!/^[a-zA-Z0-9._/-]+$/.test(baseBranch) || baseBranch.includes('..'))) {
+      return { status: 400, body: { error: `Invalid baseBranch "${baseBranch}".` } };
+    }
+
+    const apiVersion =
+      typeof body.apiVersion === 'string' && body.apiVersion.trim() ? body.apiVersion.trim() : undefined;
+
+    let changedFiles: string[] = Array.isArray(body.changedFiles)
+      ? body.changedFiles.filter((f): f is string => typeof f === 'string')
+      : [];
+    let deletedFiles: string[] = Array.isArray(body.deletedFiles)
+      ? body.deletedFiles.filter((f): f is string => typeof f === 'string')
+      : [];
+
+    try {
+      if (body.changedFiles === undefined && baseBranch) {
+        const [branchChanged, branchDeleted] = await Promise.all([
+          getChangedFilesBetweenBranches(currentWorkspaceRoot, baseBranch, { diffFilter: 'ACMR' }),
+          body.deletedFiles === undefined
+            ? getDeletedFilesBetweenBranches(currentWorkspaceRoot, baseBranch)
+            : Promise.resolve(deletedFiles),
+        ]);
+        changedFiles = branchChanged;
+        deletedFiles = branchDeleted;
+      }
+
+      const summary = await generateManifestSummary(currentWorkspaceRoot, {
+        changedFiles,
+        deletedFiles,
+        apiVersion,
+      });
+
+      return {
+        status: 200,
+        body: { ...summary },
       };
     } catch (err: unknown) {
       return { status: 500, body: { error: err instanceof Error ? err.message : String(err) } };

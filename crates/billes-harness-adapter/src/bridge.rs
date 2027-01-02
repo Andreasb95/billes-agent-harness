@@ -18,14 +18,15 @@ use crate::protocol::{
     DescribeSObjectParams, DescribeSObjectResult, DockerCheckResult, EvalReplayParams,
     EvalRunParams, EvalRunResult, EvalScenarioSummary, FactoryEnqueueParams,
     FactoryInboxSaveParams, FactoryJob, FactoryJobAction, FactoryWorkerStatus, FlowDescriptor,
-    GateResponse, GitBranchList, GitWorktreeInfo, ImprovementProposal, McpServerConfig,
-    McpServerTestParams, McpTestResult, ModelsListResponse, MonitoringSnapshot, OnePasswordStatus,
-    OrgLimitsResponse, OrgMetadataListResult, QuarantineRecord, ReleaseQuarantineParams,
-    ReleaseQuarantineResult, RollbackExecuteParams, RollbackExecuteResult,
-    RollbackSnapshotManifest, RoutingDecision, RoutingSimulateParams, SObjectListResult,
-    SandboxConflictParams, SandboxConflictResult, SelfHealingParams, SelfHealingResult, SfOrgInfo,
-    SkillContentResponse, SkillSummary, SoqlQueryParams, SoqlQueryResult, SpecSummary,
-    StartRunParams, StepCheckpoint, UpdateApplyResult, UpdateCheckResult, WorkspaceContext,
+    GateResponse, GitBranchList, GitWorktreeInfo, ImprovementProposal, ManifestGenerateParams,
+    ManifestGenerateResult, McpServerConfig, McpServerTestParams, McpTestResult,
+    ModelsListResponse, MonitoringSnapshot, OnePasswordStatus, OrgLimitsResponse,
+    OrgMetadataListResult, QuarantineRecord, ReleaseQuarantineParams, ReleaseQuarantineResult,
+    RollbackExecuteParams, RollbackExecuteResult, RollbackSnapshotManifest, RoutingDecision,
+    RoutingSimulateParams, SObjectListResult, SandboxConflictParams, SandboxConflictResult,
+    SelfHealingParams, SelfHealingResult, SfOrgInfo, SkillContentResponse, SkillSummary,
+    SoqlQueryParams, SoqlQueryResult, SpecSummary, StartRunParams, StepCheckpoint,
+    UpdateApplyResult, UpdateCheckResult, WorkspaceContext,
 };
 
 #[derive(Debug, Error)]
@@ -885,6 +886,16 @@ impl HarnessBridge {
         }
         let endpoint = format!("/api/sf/sobjects?{}", query_parts.join("&"));
         self.api_json("GET", &endpoint, None, timeout)
+    }
+
+    /// Generates delta `package.xml` and optional `destructiveChangesPost.xml` manifests.
+    pub fn generate_sf_manifest(
+        &self,
+        params: ManifestGenerateParams,
+        timeout: Duration,
+    ) -> Result<ManifestGenerateResult, BridgeError> {
+        let body = serde_json::to_value(params)?;
+        self.api_json("POST", "/api/sf/manifest", Some(body), timeout)
     }
 
     /// Lists discovered workspace and bundled skills.

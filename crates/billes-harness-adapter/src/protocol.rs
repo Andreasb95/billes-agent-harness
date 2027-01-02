@@ -649,11 +649,9 @@ fn default_schema_version() -> u32 {
 #[serde(rename_all = "camelCase")]
 pub struct BlastRadiusParams {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub files: Vec<String>,
+    pub hints: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub target_org: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_depth: Option<u32>,
+    pub dev_org: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1124,6 +1122,39 @@ pub struct SObjectListResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
     pub sobjects: Vec<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+/// Parameters for `POST /api/sf/manifest`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ManifestGenerateParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed_files: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deleted_files: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_version: Option<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+/// Response from `POST /api/sf/manifest`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ManifestGenerateResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package_xml: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destructive_changes_post_xml: Option<String>,
+    pub included_count: usize,
+    pub deleted_count: usize,
+    pub unmapped_files: Vec<String>,
     #[serde(flatten)]
     pub extra: HashMap<String, Value>,
 }
@@ -1922,12 +1953,12 @@ mod tests {
     #[test]
     fn round_trips_safety_quarantine_routing_mcp_and_host_types() {
         let blast_req = BlastRadiusParams {
-            files: vec!["force-app/main/default/classes/AccountService.cls".to_string()],
-            target_org: Some("dev-sandbox".to_string()),
-            max_depth: Some(3),
+            hints: vec!["AccountService".to_string()],
+            dev_org: Some("dev-sandbox".to_string()),
         };
         let blast_json = serde_json::to_string(&blast_req).expect("serialize blast radius");
-        assert!(blast_json.contains(r#""targetOrg":"dev-sandbox""#));
+        assert!(blast_json.contains(r#""hints":["AccountService"]"#));
+        assert!(blast_json.contains(r#""devOrg":"dev-sandbox""#));
         let blast_report: BlastRadiusReport = serde_json::from_str(
             r#"{
                 "seedComponents": ["AccountService"],
@@ -2415,5 +2446,55 @@ mod tests {
         .expect("de sobject list");
         assert_eq!(sobjects.sobjects.len(), 2);
         assert_eq!(sobjects.scope.as_deref(), Some("custom"));
+    }
+
+    #[test]
+    fn round_trips_manifest_generate_types() {
+        let params = ManifestGenerateParams {
+            changed_files: Some(vec![
+                "force-app/main/default/classes/AccountService.cls".to_string()
+            ]),
+            deleted_files: Some(vec![
+                "force-app/main/default/classes/LegacyHelper.cls".to_string()
+            ]),
+            base_branch: Some("main".to_string()),
+            api_version: Some("62.0".to_string()),
+            ..Default::default()
+        };
+        let params_json = serde_json::to_string(&params).expect("ser manifest params");
+        assert!(params_json.contains(r#""changedFiles""#));
+        assert!(params_json.contains(r#""deletedFiles""#));
+        assert!(params_json.contains(r#""baseBranch":"main""#));
+        assert!(params_json.contains(r#""apiVersion":"62.0""#));
+        let params_back: ManifestGenerateParams =
+            serde_json::from_str(&params_json).expect("de manifest params");
+        assert_eq!(params, params_back);
+
+        let result: ManifestGenerateResult = serde_json::from_str(
+            r#"{
+                "apiVersion": "62.0",
+                "packageXml": "<Package xmlns=\"http://soap.sforce.com/2006/04/metadata\"></Package>",
+                "destructiveChangesPostXml": "<Package></Package>",
+                "includedCount": 1,
+                "deletedCount": 1,
+                "unmappedFiles": ["README.md"],
+                "futureField": "preserved"
+            }"#,
+        )
+        .expect("de manifest result");
+        assert_eq!(result.api_version.as_deref(), Some("62.0"));
+        assert_eq!(result.included_count, 1);
+        assert_eq!(result.deleted_count, 1);
+        assert_eq!(result.unmapped_files, vec!["README.md"]);
+        assert!(result.package_xml.is_some());
+        assert!(result.destructive_changes_post_xml.is_some());
+        assert_eq!(
+            result.extra.get("futureField"),
+            Some(&Value::String("preserved".to_string()))
+        );
+        let result_back: ManifestGenerateResult =
+            serde_json::from_str(&serde_json::to_string(&result).expect("ser manifest result"))
+                .expect("de manifest result roundtrip");
+        assert_eq!(result, result_back);
     }
 }

@@ -2,6 +2,20 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
+export interface SfdxPackageDependency {
+  package: string;
+  versionNumber?: string;
+}
+
+export interface SfdxPackageDirectoryInfo {
+  path: string;
+  package?: string;
+  versionName?: string;
+  versionNumber?: string;
+  default?: boolean;
+  dependencies?: SfdxPackageDependency[];
+}
+
 export interface SfdxProjectInfo {
   hasSfdxProjectJson: boolean;
   /** Normalized package directory prefixes always ending with `/`, e.g. `['force-app/', 'core-crm/']`. */
@@ -10,6 +24,17 @@ export interface SfdxProjectInfo {
   packageDirs: string[];
   /** Configured `sourceApiVersion` from `sfdx-project.json` (defaults to `'62.0'`). */
   sourceApiVersion: string;
+  /** Optional 2GP package directory metadata parsed from `sfdx-project.json`. */
+  packages?: SfdxPackageDirectoryInfo[];
+}
+
+export interface ManifestSummary {
+  apiVersion: string;
+  packageXml?: string;
+  destructiveChangesPostXml?: string;
+  includedCount: number;
+  deletedCount: number;
+  unmappedFiles: string[];
 }
 
 const DEFAULT_SFDX_INFO: SfdxProjectInfo = {
@@ -34,11 +59,19 @@ export async function loadSfdxProjectInfo(workspaceRoot: string): Promise<SfdxPr
 
   try {
     const parsed = JSON.parse(raw) as {
-      packageDirectories?: Array<{ path?: string; default?: boolean }>;
+      packageDirectories?: Array<{
+        path?: string;
+        package?: string;
+        versionName?: string;
+        versionNumber?: string;
+        default?: boolean;
+        dependencies?: Array<{ package?: string; versionNumber?: string }>;
+      }>;
       sourceApiVersion?: string | number;
     };
 
     const dirs: string[] = [];
+    const packages: SfdxPackageDirectoryInfo[] = [];
     for (const entry of parsed.packageDirectories ?? []) {
       if (typeof entry?.path !== 'string') continue;
       const clean = entry.path
@@ -48,6 +81,34 @@ export async function loadSfdxProjectInfo(workspaceRoot: string): Promise<SfdxPr
         .replace(/^\/+|\/+$/g, '');
       if (clean && !clean.includes('..') && !dirs.includes(clean)) {
         dirs.push(clean);
+        const pkgInfo: SfdxPackageDirectoryInfo = { path: clean };
+        if (typeof entry.package === 'string' && entry.package.trim()) {
+          pkgInfo.package = entry.package.trim();
+        }
+        if (typeof entry.versionName === 'string' && entry.versionName.trim()) {
+          pkgInfo.versionName = entry.versionName.trim();
+        }
+        if (typeof entry.versionNumber === 'string' && entry.versionNumber.trim()) {
+          pkgInfo.versionNumber = entry.versionNumber.trim();
+        }
+        if (typeof entry.default === 'boolean') {
+          pkgInfo.default = entry.default;
+        }
+        if (Array.isArray(entry.dependencies)) {
+          const deps: SfdxPackageDependency[] = [];
+          for (const dep of entry.dependencies) {
+            if (typeof dep?.package !== 'string' || !dep.package.trim()) continue;
+            const depEntry: SfdxPackageDependency = { package: dep.package.trim() };
+            if (typeof dep.versionNumber === 'string' && dep.versionNumber.trim()) {
+              depEntry.versionNumber = dep.versionNumber.trim();
+            }
+            deps.push(depEntry);
+          }
+          if (deps.length > 0) {
+            pkgInfo.dependencies = deps;
+          }
+        }
+        packages.push(pkgInfo);
       }
     }
 
@@ -65,6 +126,7 @@ export async function loadSfdxProjectInfo(workspaceRoot: string): Promise<SfdxPr
       packagePrefixes,
       packageDirs,
       sourceApiVersion,
+      ...(packages.length > 0 ? { packages } : {}),
     };
   } catch {
     return DEFAULT_SFDX_INFO;
@@ -241,6 +303,69 @@ export function buildPackageXmlFromFiles(relFiles: string[], apiVersion = '62.0'
     return undefined;
   }
   return buildPackageXmlFromSpecs(specs, apiVersion);
+}
+
+/**
+ * Generates `package.xml` and `destructiveChangesPost.xml` manifest content along with
+ * component counts and any unmapped non-companion file paths.
+ */
+export async function generateManifestSummary(
+  workspaceRoot: string,
+  options: {
+    changedFiles: string[];
+    deletedFiles?: string[];
+    apiVersion?: string;
+  }
+): Promise<ManifestSummary> {
+  const explicitApi = typeof options.apiVersion === 'string' ? options.apiVersion.trim() : '';
+  const apiVersion =
+    explicitApi ||
+    (await loadSfdxProjectInfo(workspaceRoot).catch(() => DEFAULT_SFDX_INFO)).sourceApiVersion;
+
+  const includedSpecs = new Set<string>();
+  const deletedSpecs = new Set<string>();
+  const unmappedSet = new Set<string>();
+
+  const isCompanionMeta = (norm: string): boolean =>
+    /\.(cls|trigger|resource|page|component)-meta\.xml$/i.test(norm);
+
+  for (const raw of options.changedFiles ?? []) {
+    const norm = raw.replace(/\\/g, '/').replace(/^\/+/, '').trim();
+    if (!norm || isCompanionMeta(norm)) continue;
+    const spec = inferMetadataComponentSpec(norm);
+    if (spec) {
+      includedSpecs.add(spec);
+    } else {
+      unmappedSet.add(norm);
+    }
+  }
+
+  for (const raw of options.deletedFiles ?? []) {
+    const norm = raw.replace(/\\/g, '/').replace(/^\/+/, '').trim();
+    if (!norm || isCompanionMeta(norm)) continue;
+    const spec = inferMetadataComponentSpec(norm);
+    if (spec) {
+      deletedSpecs.add(spec);
+    } else {
+      unmappedSet.add(norm);
+    }
+  }
+
+  const packageXml =
+    includedSpecs.size > 0 ? buildPackageXmlFromSpecs(Array.from(includedSpecs), apiVersion) : undefined;
+  const destructiveChangesPostXml =
+    deletedSpecs.size > 0
+      ? buildPackageXmlFromSpecs(Array.from(deletedSpecs), apiVersion, { omitVersion: true })
+      : undefined;
+
+  return {
+    apiVersion,
+    ...(packageXml ? { packageXml } : {}),
+    ...(destructiveChangesPostXml ? { destructiveChangesPostXml } : {}),
+    includedCount: includedSpecs.size,
+    deletedCount: deletedSpecs.size,
+    unmappedFiles: Array.from(unmappedSet),
+  };
 }
 
 const CLI_SOURCE_DIR_THRESHOLD = 25;

@@ -38,6 +38,139 @@ export interface ApexCoverageFailure {
 
 export type CoverageFailure = ApexCoverageFailure;
 
+export interface ApexCoverageEntry {
+  name: string;
+  numLinesCovered: number;
+  numLinesUncovered: number;
+  coveragePct?: number;
+  uncoveredLines?: number[];
+}
+
+export interface ApexCoverageGap {
+  name: string;
+  coveragePct: number;
+  numLinesCovered: number;
+  numLinesUncovered: number;
+  totalLines: number;
+  uncoveredLines?: number[];
+  uncoveredRanges?: string;
+}
+
+export interface ApexCoverageSummary {
+  overallPct: number;
+  totalLines: number;
+  coveredLines: number;
+  totalClasses: number;
+  belowThresholdClasses: ApexCoverageGap[];
+  zeroCoverageClasses: string[];
+  highestRiskGaps: ApexCoverageGap[];
+}
+
+const MAX_HIGHEST_RISK_GAPS = 5;
+
+/**
+ * Computes structured Apex code coverage telemetry across classes/triggers,
+ * highlighting below-threshold classes, 0%-coverage classes, and the top 5
+ * highest-risk gaps sorted descending by uncovered line count.
+ */
+export function computeApexCoverageSummary(
+  entries: Array<{
+    name: string;
+    numLinesCovered: number;
+    numLinesUncovered: number;
+    coveragePct?: number;
+    uncoveredLines?: number[];
+  }>,
+  minCoveragePct = 75
+): ApexCoverageSummary {
+  if (!Array.isArray(entries) || entries.length === 0) {
+    return {
+      overallPct: 100,
+      totalLines: 0,
+      coveredLines: 0,
+      totalClasses: 0,
+      belowThresholdClasses: [],
+      zeroCoverageClasses: [],
+      highestRiskGaps: [],
+    };
+  }
+
+  const threshold = Number.isFinite(minCoveragePct) ? Math.max(0, minCoveragePct) : 75;
+  let totalLines = 0;
+  let coveredLines = 0;
+  const normalized: ApexCoverageGap[] = [];
+
+  for (const entry of entries) {
+    const name = String(entry.name ?? '').trim() || 'Unknown';
+    const numLinesCovered = Math.max(0, Math.trunc(Number(entry.numLinesCovered) || 0));
+    const numLinesUncovered = Math.max(0, Math.trunc(Number(entry.numLinesUncovered) || 0));
+    const classTotalLines = numLinesCovered + numLinesUncovered;
+
+    totalLines += classTotalLines;
+    coveredLines += numLinesCovered;
+
+    const coveragePct =
+      typeof entry.coveragePct === 'number' && Number.isFinite(entry.coveragePct)
+        ? Math.round(Math.min(100, Math.max(0, entry.coveragePct)))
+        : classTotalLines > 0
+          ? Math.round((numLinesCovered / classTotalLines) * 100)
+          : 100;
+
+    const cleanUncoveredLines = Array.isArray(entry.uncoveredLines)
+      ? entry.uncoveredLines.filter((n) => Number.isFinite(n) && n > 0).map((n) => Math.trunc(n))
+      : undefined;
+    const uncoveredRanges =
+      cleanUncoveredLines && cleanUncoveredLines.length > 0
+        ? formatUncoveredLineRanges(cleanUncoveredLines)
+        : undefined;
+
+    normalized.push({
+      name,
+      coveragePct,
+      numLinesCovered,
+      numLinesUncovered,
+      totalLines: classTotalLines,
+      ...(cleanUncoveredLines && cleanUncoveredLines.length > 0 ? { uncoveredLines: cleanUncoveredLines } : {}),
+      ...(uncoveredRanges ? { uncoveredRanges } : {}),
+    });
+  }
+
+  const overallPct = totalLines > 0 ? Math.round((coveredLines / totalLines) * 100) : 100;
+
+  const belowThresholdClasses = normalized
+    .filter((item) => item.coveragePct < threshold)
+    .sort(
+      (a, b) =>
+        a.coveragePct - b.coveragePct ||
+        b.numLinesUncovered - a.numLinesUncovered ||
+        a.name.localeCompare(b.name)
+    );
+
+  const zeroCoverageClasses = normalized
+    .filter((item) => item.coveragePct === 0)
+    .map((item) => item.name);
+
+  const highestRiskGaps = normalized
+    .filter((item) => item.numLinesUncovered > 0)
+    .sort(
+      (a, b) =>
+        b.numLinesUncovered - a.numLinesUncovered ||
+        a.coveragePct - b.coveragePct ||
+        a.name.localeCompare(b.name)
+    )
+    .slice(0, MAX_HIGHEST_RISK_GAPS);
+
+  return {
+    overallPct,
+    totalLines,
+    coveredLines,
+    totalClasses: normalized.length,
+    belowThresholdClasses,
+    zeroCoverageClasses,
+    highestRiskGaps,
+  };
+}
+
 export interface ValidationGateOptions {
   sourceDirs?: string[];
   testClasses?: string[];

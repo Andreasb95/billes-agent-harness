@@ -35,6 +35,9 @@ import {
   retryJob,
 } from '../../core/jobQueue';
 import { FactoryWorkerPool } from '../../core/workerPool';
+import { getChangedFilesBetweenBranches, getDeletedFilesBetweenBranches } from '../../tools/gitTools';
+import { execGit } from '../../utils/processRunner';
+import { generateManifestSummary } from '../../utils/sfdxProject';
 import { CliHostAdapter } from './cliHostAdapter';
 import { runTerminalChat } from './terminalChat';
 
@@ -107,6 +110,7 @@ async function main() {
         '  billes-harness mcp [list|test]    List/test outbound MCP servers, or start inbound MCP 2025-06-18 server (--http)',
         '  billes-harness specs              List open and completed specs in this project',
         '  billes-harness rollback [runId]   Reverse-deploy a pre-deploy snapshot (supports --dry-run, --org)',
+        '  billes-harness manifest [opts]    Generate package.xml & destructiveChangesPost.xml (--base-branch, --out, --json)',
         '  billes-harness blast-radius <q>   Analyze local + Tooling API metadata dependency blast radius',
         "  billes-harness eval [--trials k]  Run the Bille's Agent Harness benchmark evaluation suite (pass@k & pass^k)",
         '  billes-harness eval --replay <p>  Re-run a recorded run against evals with current model/skills',
@@ -443,6 +447,102 @@ async function main() {
     const res = await executeRollbackSnapshot(ws, runId, { targetOrg, dryRun });
     console.log(res.message);
     if (!res.success) process.exitCode = 1;
+    return;
+  }
+
+  if (args[0] === 'manifest') {
+    const jsonMode = parseCliJsonFlag(args);
+    const targetDir = getFlagValue(args, '--project') ?? getFlagValue(args, '--cwd');
+    const ws = targetDir ? path.resolve(process.cwd(), targetDir) : process.cwd();
+    const baseBranch = getFlagValue(args, '--base-branch');
+    const outArg = getFlagValue(args, '--out');
+    const apiVersion = getFlagValue(args, '--api-version');
+
+    let changedFiles: string[] = [];
+    let deletedFiles: string[] = [];
+
+    if (baseBranch) {
+      [changedFiles, deletedFiles] = await Promise.all([
+        getChangedFilesBetweenBranches(ws, baseBranch, { diffFilter: 'ACMR' }),
+        getDeletedFilesBetweenBranches(ws, baseBranch),
+      ]);
+    } else {
+      const parseLines = (stdout: string) =>
+        stdout
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+      const [unstagedChanged, stagedChanged, untracked, unstagedDeleted, stagedDeleted] = await Promise.all([
+        execGit(['diff', '--name-only', '--diff-filter=ACMR'], ws).catch(() => ({ exitCode: 1, stdout: '', stderr: '' })),
+        execGit(['diff', '--cached', '--name-only', '--diff-filter=ACMR'], ws).catch(() => ({ exitCode: 1, stdout: '', stderr: '' })),
+        execGit(['ls-files', '--others', '--exclude-standard'], ws).catch(() => ({ exitCode: 1, stdout: '', stderr: '' })),
+        execGit(['diff', '--name-only', '--diff-filter=D'], ws).catch(() => ({ exitCode: 1, stdout: '', stderr: '' })),
+        execGit(['diff', '--cached', '--name-only', '--diff-filter=D'], ws).catch(() => ({ exitCode: 1, stdout: '', stderr: '' })),
+      ]);
+
+      const delSet = new Set<string>([
+        ...(unstagedDeleted.exitCode === 0 ? parseLines(unstagedDeleted.stdout) : []),
+        ...(stagedDeleted.exitCode === 0 ? parseLines(stagedDeleted.stdout) : []),
+      ]);
+      const chgSet = new Set<string>([
+        ...(unstagedChanged.exitCode === 0 ? parseLines(unstagedChanged.stdout) : []),
+        ...(stagedChanged.exitCode === 0 ? parseLines(stagedChanged.stdout) : []),
+        ...(untracked.exitCode === 0 ? parseLines(untracked.stdout) : []),
+      ]);
+      for (const d of delSet) {
+        chgSet.delete(d);
+      }
+      changedFiles = Array.from(chgSet);
+      deletedFiles = Array.from(delSet);
+    }
+
+    const summary = await generateManifestSummary(ws, { changedFiles, deletedFiles, apiVersion });
+
+    let packageXmlPath: string | undefined;
+    let destructiveChangesPostPath: string | undefined;
+    if (outArg) {
+      const outDir = path.resolve(process.cwd(), outArg);
+      await fs.mkdir(outDir, { recursive: true });
+      if (summary.packageXml) {
+        packageXmlPath = path.join(outDir, 'package.xml');
+        await fs.writeFile(packageXmlPath, summary.packageXml, 'utf-8');
+      }
+      if (summary.destructiveChangesPostXml) {
+        destructiveChangesPostPath = path.join(outDir, 'destructiveChangesPost.xml');
+        await fs.writeFile(destructiveChangesPostPath, summary.destructiveChangesPostXml, 'utf-8');
+      }
+    }
+
+    if (jsonMode) {
+      console.log(
+        formatCliSubcommandJson({
+          ...summary,
+          ...(packageXmlPath ? { packageXmlPath } : {}),
+          ...(destructiveChangesPostPath ? { destructiveChangesPostPath } : {}),
+        })
+      );
+      return;
+    }
+
+    const lines: string[] = [
+      `Salesforce Manifest Summary (API v${summary.apiVersion}):`,
+      `  Included components : ${summary.includedCount}`,
+      `  Deleted components  : ${summary.deletedCount}`,
+      `  Unmapped files      : ${summary.unmappedFiles.length}`,
+    ];
+    if (packageXmlPath) {
+      lines.push(`  Wrote package.xml   : ${packageXmlPath}`);
+    }
+    if (destructiveChangesPostPath) {
+      lines.push(`  Wrote destructive   : ${destructiveChangesPostPath}`);
+    }
+    if (summary.unmappedFiles.length > 0) {
+      lines.push('  Unmapped file paths :');
+      for (const f of summary.unmappedFiles) {
+        lines.push(`    - ${f}`);
+      }
+    }
+    console.log(lines.join('\n'));
     return;
   }
 

@@ -211,6 +211,86 @@ const REMEDIATION_RULES: SfRemediationRule[] = [
       'Add positive, negative, and bulk (200+ record) test methods with meaningful assertions.',
     ],
   },
+  {
+    code: 'INVALID_FIELD',
+    category: 'metadata',
+    patterns: [
+      /\bINVALID_FIELD\b/i,
+      /\bINVALID_FIELD_FOR_INSERT_UPDATE\b/i,
+      /No such column '[^']+' on (?:entity|sobject)/i,
+    ],
+    rootCause:
+      'A SOQL query, DML statement, or metadata reference targeted a field that does not exist in the target org, has a misspelled API name (e.g., missing __c / __r or namespace prefix), or is hidden by Field-Level Security (FLS).',
+    checklist: [
+      'Verify the exact field API name (including __c, __r, or managed package namespace) against the target org schema or retrieved metadata.',
+      'Ensure the custom field metadata is deployed before or in the same deployment bundle as the referencing Apex/Flow/LWC.',
+      'Grant Read/Edit Field-Level Security (FLS) via a Permission Set for the running user or test profile.',
+    ],
+  },
+  {
+    code: 'ENTITY_IS_DELETED',
+    category: 'dml',
+    patterns: [/\bENTITY_IS_DELETED\b/i, /entity is deleted/i],
+    rootCause:
+      'A DML operation or reference attempted to update, delete, or link against a record ID that has already been deleted (often from a stale test fixture, recycled ID, or prior delete in the same transaction).',
+    checklist: [
+      'Query fresh record IDs instead of reusing cached or hardcoded IDs from deleted records or stale test fixtures.',
+      'Guard DML lists against duplicate delete operations and filter out IDs already deleted earlier in the transaction.',
+      'If referencing a parent/lookup record in tests, ensure the parent is inserted in @TestSetup or the current test and not deleted before child DML.',
+    ],
+  },
+  {
+    code: 'STRING_TOO_LONG',
+    category: 'dml',
+    patterns: [/\bSTRING_TOO_LONG\b/i, /data value too large/i],
+    rootCause:
+      'A text, textarea, or picklist value exceeded the target Salesforce field maximum <length> defined in metadata.',
+    checklist: [
+      'Inspect the target field metadata <length> (e.g., 80 for Name, 255 for Text) and compare against the incoming string length.',
+      'Truncate non-critical strings safely using String.left(maxLength) or Schema.DescribeFieldResult.getLength() before DML.',
+      'If longer values are legitimately required, increase the custom field <length> or switch to LongTextArea.',
+    ],
+  },
+  {
+    code: 'CANNOT_EXECUTE_FLOW_TRIGGER',
+    category: 'apex',
+    patterns: [/\bCANNOT_EXECUTE_FLOW_TRIGGER\b/i],
+    rootCause:
+      'A record-triggered Flow encountered an unhandled fault during DML execution (such as a failed DML/Get Records element, null reference, or missing permission).',
+    checklist: [
+      'Inspect the Flow fault message and fetch detailed execution traces using apex_logs to pinpoint the failing Flow element.',
+      'Add or review <faultConnector> paths on DML and Action elements in the Flow to handle recoverable errors gracefully.',
+      'Verify that test records populate all fields and related records expected by active record-triggered Flows on the object.',
+    ],
+  },
+  {
+    code: 'STORAGE_LIMIT_EXCEEDED',
+    category: 'governor',
+    patterns: [/\bSTORAGE_LIMIT_EXCEEDED\b/i, /storage limit exceeded/i],
+    rootCause:
+      'The target Salesforce org has exceeded its Data Storage or File Storage allocation, blocking further record inserts or file uploads.',
+    checklist: [
+      'Run org_limits to check DataStorageMB and FileStorageMB utilization in the target sandbox or scratch org.',
+      'Purge stale test records, old logs, or bulk-loaded fixture data and empty the Recycle Bin if needed.',
+      'Avoid persisting unnecessary records outside tests (tests roll back automatically unless SeeAllData or external callouts create side effects).',
+    ],
+  },
+  {
+    code: 'INVALID_TYPE',
+    category: 'metadata',
+    patterns: [
+      /\bINVALID_TYPE\b/i,
+      /Invalid type:\s*\S+/i,
+      /sObject type '[^']+' is not supported/i,
+    ],
+    rootCause:
+      'An Apex class, SOQL query, or metadata component referenced an SObject or Apex type that is missing in the target org, unaccessible due to CRUD/license settings, or missing a package dependency.',
+    checklist: [
+      'Confirm the referenced Custom Object (__c / __mdt / __e) or Apex class exists in the target org or is included in the same deployment.',
+      'Check sfdx-project.json package dependencies and required org features/licenses (e.g., Person Accounts, Multi-Currency, Platform Events).',
+      'Verify the running user has Read object permission and spelling matches the exact API name and namespace.',
+    ],
+  },
 ];
 
 function cloneHint(rule: SfRemediationRule): SfRemediationHint {
