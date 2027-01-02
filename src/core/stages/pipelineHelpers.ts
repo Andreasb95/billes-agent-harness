@@ -159,20 +159,61 @@ export interface InitPipelineContextOptions {
  * Filters a skill index string to skills permitted for a specific role, or returns all
  * discovered skills when no role is forced. Missing skills never block execution.
  */
-export function filterSkillIndexForRole(skillIndex: string, role?: SddRole): string {
+const FLOW_SF_ONLY_SKILLS = new Set([
+  'agentforce-dx',
+  'automation-flow-generate',
+  'dx-code-analyzer-run',
+  'experience-lwc-generate',
+  'flows',
+  'triggers',
+  'trigger-handler-one-per-object',
+]);
+
+const FLOW_APEX_CODE_ONLY_SKILLS = new Set([
+  'platform-apex-generate',
+  'platform-apex-test-generate',
+  'platform-apex-test-run',
+  'platform-soql-query',
+  'triggers',
+  'trigger-handler-one-per-object',
+  'experience-lwc-generate',
+]);
+
+export interface FilterSkillIndexOptions {
+  salesforceEnabled?: boolean;
+  agentforceEnabled?: boolean;
+  salesforceScope?: 'declarative' | 'apex' | 'mixed';
+  disabledSkills?: string[];
+}
+
+export function filterSkillIndexForRole(
+  skillIndex: string,
+  role?: SddRole,
+  options?: FilterSkillIndexOptions
+): string {
   if (!skillIndex.trim()) {
     return '';
   }
-  if (!role) {
-    return skillIndex;
-  }
-  const policy = ROLE_POLICIES[role];
-  const allowed = new Set([...policy.requiredSkills, ...policy.allowedOptionalSkills]);
+  const sfEnabled = options?.salesforceEnabled ?? true;
+  const agentforceEnabled = sfEnabled && (options?.agentforceEnabled ?? true);
+  const scope = options?.salesforceScope;
+  const disabledSet = new Set(options?.disabledSkills ?? []);
+  const policy = role ? ROLE_POLICIES[role] : undefined;
+  const allowed = policy ? new Set([...policy.requiredSkills, ...policy.allowedOptionalSkills]) : undefined;
+  const required = policy ? new Set(policy.requiredSkills) : undefined;
+
   return skillIndex
     .split('\n')
     .filter((line) => {
       const m = line.match(/^- ([a-z0-9-]+):/);
-      return !m || allowed.has(m[1]);
+      if (!m) return true;
+      const skill = m[1];
+      if (allowed && !allowed.has(skill)) return false;
+      if (!sfEnabled && (FLOW_SF_ONLY_SKILLS.has(skill) || skill.startsWith('platform-'))) return false;
+      if (!agentforceEnabled && skill === 'agentforce-dx') return false;
+      if (scope === 'declarative' && FLOW_APEX_CODE_ONLY_SKILLS.has(skill)) return false;
+      if (disabledSet.has(skill) && !required?.has(skill)) return false;
+      return true;
     })
     .join('\n');
 }

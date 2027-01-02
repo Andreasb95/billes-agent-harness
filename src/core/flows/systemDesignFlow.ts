@@ -8,6 +8,7 @@ import { createScopedTools } from '../../tools/scopedFileTools';
 import { createSfCliTool, createSfOrgListTool } from '../../tools/sfCliTool';
 import { loadSfdxProjectInfo } from '../../utils/sfdxProject';
 import { ChatMessage, IdeHostAdapter } from '../hostAdapter';
+import { getRoleScopedFingerprint } from '../codebaseFingerprint';
 import { enqueueJob } from '../jobQueue';
 import { loadRoleReferences } from '../referenceLoader';
 import type { FlowDefinition, FlowRunOptions } from './flowRegistry';
@@ -107,10 +108,17 @@ export async function runSystemDesignFlow(
     const effectiveRole: SddRole = selectedRole ?? 'architect';
     const archPolicy = ROLE_POLICIES.architect;
     const effectivePolicy = ROLE_POLICIES[effectiveRole];
+    const sfEnabled = harnessConfig.features?.salesforce ?? true;
+    const agentforceEnabled = sfEnabled && (harnessConfig.features?.agentforce ?? true);
+    const shouldInlineSharedSandbox =
+      Boolean(adapter.devOrg) && (harnessConfig.orgStrategy ?? 'shared-sandbox') === 'shared-sandbox' && sfEnabled;
+    const archInlineRefs = shouldInlineSharedSandbox
+      ? effectivePolicy.inlineReferences
+      : (effectivePolicy.inlineReferences ?? []).filter((r) => r !== 'shared-sandbox');
     const archReferences = await loadRoleReferences(
       adapter.workspaceRoot,
       effectivePolicy.references,
-      effectivePolicy.inlineReferences
+      archInlineRefs
     );
     const archTools = wrapToolsWithTelemetry(
       adapter,
@@ -118,10 +126,10 @@ export async function runSystemDesignFlow(
       wrapToolsWithBudget(
         [
           ...createScopedTools(adapter.workspaceRoot, []),
-          ...(adapter.devOrg
+          ...(adapter.devOrg && sfEnabled
             ? [createSfCliTool(adapter.workspaceRoot, archPolicy.allowedSfOperations, { defaultOrg: adapter.devOrg })]
             : []),
-          createSfOrgListTool(adapter.workspaceRoot),
+          ...(sfEnabled ? [createSfOrgListTool(adapter.workspaceRoot)] : []),
           createGitInspectTool(adapter.workspaceRoot),
           ...(adapter.getExternalTools?.() ?? []),
         ].filter((t) => isToolAllowed(t.name, archPolicy.allowedTools)),
@@ -129,9 +137,20 @@ export async function runSystemDesignFlow(
       )
     );
 
-    const filteredSkillIndex = filterSkillIndexForRole(skillIndex, selectedRole);
+    const filteredSkillIndex = filterSkillIndexForRole(skillIndex, selectedRole, {
+      salesforceEnabled: sfEnabled,
+      agentforceEnabled,
+      disabledSkills: harnessConfig.agents?.disabledSkills,
+    });
     const sfdxInfo = await loadSfdxProjectInfo(adapter.workspaceRoot);
     const sfdxDirsLine = `SFDX Package Directories: ${sfdxInfo.packagePrefixes.join(', ')} (sourceApiVersion: ${sfdxInfo.sourceApiVersion})`;
+    const fingerprintRole = effectiveRole === 'deploy-manager' ? 'architect' : effectiveRole;
+    const roleFingerprint = await getRoleScopedFingerprint(
+      adapter.workspaceRoot,
+      fingerprintRole,
+      projectFingerprint,
+      [effectiveRequest]
+    );
 
     const systemPrompt = [
       rolePrompts[effectiveRole],
@@ -146,7 +165,7 @@ export async function runSystemDesignFlow(
         'NEVER modify source files, create branches, or deploy anything. When the user signs off, the spec will be saved and queued for the Factory Workers.',
       ].join('\n'),
       archReferences,
-      projectFingerprint ?? sfdxDirsLine,
+      roleFingerprint ?? sfdxDirsLine,
       filteredSkillIndex ? `Available skills:\n${filteredSkillIndex}` : '',
     ]
       .filter(Boolean)

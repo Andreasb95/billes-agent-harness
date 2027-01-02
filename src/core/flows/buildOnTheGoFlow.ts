@@ -21,6 +21,7 @@ import { createWorkspaceCommandTool } from '../../tools/workspaceCommandTool';
 import { formatChangedFiles } from '../../utils/codeFormatter';
 import { loadSfdxProjectInfo } from '../../utils/sfdxProject';
 import { runLocalMetadataPreflightGate } from '../gates/localMetadataPreflightGate';
+import { getRoleScopedFingerprint } from '../codebaseFingerprint';
 import { ChatMessage, IdeHostAdapter } from '../hostAdapter';
 import { loadRoleReferences } from '../referenceLoader';
 import {
@@ -166,10 +167,15 @@ async function runInteractiveCodingLoop(
   const effectivePolicy = selectedRole ? ROLE_POLICIES[selectedRole] : BUILD_ON_THE_GO_POLICY;
   const sfEnabled = harnessConfig.features?.salesforce ?? true;
   const agentforceEnabled = sfEnabled && (harnessConfig.features?.agentforce ?? true);
+  const shouldInlineSharedSandbox =
+    Boolean(session.devOrg) && (harnessConfig.orgStrategy ?? 'shared-sandbox') === 'shared-sandbox' && sfEnabled;
+  const devInlineRefs = shouldInlineSharedSandbox
+    ? effectivePolicy.inlineReferences
+    : (effectivePolicy.inlineReferences ?? []).filter((r) => r !== 'shared-sandbox');
   const devReferences = await loadRoleReferences(
     adapter.workspaceRoot,
     effectivePolicy.references,
-    effectivePolicy.inlineReferences
+    devInlineRefs
   );
   const sfdxInfo = await loadSfdxProjectInfo(adapter.workspaceRoot);
   const createdFiles = new Set<string>(session.createdFiles ?? []);
@@ -251,8 +257,20 @@ async function runInteractiveCodingLoop(
     )
   );
 
-  const filteredSkillIndex = filterSkillIndexForRole(skillIndex, selectedRole);
+  const filteredSkillIndex = filterSkillIndexForRole(skillIndex, selectedRole, {
+    salesforceEnabled: sfEnabled,
+    agentforceEnabled,
+    salesforceScope,
+    disabledSkills: harnessConfig.agents?.disabledSkills,
+  });
   const sfdxDirsLine = `SFDX Package Directories: ${sfdxInfo.packagePrefixes.join(', ')} (sourceApiVersion: ${sfdxInfo.sourceApiVersion})`;
+  const fingerprintRole = effectiveRole === 'deploy-manager' ? 'developer' : effectiveRole;
+  const roleFingerprint = await getRoleScopedFingerprint(
+    adapter.workspaceRoot,
+    fingerprintRole,
+    projectFingerprint,
+    [effectiveRequest]
+  );
 
   const standaloneBuildOnTheGoRolePrompt = [
     '# Role: Autonomous Full-Stack & Salesforce Engineer (Build on the Go)',
@@ -281,7 +299,7 @@ async function runInteractiveCodingLoop(
         : 'Work fast and keep changes focused on the user request.',
     ].join('\n'),
     devReferences,
-    projectFingerprint ?? sfdxDirsLine,
+    roleFingerprint ?? sfdxDirsLine,
     scopeInstruction,
     opts.extraContextSection ?? '',
     filteredSkillIndex ? `Available skills:\n${filteredSkillIndex}` : '',

@@ -4,6 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import test from 'node:test';
 import { handleMcpRequest } from '../src/adapters/mcp/mcpServer';
+import { filterSkillIndexForRole } from '../src/core/stages/pipelineHelpers';
 import {
   CodebaseFingerprint,
   formatCodebaseFingerprintForPrompt,
@@ -303,4 +304,38 @@ test('MCP resources/read strips transcript and routingDecisions from SpecSession
     await fs.rm(tmp, { recursive: true, force: true });
     await fs.rm(tmpSpecs, { recursive: true, force: true });
   }
+});
+
+test('filterSkillIndexForRole filters SF, Agentforce, declarative-only, and disabled skills across all flows', () => {
+  const index = [
+    '- platform-apex-generate: Apex authoring',
+    '- platform-permission-set-generate: PermissionSet XML',
+    '- agentforce-dx: Agentforce DX metadata',
+    '- flows: Flow XML standards',
+    '- custom-local-skill: Local project skill',
+  ].join('\n');
+
+  const noSf = filterSkillIndexForRole(index, undefined, { salesforceEnabled: false });
+  assert.ok(!noSf.includes('platform-apex-generate'));
+  assert.ok(!noSf.includes('agentforce-dx'));
+  assert.ok(!noSf.includes('flows'));
+  assert.ok(noSf.includes('custom-local-skill'));
+
+  const noAgentforce = filterSkillIndexForRole(index, undefined, {
+    salesforceEnabled: true,
+    agentforceEnabled: false,
+  });
+  assert.ok(noAgentforce.includes('platform-apex-generate'));
+  assert.ok(!noAgentforce.includes('agentforce-dx'));
+
+  const declarativeOnly = filterSkillIndexForRole(index, undefined, {
+    salesforceEnabled: true,
+    agentforceEnabled: true,
+    salesforceScope: 'declarative',
+    disabledSkills: ['custom-local-skill'],
+  });
+  assert.ok(!declarativeOnly.includes('platform-apex-generate'));
+  assert.ok(declarativeOnly.includes('platform-permission-set-generate'));
+  assert.ok(declarativeOnly.includes('flows'));
+  assert.ok(!declarativeOnly.includes('custom-local-skill'));
 });
