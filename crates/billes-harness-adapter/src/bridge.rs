@@ -24,8 +24,8 @@ use crate::protocol::{
     OrgMetadataListResult, QuarantineRecord, ReleaseQuarantineParams, ReleaseQuarantineResult,
     RollbackExecuteParams, RollbackExecuteResult, RollbackSnapshotManifest, RoutingDecision,
     RoutingSimulateParams, SObjectListResult, SandboxConflictParams, SandboxConflictResult,
-    SelfHealingParams, SelfHealingResult, SfOrgInfo, SkillContentResponse, SkillSummary,
-    SoqlQueryParams, SoqlQueryResult, SpecSummary, StartRunParams, StepCheckpoint,
+    ScratchOrgPoolStatus, SelfHealingParams, SelfHealingResult, SfOrgInfo, SkillContentResponse,
+    SkillSummary, SoqlQueryParams, SoqlQueryResult, SpecSummary, StartRunParams, StepCheckpoint,
     UpdateApplyResult, UpdateCheckResult, WorkspaceContext,
 };
 
@@ -574,6 +574,19 @@ impl HarnessBridge {
             timeout,
         )?;
         Ok(env.worker)
+    }
+
+    /// Fetches current Salesforce Scratch Org Pool status (`GET /api/factory/scratch-pool`).
+    pub fn get_scratch_org_pool_status(
+        &self,
+        timeout: Duration,
+    ) -> Result<ScratchOrgPoolStatus, BridgeError> {
+        self.api_json("GET", "/api/factory/scratch-pool", None, timeout)
+    }
+
+    /// Prunes expired scratch orgs from the pool (`POST /api/factory/scratch-pool/prune`).
+    pub fn prune_scratch_org_pool(&self, timeout: Duration) -> Result<Value, BridgeError> {
+        self.api_json("POST", "/api/factory/scratch-pool/prune", None, timeout)
     }
 
     /// Lists all available benchmark eval scenarios.

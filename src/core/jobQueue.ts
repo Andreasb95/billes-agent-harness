@@ -56,6 +56,13 @@ export interface FactoryJobTelemetry {
   recentTools?: FactoryJobToolEntry[];
 }
 
+export type FactoryJobOrgMode = 'sandbox' | 'scratch-org-pool';
+
+export interface ClaimNextJobOptions {
+  leaseMs?: number;
+  avoidConflicts?: boolean;
+}
+
 export interface FactoryJob {
   id: string;
   title: string;
@@ -64,6 +71,11 @@ export interface FactoryJob {
   attachedFiles?: AttachedContextFile[];
   baseBranch?: string;
   devOrg?: string;
+  orgMode?: FactoryJobOrgMode;
+  domainHints?: string[];
+  externalId?: string;
+  repairAttemptCount?: number;
+  repairedSignalIds?: string[];
   provider?: string;
   model?: string;
   autoApproveSpec: boolean;
@@ -99,6 +111,11 @@ export interface EnqueueJobInput {
   attachedFiles?: AttachedContextFile[];
   baseBranch?: string;
   devOrg?: string;
+  orgMode?: FactoryJobOrgMode;
+  domainHints?: string[];
+  externalId?: string;
+  repairAttemptCount?: number;
+  repairedSignalIds?: string[];
   provider?: string;
   model?: string;
   autoApproveSpec?: boolean;
@@ -270,6 +287,81 @@ async function withClaimLock<T>(workspaceRoot: string, fn: () => Promise<T>): Pr
   }
 }
 
+const DOMAIN_HINT_STOPWORDS = new Set([
+  'github',
+  'javascript',
+  'typescript',
+  'salesforce',
+  'graphql',
+  'oauth',
+  'devops',
+  'powershell',
+  'onedrive',
+  'readme',
+]);
+
+function normalizeDomainHint(raw: string): string | undefined {
+  const cleaned = raw
+    .trim()
+    .replace(/^[`"'(\[]+|[`"')\].,;:!?]+$/g, '')
+    .replace(/^\.\//, '')
+    .replace(/\\/g, '/')
+    .toLowerCase();
+  if (!cleaned || cleaned.length < 2) return undefined;
+  if (DOMAIN_HINT_STOPWORDS.has(cleaned)) return undefined;
+  return cleaned;
+}
+
+/**
+ * Extracts normalized domain/conflict hints from a job's title and feature request:
+ * - Explicit file paths (e.g. `force-app/main/default/classes/AccountService.cls`, `src/core/jobQueue.ts`)
+ * - Custom objects / fields / metadata (`*__c`, `*__mdt`, `*__e`, `*__r`)
+ * - PascalCase Apex class / trigger / handler / service identifiers (e.g. `AccountService`, `OrderTriggerHandler`)
+ * - Backticked single-token identifiers or paths (e.g. `` `myLwcComponent` ``)
+ */
+export function extractJobDomainHints(title: string, featureRequest: string): string[] {
+  const text = `${title ?? ''}\n${featureRequest ?? ''}`;
+  const hints = new Set<string>();
+
+  const add = (value: string) => {
+    const normalized = normalizeDomainHint(value);
+    if (normalized) hints.add(normalized);
+  };
+
+  // 1. Explicit file paths (must contain a slash and a file extension)
+  const filePathRegex =
+    /(?:^|[\s`"'(\[])((?:\.?\/)?[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+\.[A-Za-z0-9-]+)(?=$|[\s`"')\].,;:!?])/g;
+  for (const match of text.matchAll(filePathRegex)) {
+    const fullPath = match[1];
+    if (!fullPath || /^https?:\/\//i.test(fullPath)) continue;
+    add(fullPath);
+  }
+
+  // 2. Salesforce custom objects, fields, custom metadata, platform events (*__c, *__mdt, *__e, *__r, etc.)
+  const customSfRegex = /\b([A-Za-z][A-Za-z0-9_]*__(?:c|r|mdt|e|b|x|pc|ka|kav))\b/g;
+  for (const match of text.matchAll(customSfRegex)) {
+    if (match[1]) add(match[1]);
+  }
+
+  // 3. Compound PascalCase identifiers (e.g. AccountService, OrderTriggerHandler, InvoiceController)
+  const pascalCaseRegex = /\b([A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*)\b/g;
+  for (const match of text.matchAll(pascalCaseRegex)) {
+    if (match[1]) add(match[1]);
+  }
+
+  // 4. Backticked single-token identifiers / paths
+  const backtickRegex = /`([^`\r\n]{2,120})`/g;
+  for (const match of text.matchAll(backtickRegex)) {
+    const token = match[1]?.trim();
+    if (!token || /\s/.test(token)) continue;
+    if (/^[A-Za-z0-9_./:-]+$/.test(token)) {
+      add(token);
+    }
+  }
+
+  return Array.from(hints);
+}
+
 export async function enqueueJob(
   workspaceRoot: string,
   input: EnqueueJobInput
@@ -283,15 +375,37 @@ export async function enqueueJob(
   const stamp = now.replace(/[:.]/g, '-').slice(0, 19);
   const rand = crypto.randomBytes(3).toString('hex');
   const id = `job-${stamp}-${rand}`;
+  const title = input.title?.trim() || deriveJobTitle(featureRequest, input.specPath);
+
+  const normalizedExplicitHints = input.domainHints
+    ? Array.from(
+        new Set(
+          input.domainHints
+            .map((h) => normalizeDomainHint(h))
+            .filter((h): h is string => Boolean(h))
+        )
+      )
+    : undefined;
+  const domainHints =
+    normalizedExplicitHints !== undefined
+      ? normalizedExplicitHints
+      : extractJobDomainHints(title, featureRequest);
 
   const job: FactoryJob = {
     id,
-    title: input.title?.trim() || deriveJobTitle(featureRequest, input.specPath),
+    title,
     featureRequest,
     ...(input.specPath ? { specPath: input.specPath } : {}),
     ...(input.attachedFiles?.length ? { attachedFiles: input.attachedFiles } : {}),
     ...(input.baseBranch ? { baseBranch: input.baseBranch } : {}),
     ...(input.devOrg ? { devOrg: input.devOrg } : {}),
+    ...(input.orgMode ? { orgMode: input.orgMode } : {}),
+    ...(domainHints.length > 0 ? { domainHints } : {}),
+    ...(input.externalId ? { externalId: input.externalId } : {}),
+    ...(typeof input.repairAttemptCount === 'number'
+      ? { repairAttemptCount: input.repairAttemptCount }
+      : {}),
+    ...(input.repairedSignalIds?.length ? { repairedSignalIds: [...input.repairedSignalIds] } : {}),
     ...(input.provider ? { provider: input.provider } : {}),
     ...(input.model ? { model: input.model } : {}),
     autoApproveSpec: input.autoApproveSpec ?? true,
@@ -400,17 +514,31 @@ export async function updateJobStatus(
  * Atomically claims the next eligible queued job (highest priority, then FIFO by createdAt).
  * Also reclaims running jobs whose worker lease has expired, transitioning them to
  * `dead_letter` once `attemptCount >= maxAttempts`.
+ *
+ * When `avoidConflicts` is enabled (default `true`), queued jobs whose `domainHints` overlap
+ * with any currently running job (with a non-expired lease) are temporarily skipped so
+ * non-conflicting jobs can proceed concurrently. Jobs without `domainHints` are never blocked.
  */
 export async function claimNextJob(
   workspaceRoot: string,
   workerId: string,
-  leaseMs: number = DEFAULT_LEASE_MS
+  leaseMsOrOptions: number | ClaimNextJobOptions = DEFAULT_LEASE_MS
 ): Promise<FactoryJob | undefined> {
+  const leaseMs =
+    typeof leaseMsOrOptions === 'number'
+      ? leaseMsOrOptions
+      : (leaseMsOrOptions?.leaseMs ?? DEFAULT_LEASE_MS);
+  const avoidConflicts =
+    typeof leaseMsOrOptions === 'number'
+      ? true
+      : (leaseMsOrOptions?.avoidConflicts !== false);
+
   return withClaimLock(workspaceRoot, async () => {
     const all = await listJobs(workspaceRoot);
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
     const eligible: FactoryJob[] = [];
+    const activeDomainHints = new Set<string>();
 
     for (const j of all) {
       if (j.status === 'queued') {
@@ -424,7 +552,18 @@ export async function claimNextJob(
         continue;
       }
 
-      if (j.status === 'running' && j.leaseExpiresAt && Date.parse(j.leaseExpiresAt) < nowMs) {
+      if (j.status === 'running') {
+        const isExpired = Boolean(j.leaseExpiresAt && Date.parse(j.leaseExpiresAt) < nowMs);
+        if (!isExpired) {
+          if (j.domainHints?.length) {
+            for (const hint of j.domainHints) {
+              const normalized = normalizeDomainHint(hint);
+              if (normalized) activeDomainHints.add(normalized);
+            }
+          }
+          continue;
+        }
+
         const attempts = j.attemptCount ?? 1;
         const maxAttempts = j.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
         if (attempts >= maxAttempts) {
@@ -459,6 +598,16 @@ export async function claimNextJob(
     });
 
     for (const candidate of eligible) {
+      if (avoidConflicts && activeDomainHints.size > 0 && candidate.domainHints?.length) {
+        const hasConflict = candidate.domainHints.some((hint) => {
+          const normalized = normalizeDomainHint(hint);
+          return Boolean(normalized && activeDomainHints.has(normalized));
+        });
+        if (hasConflict) {
+          continue;
+        }
+      }
+
       const claimed = await withJobMutationLock(workspaceRoot, candidate.id, async () => {
         const latest = await getJob(workspaceRoot, candidate.id);
         if (!latest || isTerminalJobStatus(latest.status)) {

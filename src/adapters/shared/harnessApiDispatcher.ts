@@ -70,6 +70,7 @@ import {
   retryJob,
 } from '../../core/jobQueue';
 import { getProjectDataDir } from '../../core/harnessPaths';
+import { type FactoryOrgMode, ScratchOrgPool } from '../../core/scratchOrgPool';
 import { defaultFlowRegistry, loadWorkspaceFlows, registerBuiltinFlows } from '../../core/flows';
 import { getLastFlowLoadDiagnostics } from '../../core/flows/flowLoader';
 import { type WorkerPoolStatus } from '../../core/workerPool';
@@ -1102,11 +1103,14 @@ export async function dispatchSharedHarnessApi(
     if (!featureRequest) {
       return { status: 400, body: { error: 'featureRequest is required.' } };
     }
+    const orgMode: FactoryOrgMode | undefined =
+      body.orgMode === 'sandbox' || body.orgMode === 'scratch-org-pool' ? body.orgMode : undefined;
     const job = await enqueueJob(currentWorkspaceRoot, {
       title: typeof body.title === 'string' ? body.title : undefined,
       featureRequest,
       baseBranch: typeof body.baseBranch === 'string' && body.baseBranch.trim() ? body.baseBranch.trim() : undefined,
       devOrg: typeof body.devOrg === 'string' && body.devOrg.trim() ? body.devOrg.trim() : undefined,
+      orgMode,
       priority: typeof body.priority === 'number' ? body.priority : 0,
       autoApproveSpec: body.autoApproveSpec !== false,
     });
@@ -1121,6 +1125,29 @@ export async function dispatchSharedHarnessApi(
     }
     await broadcastFactoryUpdated(currentWorkspaceRoot, ctx, jobs);
     return { status: 200, body: { job, jobs } };
+  }
+
+  if (upperMethod === 'GET' && urlPath === '/api/factory/scratch-pool') {
+    try {
+      const cfg = await loadHarnessConfig(currentWorkspaceRoot).catch(() => undefined);
+      const pool = new ScratchOrgPool(currentWorkspaceRoot, cfg?.factory?.scratchOrgPool);
+      const status = await pool.getStatus(cfg?.factory?.orgMode ?? 'sandbox');
+      return { status: 200, body: status as unknown as Record<string, unknown> };
+    } catch (err: unknown) {
+      return { status: 500, body: { error: err instanceof Error ? err.message : String(err) } };
+    }
+  }
+
+  if (upperMethod === 'POST' && urlPath === '/api/factory/scratch-pool/prune') {
+    try {
+      const cfg = await loadHarnessConfig(currentWorkspaceRoot).catch(() => undefined);
+      const pool = new ScratchOrgPool(currentWorkspaceRoot, cfg?.factory?.scratchOrgPool);
+      const pruned = await pool.pruneExpired();
+      const status = await pool.getStatus(cfg?.factory?.orgMode ?? 'sandbox');
+      return { status: 200, body: { pruned, status } };
+    } catch (err: unknown) {
+      return { status: 500, body: { error: err instanceof Error ? err.message : String(err) } };
+    }
   }
 
   if (upperMethod === 'POST' && urlPath === '/api/factory/jobs/ingest') {

@@ -234,6 +234,45 @@ impl FactoryJobAction {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FactoryOrgMode {
+    #[default]
+    Sandbox,
+    ScratchOrgPool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ScratchOrgPoolEntry {
+    pub alias: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leased_by_job_id: Option<String>,
+    pub created_at: String,
+    pub expires_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<String>,
+    pub run_count: u32,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ScratchOrgPoolStatus {
+    pub org_mode: FactoryOrgMode,
+    pub max_pool_size: usize,
+    pub total: usize,
+    pub available: usize,
+    pub leased: usize,
+    pub orgs: Vec<ScratchOrgPoolEntry>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FactoryEnqueueParams {
@@ -244,6 +283,8 @@ pub struct FactoryEnqueueParams {
     pub base_branch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dev_org: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_mode: Option<FactoryOrgMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub priority: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -275,6 +316,8 @@ pub struct FactoryJob {
     pub attached_files: Option<Vec<AttachedFile>>,
     pub base_branch: Option<String>,
     pub dev_org: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_mode: Option<FactoryOrgMode>,
     pub provider: Option<String>,
     pub model: Option<String>,
     #[serde(default)]
@@ -2496,5 +2539,82 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&result).expect("ser manifest result"))
                 .expect("de manifest result roundtrip");
         assert_eq!(result, result_back);
+    }
+
+    #[test]
+    fn round_trips_factory_org_mode_and_scratch_org_pool_status() {
+        assert_eq!(
+            serde_json::to_string(&FactoryOrgMode::Sandbox).expect("ser sandbox"),
+            r#""sandbox""#
+        );
+        assert_eq!(
+            serde_json::to_string(&FactoryOrgMode::ScratchOrgPool).expect("ser scratch-org-pool"),
+            r#""scratch-org-pool""#
+        );
+        assert_eq!(
+            serde_json::from_str::<FactoryOrgMode>(r#""sandbox""#).expect("de sandbox"),
+            FactoryOrgMode::Sandbox
+        );
+        assert_eq!(
+            serde_json::from_str::<FactoryOrgMode>(r#""scratch-org-pool""#)
+                .expect("de scratch-org-pool"),
+            FactoryOrgMode::ScratchOrgPool
+        );
+
+        let enqueue = FactoryEnqueueParams {
+            feature_request: "Add trigger".to_string(),
+            org_mode: Some(FactoryOrgMode::ScratchOrgPool),
+            ..Default::default()
+        };
+        let enqueue_json = serde_json::to_string(&enqueue).expect("ser enqueue");
+        assert!(enqueue_json.contains(r#""orgMode":"scratch-org-pool""#));
+        let enqueue_back: FactoryEnqueueParams =
+            serde_json::from_str(&enqueue_json).expect("de enqueue");
+        assert_eq!(enqueue_back.org_mode, Some(FactoryOrgMode::ScratchOrgPool));
+
+        let status: ScratchOrgPoolStatus = serde_json::from_str(
+            r#"{
+                "orgMode": "scratch-org-pool",
+                "maxPoolSize": 4,
+                "total": 2,
+                "available": 1,
+                "leased": 1,
+                "orgs": [{
+                    "alias": "factory-scratch-1",
+                    "username": "test-1@example.com",
+                    "status": "leased",
+                    "leasedByJobId": "job-42",
+                    "createdAt": "2027-01-01T00:00:00.000Z",
+                    "expiresAt": "2027-01-02T00:00:00.000Z",
+                    "lastUsedAt": "2027-01-01T12:00:00.000Z",
+                    "runCount": 2,
+                    "futureEntryField": true
+                }],
+                "futurePoolField": "preserved"
+            }"#,
+        )
+        .expect("de ScratchOrgPoolStatus");
+        assert_eq!(status.org_mode, FactoryOrgMode::ScratchOrgPool);
+        assert_eq!(status.max_pool_size, 4);
+        assert_eq!(status.total, 2);
+        assert_eq!(status.available, 1);
+        assert_eq!(status.leased, 1);
+        assert_eq!(status.orgs.len(), 1);
+        assert_eq!(status.orgs[0].alias, "factory-scratch-1");
+        assert_eq!(status.orgs[0].status, "leased");
+        assert_eq!(status.orgs[0].run_count, 2);
+        assert_eq!(status.orgs[0].leased_by_job_id.as_deref(), Some("job-42"));
+        assert_eq!(
+            status.orgs[0].extra.get("futureEntryField"),
+            Some(&Value::Bool(true))
+        );
+        assert_eq!(
+            status.extra.get("futurePoolField"),
+            Some(&Value::String("preserved".to_string()))
+        );
+        let status_back: ScratchOrgPoolStatus =
+            serde_json::from_str(&serde_json::to_string(&status).expect("ser status"))
+                .expect("de status roundtrip");
+        assert_eq!(status, status_back);
     }
 }

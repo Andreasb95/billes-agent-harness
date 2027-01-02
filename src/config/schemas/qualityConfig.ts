@@ -455,6 +455,45 @@ export const DEFAULT_AUTONOMY_CONFIG = {
 };
 
 export const FactoryWebhookTypeSchema = z.enum(['generic', 'slack', 'discord', 'teams']);
+export const FactoryOrgModeSchema = z.enum(['sandbox', 'scratch-org-pool']);
+
+export const FactoryScratchOrgPoolConfigSchema = z.object({
+  maxPoolSize: z.number().int().min(1).max(16).default(4),
+  devHub: z.string().min(1).optional(),
+  definitionFile: z.string().min(1).default('config/project-scratch-def.json'),
+  durationDays: z.number().int().min(1).max(30).default(1),
+  recycleAfterRuns: z.number().int().min(1).max(50).default(5),
+});
+
+export const FactoryConflictSchedulingConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+});
+
+export const FactoryPrWatchConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  pollIntervalMs: z.number().int().min(5_000).max(3_600_000).default(60_000),
+  maxAutoRepairs: z.number().int().min(0).max(20).default(2),
+  autoRepairOnCiFailure: z.boolean().default(true),
+  autoRepairOnReviewComments: z.boolean().default(true),
+});
+
+export const FactoryExternalIntakeConfigSchema = z.object({
+  github: z
+    .object({
+      enabled: z.boolean().default(false),
+      repo: z.string().min(1).optional(),
+      label: z.string().min(1).optional(),
+    })
+    .optional(),
+  jira: z
+    .object({
+      enabled: z.boolean().default(false),
+      baseUrl: z.string().url().optional(),
+      jql: z.string().min(1).optional(),
+      projectKey: z.string().min(1).optional(),
+    })
+    .optional(),
+});
 
 export const FactoryConfigSchema = z.object({
   concurrency: z.number().int().min(1).max(64).default(8),
@@ -464,6 +503,11 @@ export const FactoryConfigSchema = z.object({
   webhookType: FactoryWebhookTypeSchema.default('generic'),
   desktopNotifications: z.boolean().default(true),
   autoStartWorker: z.boolean().default(false),
+  orgMode: FactoryOrgModeSchema.default('sandbox'),
+  scratchOrgPool: FactoryScratchOrgPoolConfigSchema.optional(),
+  conflictScheduling: FactoryConflictSchedulingConfigSchema.default({ enabled: true }),
+  prWatch: FactoryPrWatchConfigSchema.optional(),
+  externalIntake: FactoryExternalIntakeConfigSchema.optional(),
   maxRunCostUsd: z.number().min(0).max(1000).optional(),
   maxCreditsPerRun: z.number().min(0).max(10_000).optional(),
   maxTokensPerRun: z.number().int().min(1000).max(10_000_000).optional(),
@@ -482,9 +526,15 @@ export const DEFAULT_FACTORY_CONFIG = {
   webhookType: 'generic' as const,
   desktopNotifications: true,
   autoStartWorker: false,
+  orgMode: 'sandbox' as const,
+  conflictScheduling: { enabled: true },
 };
 
 export type FactoryWebhookType = z.infer<typeof FactoryWebhookTypeSchema>;
+export type FactoryScratchOrgPoolConfig = z.infer<typeof FactoryScratchOrgPoolConfigSchema>;
+export type FactoryConflictSchedulingConfig = z.infer<typeof FactoryConflictSchedulingConfigSchema>;
+export type FactoryPrWatchConfig = z.infer<typeof FactoryPrWatchConfigSchema>;
+export type FactoryExternalIntakeConfig = z.infer<typeof FactoryExternalIntakeConfigSchema>;
 export type FactoryConfig = z.infer<typeof FactoryConfigSchema>;
 
 export type AutonomyPlanGuardrails = z.infer<typeof AutonomyPlanGuardrailsSchema>;
@@ -557,7 +607,10 @@ export const HarnessConfigSchema = z
         protectedPaths: [...DEFAULT_AUTONOMY_PROTECTED_PATHS],
       },
     }),
-    factory: FactoryConfigSchema.default({ ...DEFAULT_FACTORY_CONFIG }),
+    factory: FactoryConfigSchema.default({
+      ...DEFAULT_FACTORY_CONFIG,
+      conflictScheduling: { ...DEFAULT_FACTORY_CONFIG.conflictScheduling },
+    }),
     flows: z.record(z.string(), FlowOverrideConfigSchema).optional(),
     selfHealing: SelfHealingConfigSchema.default({ ...DEFAULT_SELF_HEALING_CONFIG }),
     reviewer: z
@@ -690,7 +743,10 @@ export async function loadHarnessConfig(workspaceRoot: string): Promise<HarnessC
           protectedPaths: [...DEFAULT_AUTONOMY_PROTECTED_PATHS],
         },
       },
-      factory: { ...DEFAULT_FACTORY_CONFIG },
+      factory: {
+        ...DEFAULT_FACTORY_CONFIG,
+        conflictScheduling: { ...DEFAULT_FACTORY_CONFIG.conflictScheduling },
+      },
       selfHealing: {
         ...DEFAULT_SELF_HEALING_CONFIG,
         mutablePathPrefixes: [...DEFAULT_SELF_HEALING_CONFIG.mutablePathPrefixes],

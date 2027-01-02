@@ -922,6 +922,8 @@ const SettingsModalContent: React.FC<SettingsModalProps> = ({
             webhookType: 'generic' as const,
             desktopNotifications: true,
             autoStartWorker: false,
+            orgMode: 'sandbox' as const,
+            conflictScheduling: { enabled: true },
           }),
           concurrency: Math.min(64, Math.max(1, Math.round(Number(factoryConcurrency) || 8))),
           maxRunCostUsd: factoryMaxRunCostUsd.trim() ? Math.min(1000, Math.max(0, Number(factoryMaxRunCostUsd))) : undefined,

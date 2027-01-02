@@ -29,8 +29,27 @@ import {
   type FactoryJobToolEntry,
 } from './jobQueue';
 import { notifyJobFinished } from './notifier';
+import {
+  ScratchOrgPool,
+  ScratchOrgPoolExhaustedError,
+  type FactoryOrgMode,
+} from './scratchOrgPool';
 import { loadSpecSession, type SpecSession, type SpecStage } from './specStore';
 import { UsageTracker, type WorkflowUsageSummary } from './usageTracker';
+
+export interface ScratchOrgPoolLike {
+  acquire(jobId: string): Promise<{ alias: string } | string>;
+  release(alias: string, options?: { failed?: boolean }): Promise<void>;
+}
+
+function isScratchOrgPoolExhaustedError(err: unknown): boolean {
+  return (
+    err instanceof ScratchOrgPoolExhaustedError ||
+    (err instanceof Error &&
+      (err.name === 'ScratchOrgPoolExhaustedError' ||
+        /scratch org pool exhausted/i.test(err.message)))
+  );
+}
 
 export interface WorkerPoolStatus {
   running: boolean;
@@ -42,6 +61,7 @@ export interface WorkerPoolStatus {
   autoScale?: boolean;
   maxConcurrency?: number;
   defaultDevOrg?: string;
+  orgMode?: FactoryOrgMode;
   activeJobIds: string[];
   processedCount: number;
   startedAt?: string;
@@ -66,6 +86,9 @@ export interface FactoryWorkerPoolOptions {
   pollIntervalMs?: number;
   retryBaseDelayMs?: number;
   defaultDevOrg?: string;
+  orgMode?: FactoryOrgMode;
+  scratchOrgPool?: ScratchOrgPoolLike;
+  avoidConflicts?: boolean;
   providerOverride?: string;
   modelOverride?: string;
   once?: boolean;
@@ -87,6 +110,9 @@ export class FactoryWorkerPool {
   private readonly pollIntervalMs: number;
   private readonly retryBaseDelayMs: number;
   private readonly defaultDevOrg?: string;
+  private readonly orgMode?: FactoryOrgMode;
+  private scratchOrgPool?: ScratchOrgPoolLike;
+  private readonly avoidConflicts?: boolean;
   private readonly providerOverride?: string;
   private readonly modelOverride?: string;
   private readonly once: boolean;
@@ -113,6 +139,9 @@ export class FactoryWorkerPool {
     this.pollIntervalMs = Math.max(200, options.pollIntervalMs ?? 5000);
     this.retryBaseDelayMs = Math.max(0, options.retryBaseDelayMs ?? 5000);
     this.defaultDevOrg = options.defaultDevOrg?.trim() || undefined;
+    this.orgMode = options.orgMode;
+    this.scratchOrgPool = options.scratchOrgPool;
+    this.avoidConflicts = options.avoidConflicts;
     this.providerOverride = options.providerOverride;
     this.modelOverride = options.modelOverride;
     this.once = Boolean(options.once);
@@ -138,6 +167,7 @@ export class FactoryWorkerPool {
       autoScale: this.autoScale,
       maxConcurrency: this.concurrency,
       ...(this.defaultDevOrg ? { defaultDevOrg: this.defaultDevOrg } : {}),
+      ...(this.orgMode ? { orgMode: this.orgMode } : {}),
       activeJobIds: Array.from(this.activeJobs.keys()),
       processedCount: this.processedCount,
       startedAt: this.startedAt,
@@ -206,8 +236,13 @@ export class FactoryWorkerPool {
           this.onJobUpdated?.(job);
         }
 
+        const avoidConflicts =
+          this.avoidConflicts ?? cfg?.factory?.conflictScheduling?.enabled ?? true;
+
         while (this.running && this.activeJobs.size < this.concurrency) {
-          const claimed = await claimNextJob(this.workspaceRoot, this.workerPoolId);
+          const claimed = await claimNextJob(this.workspaceRoot, this.workerPoolId, {
+            avoidConflicts,
+          });
           if (!claimed) break;
           this.onJobUpdated?.(claimed);
           this.launchJob(claimed, cfg);
@@ -254,12 +289,62 @@ export class FactoryWorkerPool {
     }, 60_000);
 
     void (async () => {
+      let acquiredScratchAlias: string | undefined;
+      let activePool: ScratchOrgPoolLike | undefined;
+      let jobFailed = false;
       try {
+        const effectiveOrgMode: FactoryOrgMode =
+          job.orgMode ?? this.orgMode ?? harnessConfig?.factory?.orgMode ?? 'sandbox';
+
+        let effectiveDevOrg = job.devOrg ?? this.defaultDevOrg;
+        if (effectiveOrgMode === 'scratch-org-pool' && !job.devOrg) {
+          if (!this.scratchOrgPool) {
+            this.scratchOrgPool = new ScratchOrgPool(
+              this.workspaceRoot,
+              harnessConfig?.factory?.scratchOrgPool
+            );
+          }
+          activePool = this.scratchOrgPool;
+          try {
+            const acquired = await activePool.acquire(job.id);
+            acquiredScratchAlias = typeof acquired === 'string' ? acquired : acquired.alias;
+            effectiveDevOrg = acquiredScratchAlias;
+            this.log(
+              `Job ${job.id} acquired isolated scratch org "${acquiredScratchAlias}" from pool.`
+            );
+          } catch (err: unknown) {
+            if (isScratchOrgPoolExhaustedError(err)) {
+              const backoffMs = Math.max(100, this.retryBaseDelayMs);
+              const nextRetryAt = new Date(Date.now() + backoffMs).toISOString();
+              const updated = await updateJobStatus(this.workspaceRoot, job.id, {
+                status: 'queued',
+                workerId: undefined,
+                leaseExpiresAt: undefined,
+                nextRetryAt,
+                attemptCount: Math.max(0, (job.attemptCount ?? 1) - 1),
+                progressMessage: `Scratch org pool exhausted; re-queued for retry at ${nextRetryAt}`,
+              });
+              if (updated) {
+                this.onJobUpdated?.(updated);
+              }
+              this.log(
+                `Job ${job.id} re-queued because scratch org pool is exhausted (next retry at ${nextRetryAt}).`
+              );
+              return;
+            }
+            throw err;
+          }
+        }
+
+        const effectiveJob: FactoryJob =
+          effectiveDevOrg !== job.devOrg ? { ...job, devOrg: effectiveDevOrg } : job;
+
         const result = this.jobRunner
-          ? await this.jobRunner(job, controller.signal)
-          : await this.executePipelineJob(job, controller.signal, harnessConfig);
+          ? await this.jobRunner(effectiveJob, controller.signal)
+          : await this.executePipelineJob(effectiveJob, controller.signal, harnessConfig);
 
         if (result.status === 'failed') {
+          jobFailed = true;
           await this.handleJobFailure(
             job,
             result.error ?? 'Job failed',
@@ -295,8 +380,19 @@ export class FactoryWorkerPool {
           `Finished job ${job.id} -> ${result.status}${result.prUrl ? ` (${result.prUrl})` : ''}`
         );
       } catch (err: unknown) {
+        jobFailed = true;
         await this.handleJobFailure(job, err, controller.signal, harnessConfig);
       } finally {
+        if (acquiredScratchAlias && activePool) {
+          await activePool
+            .release(acquiredScratchAlias, { failed: jobFailed })
+            .catch((err: unknown) => {
+              const msg = err instanceof Error ? err.message : String(err);
+              this.log(
+                `Failed to release scratch org "${acquiredScratchAlias}" for job ${job.id}: ${msg}`
+              );
+            });
+        }
         clearInterval(leaseTimer);
         this.activeJobs.delete(job.id);
       }

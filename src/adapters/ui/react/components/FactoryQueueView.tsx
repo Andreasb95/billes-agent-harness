@@ -15,6 +15,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { FactoryJob } from '../../../../core/jobQueue';
+import type { FactoryOrgMode, ScratchOrgPoolStatus } from '../../../../core/scratchOrgPool';
 import type { SpecSession, SpecStage } from '../../../../core/specStore';
 import type { AgentUsageRecord } from '../../../../core/usageTracker';
 import type { WorkerPoolStatus } from '../../../../core/workerPool';
@@ -223,7 +224,10 @@ const FactoryQueueViewInner: React.FC<FactoryQueueViewProps> = ({
   const [title, setTitle] = useState('');
   const [featureRequest, setFeatureRequest] = useState('');
   const [baseBranch, setBaseBranch] = useState('');
+  const [orgMode, setOrgMode] = useState<FactoryOrgMode>('sandbox');
   const [jobDevOrg, setJobDevOrg] = useState('');
+  const [scratchPoolStatus, setScratchPoolStatus] = useState<ScratchOrgPoolStatus | null>(null);
+  const [pruningPool, setPruningPool] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [enqueueOpen, setEnqueueOpen] = useState(true);
   const [filter, setFilter] = useState<JobFilter>('all');
@@ -249,6 +253,20 @@ const FactoryQueueViewInner: React.FC<FactoryQueueViewProps> = ({
     );
   });
 
+  const fetchScratchPoolStatus = useCallback(async (syncDefaultMode = false) => {
+    try {
+      const res = await fetchFromHost<ScratchOrgPoolStatus>('/api/factory/scratch-pool');
+      if (res) {
+        setScratchPoolStatus(res);
+        if (syncDefaultMode && (res.orgMode === 'sandbox' || res.orgMode === 'scratch-org-pool')) {
+          setOrgMode(res.orgMode);
+        }
+      }
+    } catch {
+      // Ignore transient scratch pool status errors
+    }
+  }, []);
+
   const refresh = useCallback(async () => {
     try {
       const data = await fetchFromHost<{ jobs: FactoryJob[]; worker: WorkerPoolStatus }>(
@@ -263,7 +281,8 @@ const FactoryQueueViewInner: React.FC<FactoryQueueViewProps> = ({
     } catch {
       // Ignore transient poll errors
     }
-  }, []);
+    void fetchScratchPoolStatus(false);
+  }, [fetchScratchPoolStatus]);
 
   // Consume SSE factory_updated snapshots immediately
   useEffect(() => {
@@ -280,7 +299,15 @@ const FactoryQueueViewInner: React.FC<FactoryQueueViewProps> = ({
   // Initial fetch on mount
   useEffect(() => {
     void refresh();
-  }, [refresh]);
+    void fetchScratchPoolStatus(true);
+  }, [refresh, fetchScratchPoolStatus]);
+
+  // Refresh pool status when switching to Scratch Org Pool mode
+  useEffect(() => {
+    if (orgMode === 'scratch-org-pool') {
+      void fetchScratchPoolStatus(false);
+    }
+  }, [orgMode, fetchScratchPoolStatus]);
 
   const hasRunningJobs = jobs.some((j) => j.status === 'running');
 
@@ -523,6 +550,37 @@ const FactoryQueueViewInner: React.FC<FactoryQueueViewProps> = ({
     return jobs.filter((j) => j.status === 'failed' || j.status === 'cancelled');
   }, [jobs, filter]);
 
+  const handlePruneScratchPool = async () => {
+    if (pruningPool) return;
+    setPruningPool(true);
+    try {
+      const res = await fetchFromHost<{ pruned: unknown; status?: ScratchOrgPoolStatus }>(
+        '/api/factory/scratch-pool/prune',
+        { method: 'POST' }
+      );
+      if (res?.status) {
+        setScratchPoolStatus(res.status);
+      } else {
+        await fetchScratchPoolStatus(false);
+      }
+      const prunedCount = Array.isArray(res?.pruned)
+        ? res.pruned.length
+        : typeof res?.pruned === 'number'
+          ? res.pruned
+          : 0;
+      onToast(
+        prunedCount > 0
+          ? `Pruned ${prunedCount} expired scratch org(s) from pool`
+          : 'No expired scratch orgs to prune',
+        'info'
+      );
+    } catch (err: unknown) {
+      onToast(err instanceof Error ? err.message : 'Failed to prune scratch org pool', 'error');
+    } finally {
+      setPruningPool(false);
+    }
+  };
+
   const handleEnqueue = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!featureRequest.trim()) return;
@@ -537,7 +595,8 @@ const FactoryQueueViewInner: React.FC<FactoryQueueViewProps> = ({
             title: title.trim() || undefined,
             featureRequest: featureRequest.trim(),
             baseBranch: baseBranch.trim() || undefined,
-            devOrg: (jobDevOrg || workerDevOrg).trim() || undefined,
+            orgMode,
+            devOrg: orgMode === 'sandbox' ? (jobDevOrg || workerDevOrg).trim() || undefined : undefined,
             autoApproveSpec: true,
             autoStart: true,
             maxWorkers,
@@ -963,7 +1022,54 @@ const FactoryQueueViewInner: React.FC<FactoryQueueViewProps> = ({
                   onChange={(e) => setTitle(e.target.value)}
                   style={{ width: '100%', padding: '7px 10px', borderRadius: '6px', fontSize: '12px' }}
                 />
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                {/* Org Mode Selector: Sandbox vs Scratch Org Pool */}
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '8px',
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <span
+                    style={{
+                      fontSize: '10px',
+                      fontWeight: 700,
+                      letterSpacing: '0.04em',
+                      color: 'var(--text-muted)',
+                      fontFamily: 'var(--font-mono)',
+                    }}
+                  >
+                    ORG MODE
+                  </span>
+                  <div style={{ display: 'inline-flex', gap: '4px' }}>
+                    <button
+                      type="button"
+                      className={orgMode === 'sandbox' ? 'btn-primary' : 'btn-secondary'}
+                      onClick={() => setOrgMode('sandbox')}
+                      style={{ fontSize: '11px', padding: '3px 9px' }}
+                    >
+                      Sandbox
+                    </button>
+                    <button
+                      type="button"
+                      className={orgMode === 'scratch-org-pool' ? 'btn-primary' : 'btn-secondary'}
+                      onClick={() => setOrgMode('scratch-org-pool')}
+                      style={{ fontSize: '11px', padding: '3px 9px' }}
+                    >
+                      Scratch Org Pool
+                    </button>
+                  </div>
+                </div>
+
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: orgMode === 'sandbox' ? '1fr 1fr' : '1fr',
+                    gap: '8px',
+                  }}
+                >
                   {branches.length > 0 ? (
                     <select
                       value={baseBranch}
@@ -987,25 +1093,71 @@ const FactoryQueueViewInner: React.FC<FactoryQueueViewProps> = ({
                       style={{ width: '100%', padding: '7px 8px', borderRadius: '6px', fontSize: '12px' }}
                     />
                   )}
-                  <select
-                    value={jobDevOrg}
-                    onChange={(e) => setJobDevOrg(e.target.value)}
-                    style={{ width: '100%', padding: '7px 8px', borderRadius: '6px', fontSize: '12px' }}
-                    title="Optional sandbox override for this spec"
-                  >
-                    <option value="">
-                      {workerDevOrg ? `Sandbox: ${workerDevOrg}` : 'Sandbox: Default'}
-                    </option>
-                    {nonProdOrgs.map((o) => {
-                      const key = o.alias || o.username;
-                      return (
-                        <option key={key} value={key}>
-                          {key}{o.isDefault ? ' (default)' : ''}
-                        </option>
-                      );
-                    })}
-                  </select>
+                  {orgMode === 'sandbox' && (
+                    <select
+                      value={jobDevOrg}
+                      onChange={(e) => setJobDevOrg(e.target.value)}
+                      style={{ width: '100%', padding: '7px 8px', borderRadius: '6px', fontSize: '12px' }}
+                      title="Optional sandbox override for this spec"
+                    >
+                      <option value="">
+                        {workerDevOrg ? `Sandbox: ${workerDevOrg}` : 'Sandbox: Default'}
+                      </option>
+                      {nonProdOrgs.map((o) => {
+                        const key = o.alias || o.username;
+                        return (
+                          <option key={key} value={key}>
+                            {key}{o.isDefault ? ' (default)' : ''}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  )}
                 </div>
+
+                {orgMode === 'scratch-org-pool' && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '8px',
+                      flexWrap: 'wrap',
+                      padding: '6px 10px',
+                      borderRadius: '6px',
+                      border: '1px solid var(--border-subtle)',
+                      background: 'var(--bg-surface-2)',
+                      fontSize: '11px',
+                      fontFamily: 'var(--font-mono)',
+                    }}
+                  >
+                    <span style={{ color: 'var(--text-muted)' }}>
+                      Scratch Pool:{' '}
+                      <strong style={{ color: 'var(--status-success-text)' }}>
+                        {scratchPoolStatus?.available ?? 0}
+                      </strong>{' '}
+                      avail /{' '}
+                      <strong style={{ color: 'var(--accent-text)' }}>
+                        {scratchPoolStatus?.leased ?? 0}
+                      </strong>{' '}
+                      leased /{' '}
+                      <strong style={{ color: 'var(--text-primary)' }}>
+                        {scratchPoolStatus?.maxPoolSize ?? 0}
+                      </strong>{' '}
+                      max
+                    </span>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={pruningPool}
+                      onClick={() => void handlePruneScratchPool()}
+                      style={{ fontSize: '11px', padding: '2px 8px' }}
+                      title="Remove expired scratch orgs from the pool"
+                    >
+                      {pruningPool ? 'Pruning...' : 'Prune Expired'}
+                    </button>
+                  </div>
+                )}
                 <textarea
                   rows={3}
                   placeholder="Describe Salesforce Apex, LWC, or Flow feature spec..."
@@ -1057,6 +1209,9 @@ const FactoryQueueViewInner: React.FC<FactoryQueueViewProps> = ({
                   const stage = getEffectiveStage(job);
                   const stageIdx = stage ? STAGE_ORDER.indexOf(stage) : -1;
                   const isSelected = job.id === selectedJobId;
+                  const jobOrgMode = (job as FactoryJob & { orgMode?: FactoryOrgMode }).orgMode;
+                  const showOrgModeBadge =
+                    Boolean(jobOrgMode) && (job.status === 'queued' || job.status === 'running');
                   return (
                     <div
                       key={job.id}
@@ -1078,17 +1233,44 @@ const FactoryQueueViewInner: React.FC<FactoryQueueViewProps> = ({
                         <strong style={{ fontSize: '12px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                           {job.title}
                         </strong>
-                        <span
-                          style={{
-                            fontSize: '10px',
-                            fontWeight: 700,
-                            textTransform: 'uppercase',
-                            color: STATUS_COLORS[job.status],
-                            flexShrink: 0,
-                          }}
-                        >
-                          {stage && job.status === 'running' ? STAGE_LABELS[stage] : job.status}
-                        </span>
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+                          {showOrgModeBadge && (
+                            <span
+                              style={{
+                                fontSize: '10px',
+                                fontWeight: 600,
+                                fontFamily: 'var(--font-mono)',
+                                padding: '1px 6px',
+                                borderRadius: '4px',
+                                border: `1px solid ${
+                                  jobOrgMode === 'scratch-org-pool'
+                                    ? 'var(--status-purple-border, var(--accent))'
+                                    : 'var(--border-strong)'
+                                }`,
+                                background:
+                                  jobOrgMode === 'scratch-org-pool'
+                                    ? 'var(--status-purple-bg, var(--accent-soft))'
+                                    : 'var(--bg-surface-3)',
+                                color:
+                                  jobOrgMode === 'scratch-org-pool'
+                                    ? 'var(--status-purple-text, var(--accent-text))'
+                                    : 'var(--text-muted)',
+                              }}
+                            >
+                              {jobOrgMode === 'scratch-org-pool' ? 'Scratch Pool' : 'Sandbox'}
+                            </span>
+                          )}
+                          <span
+                            style={{
+                              fontSize: '10px',
+                              fontWeight: 700,
+                              textTransform: 'uppercase',
+                              color: STATUS_COLORS[job.status],
+                            }}
+                          >
+                            {stage && job.status === 'running' ? STAGE_LABELS[stage] : job.status}
+                          </span>
+                        </div>
                       </div>
 
                       {/* 7-stage mini progress bar */}
