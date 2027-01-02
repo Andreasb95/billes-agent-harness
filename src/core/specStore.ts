@@ -1,5 +1,3 @@
-import * as crypto from 'node:crypto';
-import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { getHarnessUserHomeDir, getProjectStorageKey } from './harnessPaths';
@@ -167,32 +165,6 @@ export type SpecSummary = Omit<
 >;
 
 const LEGACY_SPECS_DIR_NAME = path.join('.harness', 'specs');
-
-let cachedHarnessRoot: string | undefined;
-
-function resolveHarnessRoot(): string {
-  if (cachedHarnessRoot !== undefined) {
-    return cachedHarnessRoot;
-  }
-  let dir = __dirname;
-  for (let i = 0; i < 6; i++) {
-    const pkgPath = path.join(dir, 'package.json');
-    if (fsSync.existsSync(pkgPath)) {
-      try {
-        const pkg = JSON.parse(fsSync.readFileSync(pkgPath, 'utf-8')) as { name?: string };
-        if (pkg.name === 'billes-agent-harness' || pkg.name === 'billes-agent-harness') {
-          cachedHarnessRoot = dir;
-          return dir;
-        }
-      } catch {}
-    }
-    const parent = path.dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  cachedHarnessRoot = process.cwd();
-  return cachedHarnessRoot;
-}
 
 export function getSpecsRoot(): string {
   const envRoot = process.env.BILLES_SPECS_ROOT?.trim();

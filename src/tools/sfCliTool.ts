@@ -13,7 +13,6 @@ import {
   ORG_ALIAS_REGEX,
   assertNotProductionOrg,
   fetchOrgLimits,
-  isProductionOrg,
 } from './sfOrgUtils';
 import {
   compressAgentTestResult,

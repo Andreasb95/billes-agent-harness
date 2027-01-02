@@ -1,7 +1,7 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { DeveloperHandover } from '../../config/schemas/developerHandover';
-import { SwarmPlan, TestPackage, WorkPackage } from '../../config/schemas/swarmPlan';
+import { SwarmPlan, TestPackage } from '../../config/schemas/swarmPlan';
 import { mergeWorktreeFile } from '../../tools/gitTools';
 import { DeveloperWorktreeResult } from '../swarmScheduler';
 import { DevTestCycleState } from './devTestStage';
@@ -18,17 +18,6 @@ export interface CoordinatorResult {
   conflicts: WorktreeMergeConflict[];
   testPackages: TestPackage[];
   synthesizedTestPackages: boolean;
-}
-
-function toPascalIdentifier(raw: string): string {
-  const parts = raw
-    .replace(/[^A-Za-z0-9]+/g, ' ')
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean);
-  const joined = parts.map((p) => p.charAt(0).toUpperCase() + p.slice(1)).join('');
-  if (!joined) return 'Feature';
-  return /^[A-Za-z]/.test(joined) ? joined : `Sf${joined}`;
 }
 
 function inferClassesDir(files: string[], packagePrefixes: string[]): string {

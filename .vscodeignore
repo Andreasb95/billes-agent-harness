@@ -17,4 +17,8 @@ tsconfig.json
 esbuild.config.mjs
 package-lock.json
 dist/*.map
-dist/harness.test.cjs
+dist/tests/**
+crates/**
+specs/**
+.sf/**
+PROTOCOL.md

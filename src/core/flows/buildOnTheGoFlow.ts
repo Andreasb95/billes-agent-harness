@@ -23,7 +23,7 @@ import { formatChangedFiles } from '../../utils/codeFormatter';
 import { loadSfdxProjectInfo } from '../../utils/sfdxProject';
 import { runLocalMetadataPreflightGate } from '../gates/localMetadataPreflightGate';
 import { getRoleScopedFingerprint } from '../codebaseFingerprint';
-import { ChatMessage, IdeHostAdapter } from '../hostAdapter';
+import { IdeHostAdapter } from '../hostAdapter';
 import { loadRoleReferences } from '../referenceLoader';
 import {
   buildSalesforceScopePromptInstruction,
@@ -59,7 +59,7 @@ export async function runBuildOnTheGoFlow(
     resumeSpecId: options?.resumeSpecId,
   });
 
-  const { session, rolePrompts, harnessConfig, skillIndex, attachedSection, projectFingerprint, emitText } = ctx;
+  const { session, emitText } = ctx;
   const sessionKey = `proto-${session.id}`;
 
   try {

@@ -14,10 +14,9 @@ import {
   normalizeAgentRole,
   normalizeFlowMode,
 } from '../../core/specStore';
-import { PipelineAbortedError } from '../../core/telemetry';
-import { UsageEventInput, UsageTracker } from '../../core/usageTracker';
+import { UsageEventInput } from '../../core/usageTracker';
 import { loadSavedTheme, saveSavedTheme } from '../../core/uiStateStore';
-import { EvalSuiteReport, getEvalScenariosMeta, loadLatestEvalReport, runEvalSuite } from '../../evals/evalRunner';
+import { getEvalScenariosMeta, loadLatestEvalReport, runEvalSuite } from '../../evals/evalRunner';
 import { createUnifiedLlmProvider, resolveProviderName } from '../../providers/providerFactory';
 import { getCurrentBranch, isGitRepo, listGitBranches } from '../../tools/gitTools';
 import { listAuthenticatedOrgs } from '../../tools/sfCliTool';

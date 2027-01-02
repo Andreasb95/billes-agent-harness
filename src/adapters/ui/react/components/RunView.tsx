@@ -2,32 +2,24 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
-  ArrowUp,
   Bot,
   Check,
   CheckCircle2,
   ChevronDown,
   Copy,
   ExternalLink,
-  FileCode2,
-  FileJson,
-  FileSpreadsheet,
-  FileText,
   FolderInput,
   Layers,
   Loader2,
-  Paperclip,
   Play,
   ShieldAlert,
   ShieldCheck,
   Square,
   User,
   Wrench,
-  X,
 } from 'lucide-react';
 import {
   AgentActivityItem,
-  AttachedFileItem,
   ContextWindowBreakdown,
   FlowMode,
   GateRequestEvent,
@@ -175,9 +167,6 @@ export const RunView: React.FC<RunViewProps> = ({
   const [activityVisibleLimit, setActivityVisibleLimit] = useState(ACTIVITY_WINDOW_STEP);
   const [autoScroll, setAutoScroll] = useState(true);
   const [expandTools, setExpandTools] = useState(false);
-  const [chatText, setChatText] = useState('');
-  const [chatFiles, setChatFiles] = useState<AttachedFileItem[]>([]);
-  const [chatDragOver, setChatDragOver] = useState(false);
   const [copiedTurnIdx, setCopiedTurnIdx] = useState<number | null>(null);
   const [reviewFilter, setReviewFilter] = useState<'all' | 'critical' | 'major' | 'minor'>('all');
   const [selectedDagPkgId, setSelectedDagPkgId] = useState<string | null>(null);
@@ -199,8 +188,6 @@ export const RunView: React.FC<RunViewProps> = ({
 
   const feedRef = useRef<HTMLDivElement>(null);
   const streamRef = useRef<HTMLDivElement>(null);
-  const chatInputRef = useRef<HTMLTextAreaElement>(null);
-  const chatFileInputRef = useRef<HTMLInputElement>(null);
   const programmaticScrollRef = useRef(false);
 
   const isChatMode =
@@ -232,12 +219,6 @@ export const RunView: React.FC<RunViewProps> = ({
       setAutoScroll(true);
     }
   };
-
-  useEffect(() => {
-    if (isWaitingChat && chatInputRef.current) {
-      chatInputRef.current.focus();
-    }
-  }, [isWaitingChat, activeGate?.gateId]);
 
   useEffect(() => {
     if (autoScroll && feedRef.current) {
@@ -368,58 +349,6 @@ export const RunView: React.FC<RunViewProps> = ({
     }
     return { activeRoles, idleRoles };
   }, [toolActivities, modelUsages]);
-
-  const handleAddChatFiles = async (fileList: FileList | null) => {
-    if (!fileList) {
-      return;
-    }
-    const next: AttachedFileItem[] = [...chatFiles];
-    for (const f of Array.from(fileList)) {
-      if (f.size > 2 * 1024 * 1024) {
-        onToast(`File "${f.name}" exceeds 2 MB limit.`, 'error');
-        continue;
-      }
-      const content = await f.text();
-      if (!next.some((x) => x.name === f.name)) next.push({ name: f.name, content });
-    }
-    setChatFiles(next);
-  };
-
-  const getChatFileIcon = (name: string) => {
-    const ext = name.split('.').pop()?.toLowerCase();
-    if (ext === 'json') {
-      return <FileJson size={13} strokeWidth={2} aria-hidden="true" />;
-    }
-    if (ext === 'csv' || ext === 'tsv') {
-      return <FileSpreadsheet size={13} strokeWidth={2} aria-hidden="true" />;
-    }
-    if (ext === 'xml') {
-      return <FileCode2 size={13} strokeWidth={2} aria-hidden="true" />;
-    }
-    return <FileText size={13} strokeWidth={2} aria-hidden="true" />;
-  };
-
-  const submitChat = () => {
-    if (!isWaitingChat || !activeGate) {
-      return;
-    }
-    const trimmed = chatText.trim();
-    if (!trimmed && chatFiles.length === 0) {
-      chatInputRef.current?.focus();
-      return;
-    }
-    const filesSection =
-      chatFiles.length > 0
-        ? [
-            '[Attached Reference Files]',
-            ...chatFiles.map((f) => `--- ${f.name} ---\n${f.content}`),
-          ].join('\n\n')
-        : '';
-    const composed = [trimmed, filesSection].filter(Boolean).join('\n\n');
-    setChatText('');
-    setChatFiles([]);
-    onChatReply(activeGate.gateId, composed);
-  };
 
   const plan = activeSpec?.plan;
   const brief = activeSpec?.brief;

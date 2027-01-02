@@ -457,10 +457,6 @@ export async function reconcileTestPackagesWithExistingClasses(
   return changed;
 }
 
-async function apexClassExistsInWorkspace(workspaceRoot: string, className: string): Promise<boolean> {
-  return Boolean(await findExistingApexClassPath(workspaceRoot, className));
-}
-
 export async function requestMaxCyclesTestOverride(
   adapter: PipelineContext['adapter'],
   maxCycles: number,
