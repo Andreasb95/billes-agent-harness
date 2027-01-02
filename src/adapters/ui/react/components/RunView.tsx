@@ -81,6 +81,8 @@ const STEPS: { label: string; tab: RunTabKey; stageIdx: number; sfOnly?: boolean
   { label: 'Deploy', tab: 'feed', stageIdx: 6, sfOnly: true },
 ];
 
+const ACTIVITY_WINDOW_STEP = 150;
+
 const ROLE_META = [
   { id: 'business-developer', label: 'Business Developer' },
   { id: 'architect', label: 'Solution Architect' },
@@ -170,6 +172,7 @@ export const RunView: React.FC<RunViewProps> = ({
   const [feedKind, setFeedKind] = useState<'all' | 'milestones' | 'reasoning' | 'tools' | 'errors'>('all');
   const [feedSearch, setFeedSearch] = useState('');
   const [feedRole, setFeedRole] = useState('all');
+  const [activityVisibleLimit, setActivityVisibleLimit] = useState(ACTIVITY_WINDOW_STEP);
   const [autoScroll, setAutoScroll] = useState(true);
   const [expandTools, setExpandTools] = useState(false);
   const [chatText, setChatText] = useState('');
@@ -291,7 +294,80 @@ export const RunView: React.FC<RunViewProps> = ({
     });
   }, [agentActivities, feedKind, feedRole, feedSearch]);
 
-  const errorCount = agentActivities.filter((a) => a.status === 'error').length;
+  useEffect(() => {
+    setActivityVisibleLimit(ACTIVITY_WINDOW_STEP);
+  }, [feedKind, feedRole, feedSearch, activeSpec?.id]);
+
+  const errorCount = useMemo(
+    () => agentActivities.reduce((acc, a) => (a.status === 'error' ? acc + 1 : acc), 0),
+    [agentActivities]
+  );
+
+  const hiddenActivityCount = Math.max(0, filteredActivities.length - activityVisibleLimit);
+  const visibleActivities = useMemo(
+    () =>
+      hiddenActivityCount > 0
+        ? filteredActivities.slice(filteredActivities.length - activityVisibleLimit)
+        : filteredActivities,
+    [filteredActivities, activityVisibleLimit, hiddenActivityCount]
+  );
+
+  const chatReasoningActivities = useMemo(
+    () => (isChatMode ? agentActivities.filter((a) => a.kind === 'reasoning' && a.detail) : []),
+    [isChatMode, agentActivities]
+  );
+
+  const hasRunningTool = useMemo(
+    () => toolActivities.some((t) => t.status === 'running'),
+    [toolActivities]
+  );
+
+  const roleToolsSummary = useMemo(() => {
+    const toolsByRole = new Map<string, ToolActivityInfo[]>();
+    const runningByRole = new Set<string>();
+    for (const t of toolActivities) {
+      let list = toolsByRole.get(t.role);
+      if (!list) {
+        list = [];
+        toolsByRole.set(t.role, list);
+      }
+      list.push(t);
+      if (t.status === 'running') {
+        runningByRole.add(t.role);
+      }
+    }
+    const modelsByRole = new Map<string, ModelUsageInfo[]>();
+    for (const m of modelUsages) {
+      let list = modelsByRole.get(m.role);
+      if (!list) {
+        list = [];
+        modelsByRole.set(m.role, list);
+      }
+      list.push(m);
+    }
+    const activeRoles: {
+      roleInfo: (typeof ROLE_META)[number];
+      items: ToolActivityInfo[];
+      isRoleRunning: boolean;
+      roleModels: ModelUsageInfo[];
+    }[] = [];
+    const idleRoles: (typeof ROLE_META)[number][] = [];
+    for (const roleInfo of ROLE_META) {
+      const items = toolsByRole.get(roleInfo.id) || [];
+      const roleModels = modelsByRole.get(roleInfo.id) || [];
+      if (items.length > 0 || roleModels.length > 0) {
+        activeRoles.push({
+          roleInfo,
+          items,
+          isRoleRunning: runningByRole.has(roleInfo.id),
+          roleModels,
+        });
+      } else {
+        idleRoles.push(roleInfo);
+      }
+    }
+    return { activeRoles, idleRoles };
+  }, [toolActivities, modelUsages]);
 
   const handleAddChatFiles = async (fileList: FileList | null) => {
     if (!fileList) {
@@ -728,47 +804,88 @@ export const RunView: React.FC<RunViewProps> = ({
                           )}
                         </div>
                       ) : (
-                        filteredActivities.map((a) =>
-                          a.kind === 'reasoning' ? (
-                            <details
-                              key={a.id}
-                              className={`activity-row status-${a.status || 'done'}`}
-                              open={a.status === 'running' || expandTools}
-                              style={{ display: 'block' }}
+                        <>
+                          {hiddenActivityCount > 0 && (
+                            <div
+                              className="activity-window-bar"
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: 8,
+                                padding: '6px 10px',
+                                marginBottom: 6,
+                                borderRadius: 6,
+                                border: '1px solid var(--border)',
+                                background: 'var(--bg-elevated, rgba(255,255,255,0.03))',
+                                fontSize: '0.76rem',
+                                color: 'var(--text-muted, var(--muted))',
+                              }}
                             >
-                              <summary style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6 }}>
+                              <span>
+                                Showing latest {visibleActivities.length} of {filteredActivities.length} events (
+                                {hiddenActivityCount} older hidden)
+                              </span>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                <button
+                                  type="button"
+                                  className="btn-secondary btn-xs"
+                                  onClick={() => setActivityVisibleLimit((n) => n + ACTIVITY_WINDOW_STEP)}
+                                >
+                                  Show older (+{Math.min(ACTIVITY_WINDOW_STEP, hiddenActivityCount)})
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn-secondary btn-xs"
+                                  onClick={() => setActivityVisibleLimit(filteredActivities.length)}
+                                >
+                                  Show all
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                          {visibleActivities.map((a) =>
+                            a.kind === 'reasoning' ? (
+                              <details
+                                key={a.id}
+                                className={`activity-row status-${a.status || 'done'}`}
+                                open={a.status === 'running' || expandTools}
+                                style={{ display: 'block' }}
+                              >
+                                <summary style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6 }}>
+                                  <span className={`activity-badge role-${a.role}`}>{a.role}</span>
+                                  <span className="activity-title">{a.title}</span>
+                                  {a.packageId && (
+                                    <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                                      ({a.packageId})
+                                    </span>
+                                  )}
+                                </summary>
+                                {a.detail && (
+                                  <pre
+                                    className="activity-detail"
+                                    style={{
+                                      marginTop: 6,
+                                      whiteSpace: 'pre-wrap',
+                                      fontSize: '0.76rem',
+                                      lineHeight: 1.45,
+                                      opacity: 0.9,
+                                    }}
+                                  >
+                                    {a.detail}
+                                  </pre>
+                                )}
+                              </details>
+                            ) : (
+                              <div key={a.id} className={`activity-row status-${a.status || 'done'}`}>
                                 <span className={`activity-badge role-${a.role}`}>{a.role}</span>
                                 <span className="activity-title">{a.title}</span>
-                                {a.packageId && (
-                                  <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
-                                    ({a.packageId})
-                                  </span>
-                                )}
-                              </summary>
-                              {a.detail && (
-                                <pre
-                                  className="activity-detail"
-                                  style={{
-                                    marginTop: 6,
-                                    whiteSpace: 'pre-wrap',
-                                    fontSize: '0.76rem',
-                                    lineHeight: 1.45,
-                                    opacity: 0.9,
-                                  }}
-                                >
-                                  {a.detail}
-                                </pre>
-                              )}
-                            </details>
-                          ) : (
-                            <div key={a.id} className={`activity-row status-${a.status || 'done'}`}>
-                              <span className={`activity-badge role-${a.role}`}>{a.role}</span>
-                              <span className="activity-title">{a.title}</span>
-                              {a.detail && <span className="activity-detail">{a.detail}</span>}
-                              {a.durationMs !== undefined && <span className="activity-dur">{a.durationMs}ms</span>}
-                            </div>
-                          )
-                        )
+                                {a.detail && <span className="activity-detail">{a.detail}</span>}
+                                {a.durationMs !== undefined && <span className="activity-dur">{a.durationMs}ms</span>}
+                              </div>
+                            )
+                          )}
+                        </>
                       )}
                     </div>
                     <button
@@ -869,11 +986,9 @@ export const RunView: React.FC<RunViewProps> = ({
                         );
                       })}
 
-                      {agentActivities.some((a) => a.kind === 'reasoning' && a.detail) && (
+                      {chatReasoningActivities.length > 0 && (
                         <div className="chat-reasoning-list" style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 8 }}>
-                          {agentActivities
-                            .filter((a) => a.kind === 'reasoning' && a.detail)
-                            .map((r) => (
+                          {chatReasoningActivities.map((r) => (
                               <details
                                 key={r.id}
                                 className="chat-tools-accordion"
@@ -904,12 +1019,12 @@ export const RunView: React.FC<RunViewProps> = ({
                       )}
 
                       {toolActivities.length > 0 && (
-                        <details className="chat-tools-accordion" open={toolActivities.some((t) => t.status === 'running') || expandTools}>
+                        <details className="chat-tools-accordion" open={hasRunningTool || expandTools}>
                           <summary className="chat-tools-summary">
                             <span className="chat-tools-summary-left">
                               <Wrench size={13} strokeWidth={2} aria-hidden="true" />
                               <span>
-                                {toolActivities.some((t) => t.status === 'running')
+                                {hasRunningTool
                                   ? `Running ${toolActivities[toolActivities.length - 1].toolName}${toolActivities[toolActivities.length - 1].summary ? `: ${toolActivities[toolActivities.length - 1].summary}` : '...'}`
                                   : `Used ${toolActivities.length} tool${toolActivities.length === 1 ? '' : 's'}`}
                               </span>
@@ -1027,81 +1142,65 @@ export const RunView: React.FC<RunViewProps> = ({
         {activeRunTab === 'tools' && (
           <div id="tab-tools" className="tab-panel active">
             <div id="toolsPanel">
-              {(() => {
-                const activeRoles = ROLE_META.filter(
-                  (r) => toolActivities.some((t) => t.role === r.id) || modelUsages.some((m) => m.role === r.id)
-                );
-                const idleRoles = ROLE_META.filter((r) => !activeRoles.some((a) => a.id === r.id));
-
-                if (activeRoles.length === 0) {
-                  return (
-                    <div className="empty-state-box" style={{ padding: '36px 20px' }}>
-                      <div className="empty-state-title">No Tool Calls Yet</div>
-                      <div className="empty-state-desc">
-                        Tool calls and model usage per agent role will appear here as the workflow runs.
-                      </div>
-                    </div>
-                  );
-                }
-
-                return (
-                  <>
-                    <div className="role-grid">
-                      {activeRoles.map((roleInfo) => {
-                        const items = toolActivities.filter((t) => t.role === roleInfo.id);
-                        const isRoleRunning = items.some((t) => t.status === 'running');
-                        const roleModels = modelUsages.filter((m) => m.role === roleInfo.id);
-                        return (
-                          <div key={roleInfo.id} className={`role-card${isRoleRunning ? ' is-running' : ''}`}>
-                            <div className="role-card-head">
-                              <h4>{roleInfo.label}</h4>
-                              <span className={`pill ${isRoleRunning ? 'pill-open' : items.length ? 'pill-completed' : ''}`}>
-                                {isRoleRunning ? 'Running' : `${items.length} call${items.length === 1 ? '' : 's'}`}
-                              </span>
-                            </div>
-                            {roleModels.map((rm) => (
-                              <div key={`${rm.role}-${rm.packageId || ''}`} className="role-model-meta">
-                                Model: <code>{rm.model}</code> ({rm.tier})
-                              </div>
-                            ))}
-                            <div className="role-tool-list">
-                              {items.slice(-20).map((t) => {
-                                const hasDistinctSummary = Boolean(t.summary && t.summary.trim() !== t.toolName.trim());
-                                return (
-                                  <div key={t.id} className="tool-item-modern">
-                                    <span className="tool-item-icon" aria-hidden="true">
-                                      {t.status === 'running' ? (
-                                        <Loader2 size={13} className="spin-icon text-accent" />
-                                      ) : t.status === 'error' ? (
-                                        <AlertCircle size={13} className="text-danger" />
-                                      ) : (
-                                        <CheckCircle2 size={13} className="text-success" />
-                                      )}
-                                    </span>
-                                    <div className="tool-item-body">
-                                      <code className="tool-item-name">{t.toolName}</code>
-                                      {hasDistinctSummary && <span className="tool-item-summary">{t.summary}</span>}
-                                    </div>
-                                    {t.durationMs !== undefined && <span className="tool-item-dur">{t.durationMs}ms</span>}
-                                  </div>
-                                );
-                              })}
-                            </div>
+              {roleToolsSummary.activeRoles.length === 0 ? (
+                <div className="empty-state-box" style={{ padding: '36px 20px' }}>
+                  <div className="empty-state-title">No Tool Calls Yet</div>
+                  <div className="empty-state-desc">
+                    Tool calls and model usage per agent role will appear here as the workflow runs.
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <div className="role-grid">
+                    {roleToolsSummary.activeRoles.map(({ roleInfo, items, isRoleRunning, roleModels }) => (
+                      <div key={roleInfo.id} className={`role-card${isRoleRunning ? ' is-running' : ''}`}>
+                        <div className="role-card-head">
+                          <h4>{roleInfo.label}</h4>
+                          <span className={`pill ${isRoleRunning ? 'pill-open' : items.length ? 'pill-completed' : ''}`}>
+                            {isRoleRunning ? 'Running' : `${items.length} call${items.length === 1 ? '' : 's'}`}
+                          </span>
+                        </div>
+                        {roleModels.map((rm) => (
+                          <div key={`${rm.role}-${rm.packageId || ''}`} className="role-model-meta">
+                            Model: <code>{rm.model}</code> ({rm.tier})
                           </div>
-                        );
-                      })}
-                    </div>
-                    {!isChatMode && idleRoles.length > 0 && (
-                      <div className="role-idle-strip">
-                        <span className="role-idle-label">Idle agents:</span>
-                        {idleRoles.map((r) => (
-                          <span key={r.id} className="role-idle-chip">{r.label}</span>
                         ))}
+                        <div className="role-tool-list">
+                          {items.slice(-20).map((t) => {
+                            const hasDistinctSummary = Boolean(t.summary && t.summary.trim() !== t.toolName.trim());
+                            return (
+                              <div key={t.id} className="tool-item-modern">
+                                <span className="tool-item-icon" aria-hidden="true">
+                                  {t.status === 'running' ? (
+                                    <Loader2 size={13} className="spin-icon text-accent" />
+                                  ) : t.status === 'error' ? (
+                                    <AlertCircle size={13} className="text-danger" />
+                                  ) : (
+                                    <CheckCircle2 size={13} className="text-success" />
+                                  )}
+                                </span>
+                                <div className="tool-item-body">
+                                  <code className="tool-item-name">{t.toolName}</code>
+                                  {hasDistinctSummary && <span className="tool-item-summary">{t.summary}</span>}
+                                </div>
+                                {t.durationMs !== undefined && <span className="tool-item-dur">{t.durationMs}ms</span>}
+                              </div>
+                            );
+                          })}
+                        </div>
                       </div>
-                    )}
-                  </>
-                );
-              })()}
+                    ))}
+                  </div>
+                  {!isChatMode && roleToolsSummary.idleRoles.length > 0 && (
+                    <div className="role-idle-strip">
+                      <span className="role-idle-label">Idle agents:</span>
+                      {roleToolsSummary.idleRoles.map((r) => (
+                        <span key={r.id} className="role-idle-chip">{r.label}</span>
+                      ))}
+                    </div>
+                  )}
+                </>
+              )}
             </div>
           </div>
         )}

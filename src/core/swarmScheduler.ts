@@ -42,6 +42,66 @@ export interface DeveloperWorktreeResult {
   cleanup: () => Promise<void>;
 }
 
+export interface SwarmPartialFailureDetails {
+  failedPackageId?: string;
+  cause: unknown;
+  completedHandovers?: DeveloperHandover[];
+  completedReports?: TesterReport[];
+  completedWorkedFiles?: Map<string, Set<string>>;
+}
+
+export class SwarmPartialFailureError extends Error {
+  public readonly failedPackageId?: string;
+  public readonly cause: unknown;
+  public readonly completedHandovers?: DeveloperHandover[];
+  public readonly completedReports?: TesterReport[];
+  public readonly completedWorkedFiles?: Map<string, Set<string>>;
+
+  constructor(details: SwarmPartialFailureDetails, message?: string) {
+    const causeMsg = details.cause instanceof Error ? details.cause.message : String(details.cause);
+    const prefix = details.failedPackageId
+      ? `Swarm package "${details.failedPackageId}" failed: `
+      : 'Swarm execution failed: ';
+    super(message ?? `${prefix}${causeMsg}`, { cause: details.cause });
+    this.name = 'SwarmPartialFailureError';
+    this.failedPackageId = details.failedPackageId;
+    this.cause = details.cause;
+    this.completedHandovers = details.completedHandovers;
+    this.completedReports = details.completedReports;
+    this.completedWorkedFiles = details.completedWorkedFiles;
+  }
+}
+
+type SwarmTaskOutcome =
+  | { ok: true; packageId: string }
+  | { ok: false; packageId: string; error: unknown };
+
+function findAbortError(
+  primaryError: unknown,
+  settledRest: PromiseSettledResult<SwarmTaskOutcome>[]
+): PipelineAbortedError | undefined {
+  if (primaryError instanceof PipelineAbortedError) {
+    return primaryError;
+  }
+  for (const res of settledRest) {
+    if (res.status === 'fulfilled' && !res.value.ok && res.value.error instanceof PipelineAbortedError) {
+      return res.value.error;
+    }
+    if (res.status === 'rejected' && res.reason instanceof PipelineAbortedError) {
+      return res.reason;
+    }
+  }
+  return undefined;
+}
+
+function cloneWorkedFilesMap(map: Map<string, Set<string>>): Map<string, Set<string>> {
+  const copy = new Map<string, Set<string>>();
+  for (const [pkgId, files] of map.entries()) {
+    copy.set(pkgId, new Set(files));
+  }
+  return copy;
+}
+
 export interface DeveloperSwarmOptions {
   devOrg?: string;
   retrievedFiles: Set<string>;
@@ -479,9 +539,22 @@ async function runSpeculativeBestOfNDeveloperPackage(params: {
     cycle,
   });
 
-  const candidateHandles = await Promise.all(
+  const candidateSettled = await Promise.allSettled(
     Array.from({ length: n }, (_, idx) => prepareIsolatedCandidateWorkspace(adapter.workspaceRoot, pkg, idx + 1))
   );
+  const candidateHandles: Array<{ workspaceRoot: string; isGitWorktree: boolean; cleanup: () => Promise<void> }> = [];
+  let prepFailure: unknown;
+  for (const res of candidateSettled) {
+    if (res.status === 'fulfilled') {
+      candidateHandles.push(res.value);
+    } else if (prepFailure === undefined) {
+      prepFailure = res.reason;
+    }
+  }
+  if (prepFailure !== undefined) {
+    await Promise.all(candidateHandles.map((h) => h.cleanup().catch(() => {})));
+    throw prepFailure;
+  }
 
   interface ScoredCandidate {
     index: number;
@@ -963,7 +1036,14 @@ export async function runDeveloperSwarm(
   const maxConcurrency = options.maxConcurrency ?? 3;
   const remaining = new Map(activePackages.map((p) => [p.id, p]));
   const completedSummaries = new Map<string, string>(options.priorSummaries ?? []);
-  const running = new Set<Promise<void>>();
+  const handovers = options.handovers ?? [];
+  const workedFilesByPackage = options.workedFilesByPackage ?? new Map<string, Set<string>>();
+  const effectiveOptions: DeveloperSwarmOptions = {
+    ...options,
+    handovers,
+    workedFilesByPackage,
+  };
+  const running = new Set<Promise<SwarmTaskOutcome>>();
   const sfdxInfo = await loadSfdxProjectInfo(adapter.workspaceRoot);
   const roleReferences = await loadRoleReferences(
     adapter.workspaceRoot,
@@ -995,130 +1075,191 @@ export async function runDeveloperSwarm(
     .join('\n\n');
   const cycle = options.cycle ?? 1;
   const completedWorktreeOutputs = new Map<string, { worktreeRoot: string; files: string[] }>();
+  const createdWorktrees: Array<{
+    packageId: string;
+    worktreeRoot: string;
+    cleanup: () => Promise<void>;
+    cleaned: boolean;
+  }> = [];
+  const cleanupWorktreeEntry = async (entry: (typeof createdWorktrees)[number]): Promise<void> => {
+    if (entry.cleaned) return;
+    entry.cleaned = true;
+    await entry.cleanup().catch(() => {});
+  };
 
   emitInitialPackageStatuses(adapter, 'developer', activePackages, cycle);
 
-  while (remaining.size > 0 || running.size > 0) {
-    assertNotAborted(adapter);
-    const ready = Array.from(remaining.values()).filter((pkg) =>
-      pkg.dependsOn.every((depId) => completedSummaries.has(depId) || !remaining.has(depId))
-    );
+  let swarmSucceeded = false;
+  try {
+    while (remaining.size > 0 || running.size > 0) {
+      assertNotAborted(adapter);
+      const ready = Array.from(remaining.values()).filter((pkg) =>
+        pkg.dependsOn.every((depId) => completedSummaries.has(depId) || !remaining.has(depId))
+      );
 
-    if (ready.length === 0 && running.size === 0) {
-      const stuck = Array.from(remaining.keys()).join(', ');
-      throw new Error(`Developer swarm deadlock: packages [${stuck}] have unresolved dependencies.`);
-    }
+      if (ready.length === 0 && running.size === 0) {
+        const stuck = Array.from(remaining.keys()).join(', ');
+        throw new Error(`Developer swarm deadlock: packages [${stuck}] have unresolved dependencies.`);
+      }
 
-    while (ready.length > 0 && running.size < maxConcurrency) {
-      const pkg = ready.shift()!;
-      remaining.delete(pkg.id);
+      while (ready.length > 0 && running.size < maxConcurrency) {
+        const pkg = ready.shift()!;
+        remaining.delete(pkg.id);
 
-      const bestOfN = Math.max(1, options.bestOfN ?? 1);
-      const runIsolatedPackage = async (): Promise<void> => {
-        if (options.usePackageWorktrees) {
-          const extraSeedFiles: Array<{ sourceRoot: string; relPath: string }> = [];
-          for (const f of options.retrievedFiles) {
-            extraSeedFiles.push({ sourceRoot: adapter.workspaceRoot, relPath: f });
-          }
-          for (const f of options.createdFiles ?? []) {
-            extraSeedFiles.push({ sourceRoot: adapter.workspaceRoot, relPath: f });
-          }
-          for (const tp of plan.testPackages) {
-            for (const f of tp.allowedFiles) {
+        const bestOfN = Math.max(1, options.bestOfN ?? 1);
+        const runIsolatedPackage = async (): Promise<void> => {
+          if (options.usePackageWorktrees) {
+            const extraSeedFiles: Array<{ sourceRoot: string; relPath: string }> = [];
+            for (const f of options.retrievedFiles) {
               extraSeedFiles.push({ sourceRoot: adapter.workspaceRoot, relPath: f });
             }
-          }
-          for (const depId of pkg.dependsOn) {
-            const depOut = completedWorktreeOutputs.get(depId);
-            if (depOut) {
-              for (const f of depOut.files) {
-                extraSeedFiles.push({ sourceRoot: depOut.worktreeRoot, relPath: f });
+            for (const f of options.createdFiles ?? []) {
+              extraSeedFiles.push({ sourceRoot: adapter.workspaceRoot, relPath: f });
+            }
+            for (const tp of plan.testPackages) {
+              for (const f of tp.allowedFiles) {
+                extraSeedFiles.push({ sourceRoot: adapter.workspaceRoot, relPath: f });
               }
             }
-          }
-          const wtHandle = await prepareIsolatedCandidateWorkspace(
-            adapter.workspaceRoot,
-            pkg,
-            cycle,
-            extraSeedFiles
-          );
-          const wtAdapter: IdeHostAdapter = Object.assign(
-            Object.create(Object.getPrototypeOf(adapter)),
-            adapter,
-            {
-              workspaceRoot: wtHandle.workspaceRoot,
+            for (const depId of pkg.dependsOn) {
+              const depOut = completedWorktreeOutputs.get(depId);
+              if (depOut) {
+                for (const f of depOut.files) {
+                  extraSeedFiles.push({ sourceRoot: depOut.worktreeRoot, relPath: f });
+                }
+              }
             }
-          );
-          let writtenFiles: string[] = [];
-          try {
-            await runSingleDeveloperPackage({
+            const wtHandle = await prepareIsolatedCandidateWorkspace(
+              adapter.workspaceRoot,
               pkg,
-              brief,
-              plan,
-              systemPrompt: sharedDeveloperSystemPrompt,
-              adapter: wtAdapter,
-              options,
-              completedSummaries,
-              packagePrefixes: sfdxInfo.packagePrefixes,
               cycle,
-              onFilesWritten: (files) => {
-                writtenFiles = files;
-              },
-            });
-            completedWorktreeOutputs.set(pkg.id, { worktreeRoot: wtHandle.workspaceRoot, files: writtenFiles });
-            options.worktreeResults?.push({
+              extraSeedFiles
+            );
+            const wtEntry = {
               packageId: pkg.id,
               worktreeRoot: wtHandle.workspaceRoot,
-              isGitWorktree: wtHandle.isGitWorktree,
-              writtenFiles,
               cleanup: wtHandle.cleanup,
-            });
-          } catch (err) {
-            await wtHandle.cleanup().catch(() => {});
-            throw err;
-          }
-          return;
-        }
-
-        await runSingleDeveloperPackage({
-          pkg,
-          brief,
-          plan,
-          systemPrompt: sharedDeveloperSystemPrompt,
-          adapter,
-          options,
-          completedSummaries,
-          packagePrefixes: sfdxInfo.packagePrefixes,
-          cycle,
-        });
-      };
-
-      const task = (
-        bestOfN > 1 && plan.complexity === 'high'
-          ? runSpeculativeBestOfNDeveloperPackage({
-              n: bestOfN,
-              pkg,
-              brief,
-              plan,
-              systemPrompt: sharedDeveloperSystemPrompt,
+              cleaned: false,
+            };
+            createdWorktrees.push(wtEntry);
+            const wtAdapter: IdeHostAdapter = Object.assign(
+              Object.create(Object.getPrototypeOf(adapter)),
               adapter,
-              options,
-              completedSummaries,
-              packagePrefixes: sfdxInfo.packagePrefixes,
-              cycle,
-            })
-          : runIsolatedPackage()
-      ).finally(() => running.delete(task));
+              {
+                workspaceRoot: wtHandle.workspaceRoot,
+              }
+            );
+            let writtenFiles: string[] = [];
+            try {
+              await runSingleDeveloperPackage({
+                pkg,
+                brief,
+                plan,
+                systemPrompt: sharedDeveloperSystemPrompt,
+                adapter: wtAdapter,
+                options: effectiveOptions,
+                completedSummaries,
+                packagePrefixes: sfdxInfo.packagePrefixes,
+                cycle,
+                onFilesWritten: (files) => {
+                  writtenFiles = files;
+                },
+              });
+              completedWorktreeOutputs.set(pkg.id, { worktreeRoot: wtHandle.workspaceRoot, files: writtenFiles });
+              options.worktreeResults?.push({
+                packageId: pkg.id,
+                worktreeRoot: wtHandle.workspaceRoot,
+                isGitWorktree: wtHandle.isGitWorktree,
+                writtenFiles,
+                cleanup: () => cleanupWorktreeEntry(wtEntry),
+              });
+            } catch (err) {
+              await cleanupWorktreeEntry(wtEntry);
+              throw err;
+            }
+            return;
+          }
 
-      running.add(task);
+          await runSingleDeveloperPackage({
+            pkg,
+            brief,
+            plan,
+            systemPrompt: sharedDeveloperSystemPrompt,
+            adapter,
+            options: effectiveOptions,
+            completedSummaries,
+            packagePrefixes: sfdxInfo.packagePrefixes,
+            cycle,
+          });
+        };
+
+        const runPromise =
+          bestOfN > 1 && plan.complexity === 'high'
+            ? runSpeculativeBestOfNDeveloperPackage({
+                n: bestOfN,
+                pkg,
+                brief,
+                plan,
+                systemPrompt: sharedDeveloperSystemPrompt,
+                adapter,
+                options: effectiveOptions,
+                completedSummaries,
+                packagePrefixes: sfdxInfo.packagePrefixes,
+                cycle,
+              })
+            : runIsolatedPackage();
+
+        const task: Promise<SwarmTaskOutcome> = runPromise
+          .then(
+            (): SwarmTaskOutcome => ({ ok: true, packageId: pkg.id }),
+            (error: unknown): SwarmTaskOutcome => ({ ok: false, packageId: pkg.id, error })
+          )
+          .finally(() => {
+            running.delete(task);
+          });
+
+        running.add(task);
+      }
+
+      if (running.size > 0) {
+        const outcome = await Promise.race(running);
+        if (!outcome.ok) {
+          const settledRest =
+            running.size > 0 ? await Promise.allSettled(Array.from(running)) : [];
+          const abortErr = findAbortError(outcome.error, settledRest);
+          if (abortErr) {
+            throw abortErr;
+          }
+          throw new SwarmPartialFailureError({
+            failedPackageId: outcome.packageId,
+            cause: outcome.error,
+            completedHandovers: [...handovers],
+            completedWorkedFiles: cloneWorkedFilesMap(workedFilesByPackage),
+          });
+        }
+      }
     }
 
+    swarmSucceeded = true;
+    return completedSummaries;
+  } finally {
     if (running.size > 0) {
-      await Promise.race(running);
+      await Promise.allSettled(Array.from(running));
+    }
+    if (!swarmSucceeded) {
+      await Promise.all(createdWorktrees.map((entry) => cleanupWorktreeEntry(entry)));
+      if (options.worktreeResults && createdWorktrees.length > 0) {
+        const cleanedRoots = new Set(createdWorktrees.map((e) => e.worktreeRoot));
+        for (let i = options.worktreeResults.length - 1; i >= 0; i--) {
+          if (cleanedRoots.has(options.worktreeResults[i].worktreeRoot)) {
+            options.worktreeResults.splice(i, 1);
+          }
+        }
+      }
+    } else if (!options.worktreeResults && createdWorktrees.length > 0) {
+      await Promise.all(createdWorktrees.map((entry) => cleanupWorktreeEntry(entry)));
     }
   }
-
-  return completedSummaries;
 }
 
 async function runSingleTesterPackage(params: {
@@ -1363,7 +1504,7 @@ export async function runTesterSwarm(
   const maxConcurrency = options.maxConcurrency ?? 2;
   const queue = [...testPackages];
   const reports: TesterReport[] = [];
-  const running = new Set<Promise<void>>();
+  const running = new Set<Promise<SwarmTaskOutcome>>();
   const sfdxInfo = await loadSfdxProjectInfo(adapter.workspaceRoot);
   const roleReferences = await loadRoleReferences(adapter.workspaceRoot, ROLE_POLICIES.tester.references);
   const testerReportJsonSchema = toCompactPromptSchemaJson(TesterReportSchema);
@@ -1405,31 +1546,56 @@ export async function runTesterSwarm(
 
   emitInitialPackageStatuses(adapter, 'tester', testPackages, cycle);
 
-  while (queue.length > 0 || running.size > 0) {
-    assertNotAborted(adapter);
-    while (queue.length > 0 && running.size < maxConcurrency) {
-      const testPkg = queue.shift()!;
-      const task = runSingleTesterPackage({
-        testPkg,
-        plan,
-        systemPrompt: sharedTesterSystemPrompt,
-        adapter,
-        options,
-        packagePrefixes: sfdxInfo.packagePrefixes,
-        cycle,
-      })
-        .then((report) => {
-          reports.push(report);
+  try {
+    while (queue.length > 0 || running.size > 0) {
+      assertNotAborted(adapter);
+      while (queue.length > 0 && running.size < maxConcurrency) {
+        const testPkg = queue.shift()!;
+        const task: Promise<SwarmTaskOutcome> = runSingleTesterPackage({
+          testPkg,
+          plan,
+          systemPrompt: sharedTesterSystemPrompt,
+          adapter,
+          options,
+          packagePrefixes: sfdxInfo.packagePrefixes,
+          cycle,
         })
-        .finally(() => running.delete(task));
+          .then(
+            (report): SwarmTaskOutcome => {
+              reports.push(report);
+              return { ok: true, packageId: testPkg.id };
+            },
+            (error: unknown): SwarmTaskOutcome => ({ ok: false, packageId: testPkg.id, error })
+          )
+          .finally(() => {
+            running.delete(task);
+          });
 
-      running.add(task);
+        running.add(task);
+      }
+
+      if (running.size > 0) {
+        const outcome = await Promise.race(running);
+        if (!outcome.ok) {
+          const settledRest =
+            running.size > 0 ? await Promise.allSettled(Array.from(running)) : [];
+          const abortErr = findAbortError(outcome.error, settledRest);
+          if (abortErr) {
+            throw abortErr;
+          }
+          throw new SwarmPartialFailureError({
+            failedPackageId: outcome.packageId,
+            cause: outcome.error,
+            completedReports: [...reports],
+          });
+        }
+      }
     }
 
+    return reports;
+  } finally {
     if (running.size > 0) {
-      await Promise.race(running);
+      await Promise.allSettled(Array.from(running));
     }
   }
-
-  return reports;
 }

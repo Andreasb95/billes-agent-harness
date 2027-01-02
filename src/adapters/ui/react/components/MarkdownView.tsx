@@ -175,9 +175,98 @@ export function renderMarkdownToHtml(md: string): string {
   return out.join('');
 }
 
+export function splitMarkdownBlocks(md: string): string[] {
+  const text = String(md || '');
+  if (!text.trim()) {
+    return [];
+  }
+  const lines = text.split(/\r?\n/);
+  const blocks: string[] = [];
+  let current: string[] = [];
+  let inCode = false;
+
+  const flush = () => {
+    if (current.length > 0) {
+      const joined = current.join('\n');
+      if (joined.trim().length > 0) {
+        blocks.push(joined);
+      }
+      current = [];
+    }
+  };
+
+  for (const line of lines) {
+    if (line.startsWith('```')) {
+      if (!inCode) {
+        flush();
+        inCode = true;
+        current.push(line);
+      } else {
+        current.push(line);
+        flush();
+        inCode = false;
+      }
+      continue;
+    }
+
+    if (inCode) {
+      current.push(line);
+      continue;
+    }
+
+    if (line.trim() === '') {
+      flush();
+    } else {
+      current.push(line);
+    }
+  }
+
+  flush();
+  return blocks;
+}
+
+function hashBlock(text: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+
+interface MarkdownBlockProps {
+  block: string;
+  enableMermaid: boolean;
+}
+
+const MarkdownBlock: React.FC<MarkdownBlockProps> = React.memo(({ block, enableMermaid }) => {
+  const ref = useRef<HTMLDivElement>(null);
+  const html = useMemo(() => renderMarkdownToHtml(block), [block]);
+
+  useEffect(() => {
+    if (!enableMermaid) {
+      return;
+    }
+    const el = ref.current;
+    if (!el || typeof window === 'undefined' || !window.mermaid) {
+      return;
+    }
+    const nodes = el.querySelectorAll('.mermaid:not([data-processed="true"])');
+    if (!nodes || nodes.length === 0) {
+      return;
+    }
+    try {
+      const theme = document.documentElement.getAttribute('data-theme') === 'light' ? 'default' : 'dark';
+      window.mermaid.initialize({ startOnLoad: false, theme, securityLevel: 'loose' });
+      Promise.resolve(window.mermaid.run({ nodes })).catch(() => {});
+    } catch {}
+  }, [html, enableMermaid]);
+
+  return <div ref={ref} className="md-block" dangerouslySetInnerHTML={{ __html: html }} />;
+});
+
 export const MarkdownView: React.FC<{ content: string; className?: string; isStreaming?: boolean }> = React.memo(
   ({ content, className, isStreaming = false }) => {
-    const ref = useRef<HTMLDivElement>(null);
     const [throttledContent, setThrottledContent] = useState(content);
     const lastUpdateRef = useRef<number>(0);
 
@@ -200,27 +289,42 @@ export const MarkdownView: React.FC<{ content: string; className?: string; isStr
       return () => clearTimeout(timer);
     }, [content, isStreaming]);
 
-    const html = useMemo(() => renderMarkdownToHtml(throttledContent), [throttledContent]);
-
-    useEffect(() => {
+    const { completedBlocks, tailBlock } = useMemo(() => {
+      const blocks = splitMarkdownBlocks(throttledContent);
+      if (blocks.length === 0) {
+        return {
+          completedBlocks: [] as { text: string; key: string }[],
+          tailBlock: null as string | null,
+        };
+      }
       if (isStreaming) {
-        return;
+        const completed = blocks.slice(0, -1).map((text, idx) => ({
+          text,
+          key: `${idx}-${text.length}-${hashBlock(text)}`,
+        }));
+        return {
+          completedBlocks: completed,
+          tailBlock: blocks[blocks.length - 1],
+        };
       }
-      const el = ref.current;
-      if (!el || typeof window === 'undefined' || !window.mermaid) {
-        return;
-      }
-      const nodes = el.querySelectorAll('.mermaid:not([data-processed="true"])');
-      if (!nodes || nodes.length === 0) {
-        return;
-      }
-      try {
-        const theme = document.documentElement.getAttribute('data-theme') === 'light' ? 'default' : 'dark';
-        window.mermaid.initialize({ startOnLoad: false, theme, securityLevel: 'loose' });
-        Promise.resolve(window.mermaid.run({ nodes })).catch(() => {});
-      } catch {}
-    }, [html, isStreaming]);
+      return {
+        completedBlocks: blocks.map((text, idx) => ({
+          text,
+          key: `${idx}-${text.length}-${hashBlock(text)}`,
+        })),
+        tailBlock: null,
+      };
+    }, [throttledContent, isStreaming]);
 
-    return <div ref={ref} className={className} dangerouslySetInnerHTML={{ __html: html }} />;
+    return (
+      <div className={className}>
+        {completedBlocks.map((b) => (
+          <MarkdownBlock key={b.key} block={b.text} enableMermaid={true} />
+        ))}
+        {tailBlock !== null && (
+          <MarkdownBlock key={`tail-${completedBlocks.length}`} block={tailBlock} enableMermaid={false} />
+        )}
+      </div>
+    );
   }
 );
