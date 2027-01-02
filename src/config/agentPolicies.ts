@@ -13,7 +13,12 @@ export type SfCliOperation =
   | 'validate'
   | 'validate_with_tests'
   | 'run_apex_tests'
-  | 'run_agent_tests';
+  | 'run_agent_tests'
+  | 'org_limits'
+  | 'apex_logs'
+  | 'apex_run'
+  | 'list_metadata'
+  | 'sobject_list';
 
 export type ModelTier = 'fast' | 'standard' | 'reasoning';
 
@@ -67,7 +72,14 @@ export const ROLE_POLICIES: Record<SddRole, RolePolicy> = {
       'mcp_salesforce_*',
       'mcp_salesforce-ai-atlas_*',
     ],
-    allowedSfOperations: ['soql_query', 'describe_sobject'],
+    allowedSfOperations: [
+      'soql_query',
+      'describe_sobject',
+      'list_metadata',
+      'sobject_list',
+      'apex_logs',
+      'org_limits',
+    ],
     tier: 'reasoning',
   },
   developer: {
@@ -102,7 +114,17 @@ export const ROLE_POLICIES: Record<SddRole, RolePolicy> = {
       'run_workspace_command',
       'mcp_salesforce-ai-atlas_*',
     ],
-    allowedSfOperations: ['retrieve', 'soql_query', 'describe_sobject', 'validate', 'validate_with_tests'],
+    allowedSfOperations: [
+      'retrieve',
+      'soql_query',
+      'describe_sobject',
+      'list_metadata',
+      'sobject_list',
+      'apex_logs',
+      'org_limits',
+      'validate',
+      'validate_with_tests',
+    ],
     tier: 'standard',
   },
   tester: {
@@ -134,6 +156,10 @@ export const ROLE_POLICIES: Record<SddRole, RolePolicy> = {
       'retrieve',
       'soql_query',
       'describe_sobject',
+      'list_metadata',
+      'sobject_list',
+      'apex_logs',
+      'org_limits',
       'validate_with_tests',
       'run_apex_tests',
       'run_agent_tests',
@@ -230,6 +256,10 @@ export const BUILD_ON_THE_GO_POLICY: RolePolicy = {
     'retrieve',
     'soql_query',
     'describe_sobject',
+    'list_metadata',
+    'sobject_list',
+    'apex_logs',
+    'org_limits',
     'validate',
     'validate_with_tests',
     'run_apex_tests',

@@ -1,6 +1,9 @@
+import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { execSfDeploy } from '../../utils/processRunner';
 import { resolveSourceDirsOrManifestArgs } from '../../utils/sfdxProject';
+import { extractSalesforceRemediationHints, type SfRemediationHint } from '../../tools/sfErrorHints';
+import { formatUncoveredLineRanges } from '../../tools/sfOutputFormatter';
 
 export interface ComponentFailure {
   filePath: string;
@@ -17,12 +20,23 @@ export interface ApexTestFailure {
   stackTrace?: string;
 }
 
+export interface CoverageSourceSnippet {
+  range: string;
+  startLine: number;
+  endLine: number;
+  snippet: string;
+}
+
 export interface ApexCoverageFailure {
   className: string;
   coveragePct: number;
   requiredPct: number;
   uncoveredLines: number[];
+  uncoveredRanges?: string;
+  sourceSnippets?: CoverageSourceSnippet[];
 }
+
+export type CoverageFailure = ApexCoverageFailure;
 
 export interface ValidationGateOptions {
   sourceDirs?: string[];
@@ -40,6 +54,7 @@ export interface ValidationGateResult {
   testFailures: ApexTestFailure[];
   coverageFailures?: ApexCoverageFailure[];
   coverageWarnings: string[];
+  remediationHints?: SfRemediationHint[];
   rawErrorSummary?: string;
 }
 
@@ -102,21 +117,225 @@ export function evaluateValidationCoverageFailures(
           : rawUncovered
             ? [rawUncovered]
             : [];
-        const uncoveredLines = uncovList
+        const allUncoveredLines = uncovList
           .map((loc) => Number((loc as Record<string, unknown>).line ?? 0))
-          .filter((n) => n > 0)
-          .slice(0, 25);
+          .filter((n) => n > 0);
+        const uncoveredLines = allUncoveredLines.slice(0, 25);
+        const uncoveredRanges = formatUncoveredLineRanges(allUncoveredLines);
         coverageFailures.push({
           className: name,
           coveragePct: pct,
           requiredPct: effectiveReq,
           uncoveredLines,
+          ...(uncoveredRanges ? { uncoveredRanges } : {}),
         });
       }
     }
   }
 
   return coverageFailures;
+}
+
+const SKIP_SEARCH_DIRS = new Set(['node_modules', '.git', '.sfdx', '.sf', 'dist', 'target', '.vscode']);
+const MAX_SNIPPET_FILE_BYTES = 512 * 1024;
+const MAX_LINES_PER_SNIPPET = 12;
+
+function collapseUncoveredLineRanges(lines: number[]): Array<{ start: number; end: number }> {
+  const uniqueSorted = Array.from(
+    new Set(lines.filter((n) => Number.isFinite(n) && n > 0).map((n) => Math.trunc(n)))
+  ).sort((a, b) => a - b);
+  if (uniqueSorted.length === 0) return [];
+
+  const ranges: Array<{ start: number; end: number }> = [];
+  let start = uniqueSorted[0];
+  let end = uniqueSorted[0];
+  for (let i = 1; i < uniqueSorted.length; i++) {
+    const cur = uniqueSorted[i];
+    if (cur === end + 1) {
+      end = cur;
+    } else {
+      ranges.push({ start, end });
+      start = cur;
+      end = cur;
+    }
+  }
+  ranges.push({ start, end });
+  return ranges;
+}
+
+async function findApexSourceFile(workspaceRoot: string, className: string): Promise<string | null> {
+  const trimmed = className.trim();
+  if (!trimmed || /[\\/]/.test(trimmed)) return null;
+
+  const directCandidates = [
+    path.join(workspaceRoot, 'force-app', 'main', 'default', 'classes', `${trimmed}.cls`),
+    path.join(workspaceRoot, 'force-app', 'main', 'default', 'triggers', `${trimmed}.trigger`),
+    path.join(workspaceRoot, 'classes', `${trimmed}.cls`),
+    path.join(workspaceRoot, 'triggers', `${trimmed}.trigger`),
+    path.join(workspaceRoot, `${trimmed}.cls`),
+    path.join(workspaceRoot, `${trimmed}.trigger`),
+  ];
+
+  for (const candidate of directCandidates) {
+    try {
+      const st = await fs.stat(candidate);
+      if (st.isFile() && st.size <= MAX_SNIPPET_FILE_BYTES) {
+        return candidate;
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  const targetCls = `${trimmed.toLowerCase()}.cls`;
+  const targetTrg = `${trimmed.toLowerCase()}.trigger`;
+  const queue: Array<{ dir: string; depth: number }> = [{ dir: workspaceRoot, depth: 0 }];
+  let visited = 0;
+
+  while (queue.length > 0 && visited < 2000) {
+    const current = queue.shift()!;
+    let entries;
+    try {
+      entries = await fs.readdir(current.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const entry of entries) {
+      visited++;
+      if (visited > 2000) break;
+      const fullPath = path.join(current.dir, entry.name);
+      if (entry.isFile()) {
+        const lower = entry.name.toLowerCase();
+        if (lower === targetCls || lower === targetTrg) {
+          try {
+            const st = await fs.stat(fullPath);
+            if (st.size <= MAX_SNIPPET_FILE_BYTES) {
+              return fullPath;
+            }
+          } catch {
+            // Ignore unreadable file
+          }
+        }
+      } else if (entry.isDirectory() && current.depth < 6 && !SKIP_SEARCH_DIRS.has(entry.name)) {
+        queue.push({ dir: fullPath, depth: current.depth + 1 });
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Reads local `.cls` / `.trigger` source files (bounded, non-throwing) and attaches
+ * compact `±1` line source snippets around the first few uncovered line ranges.
+ */
+export async function enrichCoverageFailuresWithSourceSnippets(
+  workspaceRoot: string,
+  failures: CoverageFailure[],
+  maxSnippetsPerClass = 3
+): Promise<CoverageFailure[]> {
+  if (!Array.isArray(failures) || failures.length === 0) {
+    return [];
+  }
+
+  const limit = Math.max(0, Math.trunc(maxSnippetsPerClass));
+  const results: CoverageFailure[] = [];
+
+  for (const failure of failures) {
+    const uncoveredRanges =
+      failure.uncoveredRanges || formatUncoveredLineRanges(failure.uncoveredLines);
+    const base: CoverageFailure = {
+      ...failure,
+      ...(uncoveredRanges ? { uncoveredRanges } : {}),
+    };
+
+    if (limit === 0 || !workspaceRoot || failure.uncoveredLines.length === 0) {
+      results.push(base);
+      continue;
+    }
+
+    try {
+      const sourceFile = await findApexSourceFile(workspaceRoot, failure.className);
+      if (!sourceFile) {
+        results.push(base);
+        continue;
+      }
+
+      const content = await fs.readFile(sourceFile, 'utf8');
+      const fileLines = content.split(/\r?\n/);
+      if (fileLines.length === 0) {
+        results.push(base);
+        continue;
+      }
+
+      const uncoveredSet = new Set(
+        failure.uncoveredLines.filter((n) => Number.isFinite(n) && n > 0).map((n) => Math.trunc(n))
+      );
+      const ranges = collapseUncoveredLineRanges(failure.uncoveredLines).slice(0, limit);
+      const snippets: CoverageSourceSnippet[] = [];
+
+      for (const range of ranges) {
+        if (range.start > fileLines.length) continue;
+        const ctxStart = Math.max(1, range.start - 1);
+        const ctxEnd = Math.min(fileLines.length, range.end + 1, ctxStart + MAX_LINES_PER_SNIPPET - 1);
+        const width = String(ctxEnd).length;
+        const renderedLines: string[] = [];
+
+        for (let lineNo = ctxStart; lineNo <= ctxEnd; lineNo++) {
+          const marker = uncoveredSet.has(lineNo) ? '>' : ' ';
+          const paddedNo = String(lineNo).padStart(width, ' ');
+          renderedLines.push(`${marker} ${paddedNo} | ${fileLines[lineNo - 1] ?? ''}`);
+        }
+
+        snippets.push({
+          range: range.start === range.end ? String(range.start) : `${range.start}-${range.end}`,
+          startLine: ctxStart,
+          endLine: ctxEnd,
+          snippet: renderedLines.join('\n'),
+        });
+      }
+
+      results.push({
+        ...base,
+        ...(snippets.length > 0 ? { sourceSnippets: snippets } : {}),
+      });
+    } catch {
+      results.push(base);
+    }
+  }
+
+  return results;
+}
+
+export function formatCoverageFailuresFeedback(
+  failures: CoverageFailure[],
+  minCoveragePct?: number
+): string {
+  if (!Array.isArray(failures) || failures.length === 0) {
+    return '';
+  }
+
+  const thresholdLabel =
+    minCoveragePct !== undefined ? `${minCoveragePct}%` : `${failures[0].requiredPct}%`;
+  const header = `Apex code coverage below ${thresholdLabel} threshold for ${failures
+    .map((c) => `${c.className} (${c.coveragePct}%)`)
+    .join(', ')}.`;
+
+  const details: string[] = [header];
+  for (const failure of failures) {
+    const ranges = failure.uncoveredRanges || formatUncoveredLineRanges(failure.uncoveredLines);
+    if (ranges) {
+      details.push(`${failure.className} uncovered lines: ${ranges}`);
+    }
+    if (failure.sourceSnippets && failure.sourceSnippets.length > 0) {
+      for (const s of failure.sourceSnippets) {
+        details.push(`[${failure.className} lines ${s.range}]\n${s.snippet}`);
+      }
+    }
+  }
+
+  return details.join('\n');
 }
 
 export async function runSalesforceValidationGate(
@@ -152,12 +371,15 @@ export async function runSalesforceValidationGate(
   const stdout = res.stdout.trim();
 
   if (!stdout) {
+    const rawErrorSummary = res.stderr || 'sf project deploy validate returned no output.';
+    const remediationHints = extractSalesforceRemediationHints([rawErrorSummary]);
     return {
       success: false,
       componentFailures: [],
       testFailures: [],
       coverageWarnings: [],
-      rawErrorSummary: res.stderr || 'sf project deploy validate returned no output.',
+      ...(remediationHints.length > 0 ? { remediationHints } : {}),
+      rawErrorSummary,
     };
   }
 
@@ -254,26 +476,59 @@ export async function runSalesforceValidationGate(
       return String(w.message ?? w.name ?? 'Code coverage warning');
     });
 
+    const enrichedCoverageFailures =
+      coverageFailures.length > 0
+        ? await enrichCoverageFailuresWithSourceSnippets(workspaceRoot, coverageFailures)
+        : [];
+    const coverageFeedback =
+      enrichedCoverageFailures.length > 0
+        ? formatCoverageFailuresFeedback(enrichedCoverageFailures, minCov)
+        : undefined;
+
+    const hintInputs: string[] = [];
+    if (typeof parsed.message === 'string' && parsed.message.trim()) {
+      hintInputs.push(parsed.message);
+    }
+    for (const cf of componentFailures) {
+      hintInputs.push(cf.problem);
+    }
+    for (const tf of testFailures) {
+      hintInputs.push(tf.message);
+      if (tf.stackTrace) hintInputs.push(tf.stackTrace);
+    }
+    for (const cw of coverageWarnings) {
+      hintInputs.push(cw);
+    }
+    if (coverageFeedback) {
+      hintInputs.push(coverageFeedback);
+    }
+    const remediationHints = extractSalesforceRemediationHints(hintInputs);
+
+    const rawErrorSummary =
+      parsed.message && coverageFeedback
+        ? `${parsed.message}\n${coverageFeedback}`
+        : parsed.message ?? coverageFeedback;
+
     return {
       success: false,
       ...(jobId ? { jobId } : {}),
       componentFailures,
       testFailures,
-      coverageFailures,
+      coverageFailures: enrichedCoverageFailures,
       coverageWarnings,
-      rawErrorSummary:
-        parsed.message ??
-        (coverageFailures.length > 0
-          ? `Apex code coverage below ${minCov}% threshold for ${coverageFailures.map((c) => `${c.className} (${c.coveragePct}%)`).join(', ')}.`
-          : undefined),
+      ...(remediationHints.length > 0 ? { remediationHints } : {}),
+      rawErrorSummary,
     };
   } catch {
+    const rawErrorSummary = stdout.slice(0, 800);
+    const remediationHints = extractSalesforceRemediationHints([rawErrorSummary]);
     return {
       success: false,
       componentFailures: [],
       testFailures: [],
       coverageWarnings: [],
-      rawErrorSummary: stdout.slice(0, 800),
+      ...(remediationHints.length > 0 ? { remediationHints } : {}),
+      rawErrorSummary,
     };
   }
 }

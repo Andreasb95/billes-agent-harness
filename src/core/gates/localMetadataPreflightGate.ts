@@ -358,9 +358,15 @@ function findFlowLoopDataOperationViolation(
   return undefined;
 }
 
+function stripSalesforceNamespaceAndSuffix(apiName: string, suffixRegex: RegExp): string {
+  const withoutSuffix = apiName.replace(suffixRegex, '');
+  return withoutSuffix.replace(/^[A-Za-z0-9]+__/, '');
+}
+
 /**
  * Semantic validator for core Salesforce XML metadata:
- * LWC `.js-meta.xml`, Flows, CustomObjects, CustomMetadata, CustomFields, ValidationRules, and PermissionSets.
+ * LWC `.js-meta.xml`, Flows, CustomObjects, CustomMetadata, CustomFields, ValidationRules,
+ * PermissionSets, CustomLabels, FlexiPages, NamedCredentials, and ExternalCredentials.
  */
 export function validateCoreSalesforceXmlSemantics(
   relFile: string,
@@ -438,6 +444,15 @@ export function validateCoreSalesforceXmlSemantics(
       return { componentType: 'CustomObject', problem: `Root <CustomObject> tag is missing in "${relFile}".` };
     }
     const objectName = path.basename(norm, '.object-meta.xml');
+    if (/(__c|__mdt|__e)$/i.test(objectName)) {
+      const stem = stripSalesforceNamespaceAndSuffix(objectName, /(__c|__mdt|__e)$/i);
+      if (stem.length > 40) {
+        return {
+          componentType: 'CustomObject',
+          problem: `CustomObject "${objectName}" developer name stem "${stem}" exceeds Salesforce's 40-character API name limit (${stem.length} chars).`,
+        };
+      }
+    }
     const isCustomObject = /__c$/i.test(objectName);
     const hasLabel = Boolean(extractXmlTagText(xml, 'label'));
     if (isCustomObject && hasLabel) {
@@ -473,6 +488,16 @@ export function validateCoreSalesforceXmlSemantics(
   if (norm.endsWith('.field-meta.xml')) {
     if (!/<CustomField[\s>]/i.test(xml)) {
       return { componentType: 'CustomField', problem: `Root <CustomField> tag is missing in "${relFile}".` };
+    }
+    const fieldName = path.basename(norm, '.field-meta.xml');
+    if (/__c$/i.test(fieldName)) {
+      const stem = stripSalesforceNamespaceAndSuffix(fieldName, /__c$/i);
+      if (stem.length > 40) {
+        return {
+          componentType: 'CustomField',
+          problem: `CustomField "${fieldName}" developer name stem "${stem}" exceeds Salesforce's 40-character API name limit (${stem.length} chars).`,
+        };
+      }
     }
     const fieldType = extractXmlTagText(xml, 'type');
     if (fieldType) {
@@ -572,6 +597,177 @@ export function validateCoreSalesforceXmlSemantics(
       }
     }
     return undefined;
+  }
+
+  // CustomLabels metadata
+  if (norm.endsWith('.labels-meta.xml')) {
+    if (!/<CustomLabels[\s>]/i.test(xml)) {
+      return { componentType: 'CustomLabels', problem: `Root <CustomLabels> tag is missing in "${relFile}".` };
+    }
+    const requiredLabelTags = ['fullName', 'language', 'protected', 'shortDescription', 'value'] as const;
+    let labelIndex = 0;
+    for (const m of xml.matchAll(/<labels(?:\s[^>]*)?>([\s\S]*?)<\/labels>/g)) {
+      labelIndex++;
+      const block = m[1];
+      const missing = requiredLabelTags.filter((tag) => !extractXmlTagText(block, tag)).map((t) => `<${t}>`);
+      if (missing.length > 0) {
+        const labelName = extractXmlTagText(block, 'fullName') ?? `#${labelIndex}`;
+        return {
+          componentType: 'CustomLabels',
+          problem: `CustomLabels "${relFile}" label "${labelName}" is missing required non-empty tag(s): ${missing.join(', ')}.`,
+        };
+      }
+    }
+    return undefined;
+  }
+
+  // FlexiPage metadata
+  if (norm.endsWith('.flexipage-meta.xml')) {
+    if (!/<FlexiPage[\s>]/i.test(xml)) {
+      return { componentType: 'FlexiPage', problem: `Root <FlexiPage> tag is missing in "${relFile}".` };
+    }
+    if (!extractXmlTagText(xml, 'masterLabel')) {
+      return { componentType: 'FlexiPage', problem: `FlexiPage "${relFile}" is missing a non-empty <masterLabel>.` };
+    }
+    if (!extractXmlTagText(xml, 'type')) {
+      return { componentType: 'FlexiPage', problem: `FlexiPage "${relFile}" is missing a non-empty <type>.` };
+    }
+    if (!/<flexiPageRegions[\s>]/i.test(xml)) {
+      return {
+        componentType: 'FlexiPage',
+        problem: `FlexiPage "${relFile}" must define at least one <flexiPageRegions> block.`,
+      };
+    }
+    return undefined;
+  }
+
+  // NamedCredential metadata
+  if (norm.endsWith('.namedCredential-meta.xml')) {
+    if (!/<NamedCredential[\s>]/i.test(xml)) {
+      return {
+        componentType: 'NamedCredential',
+        problem: `Root <NamedCredential> tag is missing in "${relFile}".`,
+      };
+    }
+    if (!extractXmlTagText(xml, 'label')) {
+      return {
+        componentType: 'NamedCredential',
+        problem: `NamedCredential "${relFile}" is missing a non-empty <label>.`,
+      };
+    }
+    return undefined;
+  }
+
+  // ExternalCredential metadata
+  if (norm.endsWith('.externalCredential-meta.xml')) {
+    if (!/<ExternalCredential[\s>]/i.test(xml)) {
+      return {
+        componentType: 'ExternalCredential',
+        problem: `Root <ExternalCredential> tag is missing in "${relFile}".`,
+      };
+    }
+    if (!extractXmlTagText(xml, 'label')) {
+      return {
+        componentType: 'ExternalCredential',
+        problem: `ExternalCredential "${relFile}" is missing a non-empty <label>.`,
+      };
+    }
+    if (!extractXmlTagText(xml, 'authenticationProtocol')) {
+      return {
+        componentType: 'ExternalCredential',
+        problem: `ExternalCredential "${relFile}" is missing a non-empty <authenticationProtocol>.`,
+      };
+    }
+    return undefined;
+  }
+
+  return undefined;
+}
+
+/**
+ * Validates LWC `.html` template tag balance:
+ * - Strips HTML comments `<!-- ... -->`
+ * - Ensures balanced `<template>...</template>` open/close counts (at least one)
+ * - Catches unclosed or mismatched `<lightning-*>` and `<c-*>` component tags (ignoring self-closing `/>` tags)
+ */
+export function validateLwcHtmlTemplate(
+  relFile: string,
+  html: string
+): { lineNumber?: number; problem: string } | undefined {
+  const stripped = html.replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\r\n]/g, ' '));
+
+  let templateOpens = 0;
+  let templateCloses = 0;
+  let firstTemplateOpenLine: number | undefined;
+  const openComponentLines = new Map<string, number[]>();
+
+  const tagRegex = /<(\/?)([A-Za-z][A-Za-z0-9_-]*)((?:\s(?:"[^"]*"|'[^']*'|[^>])*|\/)?)>/g;
+  let match: RegExpExecArray | null;
+  let currentLine = 1;
+  let lastScanIdx = 0;
+
+  while ((match = tagRegex.exec(stripped)) !== null) {
+    const isClosing = match[1] === '/';
+    const tagName = match[2].toLowerCase();
+    const attrs = match[3] ?? '';
+    const isSelfClosing = !isClosing && /\/\s*$/.test(attrs);
+
+    currentLine += countNewlines(stripped, lastScanIdx, match.index);
+    lastScanIdx = match.index;
+    const lineNumber = currentLine;
+
+    if (tagName === 'template') {
+      if (isSelfClosing) continue;
+      if (!isClosing) {
+        templateOpens++;
+        if (firstTemplateOpenLine === undefined) firstTemplateOpenLine = lineNumber;
+      } else {
+        templateCloses++;
+      }
+      continue;
+    }
+
+    if (tagName.startsWith('lightning-') || tagName.startsWith('c-')) {
+      if (isSelfClosing) continue;
+      if (!isClosing) {
+        const lines = openComponentLines.get(tagName) ?? [];
+        lines.push(lineNumber);
+        openComponentLines.set(tagName, lines);
+      } else {
+        const lines = openComponentLines.get(tagName);
+        if (!lines || lines.length === 0) {
+          return {
+            lineNumber,
+            problem: `Unexpected closing LWC component tag </${tagName}> on line ${lineNumber} in "${relFile}" with no matching opening tag.`,
+          };
+        }
+        lines.pop();
+      }
+    }
+  }
+
+  if (templateOpens === 0 && templateCloses === 0) {
+    return {
+      lineNumber: 1,
+      problem: `LWC HTML template "${relFile}" is missing a root <template>...</template> wrapper.`,
+    };
+  }
+
+  if (templateOpens !== templateCloses) {
+    return {
+      lineNumber: firstTemplateOpenLine ?? 1,
+      problem: `Unbalanced <template> tags in LWC HTML "${relFile}": found ${templateOpens} opening <template> and ${templateCloses} closing </template> tag(s).`,
+    };
+  }
+
+  for (const [tagName, lines] of openComponentLines.entries()) {
+    if (lines.length > 0) {
+      const openLine = lines[lines.length - 1];
+      return {
+        lineNumber: openLine,
+        problem: `Unclosed LWC component tag <${tagName}> opened on line ${openLine} in "${relFile}".`,
+      };
+    }
   }
 
   return undefined;
@@ -687,6 +883,22 @@ export async function runLocalMetadataPreflightGate(
           componentType: coreXmlIssue.componentType,
           fullName: path.basename(relFile),
           problem: coreXmlIssue.problem,
+        });
+      }
+      return localFailures;
+    }
+
+    // Validate LWC .html template balance
+    if (/(?:^|\/)lwc\/[A-Za-z0-9_]+\/[A-Za-z0-9_]+\.html$/i.test(relFile)) {
+      const htmlSource = await fs.readFile(fullPath, 'utf-8');
+      const htmlIssue = validateLwcHtmlTemplate(relFile, htmlSource);
+      if (htmlIssue) {
+        localFailures.push({
+          filePath: relFile,
+          componentType: 'LightningComponentBundle',
+          fullName: path.basename(relFile),
+          lineNumber: htmlIssue.lineNumber,
+          problem: htmlIssue.problem,
         });
       }
       return localFailures;

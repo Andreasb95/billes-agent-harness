@@ -1,3 +1,35 @@
+import { extractSalesforceRemediationHints } from './sfErrorHints';
+
+export function formatUncoveredLineRanges(lines: number[]): string {
+  if (!Array.isArray(lines) || lines.length === 0) {
+    return '';
+  }
+  const uniqueSorted = Array.from(
+    new Set(lines.filter((n) => Number.isFinite(n) && n > 0).map((n) => Math.trunc(n)))
+  ).sort((a, b) => a - b);
+
+  if (uniqueSorted.length === 0) {
+    return '';
+  }
+
+  const ranges: string[] = [];
+  let start = uniqueSorted[0];
+  let end = uniqueSorted[0];
+
+  for (let i = 1; i < uniqueSorted.length; i++) {
+    const current = uniqueSorted[i];
+    if (current === end + 1) {
+      end = current;
+    } else {
+      ranges.push(start === end ? String(start) : `${start}-${end}`);
+      start = current;
+      end = current;
+    }
+  }
+  ranges.push(start === end ? String(start) : `${start}-${end}`);
+  return ranges.join(', ');
+}
+
 export function parseJsonOrText(stdout: string, stderr: string, exitCode: number): unknown {
   const trimmed = stdout.trim();
   if (trimmed) {
@@ -177,6 +209,7 @@ interface SummarizedCodeCoverage {
   numLocations?: number;
   numLocationsNotCovered?: number;
   uncoveredLines: number[];
+  uncoveredRanges: string;
 }
 
 function summarizeCodeCoverageEntries(
@@ -235,6 +268,7 @@ function summarizeCodeCoverageEntries(
       ...(numLocations !== undefined ? { numLocations } : {}),
       ...(numNotCovered !== undefined ? { numLocationsNotCovered: numNotCovered } : {}),
       uncoveredLines: uncoveredLines.slice(0, 25),
+      uncoveredRanges: formatUncoveredLineRanges(uncoveredLines),
     });
   }
 
@@ -305,6 +339,41 @@ export function compressDeployValidationResult(
     scopeMetadata.unrelatedTestErrorCount = unrelatedTests.length;
   }
 
+  const errorMessages: string[] = [];
+  if (typeof obj.message === 'string' && obj.message.trim()) {
+    errorMessages.push(obj.message);
+  }
+  for (const raw of compList) {
+    if (raw && typeof raw === 'object') {
+      const f = raw as Record<string, unknown>;
+      if (typeof f.problem === 'string') errorMessages.push(f.problem);
+      if (typeof f.message === 'string') errorMessages.push(f.message);
+    } else if (typeof raw === 'string') {
+      errorMessages.push(raw);
+    }
+  }
+  for (const raw of testFailList) {
+    if (raw && typeof raw === 'object') {
+      const t = raw as Record<string, unknown>;
+      if (typeof t.message === 'string') errorMessages.push(t.message);
+      if (typeof t.Message === 'string') errorMessages.push(t.Message);
+      if (typeof t.stackTrace === 'string') errorMessages.push(t.stackTrace);
+      if (typeof t.StackTrace === 'string') errorMessages.push(t.StackTrace);
+    } else if (typeof raw === 'string') {
+      errorMessages.push(raw);
+    }
+  }
+  for (const raw of covWarnList) {
+    if (raw && typeof raw === 'object') {
+      const w = raw as Record<string, unknown>;
+      if (typeof w.message === 'string') errorMessages.push(w.message);
+      if (typeof w.name === 'string') errorMessages.push(w.name);
+    } else if (typeof raw === 'string') {
+      errorMessages.push(raw);
+    }
+  }
+  const remediationHints = extractSalesforceRemediationHints(errorMessages);
+
   return {
     status: obj.status,
     message: obj.message,
@@ -324,6 +393,7 @@ export function compressDeployValidationResult(
           codeCoverageWarnings: covWarnList.slice(0, 20),
         }
       : undefined,
+    ...(remediationHints.length > 0 ? { remediationHints } : {}),
   };
 }
 
@@ -371,6 +441,16 @@ export function compressApexTestResult(
     scopeMetadata.unrelatedTestErrorCount = unrelatedFailures.length;
   }
   const codeCoverage = summarizeCodeCoverageEntries(obj.result.coverage, matchers);
+  const errorMessages: string[] = [];
+  if (typeof obj.message === 'string' && obj.message.trim()) {
+    errorMessages.push(obj.message);
+  }
+  for (const t of failures) {
+    if (typeof t.Message === 'string') errorMessages.push(t.Message);
+    if (typeof t.StackTrace === 'string') errorMessages.push(t.StackTrace);
+  }
+  const remediationHints = extractSalesforceRemediationHints(errorMessages);
+
   return {
     status: obj.status,
     message: obj.message,
@@ -378,5 +458,6 @@ export function compressApexTestResult(
     summary: obj.result.summary,
     failedTests: failures.slice(0, 30),
     ...(codeCoverage.length > 0 ? { codeCoverage } : {}),
+    ...(remediationHints.length > 0 ? { remediationHints } : {}),
   };
 }

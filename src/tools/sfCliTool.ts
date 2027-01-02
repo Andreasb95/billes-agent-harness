@@ -1,5 +1,6 @@
 import { Dirent } from 'node:fs';
 import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { z } from 'zod';
 import { SfCliOperation } from '../config/agentPolicies';
@@ -46,6 +47,120 @@ export {
 
 const TEST_NAME_REGEX = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)?$/;
 const SOBJECT_REGEX = /^[A-Za-z][A-Za-z0-9_]*(__c|__mdt|__e|__b)?$/;
+const APEX_LOG_ID_REGEX = /^07L[a-zA-Z0-9]{12,15}$/;
+const METADATA_TYPE_REGEX = /^[A-Za-z][A-Za-z0-9_]{1,63}$/;
+const METADATA_SPEC_REGEX = /^[A-Za-z][A-Za-z0-9_]+:[A-Za-z0-9_./$-]+$/;
+const MAX_RETRIEVE_METADATA_SPECS = 20;
+
+const IMPORTANT_DEBUG_LOG_EVENT_REGEX =
+  /\|(?:FATAL_ERROR|EXCEPTION_THROWN|USER_DEBUG|FLOW_ELEMENT_ERROR|VALIDATION_FAIL|DML_BEGIN|SOQL_EXECUTE_BEGIN|LIMIT_USAGE_FOR_NS)\b/;
+const MULTILINE_DEBUG_LOG_EVENT_REGEX =
+  /\|(?:FATAL_ERROR|EXCEPTION_THROWN|FLOW_ELEMENT_ERROR|VALIDATION_FAIL|LIMIT_USAGE_FOR_NS)\b/;
+const TIMESTAMP_LINE_REGEX = /^\d{2}:\d{2}:\d{2}/;
+
+/**
+ * Compresses verbose Salesforce Apex debug logs to token-efficient excerpts
+ * preserving critical error, debug, DML/SOQL, and governor limit lines.
+ */
+export function compressApexDebugLog(rawLog: string, maxLines = 120): string {
+  if (!rawLog || !rawLog.trim()) {
+    return '';
+  }
+  const limit = Math.max(1, Math.floor(maxLines));
+  const rawLines = rawLog.split(/\r?\n/);
+  const kept: string[] = [];
+  let inContinuation = false;
+
+  for (const line of rawLines) {
+    if (IMPORTANT_DEBUG_LOG_EVENT_REGEX.test(line)) {
+      kept.push(line);
+      inContinuation = MULTILINE_DEBUG_LOG_EVENT_REGEX.test(line);
+      continue;
+    }
+
+    if (inContinuation) {
+      if (!line.trim() || TIMESTAMP_LINE_REGEX.test(line)) {
+        inContinuation = false;
+      } else {
+        kept.push(line);
+      }
+    }
+  }
+
+  if (kept.length === 0) {
+    return `[compressed: 0 matching error/debug/limit lines in ${rawLines.length} log lines]`;
+  }
+
+  if (kept.length <= limit) {
+    return kept.join('\n');
+  }
+
+  if (limit === 1) {
+    return kept[0];
+  }
+
+  // Keep both head and tail so final FATAL_ERROR / LIMIT_USAGE_FOR_NS lines are preserved
+  const available = limit - 1;
+  const headCount = Math.max(1, Math.floor(available * 0.6));
+  const tailCount = available - headCount;
+  const omitted = kept.length - available;
+  const head = kept.slice(0, headCount);
+  const tail = tailCount > 0 ? kept.slice(-tailCount) : [];
+  return [...head, `... (${omitted} matching log lines omitted) ...`, ...tail].join('\n');
+}
+
+export function validateMetadataSpecs(specs: string[]): string[] {
+  if (specs.length > MAX_RETRIEVE_METADATA_SPECS) {
+    throw new Error(
+      `RETRIEVE BLOCKED: metadataSpecs supports at most ${MAX_RETRIEVE_METADATA_SPECS} entries (received ${specs.length}).`
+    );
+  }
+  const validated: string[] = [];
+  for (const rawSpec of specs) {
+    const spec = rawSpec.trim();
+    if (!METADATA_SPEC_REGEX.test(spec)) {
+      throw new Error(
+        `RETRIEVE BLOCKED: Invalid metadataSpec "${rawSpec}". Use explicit "Type:Member" format without wildcards (*).`
+      );
+    }
+    validated.push(spec);
+  }
+  return Array.from(new Set(validated));
+}
+
+export function buildRetrieveMetadataArgs(specs: string[]): string[] {
+  const validated = validateMetadataSpecs(specs);
+  return validated.flatMap((spec) => ['--metadata', spec]);
+}
+
+function extractApexLogStrings(parsed: unknown): string[] {
+  if (typeof parsed === 'string') {
+    return parsed.trim() ? [parsed] : [];
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    return [];
+  }
+  const obj = parsed as { result?: unknown };
+  const result = obj.result;
+  if (typeof result === 'string') {
+    return result.trim() ? [result] : [];
+  }
+  if (Array.isArray(result)) {
+    const logs: string[] = [];
+    for (const item of result) {
+      if (typeof item === 'string' && item.trim()) {
+        logs.push(item);
+      } else if (item && typeof item === 'object' && typeof (item as { log?: unknown }).log === 'string') {
+        logs.push((item as { log: string }).log);
+      }
+    }
+    return logs;
+  }
+  if (result && typeof result === 'object' && typeof (result as { log?: unknown }).log === 'string') {
+    return [(result as { log: string }).log];
+  }
+  return [];
+}
 
 export interface SfCliToolOptions {
   defaultOrg?: string;
@@ -69,10 +184,15 @@ const SfCliInputSchema = z.object({
     'run_apex_tests',
     'run_agent_tests',
     'org_limits',
+    'apex_logs',
+    'apex_run',
+    'list_metadata',
+    'sobject_list',
   ]),
   targetOrg: z.string().regex(ORG_ALIAS_REGEX).optional(),
   sourceDir: z.string().optional(),
   sourceDirs: z.array(z.string()).optional(),
+  metadataSpecs: z.array(z.string()).optional(),
   query: z.string().optional(),
   sobject: z.string().optional(),
   fieldFilter: z.string().optional(),
@@ -80,6 +200,11 @@ const SfCliInputSchema = z.object({
   offset: z.number().int().min(0).optional(),
   testClasses: z.array(z.string().regex(TEST_NAME_REGEX)).optional(),
   agentTestApiName: z.string().regex(/^[A-Za-z][A-Za-z0-9_]*$/).optional(),
+  logId: z.string().optional(),
+  number: z.number().int().min(1).max(10).optional(),
+  apexCode: z.string().optional(),
+  metadataType: z.string().optional(),
+  nameFilter: z.string().optional(),
 });
 
 const SfDeployInputSchema = z.object({
@@ -469,59 +594,76 @@ export function createSfCliTool(
       switch (args.operation) {
         case 'retrieve': {
           const requestedPaths = [...(args.sourceDirs ?? []), ...(args.sourceDir ? [args.sourceDir] : [])];
-          let retrieveDirs: string[];
-          if (requestedPaths.length > 0) {
-            const sfdxInfo = await loadSfdxProjectInfo(workspaceRoot);
-            const blockedRoots = new Set<string>(['.']);
-            const broadTypeDirs = [
-              'classes',
-              'triggers',
-              'objects',
-              'flows',
-              'lwc',
-              'permissionsets',
-              'layouts',
-              'profiles',
-              'flexipages',
-            ];
-            for (const pkgDir of sfdxInfo.packageDirs) {
-              const cleanPkg = pkgDir.replace(/\/+$/, '');
-              blockedRoots.add(cleanPkg);
-              blockedRoots.add(`${cleanPkg}/main`);
-              blockedRoots.add(`${cleanPkg}/main/default`);
-              for (const tDir of broadTypeDirs) {
-                blockedRoots.add(`${cleanPkg}/main/default/${tDir}`);
-              }
-            }
-            retrieveDirs = requestedPaths.map((p) => {
-              const clean = sanitizeRelativeSourceDir(workspaceRoot, p).replace(/\/+$/, '');
-              if (blockedRoots.has(clean)) {
-                throw new Error(
-                  `RETRIEVE BLOCKED: "${clean}" is too broad and causes 120s+ timeouts. Pass specific file or component paths via sourceDir/sourceDirs.`
-                );
-              }
-              return clean;
-            });
-          } else if (options?.allowedValidateFiles && options.allowedValidateFiles.size > 0) {
-            retrieveDirs = Array.from(options.allowedValidateFiles).map((p) =>
-              sanitizeRelativeSourceDir(workspaceRoot, p)
-            );
-          } else {
+          const hasMetadataSpecs = Array.isArray(args.metadataSpecs) && args.metadataSpecs.length > 0;
+
+          if (hasMetadataSpecs && requestedPaths.length > 0) {
             throw new Error(
-              'RETRIEVE BLOCKED: Provide specific file or component path(s) via sourceDir or sourceDirs (omitting them is only allowed when package files are pre-scoped).'
+              'RETRIEVE BLOCKED: Cannot combine metadataSpecs with sourceDir/sourceDirs in a single retrieve call.'
             );
           }
-
-          const uniqueRetrieveDirs = Array.from(new Set(retrieveDirs));
-          const resolvedRetrieve = await resolveSourceDirsOrManifestArgs(workspaceRoot, uniqueRetrieveDirs);
-          const retrieveArgs = ['project', 'retrieve', 'start', ...resolvedRetrieve.args, '--target-org', targetOrg, '--json'];
 
           let res;
-          try {
+          let uniqueRetrieveDirs: string[] = [];
+
+          if (hasMetadataSpecs) {
+            const metadataArgs = buildRetrieveMetadataArgs(args.metadataSpecs!);
+            const retrieveArgs = ['project', 'retrieve', 'start', ...metadataArgs, '--target-org', targetOrg, '--json'];
             res = await execSf(retrieveArgs, workspaceRoot, 120_000);
-          } finally {
-            await resolvedRetrieve.cleanup();
+          } else {
+            let retrieveDirs: string[];
+            if (requestedPaths.length > 0) {
+              const sfdxInfo = await loadSfdxProjectInfo(workspaceRoot);
+              const blockedRoots = new Set<string>(['.']);
+              const broadTypeDirs = [
+                'classes',
+                'triggers',
+                'objects',
+                'flows',
+                'lwc',
+                'permissionsets',
+                'layouts',
+                'profiles',
+                'flexipages',
+              ];
+              for (const pkgDir of sfdxInfo.packageDirs) {
+                const cleanPkg = pkgDir.replace(/\/+$/, '');
+                blockedRoots.add(cleanPkg);
+                blockedRoots.add(`${cleanPkg}/main`);
+                blockedRoots.add(`${cleanPkg}/main/default`);
+                for (const tDir of broadTypeDirs) {
+                  blockedRoots.add(`${cleanPkg}/main/default/${tDir}`);
+                }
+              }
+              retrieveDirs = requestedPaths.map((p) => {
+                const clean = sanitizeRelativeSourceDir(workspaceRoot, p).replace(/\/+$/, '');
+                if (blockedRoots.has(clean)) {
+                  throw new Error(
+                    `RETRIEVE BLOCKED: "${clean}" is too broad and causes 120s+ timeouts. Pass specific file or component paths via sourceDir/sourceDirs.`
+                  );
+                }
+                return clean;
+              });
+            } else if (options?.allowedValidateFiles && options.allowedValidateFiles.size > 0) {
+              retrieveDirs = Array.from(options.allowedValidateFiles).map((p) =>
+                sanitizeRelativeSourceDir(workspaceRoot, p)
+              );
+            } else {
+              throw new Error(
+                'RETRIEVE BLOCKED: Provide specific file or component path(s) via sourceDir, sourceDirs, or metadataSpecs (omitting them is only allowed when package files are pre-scoped).'
+              );
+            }
+
+            uniqueRetrieveDirs = Array.from(new Set(retrieveDirs));
+            const resolvedRetrieve = await resolveSourceDirsOrManifestArgs(workspaceRoot, uniqueRetrieveDirs);
+            const retrieveArgs = ['project', 'retrieve', 'start', ...resolvedRetrieve.args, '--target-org', targetOrg, '--json'];
+
+            try {
+              res = await execSf(retrieveArgs, workspaceRoot, 120_000);
+            } finally {
+              await resolvedRetrieve.cleanup();
+            }
           }
+
           if (res.exitCode === 0) {
             for (const dir of uniqueRetrieveDirs) {
               await markPathAsRetrieved(workspaceRoot, dir, options?.retrievedFiles);
@@ -531,6 +673,20 @@ export function createSfCliTool(
             status?: number;
             result?: { files?: Array<{ fullName?: string; type?: string; filePath?: string; state?: string }> };
           };
+          if (res.exitCode === 0 && hasMetadataSpecs && options?.retrievedFiles && parsed?.result?.files) {
+            const resolvedRoot = path.resolve(workspaceRoot);
+            for (const f of parsed.result.files) {
+              if (f.filePath) {
+                const rel = path.isAbsolute(f.filePath)
+                  ? path.relative(resolvedRoot, f.filePath)
+                  : f.filePath;
+                const cleanRel = rel.replace(/\\/g, '/').replace(/^\/+/, '');
+                if (cleanRel && !cleanRel.startsWith('..')) {
+                  options.retrievedFiles.add(cleanRel);
+                }
+              }
+            }
+          }
           if (parsed && typeof parsed === 'object' && parsed.result?.files) {
             const MAX_RETRIEVE_FILES = 60;
             const allFiles = parsed.result.files;
@@ -751,6 +907,220 @@ export function createSfCliTool(
             topUsedLimits,
             totalLimitsChecked: health.limits.length,
           };
+        }
+
+        case 'apex_logs': {
+          if (args.logId !== undefined) {
+            const logId = args.logId.trim();
+            if (!APEX_LOG_ID_REGEX.test(logId)) {
+              throw new Error(
+                `Invalid Apex logId "${args.logId}". Expected a Salesforce ApexLog ID matching ^07L[a-zA-Z0-9]{12,15}$.`
+              );
+            }
+            const res = await execSf(
+              ['apex', 'get', 'log', '--log-id', logId, '--target-org', targetOrg, '--json'],
+              workspaceRoot,
+              90_000
+            );
+            const parsed = parseJsonOrText(res.stdout, res.stderr, res.exitCode) as { status?: number };
+            const rawLogs = extractApexLogStrings(parsed);
+            if (rawLogs.length > 0) {
+              return {
+                status: parsed?.status ?? res.exitCode,
+                logId,
+                log: compressApexDebugLog(rawLogs[0]),
+              };
+            }
+            return parsed;
+          }
+
+          if (args.number !== undefined) {
+            const res = await execSf(
+              ['apex', 'get', 'log', '--number', String(args.number), '--target-org', targetOrg, '--json'],
+              workspaceRoot,
+              90_000
+            );
+            const parsed = parseJsonOrText(res.stdout, res.stderr, res.exitCode) as { status?: number };
+            const rawLogs = extractApexLogStrings(parsed);
+            if (rawLogs.length > 0) {
+              return {
+                status: parsed?.status ?? res.exitCode,
+                count: rawLogs.length,
+                logs: rawLogs.map((raw) => compressApexDebugLog(raw)),
+              };
+            }
+            return parsed;
+          }
+
+          const res = await execSf(
+            ['apex', 'list', 'log', '--target-org', targetOrg, '--json'],
+            workspaceRoot,
+            60_000
+          );
+          const parsed = parseJsonOrText(res.stdout, res.stderr, res.exitCode) as {
+            status?: number;
+            result?: Array<{
+              Id?: string;
+              Operation?: string;
+              Status?: string;
+              StartTime?: string;
+              LogLength?: number;
+              DurationMilliseconds?: number;
+            }>;
+          };
+          if (parsed && typeof parsed === 'object' && Array.isArray(parsed.result)) {
+            const MAX_LOG_LIST = 15;
+            const sorted = [...parsed.result].sort((a, b) =>
+              String(b.StartTime ?? '').localeCompare(String(a.StartTime ?? ''))
+            );
+            const sliced = sorted.slice(0, MAX_LOG_LIST).map((entry) => ({
+              Id: entry.Id,
+              Operation: entry.Operation,
+              Status: entry.Status,
+              StartTime: entry.StartTime,
+              LogLength: entry.LogLength,
+              DurationMilliseconds: entry.DurationMilliseconds,
+            }));
+            return {
+              status: parsed.status ?? res.exitCode,
+              totalLogs: parsed.result.length,
+              truncated: parsed.result.length > MAX_LOG_LIST,
+              logs: sliced,
+            };
+          }
+          return parsed;
+        }
+
+        case 'apex_run': {
+          const apexCode = args.apexCode?.trim() ?? '';
+          if (!apexCode) {
+            throw new Error('apex_run requires non-empty apexCode.');
+          }
+          await assertNotProductionOrg(workspaceRoot, targetOrg);
+
+          const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'billes-apex-run-'));
+          const tmpFile = path.join(tmpDir, 'anonymous.apex');
+          try {
+            await fs.writeFile(tmpFile, apexCode, 'utf-8');
+            const res = await execSf(
+              ['apex', 'run', '--file', tmpFile, '--target-org', targetOrg, '--json'],
+              workspaceRoot,
+              120_000
+            );
+            const parsed = parseJsonOrText(res.stdout, res.stderr, res.exitCode) as {
+              status?: number;
+              result?: {
+                success?: boolean;
+                compiled?: boolean;
+                compileProblem?: string;
+                exceptionMessage?: string;
+                exceptionStackTrace?: string;
+                line?: number;
+                column?: number;
+                logs?: string;
+              };
+            };
+            if (parsed && typeof parsed === 'object' && parsed.result) {
+              const r = parsed.result;
+              return {
+                status: parsed.status ?? res.exitCode,
+                success: r.success,
+                compiled: r.compiled,
+                ...(r.compileProblem ? { compileProblem: r.compileProblem } : {}),
+                ...(r.exceptionMessage ? { exceptionMessage: r.exceptionMessage } : {}),
+                ...(r.exceptionStackTrace ? { exceptionStackTrace: r.exceptionStackTrace } : {}),
+                ...(typeof r.line === 'number' && r.line >= 0 ? { line: r.line } : {}),
+                ...(typeof r.column === 'number' && r.column >= 0 ? { column: r.column } : {}),
+                ...(typeof r.logs === 'string' ? { logs: compressApexDebugLog(r.logs) } : {}),
+              };
+            }
+            return parsed;
+          } finally {
+            await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+          }
+        }
+
+        case 'list_metadata': {
+          const metadataType = args.metadataType?.trim() ?? '';
+          if (!METADATA_TYPE_REGEX.test(metadataType)) {
+            throw new Error(
+              `Invalid metadataType "${args.metadataType ?? ''}". Must match ^[A-Za-z][A-Za-z0-9_]{1,63}$.`
+            );
+          }
+          const res = await execSf(
+            ['org', 'list', 'metadata', '--metadata-type', metadataType, '--target-org', targetOrg, '--json'],
+            workspaceRoot,
+            90_000
+          );
+          const parsed = parseJsonOrText(res.stdout, res.stderr, res.exitCode) as {
+            status?: number;
+            result?:
+              | Array<{ fullName?: string; fileName?: string; lastModifiedDate?: string }>
+              | { fullName?: string; fileName?: string; lastModifiedDate?: string };
+          };
+          if (parsed && typeof parsed === 'object' && parsed.result !== undefined) {
+            const MAX_METADATA_ITEMS = 100;
+            const rawItems = Array.isArray(parsed.result)
+              ? parsed.result
+              : parsed.result && typeof parsed.result === 'object'
+                ? [parsed.result]
+                : [];
+            const filterLower = args.nameFilter?.trim().toLowerCase();
+            const filtered = filterLower
+              ? rawItems.filter(
+                  (item) =>
+                    (item.fullName ?? '').toLowerCase().includes(filterLower) ||
+                    (item.fileName ?? '').toLowerCase().includes(filterLower)
+                )
+              : rawItems;
+            return {
+              status: parsed.status ?? res.exitCode,
+              metadataType,
+              totalCount: rawItems.length,
+              matchedCount: filtered.length,
+              truncated: filtered.length > MAX_METADATA_ITEMS,
+              items: filtered.slice(0, MAX_METADATA_ITEMS).map((item) => ({
+                fullName: item.fullName,
+                fileName: item.fileName,
+                lastModifiedDate: item.lastModifiedDate,
+              })),
+            };
+          }
+          return parsed;
+        }
+
+        case 'sobject_list': {
+          const category = args.sobject?.trim().toLowerCase() || 'custom';
+          if (category !== 'all' && category !== 'custom' && category !== 'standard') {
+            throw new Error(
+              `Invalid sobject category "${args.sobject}" for sobject_list. Expected "all", "custom", or "standard".`
+            );
+          }
+          const res = await execSf(
+            ['sobject', 'list', '--sobject', category, '--target-org', targetOrg, '--json'],
+            workspaceRoot,
+            60_000
+          );
+          const parsed = parseJsonOrText(res.stdout, res.stderr, res.exitCode) as {
+            status?: number;
+            result?: string[];
+          };
+          if (parsed && typeof parsed === 'object' && Array.isArray(parsed.result)) {
+            const MAX_SOBJECT_LIST = 150;
+            const filterLower = args.nameFilter?.trim().toLowerCase();
+            const filtered = filterLower
+              ? parsed.result.filter((name) => name.toLowerCase().includes(filterLower))
+              : parsed.result;
+            return {
+              status: parsed.status ?? res.exitCode,
+              category,
+              totalCount: parsed.result.length,
+              matchedCount: filtered.length,
+              truncated: filtered.length > MAX_SOBJECT_LIST,
+              sobjects: filtered.slice(0, MAX_SOBJECT_LIST),
+            };
+          }
+          return parsed;
         }
       }
     },
